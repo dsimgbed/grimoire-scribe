@@ -144,6 +144,13 @@ pub fn gui_sheet_top() -> i32 {
     gui_status_h() + ui_px(20.0)
 }
 
+/// The size of every text in the status bar, the time's (#337, the owner: "all text in status bar same size"): the
+/// time, the date and the battery's percent, 38 px on the medium bar, scaled with the bar's size. Only the time is
+/// bold.
+fn status_text_px() -> i32 {
+    ui_px(38.0 * status_scale())
+}
+
 /// The header under the status bar: its title and its round action buttons.
 pub fn gui_head_h() -> i32 {
     ui_px(150.0)
@@ -1107,26 +1114,27 @@ fn gui_status_bar_in(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bool)
 }
 
 /// The time and the date from x, in rows y..y + h, the date's text ending by date_end; returns the group's width,
-/// the date's own included. With no canvas it only measures.
+/// the date's own included. Both at the bar's one text size (status_text_px), the time bold. With no canvas it
+/// only measures.
 fn status_left_group(c: Option<&mut Canvas>, x: i32, y: i32, h: i32, now: i64, date_end: i32) -> i32 {
     let u = |v: f32| ui_px(v * status_scale());
+    let px = status_text_px() as f32;
     let mut time = String::new();
     format_clock_short(now, status_style().1, &mut time, 64);
-    let time_px = u(38.0) as f32;
-    let time_w = font_measure(FontFace::Bold, time_px, &time) + u(2.0);
+    let time_w = font_measure(FontFace::Bold, px, &time) + u(2.0);
     let mut date = String::new();
     format_date_short(now, &mut date, 64);
-    let date_px = u(32.0) as f32;
     let date_x = x + time_w + u(18.0);
     if let Some(c) = c {
-        font_draw_left(c, FontFace::Bold, time_px, Rect::new(x, y, time_w, h), &time, 0);
-        font_draw_left(c, FontFace::Regular, date_px, Rect::new(date_x, y, (date_end - date_x).max(0), h), &date, 90);
+        font_draw_left(c, FontFace::Bold, px, Rect::new(x, y, time_w, h), &time, 0);
+        font_draw_left(c, FontFace::Regular, px, Rect::new(date_x, y, (date_end - date_x).max(0), h), &date, 90);
     }
-    date_x + font_measure(FontFace::Regular, date_px, &date) - x
+    date_x + font_measure(FontFace::Regular, px, &date) - x
 }
 
 /// Wi-Fi, Bluetooth and (with `clock`) the battery and its percent, ending at x_end, in rows y..y + h; returns the
-/// group's width, from its leftmost item to x_end (0 for none). With no canvas it only measures.
+/// group's width, from its leftmost item to x_end (0 for none). The percent at the bar's one text size
+/// (status_text_px). With no canvas it only measures.
 fn status_right_group(mut c: Option<&mut Canvas>, x_end: i32, y: i32, h: i32, clock: bool, items: StatusItems) -> i32 {
     let u = |v: f32| ui_px(v * status_scale());
     let isz = u(48.0);
@@ -1143,7 +1151,7 @@ fn status_right_group(mut c: Option<&mut Canvas>, x_end: i32, y: i32, h: i32, cl
             x -= u(10.0);
             let mut pct = String::new();
             csnprintf!(&mut pct, 16, "%d%%", clampi(b.percent, 0, 100));
-            let pct_px = u(30.0) as f32;
+            let pct_px = status_text_px() as f32;
             let pw = font_measure(FontFace::Regular, pct_px, &pct);
             x -= pw;
             if let Some(c) = c.as_deref_mut() {
@@ -1329,6 +1337,7 @@ fn status_presence() -> (bool, bool, bool) {
 
 fn status_group_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i32, i32) {
     let u = |v: f32| ui_px(v * status_scale());
+    let px = status_text_px() as f32;
     let twelve = status_style().1;
     let mut s = String::new();
     // every minute of a day: 2026-01-15 from 00:00 UTC, a day no zone changes its clock on
@@ -1336,14 +1345,14 @@ fn status_group_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i
     for k in 0..1440i64 {
         s.clear();
         format_clock_short(1_768_435_200 + k * 60, twelve, &mut s, 64);
-        time = time.max(font_measure(FontFace::Bold, u(38.0) as f32, &s));
+        time = time.max(font_measure(FontFace::Bold, px, &s));
     }
     // every day of 2024, a leap year, at noon UTC
     let mut date = 0;
     for k in 0..366i64 {
         s.clear();
         format_date_short(1_704_067_200 + k * 86_400 + 43_200, &mut s, 64);
-        date = date.max(font_measure(FontFace::Regular, u(32.0) as f32, &s));
+        date = date.max(font_measure(FontFace::Regular, px, &s));
     }
     let left = time + u(2.0) + u(18.0) + date;
     let right = (0..=100)
@@ -1620,6 +1629,166 @@ mod tests {
         std::env::set_var("TZ", "UTC");
         // SAFETY: tzset takes no arguments and only rereads TZ.
         unsafe { tzset() }
+    }
+
+    thread_local! {
+        /// The texts the fit check heard of (font_set_overflow_hook): each cut short to fit its box.
+        static CUTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn hear_cut(text: &str, need: i32, have: i32) {
+        CUTS.with(|c| c.borrow_mut().push(format!("\"{text}\" needs {need} px, has {have}")));
+    }
+
+    // The rows of r that hold ink (a pixel under 128): the first and the last, or None.
+    fn ink_rows(c: &Canvas, r: Rect) -> Option<(i32, i32)> {
+        let rows: Vec<i32> = (r.y..r.y + r.h).filter(|&y| (r.x..r.x + r.w).any(|x| c.px[(y * c.stride + x) as usize] < 128)).collect();
+        Some((*rows.first()?, *rows.last()?))
+    }
+
+    // The status bar is white, its items on it (#337: the plain bar), and all its text is one
+    // size, the time's (the owner: "all text in status bar same size"): 38 px on the medium bar, scaled with the size,
+    // the time bold, the date and the battery's percent regular. At every size, in both themes, 1860 and 2480 wide,
+    // with a battery at 87%, Bluetooth off and Wi-Fi on: the bar's top and bottom rows white across, nothing drawn
+    // under it; the time's, the date's and the percent's digits stand on the same rows (as tall as each other, a pixel
+    // at most between a bold and a regular face), centred in the bar with room above and below (the small bar is 72
+    // px, its text 35); the time black, the date gray 90, an off radio gray 170.
+    #[test]
+    fn the_status_bar_is_white_and_its_text_is_one_size_the_times() {
+        utc();
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        crate::i18n::i18n_apply("en");
+        gui_status_items_for_test(Some((87, Some(false), Some(true))));
+        // 2026-11-27 10:21 UTC: "10:21", "Nov 27", "87%"
+        let t = 1_795_774_860;
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            for size in 0..STATUS_SIZES {
+                gui_status_style(size, false);
+                let (h, m) = (gui_status_h(), gui_margin());
+                let u = |v: f32| ui_px(v * status_scale());
+                let px = status_text_px();
+                assert_eq!(px, [35, 38, 45][size as usize], "{theme:?} size {size}");
+                for aw in [1860, 2480] {
+                    let at_ = format!("{theme:?} size {size} {aw}");
+                    let mut c = Canvas::default();
+                    assert_eq!(canvas_init(&mut c, aw, 300), 0);
+                    canvas_fill(&mut c, Rect::new(0, 0, aw, 300), 130);
+                    gui_status_bar(&mut c, aw, t);
+                    let at = |x: i32, y: i32| c.px[(y * c.stride + x) as usize];
+                    for x in 0..aw {
+                        assert_eq!((at(x, 0), at(x, h - 1), at(x, h)), (255, 255, 130), "{at_}: column {x}");
+                    }
+                    // where each text stands, as the bar lays it out
+                    let time_w = font_measure(FontFace::Bold, px as f32, "10:21") + u(2.0);
+                    let time = Rect::new(m, 0, time_w, h);
+                    let date_x = m + time_w + u(18.0);
+                    let date = Rect::new(date_x, 0, font_measure(FontFace::Regular, px as f32, "Nov 27"), h);
+                    let battery_x = aw - m - u(56.0) - u(8.0);
+                    let pct_x = battery_x - u(10.0) - font_measure(FontFace::Regular, px as f32, "87%");
+                    // (the rows the ink takes: the date's box from after the time to the middle of the screen, whose
+                    // "N" and "27" stand cap high; the percent's last 60 px left of the battery, its "7%", whatever its
+                    // size)
+                    let rows_time = ink_rows(&c, time).expect("the time");
+                    let rows_date = ink_rows(&c, Rect::new(date_x, 0, aw / 2 - date_x, h)).expect("the date");
+                    let rows_pct = ink_rows(&c, Rect::new(battery_x - u(10.0) - u(60.0), 0, u(60.0), h)).expect("the percent");
+                    for (name, rows) in [("the date", rows_date), ("the percent", rows_pct)] {
+                        assert!((rows.0 - rows_time.0).abs() <= 1 && (rows.1 - rows_time.1).abs() <= 1, "{at_}: {name} on rows {rows:?}, the time on {rows_time:?}");
+                    }
+                    // centred, with room above and below
+                    let (top, bottom) = rows_time;
+                    assert!(top >= h / 5 && bottom <= h - h / 5, "{at_}: the time on rows {top} to {bottom} of {h}");
+                    assert!(((top + bottom) - (h - 1)).abs() <= h / 8, "{at_}: the time's middle {} in the bar's {}", (top + bottom) / 2, h / 2);
+                    let (asc, desc) = (crate::font::font_ascent(FontFace::Regular, px as f32), crate::font::font_descent(FontFace::Regular, px as f32));
+                    assert!(asc + desc < h, "{at_}: a line of text {} high in the bar's {h}", asc + desc);
+                    println!("{at_} | text {px} px | the time's ink rows {top} to {bottom}, the date's {rows_date:?}, the percent's {rows_pct:?} | a line {} of the bar's {h}", asc + desc);
+                    // the time black, the date 90, Bluetooth off 170, Wi-Fi on black
+                    let darkest = |r: Rect| (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| at(x, y)).min().unwrap_or(255);
+                    assert!(darkest(time) < 17, "{at_}: the time in black");
+                    assert!((88..=92).contains(&darkest(date)), "{at_}: the date in gray 90, {}", darkest(date));
+                    let isz = u(48.0);
+                    let bt = Rect::new(pct_x - u(28.0) - isz, 0, isz, h);
+                    assert!((168..=172).contains(&darkest(bt)), "{at_}: Bluetooth off in gray 170, {}", darkest(bt));
+                    let wifi = Rect::new(bt.x - u(22.0) - isz, 0, isz, h);
+                    assert!(darkest(wifi) < 17, "{at_}: Wi-Fi on in black");
+                    canvas_free(&mut c);
+                }
+            }
+        }
+        gui_status_items_for_test(None);
+        gui_status_style(1, false);
+        ui_set_theme(UiTheme::Gothic);
+    }
+
+    // The date at the time's size still fits its box on the narrow side (#337): on a Scribe upright, 1860 wide, the
+    // date's box runs from after the time to the middle of the screen (aw / 2 - date_x), and the widest time of a day
+    // and the widest date of a leap year fit in it together, in every language (en, es, ja, pl), at every size, both
+    // themes, both clocks; drawn, the fit check (font_set_overflow_hook, make l10n-check's) hears of no text cut short.
+    // The room each has to spare prints with --nocapture.
+    #[test]
+    fn the_status_bars_date_fits_its_box_in_every_language_on_the_narrow_side() {
+        utc();
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        gui_status_items_for_test(Some((100, Some(true), Some(true))));
+        let aw = 1860;
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, aw, 100), 0);
+        crate::font::font_set_overflow_hook(Some(hear_cut));
+        let langs: Vec<&str> = (0..crate::i18n::i18n_language_count()).filter_map(crate::i18n::i18n_language_code).collect();
+        for want in ["en", "es", "ja", "pl"] {
+            assert!(langs.contains(&want), "{want} in {langs:?}");
+        }
+        println!("theme size twelve lang | widest time | widest date | the date's box | to spare");
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            for size in 0..STATUS_SIZES {
+                for twelve in [false, true] {
+                    gui_status_style(size, twelve);
+                    let u = |v: f32| ui_px(v * status_scale());
+                    let px = status_text_px() as f32;
+                    for lang in &langs {
+                        crate::i18n::i18n_apply(lang);
+                        let at = format!("{theme:?} {size} {twelve} {lang}");
+                        let mut s = String::new();
+                        // the widest minute of 2024-01-01 and the widest day of 2024, at noon (UTC)
+                        let day0 = 1_704_067_200i64;
+                        let (tw, minute) = (0..1440i64)
+                            .map(|k| {
+                                s.clear();
+                                format_clock_short(day0 + k * 60, twelve, &mut s, 64);
+                                (font_measure(FontFace::Bold, px, &s), k)
+                            })
+                            .max()
+                            .unwrap();
+                        let (dw, day) = (0..366i64)
+                            .map(|k| {
+                                s.clear();
+                                format_date_short(day0 + k * 86_400 + 43_200, &mut s, 64);
+                                (font_measure(FontFace::Regular, px, &s), k)
+                            })
+                            .max()
+                            .unwrap();
+                        let date_x = gui_margin() + tw + u(2.0) + u(18.0);
+                        let room = aw / 2 - date_x;
+                        println!("{at} | {tw} | {dw} | {room} | {}", room - dw);
+                        assert!(dw <= room, "{at}: the date {dw} px in a box of {room}");
+                        // drawn together: nothing cut
+                        let when = day0 + day * 86_400 + minute * 60;
+                        gui_status_bar(&mut c, aw, when);
+                        let cuts = CUTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                        assert!(cuts.is_empty(), "{at}: {cuts:?}");
+                    }
+                }
+            }
+        }
+        crate::font::font_set_overflow_hook(None);
+        canvas_free(&mut c);
+        crate::i18n::i18n_apply("en");
+        gui_status_items_for_test(None);
+        gui_status_style(1, false);
+        ui_set_theme(UiTheme::Gothic);
     }
 
     // The groups' widest widths (#337), which place a group beside the toolbar: measured over every minute of a day and
