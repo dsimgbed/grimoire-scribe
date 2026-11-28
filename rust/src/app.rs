@@ -101,6 +101,14 @@ pub struct App {
     /// what waits to be flushed is only what nobody asked for (app_invalidate_filling, app_invalidate_unasked):
     /// its present goes out with display_unasked, as long as it is a Ui
     pub dirty_unasked: bool,
+    /// what waits to be flushed is only the second part of a refresh already counted (app_invalidate_uncounted):
+    /// its Ui is not counted toward the cleaning Full, nor made it
+    pub dirty_uncounted: bool,
+    /// refreshes that go out right after the one being flushed, each its own present (app_flush): the app's dirty
+    /// region is one rect, and these joined to it would refresh what lies between (#337: a notebook bar's heal away
+    /// from what else is flushed, the toolbar's part a fast refresh's cut at the bar left out); a Ui among them is
+    /// the second part of a refresh, not counted toward the cleaning Full
+    pub dirty_next: Vec<(Rect, RefreshMode)>,
     /// what fast refreshes left on the panel that only a flash wipes (display.rs, issue #11): the
     /// editor adds to it and cleans it; every Full, and a Clean over it, wipes it here at the flush
     pub du_wear: DuWear,
@@ -781,7 +789,6 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     }
     ui_init(dpi);
     crate::globalui::gui_status_style(a.settings.status_size, a.settings.clock_12h);
-    crate::globalui::gui_status_shown(a.settings.status_on);
     if font_init() != 0 {
         return -1;
     }
@@ -2586,7 +2593,23 @@ pub fn app_invalidate(a: &mut App, r: Rect, m: RefreshMode) {
     }
     a.dirty_filling = false; // (whatever else is waiting, this refresh is one something asked for)
     a.dirty_unasked = false;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, m);
+}
+
+/// The second part of one refresh sent in two (a notebook's status bar in side mode, #337: its two boxes, each its
+/// own present, so that together they are not one refresh across the page between them): a Ui refresh of `r` that
+/// the cleaning Full's count (app_flush: every 30th Ui) passes over, the first part having been counted. Only
+/// while nothing else waits to be flushed with it.
+pub fn app_invalidate_uncounted(a: &mut App, r: Rect) {
+    let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
+    if rect_is_empty(r) {
+        return;
+    }
+    a.dirty_filling = false;
+    a.dirty_unasked = false;
+    a.dirty_uncounted = rect_is_empty(a.dirty) || a.dirty_uncounted;
+    invalidate_in(a, r, RefreshMode::Ui);
 }
 
 /// A part of the screen that fills in by itself, nobody having touched anything (Files' Covers tiles as their
@@ -2602,6 +2625,7 @@ pub fn app_invalidate_filling(a: &mut App, r: Rect) {
     }
     a.dirty_filling = rect_is_empty(a.dirty) || a.dirty_filling;
     a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, RefreshMode::Ui);
 }
 
@@ -2616,6 +2640,7 @@ pub fn app_invalidate_unasked(a: &mut App, r: Rect) {
     }
     a.dirty_filling = false; // (counted and promoted as app_invalidate's: only the hint is its own)
     a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, RefreshMode::Ui);
 }
 
@@ -2634,9 +2659,23 @@ pub fn app_invalidate_all(a: &mut App, m: RefreshMode) {
     );
 }
 
-/// presents dirty rect (if any)
+/// presents dirty rect (if any), then each refresh that goes out right after it (dirty_next), alone
 pub fn app_flush(a: &mut App) {
     app_flush_in(a);
+    // (only once the present went out: a flush held back keeps them for the next; a few at most, as each follows a
+    // present of its own and asks for none)
+    for _ in 0..8 {
+        if a.dirty_next.is_empty() || !rect_is_empty(a.dirty) {
+            break;
+        }
+        let (r, m) = a.dirty_next.remove(0);
+        if m == RefreshMode::Ui {
+            app_invalidate_uncounted(a, r);
+        } else {
+            app_invalidate(a, r, m);
+        }
+        app_flush_in(a);
+    }
     work_pump_mark(); // (a present's waits are the panel's, not work that should pump)
 }
 
@@ -2647,6 +2686,7 @@ fn app_flush_in(a: &mut App) {
     if a.asleep {
         return; // the sleep screen stays up until wake
     }
+    band_keep(a);
     live_chip_sync(a);
     if rect_is_empty(a.dirty) && rect_is_empty(with(|s| s.self_dirty)) {
         live_presented(a.live_processed, a.live_processed_ms);
@@ -2678,7 +2718,9 @@ fn app_flush_in(a: &mut App) {
     let filling = std::mem::take(&mut a.dirty_filling) && rect_is_empty(self_dirty);
     // (and of what nobody asked for, alone, filling or redrawn on its own time: display_unasked says so)
     let unasked = std::mem::take(&mut a.dirty_unasked) && rect_is_empty(self_dirty);
-    if m == RefreshMode::Ui {
+    // (and the second part of a refresh counted already, alone: app_invalidate_uncounted)
+    let uncounted = std::mem::take(&mut a.dirty_uncounted) && rect_is_empty(self_dirty);
+    if m == RefreshMode::Ui && !uncounted {
         a.ui_refreshes_since_full += 1;
         if a.ui_refreshes_since_full >= 30 && !filling {
             m = RefreshMode::Full;
@@ -2722,6 +2764,11 @@ fn app_flush_in(a: &mut App) {
         }
     }
     live_toast_sync(a, overlay, reached, noticed.is_some());
+    // The chip, the notice and the toast joined in after band_keep cut a fast refresh to below a notebook bar's band:
+    // cut again, so the band is never in one (the chip's own pixels there went out in grays: live_chip_sync).
+    if m == RefreshMode::Fast {
+        bar_cut(a);
+    }
     // (never the cleaning Full, nor a refresh with anything asked for in it)
     // (said only with its present: a flush that sends nothing, as after a settle with nothing to send, says nothing;
     // a Solid settle held back a pass for its stroke's frames, settle_waits_for_flush, says nothing until it is taken)
@@ -2756,6 +2803,54 @@ fn app_flush_in(a: &mut App) {
     status_flush(a); // (a refresh of the corner this one did not hold)
     notice_flush(a); // (and of the staying notice)
     crate::userfonts::userfonts_screen_drawn(); // (a custom font's first screen is on the panel: its guard mark goes)
+}
+
+// A notebook's bar drawn over the page (#337, status.rs status_band_rows), or in side mode beside it, is in every
+// present as the bar, never anything drawn into its band or boxes since the bar was (a selection's outline, a press let
+// go: the bar is put back over them, editor_bar_over), and a fast refresh (black and white only, which would dither its
+// gray) keeps off them (status.rs status_keep): the panel keeps the bar from the last grays refresh, which the screen
+// holds too. The display then never has the bar in a fast frame (display_fbink.rs, the RAM shadow and the settle's
+// record agree), and the padded pen mode's refresh region keeps clear of the band's rows (display_keep_top; side mode's
+// boxes keep their gap from the page instead, globalui.rs STATUS_SIDE_PAGE_GAP). The toolbar and the popups it opens
+// stand above the bar, and keep their rects: what a fast refresh's cut leaves out of them goes out right after
+// (bar_cut). A look that changed since the screen took it is drawn again first (editor_bar_heal).
+fn band_keep(a: &mut App) {
+    for r in crate::editor::editor_bar_heal(a) {
+        // (each part of the heal in grays: with this present where it holds the part already, as this present where
+        // nothing else waits, else right after it, alone)
+        let flushed = rect_union(a.dirty, with(|s| s.self_dirty));
+        if rect_is_empty(flushed) {
+            app_invalidate(a, r, RefreshMode::Ui);
+        } else if !(a.dirty_mode.strength() >= RefreshMode::Ui.strength() && rect_contains_rect(a.dirty, r)) {
+            a.dirty_next.push((r, RefreshMode::Ui));
+        }
+    }
+    let band = crate::status::status_band_rows(a);
+    display_keep_top(band);
+    let keep = crate::status::status_keep(a);
+    if keep.is_empty() {
+        return;
+    }
+    let touched = rect_union(a.dirty, with(|s| s.self_dirty));
+    if rect_is_empty(touched) || keep.iter().all(|k| !rect_overlaps(*k, touched)) {
+        return;
+    }
+    crate::editor::editor_bar_over(a, touched);
+    if a.dirty_mode == RefreshMode::Fast {
+        bar_cut(a);
+    }
+}
+
+// A fast refresh cut to the largest part clear of a notebook's bar (status.rs status_below_band); what the cut left out
+// of the toolbar or a popup it opened, which stand above the bar and keep their rects (a toolbar dragged through the
+// bar's rows: its head), goes out right after as a fast refresh of its own (dirty_next), so it shows on the panel as
+// the screen has it.
+fn bar_cut(a: &mut App) {
+    let before = a.dirty;
+    a.dirty = crate::status::status_below_band(a, before);
+    for r in crate::status::status_cut_above(a, before, a.dirty) {
+        a.dirty_next.push((r, RefreshMode::Fast));
+    }
 }
 
 // Live view's toast layer (live.rs, LIVE_LAYER_TOAST) as the present app_flush is about to send leaves
@@ -2797,8 +2892,16 @@ pub fn app_switch(a: &mut App, s: ScreenId) {
     app_invalidate_all(a, RefreshMode::Full); // a visible toast is overlaid again at the flush
 }
 
-/// Pressed-state feedback for a tapped control: invert + FAST refresh now.
+/// Pressed-state feedback for a tapped control: invert + FAST refresh now. In a notebook whose bar is drawn over
+/// the page (#337) only the part clear of the bar (status.rs status_below_band): a control under the band is covered
+/// by it, and the band is never inverted nor in a fast refresh (its lift, app_press_release or the caller's own
+/// invert, is drawn over again at the flush: band_keep). The toolbar stands above the band: its controls show their
+/// press there.
 pub fn app_press_feedback(a: &mut App, r: Rect) {
+    let r = crate::status::status_below_band(a, r);
+    if rect_is_empty(r) {
+        return;
+    }
     canvas_invert(&mut a.screen, r);
     live_push_screen(a, r);
     display_present(&a.screen, r, RefreshMode::Fast);

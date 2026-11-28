@@ -1512,8 +1512,10 @@ moves everything under the header with it, and upright the cards stay two rows a
   lines take (never wider than the step), so a tap on any letter lands on it and a press covers the whole name. A name
   two lines cannot hold is broken or cut by font_draw_wrapped, which tells the fit check (make l10n-check runs every
   language and style).
-- **The rules** (`gui_title_rule`, `gui_section_break`, `gui_hair_rule`, `gui_foot_rule`), margin to margin, each in
-  the paper between two parts: under the header the title rule (Gothic: 4 px black, 5 px of paper, 2 px black;
+- **The rules** (`gui_title_rule`, `gui_section_break`, `gui_hair_rule`, `gui_foot_rule`), each in the paper between
+  two parts, the title rule and the foot rule from the screen's left edge to its right (#337, the owner: "The outer
+  ones at least need to go all the way across the screen") and the two between them from margin to margin, the
+  section break's lozenge on the screen's centre: under the header the title rule (Gothic: 4 px black, 5 px of paper, 2 px black;
   Classic: one 3 px line), as much paper over it as under it; between the app row and the sorting line the section
   break, centred in the paper between the foot of the row's lowest name (one line or two) and the chips, which do not
   move with it (Gothic: the divider under a Gothic sheet's title, a 2 px rule broken by a 16 px lozenge between two of
@@ -1528,6 +1530,126 @@ moves everything under the header with it, and upright the cards stay two rows a
 - **The cards**: a card's picture (a notebook's page, a folder's picture) is held to the frame's shape, Gothic's cut
   corners or Classic's round ones: `card_frame` paints the paper back outside the shape (`ui_frame_outside`) before
   the outline, so nothing of a picture shows past the frame.
+
+## The status bar's band, and a notebook's bar over the page (2.3, issue #337)
+
+`globalui.rs` `gui_status_bar_items`, `gui_status_side_layout`, `status.rs`, `editor.rs` `compose`, `app.rs`
+`band_keep`. The owner, after the 2.3 beta on the Scribe: "try a gray background below the status items, and make them
+darker so the're still visible in the status bar. Status bar background drawn over any elements below but still
+drawable beneath, user dismisses to access that part of the screen."
+
+- **The band.** Every screen's status bar stands on one gray, `GUI_GRAY_STATUS_BAND` (204, a panel level: 12 x 17),
+  its full width and height. The owner chose "204 or even a step darker", and after a build at 187 on the device,
+  "one step lighter on the gray": 204. That is the panel level of the desk a notebook's page lies on (205, which
+  the panel shows as 204), so sideways the band and the desk on either side of the page are one gray, and the band
+  reads as part of that frame; the desk is unchanged. On it the time (Bold) and the date (Regular) are black, the
+  percent black, the battery black with its body the band's gray, Wi-Fi and Bluetooth black while on and
+  `GUI_GRAY_STATUS_OFF` (102, 6 x 17: six levels darker than the band, six lighter than black) while off.
+- **Over a notebook's page.** `compose` draws the bar last, over the page and whatever else reaches the strip (a
+  card, a menu), but what stands above it (the next bullet); `status_reserved` stays 0, so the page keeps the whole
+  screen beneath it. Ink written in the strip goes into the page, neither refused nor moved, and shows when the bar is
+  hidden. A finger's contact in the strip while the bar is drawn is the bar's (quick.rs, `status_strip_at`), even over
+  a control under it. A pen's contact there is the page's (`editor_event_in`'s `covered`, `status_band_at`): ink, a
+  lasso, a selection's drag, never a control the band covers (a widget's frame dragged to the top, the selection bar's
+  buttons). Hidden by a tap, the band covers nothing and those controls take the pen again. What the app places by
+  itself keeps out of the strip: a sheet starts a gap under it (`gui_sheet_top`: `sheet_rect`, `paper_sheet_rect`) and
+  the selection bar under the bar's height (`layout_bar`).
+- **The toolbar stands above the bar.** The owner: "the toolbar must be above the sideways statusbar - if it's drawn
+  instead of the elements just being there, it would cover the toolbar". The toolbar (its grip and collapse button
+  included) and the popups it opens beside it (the tool picker, the Widgets popup, a pen's quick sizes card) are
+  `editor_bar_above`; wherever one meets the bar's rows, in every look: the band is drawn round them, never over them
+  (`gui_status_bar_over_page`), and under them first (`compose_bar_under`), so their chamfered edges blend with the
+  band's gray as with any other. No group of the bar's stands under them, so none is ever cut: on the band a group the
+  toolbar comes within `gui_gap` of in its rows steps aside along it, `gui_gap` clear (`gui_status_band_layout`: the
+  right group to the toolbar's left, past the time and the date too, and the time and the date to its right), and is
+  left out where the band has no room for it; side mode's groups move to the other margin (below); in both looks a popup
+  standing over a group's box leaves that group out while it is up (`editor_status_band`, `StatusSide::out`). Where the
+  groups go is part of the look (`BarLook`), so putting the toolbar down or opening or closing a popup that moves one
+  has `editor_bar_heal` refresh the group's old and new places. Their controls take a finger there (`status_strip_at`
+  leaves their rects to them) and the pen (`status_band_at` is false on them), and a press look on one is sent whole.
+  The bar's refreshes leave their rects to them: what a fast refresh may not reach is the strip but their rects
+  (`status_keep`), the drawn bar is put back only there, and the padded pen mode's region keeps off the band's rows as
+  before; where a fast refresh's cut (one rect) leaves part of one out, as a drag of the toolbar along the bar's rows
+  does with its head, that part goes out right after as a fast refresh of its own (`status_cut_above`, app.rs `bar_cut`
+  and `dirty_next`), so the toolbar shows whole at every step of the drag. Until this, the band covered a pinned pen's
+  taller toolbar from row 41 sideways and a toolbar dragged to the top, and a pen contact on it wrote ink.
+- **No fast refresh reaches the band** while the bar is drawn over the page (`status_band_rows`: the bar's height,
+  0 while it is hidden, in side mode, or while Settings, the Pages view, the Graph or a picker covers the page;
+  `status_keep`, `status_below_band`): the pen's live frames are cut before they are composed (`show`), the lasso
+  draws below it (`lasso_clip`), a press look inverts and sends only what is clear of it (`app_press_feedback`, the
+  selection bar's `bar_press_show`), and at every flush `band_keep` puts the bar as it was last drawn back where
+  anything reached the band since (`gui_status_drawn_put`: a copy of the strip kept at the end of each draw of the
+  bar; nothing else is drawn again) and cuts a fast refresh's rect to the largest part of it clear of the band (the
+  part with the most of the page first: below the band, for anything that meets it across the screen), and again
+  just before the present, after Live view's chip, the staying notice or the toast joined it (the chip stands level
+  with the toolbar's head, so it can cross the band's lower edge). So a fast refresh (black and white only) never
+  dithers the band, and on the Kindle the framebuffer, the RAM shadow `g_shown`, `g_previous` and the live area
+  `g_live_area` never hold a fast frame there; Solid's settle (`display_settle_area`) compares the screen with
+  `g_shown` and finds the band as it was, and Smooth's settle (a GL16 of the stroke's rect) drives only pixels that
+  changed. The padded pen mode grows a small frame's refresh region to 6400 pixels (`fbpack_pen_region`); `app_flush`
+  tells the display the rows to keep (`display_keep_top`) and the region is moved off them, its size kept
+  (`fbpack_pen_region_clear`).
+- **Side mode.** The owner, sideways on the Scribe: "in sideways view, since it just blends, can't we do a mode there
+  where the info goes on the verymost left and right sides so there's not a visible status bar blocking the top of
+  the page?", and after the mockups, "A and automatic for now". In a notebook turned sideways whose page leaves desk
+  on both sides wide enough (`editor_status_side`, `gui_status_side_layout`), no band is drawn: the time and the date
+  stand at the top of the left margin from the edge padding (`gui_margin`), Wi-Fi, Bluetooth and the battery at the
+  top of the right margin to it, both straight on the desk's gray (205), where they are on the band, so a change
+  between the two looks only adds or takes away the band's gray. No setting and no new text: on a page shown whole
+  (542 px of desk each side on a Scribe) it always applies. Each group has a box as wide as the group at its widest
+  (`gui_status_side_widths`: the time over every minute of a day, the date over every day of a leap year, the right
+  group with every item the device has, a battery once one was read, at every percent; measured once per size, clock,
+  theme, font and language), so the look never changes at a minute, a day, a percent or a radio coming on, and a
+  refresh of a box always covers whatever it held. A box keeps the screen's edge padding at its outer side,
+  `STATUS_SIDE_PAGE_GAP` (48 px) from the page and `gui_gap` from the toolbar. Where the toolbar takes a group's
+  place it moves under the other group in the opposite margin, standing at that margin's outer edge: the default
+  toolbar beside the page (from row 126) is below the right group; a pinned pen's taller one (from row 41) is beside
+  it while the group is at most 316 px wide (wider, it moves under the time); dragged into a top corner it moves that
+  corner's group; on the left with a pinned pen it leaves the time and the date 316 px, and wider (Classic's large bar
+  on the 12-hour clock in Spanish, 372 px at its widest) they move under the right group. The band comes back where
+  neither place is clear, where the desk is too narrow (on a Scribe pinched in past a zoom of about 0.95 to 0.83, as
+  the wider group needs 351 to 470 px of desk) and where the page is as wide as the screen ("Show the whole page"
+  off); upright
+  and on every other screen nothing changes. The look is decided at rest (`bar_view`): a pinch's preview frames, and
+  a pen's pan or zoom, keep the look the gesture started with (each box filled with the desk's gray, so the items
+  never stand on the growing page), and its settle, which composes the whole screen, decides again; a drag of the
+  toolbar keeps the look of where the drag started. `editor_bar_heal` draws the bar again where its look changed since
+  the screen took it (the toolbar put down, collapsed or grown by a pin, a popup opened over a group, a setting
+  changed) and refreshes that in grays: in side mode the boxes that changed, where they were and where they are, one
+  refresh in each margin and never the page's top between them; on the band the groups' old and new places. A part
+  goes out in the present that flush sends where that present holds it already, else on its own right after it
+  (app.rs `dirty_next`).
+  Nothing covers the page's top: its rows are the page's for the pen and the finger (ink, a lasso, a selection, a page
+  turn), and no fast refresh reaches a box (`status_keep`: a fast rect is cut beside or below a box, the most of the
+  page kept, so a whole screen of a pinch's frames keeps the page and leaves the boxes' columns). The Kindle's padded
+  pen mode keeps its rows only for the band (`display_keep_top` is 0 in side mode); the boxes keep their gap from the
+  page instead: a stroke's frame reaches a few pixels past the page's edge (`page_to_screen`) and the pen region grows
+  a smaller frame to 80 px about its centre, so at 48 px it never reaches a box. Live view sends side mode's items in
+  the page's tiles (`status_live_zone` is empty), and top-docked cards keep below the boxes (`status_zone`).
+- **Hiding it.** A tap on the bar hides it (`status_on` off) and a tap on the top strip brings it back (`status_on` and
+  `status_in_notebooks` on), each saved, so the next notebook opened, this one opened again and a restart keep the
+  choice; the owner, after a build where the hiding lasted only while that notebook was open: "make the status bar save
+  the previous setting on/off when in notebooks but still on the first time". The first time is a fresh start
+  (`status_on` is on by default) and the first start after an update from 2.2 or earlier: the version 5 upgrade
+  (store.rs `settings_upgrade`, run after the retired `status_mode` is read) sets `status_on` once in a file with a
+  `settings_version` of 1 to 4, whatever it held (0 there was 2.2's corner clock turned off); a file at version 5 keeps
+  what a tap saved (docs/FORMAT.md). Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks"
+  (`status_in_notebooks`) hides it too; its row is on while either hides the bar (`!(status_on &&
+  status_in_notebooks)`), and turning it off brings the bar back. Each tap draws the strip again and refreshes it alone,
+  in grays (`editor_bar_toggled`; Link to..., docked under the bar at the top, follows it in the same refresh); until
+  #337 it was `app_redraw`, a flashing refresh of the whole screen. Nothing else moves when the bar comes and goes: what
+  lies under the strip stays, covered by the band while it is shown (but the toolbar and its popups, above it). A tap
+  over Settings, the Pages view, the Graph or a picker changes nothing. In side mode one switch serves both looks: a
+  tap on either group, or where one would be (its box, out to the screen's edge beside it: `StatusSide::hits`), hides
+  or shows both, saved the same way, and refreshes the two boxes alone; the rest of the top is the page's. Quick
+  settings' one-finger pull starts in the same places (quick.rs asks `status_strip_at`): from a box, never from the
+  page's top.
+- **The minute** is as before: a grays refresh of the strip, which in a notebook waits for the pen (`status_busy`),
+  counted toward the cleaning full refresh like any other. In side mode it refreshes the two boxes alone, each its own
+  grays refresh (`side_boxes_present`: the app's dirty region is one rect, and both together would refresh the top of
+  the page between them), or one of both where they are in one margin; the second is not counted toward the cleaning
+  flash (`app_invalidate_uncounted`), so the clock counts once a minute. A battery or radio change shows at the next
+  minute, in the right box, as on the band.
 
 ## What's new, the About sheet (2.0.0; every version's notes, 2.1.0)
 

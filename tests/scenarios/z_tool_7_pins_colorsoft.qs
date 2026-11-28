@@ -32,6 +32,16 @@ expect size is 2648x1986
 expect editor.panel_rect is 2093 31 128 1955
 expect editor.panel_button is 100
 shot 02-sideways-three-pins
+# Its top row (the grip, the collapse button's middle) is in the status bar's rows here; the toolbar stands above the
+# bar (#337), and with the page shown whole the bar's items stand on the desk beside the page (side mode): a tap at
+# the page's top is the page's, a tap on the time hides the bar.
+expect status.look not band
+tap 900 30
+wait 300
+expect status.visible is 1
+tap 200 30
+wait 300
+expect status.visible is 0
 # Collapsed sideways: the same square, where the panel's top right was
 pentap panel collapse
 wait 300
