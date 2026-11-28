@@ -17269,6 +17269,10 @@ mod tests {
             app_flush(&mut a);
         }
         assert!(fast.len() >= 12, "{fast:?}");
+        // and the worst case the gap is chosen for (globalui.rs STATUS_SIDE_PAGE_GAP): a frame of one pixel 5 px past
+        // the page's edge on either side, which page_to_screen's pad of a few pixels never passes, grown about its
+        // centre to the pen region's 80 px (a gap of 44 would meet a box here)
+        fast.extend([Rect::new(sd.page_l - 5, 2, 1, 1), Rect::new(sd.page_r + 4, 2, 1, 1)]);
         // (the panel is 1860 x 2480; a sideways screen's top rows are its left or right columns)
         let (pw, ph) = (1860, 2480);
         let turns: [(fn(Rect) -> Rect, fn(Rect) -> Rect); 2] = [
