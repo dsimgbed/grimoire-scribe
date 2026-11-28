@@ -15,6 +15,10 @@ expect editor.panel_rect is 1704 0 128 1734
 expect editor.layers is ok
 expect editor.panel_at.1737.30 is grip
 expect editor.panel_at.1768.138 is tool-picker
+# (its head in the bar's rows, the grip and the collapse button, dark on the panel: the bar is drawn round the
+# toolbar, never over it)
+waitfor display.stale.0.0.1860.2480 is 0
+expect display.dark.1704.0.128.72 not 0
 action display
 wait 300
 expect editor.modal is display
@@ -39,6 +43,29 @@ tap panel expand
 wait 300
 expect editor.panel is expanded
 expect status.visible is 1
+expect editor.panel_rect is 1704 0 128 1734
+# Dragged along the top through the bar's rows, the toolbar shows whole on the panel at every step: each drag frame's
+# refresh takes in its head there (#337).
+pen leave
+wait 1100
+waitfor display.stale.0.0.1860.2480 is 0
+finger 1 down 1737 30
+frame 100
+finger 1 move 1637 30
+frame 100
+expect editor.panel_rect is 1604 0 128 1734
+expect display.stale.1604.0.128.72 is 0
+finger 1 move 1537 30
+frame 100
+expect editor.panel_rect is 1504 0 128 1734
+expect display.stale.1504.0.128.72 is 0
+finger 1 up 1537 30
+frame
+wait 300
+expect editor.panel_rect is 1504 0 128 1734
+waitfor display.stale.0.0.1860.2480 is 0
+drag touch 1537 30 1737 30 5
+wait 300
 expect editor.panel_rect is 1704 0 128 1734
 # The foot on the bottom edge (2480 less the panel's 1734).
 drag touch 1737 40 1737 2470 5
