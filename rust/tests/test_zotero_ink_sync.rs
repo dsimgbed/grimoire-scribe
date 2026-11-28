@@ -883,7 +883,7 @@ fn test_4_remote_overlays(a: &mut App, mock: &Mock) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Test 5: conflict -> remote version preserved, local ink gets a fresh key
+// Test 5: conflict -> Grimoire wins: the same key takes the Grimoire strokes
 // ---------------------------------------------------------------------------------------------
 
 fn test_5_conflict(a: &mut App, mock: &Mock) {
@@ -900,25 +900,33 @@ fn test_5_conflict(a: &mut App, mock: &Mock) {
     mock.remote_edit(&k1); // edited in Zotero meanwhile
     draw_sample_ink(a, 1000.0, 1); // and edited here
     let t = sync(a);
-    if !t.contains("conflict preserved") {
+    if !t.contains("kept Grimoire's") {
         eprintln!("  conflict toast: {t:?}");
     }
-    check!(t.contains("conflict preserved"));
-    check!(probe_n(a, "editor.zotero.ink.remote") == 1);
+    // Grimoire wins: the same annotation takes the Grimoire strokes; no second annotation, nothing drawn over the page
+    check!(t.contains("1 conflict") && t.contains("kept Grimoire's"));
+    check!(probe_n(a, "editor.zotero.ink.remote") == 0);
     let st = ink_sync_load(nb.id.as_str()).unwrap();
-    check!(st.remote_ink.iter().any(|r| r.key == k1));
-    check!(st.local.len() == 1);
-    check!(st.local[0].key != k1 && st.local[0].key == "GRMA2223");
-    check!(probe_n(a, "editor.zotero.ink.overlay") > 0);
-    // the preserved remote key is never uploaded as ours
+    check!(st.remote_ink.is_empty());
+    check!(st.local.len() == 1 && st.local[0].key == k1);
     let ups = mock.upsert_files();
     check!(ups.len() == 2);
-    check!(ups[1].contains("\"key\":\"\"") && !ups[1].contains(&format!("\"key\":\"{k1}\"")));
-    // Zotero now holds both
+    check!(ups[1].contains(&format!("\"key\":\"{k1}\"")) && !ups[1].contains("\"key\":\"\""));
     let state = std::fs::read_to_string(mock.dir().join("state.json")).unwrap();
-    check!(state.contains("GRMA2222") && state.contains("GRMA2223"));
+    check!(state.contains("GRMA2222") && !state.contains("GRMA2223"));
     check!(probe_n(a, "editor.strokes") == 2);
     check!(sync(a) == "Zotero: up to date");
+
+    // edited in Zotero while every stroke of that pen was erased here: Grimoire wins, the annotation goes
+    mock.remote_edit(&k1);
+    check!(editor_shortcut(a, SHORTCUT_CLEAR_PAGE));
+    app_flush(a);
+    check!(probe_n(a, "editor.strokes") == 0);
+    let t = sync(a);
+    check!(t.contains("kept Grimoire's"));
+    let state = std::fs::read_to_string(mock.dir().join("state.json")).unwrap();
+    check!(!state.contains("GRMA2222"));
+    check!(ink_sync_load(nb.id.as_str()).unwrap().remote_ink.is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

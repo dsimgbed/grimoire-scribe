@@ -1402,9 +1402,12 @@ pub fn plan_ink_sync(
                     // re-pushed while local stays untouched.
                     plan.keep.push(InkBinding { version: r.version, ..b.clone() });
                 } else {
-                    plan.preserved_remote.push(r.key.clone());
+                    // Changed in Zotero and here: Grimoire wins (the user's decision of 2026-11-29). The same key
+                    // takes the Grimoire strokes, so Zotero never holds two versions of a page's ink.
                     plan.conflicts += 1;
-                    plan_push(&mut plan, l, "", "", &[]);
+                    if !plan_push(&mut plan, l, &b.key, &r.comment, &r.tags) {
+                        plan.keep.push(InkBinding { version: r.version, ..b.clone() });
+                    }
                 }
             }
             (Some(l), None) => {
@@ -1425,12 +1428,12 @@ pub fn plan_ink_sync(
                 }
             }
             (None, Some(r)) => {
-                if remote_hash(r) == b.hash {
-                    plan.deleting.push(r.key.clone());
-                    plan.payload.delete_keys.push(r.key.clone());
-                } else {
-                    plan.preserved_remote.push(r.key.clone());
+                // erased here: the annotation goes, even when Zotero edited it meanwhile (Grimoire wins)
+                if remote_hash(r) != b.hash {
+                    plan.conflicts += 1;
                 }
+                plan.deleting.push(r.key.clone());
+                plan.payload.delete_keys.push(r.key.clone());
             }
             (None, None) => {}
         }
@@ -1513,8 +1516,8 @@ pub fn summary_toast(s: &InkSyncSummary) -> String {
     let mut t = format!("Zotero synced: {UP_ARROW}{} {DOWN_ARROW}{}", s.up, s.down);
     match s.conflicts {
         0 => {}
-        1 => t.push_str(" (1 conflict preserved)"),
-        n => t.push_str(&format!(" ({n} conflicts preserved)")),
+        1 => t.push_str(" (1 conflict: kept Grimoire's)"),
+        n => t.push_str(&format!(" ({n} conflicts: kept Grimoire's)")),
     }
     if s.erased > 0 {
         t.push_str(&format!(", {} erased (deleted in Zotero)", s.erased));
@@ -2168,13 +2171,13 @@ mod tests {
         assert!(plan.payload.is_empty());
         assert_eq!(plan.conflicts, 0);
         assert_eq!(plan.keep[0].version, 9);
-        // both changed: conflict, remote preserved, fresh create
+        // both changed: conflict, Grimoire wins on the same key, nothing preserved
         let l2 = bucket_of(1, 300.0);
         let plan = plan3(&st(vec![b]), &pull(vec![edited]), &[l2]);
         assert_eq!(plan.conflicts, 1);
-        assert_eq!(plan.preserved_remote, vec!["KEYAAAAA".to_string()]);
+        assert!(plan.preserved_remote.is_empty());
         assert_eq!(plan.payload.annotations.len(), 1);
-        assert_eq!(plan.payload.annotations[0].key, "");
+        assert_eq!(plan.payload.annotations[0].key, "KEYAAAAA");
         assert!(plan.keep.is_empty());
     }
 
@@ -2211,10 +2214,12 @@ mod tests {
         let plan = plan3(&st(vec![b.clone()]), &pull(vec![r]), &[]);
         assert_eq!(plan.deleting, vec!["KEYAAAAA".to_string()]);
         assert_eq!(plan.payload.delete_keys, vec!["KEYAAAAA".to_string()]);
+        // edited in Zotero, erased here: Grimoire wins, the annotation goes (a conflict)
         let edited = remote_for("KEYAAAAA", &l, pthz(150.0), 9);
         let plan = plan3(&st(vec![b.clone()]), &pull(vec![edited]), &[]);
-        assert!(plan.payload.is_empty());
-        assert_eq!(plan.preserved_remote, vec!["KEYAAAAA".to_string()]);
+        assert_eq!(plan.payload.delete_keys, vec!["KEYAAAAA".to_string()]);
+        assert!(plan.preserved_remote.is_empty());
+        assert_eq!(plan.conflicts, 1);
         let plan = plan3(&st(vec![b]), &pull(vec![]), &[]);
         assert!(plan.payload.is_empty() && plan.keep.is_empty() && plan.deleting.is_empty());
     }
@@ -2301,8 +2306,8 @@ mod tests {
     fn toast_strings() {
         assert_eq!(summary_toast(&InkSyncSummary { offline: true, up: 3, ..Default::default() }), "Offline \u{2014} saved locally");
         assert_eq!(summary_toast(&InkSyncSummary { up: 1, down: 2, ..Default::default() }), "Zotero synced: \u{2191}1 \u{2193}2");
-        assert!(summary_toast(&InkSyncSummary { up: 1, conflicts: 1, ..Default::default() }).ends_with("(1 conflict preserved)"));
-        assert!(summary_toast(&InkSyncSummary { up: 1, conflicts: 2, ..Default::default() }).ends_with("(2 conflicts preserved)"));
+        assert!(summary_toast(&InkSyncSummary { up: 1, conflicts: 1, ..Default::default() }).ends_with("(1 conflict: kept Grimoire's)"));
+        assert!(summary_toast(&InkSyncSummary { up: 1, conflicts: 2, ..Default::default() }).ends_with("(2 conflicts: kept Grimoire's)"));
     }
 
     #[test]
