@@ -135,7 +135,7 @@ shot 06-reopened-bar-over-ink
 # sideways with the page shown whole: no band over the page (side mode, #337), the time and the date at the top of the
 # left margin on the desk's gray (the simulator has no battery and no radio for the right one), and the ink at the
 # page's top shows. A tap on the time hides it and another brings it back; a tap at the top of the page is the page's.
-# Pinched in until the desk is too narrow for them, the band is back over the page as it is upright.
+# Pinched in until the desk is too narrow for them, the band is back over the page as it is upright, and its tap too.
 rotate 1
 wait 800
 expect status.look is side 50 0 189 72 0 0 0 0
@@ -165,6 +165,21 @@ wait 400
 waitfor display.stale.0.0.2480.1860 is 0
 expect status.look is band
 expect status.zone is 0 0 2480 72
+expect display.dark.0.0.2480.72 is 1696
+# The band zoomed in sideways is the band as upright: a tap on it hides it with one grays refresh of its strip alone,
+# and a tap on the top strip brings it back the same way.
+expect display.presents not -1
+tap 1000 36
+wait 400
+expect status.visible is 0
+expect display.presents is ui 0 0 2480 72
+expect display.stale.0.0.2480.1860 is 0
+expect display.presents not -1
+tap 1000 36
+wait 400
+expect status.visible is 1
+expect status.look is band
+expect display.presents is ui 0 0 2480 72
 expect display.dark.0.0.2480.72 is 1696
 rotate 0
 wait 500

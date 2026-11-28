@@ -3794,11 +3794,11 @@ test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as on on
 `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), test_fbpack.rs (the padded pen mode's
 grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
 `y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, dismissed and
-reopened still hidden, brought back, sideways in side mode, pinched in to the band, Settings and Files),
+reopened still hidden, brought back, sideways in side mode, pinched in to the band and its tap, Settings and Files),
 `y_status_side_desk` (side mode: ink at the page's top, the minute's two refreshes, the taps, pinched in and out, the
 toolbar in the corner), `y_status_side_toolbar` (a pinned pen's toolbar beside Wi-Fi, its buttons in the bar's rows by
-finger and pen, then upright with Wi-Fi beside the toolbar on the band), `y_status_side_left_wide` (the toolbar on the
-left, the widest time moved under Wi-Fi),
+finger and pen at rows 41 and 0, then upright with Wi-Fi beside the toolbar on the band), `y_status_side_left_wide`
+(the toolbar on the left, the widest time moved under Wi-Fi),
 `z_toolbar_edges` (the toolbar at row 0 above the band, its buttons by finger and pen, its head on
 the panel at each step of a drag along the top), `y_status_restart_1_upgrade_off`
 to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it),

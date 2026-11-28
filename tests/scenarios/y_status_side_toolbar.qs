@@ -20,15 +20,16 @@ expect status.look is side 50 0 189 72 2386 0 44 72
 waitfor display.stale.0.0.2480.1860 is 0
 expect display.dark.1938.0.542.72 not 311
 shot 01-pinned-pen-beside-wifi
-expect editor.panel_at.2050.60 is collapse
-tap panel collapse
+# (the collapse button's centre is below the bar's rows: these taps are at row 57, in them)
+expect editor.panel_at.2053.57 is collapse
+tap 2053 57
 wait 300
 expect editor.panel is collapsed
 expect status.visible is 1
 tap panel expand
 wait 300
 expect editor.panel is expanded
-pentap panel collapse
+pentap 2053 57
 wait 300
 expect editor.panel is collapsed
 expect editor.strokes is 37
@@ -46,6 +47,15 @@ waitfor display.stale.0.0.2480.1860 is 0
 tap panel collapse
 wait 300
 expect editor.panel is collapsed
+expect status.visible is 1
+tap panel expand
+wait 300
+expect editor.panel is expanded
+pentap panel collapse
+wait 300
+expect editor.panel is collapsed
+expect editor.strokes is 37
+expect status.visible is 1
 tap panel expand
 wait 300
 expect editor.panel is expanded

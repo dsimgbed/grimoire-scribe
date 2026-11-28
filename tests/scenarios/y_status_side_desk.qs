@@ -8,12 +8,13 @@
 # the verymost left and right sides so there's not a visible status bar blocking the top of the page?", then "A and
 # automatic for now"): sideways, with the page shown whole, the time and the date stand at the top of the left margin
 # and Wi-Fi at the top of the right one (the simulator has no battery and no Bluetooth), each in a box as wide as its
-# group is at its widest, on the desk's gray, with no band over the page. Ink written at the page's top is the
-# page's and shows, and no fast frame of it reaches a box. The minute's refresh is the two boxes, each its own grays
+# group is at its widest, on the desk's gray, with no band over the page. Ink written at the page's top is the page's
+# and shows, the boxes settled on the panel throughout (the unit tests hold the rule that no fast frame or grown pen
+# region reaches a box, with strokes at the page's very edge). The minute's refresh is the two boxes, each its own grays
 # refresh. A tap on a group hides both, saved, and a tap where one would be brings them back; a tap at the top of the
-# page is the page's. Pinched in until the desk cannot hold them, the band is back over the page, and its minute is
-# the strip's; pinched out again, side mode. The toolbar put down in the top right corner moves Wi-Fi under the time:
-# its box there takes a tap too, and the minute refreshes both boxes in one, the left margin alone.
+# page is the page's. Pinched in until the desk cannot hold them, the band is back over the page, and its minute is the
+# strip's; pinched out again, side mode. The toolbar put down in the top right corner moves Wi-Fi under the time: its
+# box there takes a tap too, and the minute refreshes both boxes in one, the left margin alone.
 clock 1795772460
 wait 1300
 wait 2300
@@ -31,7 +32,7 @@ expect display.dark.0.0.542.72 is 1696
 expect display.dark.1938.0.542.72 is 311
 expect display.dark.542.0.1396.72 is 0
 shot 01-side-mode
-# ink at the page's top, in the rows the band would cover: no fast frame of it reaches a box
+# ink at the page's top, in the rows the band would cover: the boxes stay settled on the panel while it is written
 pen line 600 22 1400 48 40 0.7 0.7
 wait 200
 pen down 1500 24 0.7
