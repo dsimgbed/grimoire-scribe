@@ -5555,7 +5555,7 @@ mod tests {
                     let yes = c.hits.h.iter().find(|h| h.id == B_DELETE_YES).unwrap().r;
                     let at = format!("{w}x{h} {folder} row {i}");
                     assert!(!rect_overlaps(yes, rect_inflate(opener, u(30.0))), "{at}: Delete {yes:?} under the card's {opener:?}");
-                    assert!(c.rect.y >= u(40.0) && c.rect.y + c.rect.h <= h - u(40.0), "{at}: {:?}", c.rect);
+                    assert!(c.rect.y >= crate::globalui::gui_sheet_top() && c.rect.y + c.rect.h <= h - u(40.0), "{at}: {:?}", c.rect);
                     assert_eq!((c.rect.x, c.rect.w, c.rect.h), (place.x, place.w, place.h));
                     if c.rect.y != place.y {
                         let was = Rect { y: yes.y - (c.rect.y - place.y), ..yes };
@@ -5585,6 +5585,12 @@ mod tests {
         assert_eq!(Browser::question_dy(sheet, row, Rect::new(400, 200, 900, 130), 620), 0);
         assert_eq!(Browser::question_dy(sheet, row, RECT_EMPTY, 2480), 0);
         assert_eq!(Browser::question_dy(sheet, row, Rect::new(400, 500, 900, 130), 2480), 0, "clear as it is");
+        // never up into the status bar's rows (#337): a move up that would start the card above gui_sheet_top, though
+        // the shorter way and on the screen, gives way to the move down; one that starts it there exactly is taken
+        let top = crate::globalui::gui_sheet_top();
+        let (row, opener) = (Rect::new(110, top + 200, 1640, 140), Rect::new(400, top + 280, 900, 130));
+        assert_eq!(Browser::question_dy(Rect::new(70, top + 50, 1720, 512), row, opener, 2480), 240, "down, not into the bar");
+        assert_eq!(Browser::question_dy(Rect::new(70, top + 90, 1720, 512), row, opener, 2480), -90, "up, to the bar's gap");
     }
 
     // A picture's card copies it into Grimoire's templates or photos (2.2, #146). In Files: Use as template and Use as
