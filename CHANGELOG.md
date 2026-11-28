@@ -27,14 +27,15 @@
   too, opens Brightness and Warmth, Settings, Rotation lock (the screen stays turned as it is) and Auto
   brightness. A notebook's toolbar has no Display button any more: brightness and warmth are here, and the rest
   of its sheet is Settings > Display > Display: brightness, warmth.
-- **A status bar** (#225, nebuff; #337). The clock and battery corner is replaced by a bar on every screen (an app
-  may hide it): the time and date at the left, Wi-Fi, Bluetooth and the battery's percent at the right, all dark on a
-  band of gray across the top (a radio that is off in a lighter gray). In a notebook the bar is drawn over the page,
-  on by default: what is under it stays hidden, and you can still write there (the pen there writes on the page).
-  The toolbar stays above the bar, even dragged up into it, and its buttons there work by finger and pen. Sheets and
-  the selection's bar open below it. A tap on it hides it, showing that part of the page, and a tap on the top strip
-  brings it back; neither flashes the screen, and the choice is kept for every notebook and after a restart. There
-  its minute's refresh waits while the pen is writing or near the screen, and comes once the pen has left (#242).
+- **A status bar** (#225, nebuff; #337). The clock and battery corner is replaced by a bar on every screen (an app may
+  hide it): the time and date at the left, Wi-Fi, Bluetooth and the battery's percent at the right, all dark on a band
+  of gray across the top (a radio that is off in a lighter gray). In a notebook the bar is drawn over the page, on by
+  default: what is under it stays hidden, and you can still write there (the pen there writes on the page). The toolbar
+  stays above the bar, even dragged up into it, the bar's items moving aside to stay whole beside it (or leaving the bar
+  while a menu the toolbar opens is over them), and its buttons there work by finger and pen. Sheets and the selection's
+  bar open below it. A tap on it hides it, showing that part of the page, and a tap on the top strip brings it back;
+  neither flashes the screen, and the choice is kept for every notebook and after a restart. There its minute's refresh
+  waits while the pen is writing or near the screen, and comes once the pen has left (#242).
   Sideways with the whole page shown, the bar has no band over the page: the time and date stand at the top of the
   desk left of the page, and Wi-Fi, Bluetooth and the battery at the top right (or under the other side's items
   where the toolbar is in their corner), a tap on them hiding them and a tap where they were bringing them back, and

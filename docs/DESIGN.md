@@ -1559,12 +1559,18 @@ drawable beneath, user dismisses to access that part of the screen."
   included) and the popups it opens beside it (the tool picker, the Widgets popup, a pen's quick sizes card) are
   `editor_bar_above`; wherever one meets the bar's rows, in every look: the band is drawn round them, never over them
   (`gui_status_bar_over_page`), and under them first (`compose_bar_under`), so their chamfered edges blend with the
-  band's gray as with any other; side mode's groups move rather than stand under the toolbar (below), and are never
-  drawn over a popup. Their controls take a finger there (`status_strip_at` leaves their rects to them) and the pen
-  (`status_band_at` is false on them), and a press look on one is sent whole. The bar's refreshes leave their rects to
-  them: what a fast refresh may not reach is the strip but their rects (`status_keep`), the drawn bar is put back
-  only there, and the padded pen mode's region keeps off the band's rows as before. Until this, the band covered a
-  pinned pen's taller toolbar from row 41 sideways and a toolbar dragged to the top, and a pen contact on it wrote ink.
+  band's gray as with any other. No group of the bar's stands under them, so none is ever cut: on the band a group the
+  toolbar comes within `gui_gap` of in its rows steps aside along it, `gui_gap` clear (`gui_status_band_layout`: the
+  right group to the toolbar's left, past the time and the date too, and the time and the date to its right), and is
+  left out where the band has no room for it; side mode's groups move to the other margin (below); in both looks a popup
+  standing over a group's box leaves that group out while it is up (`editor_status_band`, `StatusSide::out`). Where the
+  groups go is part of the look (`BarLook`), so putting the toolbar down or opening or closing a popup that moves one
+  has `editor_bar_heal` refresh the group's old and new places. Their controls take a finger there (`status_strip_at`
+  leaves their rects to them) and the pen (`status_band_at` is false on them), and a press look on one is sent whole.
+  The bar's refreshes leave their rects to them: what a fast refresh may not reach is the strip but their rects
+  (`status_keep`), the drawn bar is put back only there, and the padded pen mode's region keeps off the band's rows as
+  before. Until this, the band covered a pinned pen's taller toolbar from row 41 sideways and a toolbar dragged to the
+  top, and a pen contact on it wrote ink.
 - **No fast refresh reaches the band** while the bar is drawn over the page (`status_band_rows`: the bar's height,
   0 while it is hidden, in side mode, or while Settings, the Pages view, the Graph or a picker covers the page;
   `status_keep`, `status_below_band`): the pen's live frames are cut before they are composed (`show`), the lasso

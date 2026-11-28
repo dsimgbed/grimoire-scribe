@@ -50,4 +50,13 @@ tap panel expand
 wait 300
 expect editor.panel is expanded
 shot 02-toolbar-at-the-top
+# Turned upright with the toolbar at the top, the band: the toolbar in its rows has Wi-Fi step aside to its left,
+# whole, never under it, and the band round both.
+rotate 0
+wait 800
+expect status.look is band
+expect editor.panel_rect is 1732 0 128 1842
+expect status.groups is 50 0 189 72 1664 0 44 72
+waitfor display.stale.0.0.1860.2480 is 0
+shot 03-upright-wifi-beside-the-toolbar
 quit

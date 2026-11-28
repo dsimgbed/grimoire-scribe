@@ -3771,7 +3771,8 @@ Not run on a Scribe. The Mac's tests hold the drawing, the refreshes and the tap
 gray 204 the bar's full width and height at every size, both themes, upright and sideways, the time and the date each
 black in its own box, and an off radio in gray 102 on it; side mode's boxes the groups' widest over every minute and
 every day in each theme, size, clock and language, a page shown whole sideways holding both; where each group goes by
-the toolbar; side mode and the band drawing nothing where the toolbar stands), library.rs's (the title and foot rules
+the toolbar; the band's groups stepping aside from the toolbar in its rows, whole, or left out where there is no room;
+side mode and the band drawing nothing where the toolbar stands), library.rs's (the title and foot rules
 from x 0 to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and
 the editor's Paper sheet starting under the band, New notebook leaving it whole), status.rs's (a fast refresh cut clear
 of the band and of side mode's boxes, the page kept first), editor.rs's (ink written under the bar goes into the page
@@ -3780,7 +3781,9 @@ that reached into the bar's rows, a whole screen of them, a press under the bar,
 lasso, a frame that meets Live view's chip, the toolbar dragged to the top keeping its own rect; a pen contact under
 the band writes on the page and presses no control there but the toolbar's and its popups'; the toolbar standing above
 the bar with a pinned pen from row 41 and dragged to row 0, upright, sideways with the page shown whole and sideways
-across the screen, drawn whole there, its press look whole, its button taking a finger and the pen; the selection's bar
+across the screen, drawn whole there, its press look whole, its button taking a finger and the pen; the band's groups
+standing whole clear of the toolbar put down in its rows, upright, across the screen and zoomed in sideways, and the
+tool picker leaving a group out while it is up, in the band and in side mode; the selection's bar
 under the band; a tap hides the bar and a tap brings it back, each saved for the next notebook, a reopen and a restart,
 each one grays refresh of the strip alone, Link to... docked at the top following it; the Status bar row on while a tap
 has the bar hidden, and turning it off bringing the bar back; side mode on a page shown whole sideways and the band
@@ -3793,7 +3796,8 @@ grown region kept off the bar's rows wherever the rotation puts them, its size k
 reopened still hidden, brought back, sideways in side mode, pinched in to the band, Settings and Files),
 `y_status_side_desk` (side mode: ink at the page's top, the minute's two refreshes, the taps, pinched in and out, the
 toolbar in the corner), `y_status_side_toolbar` (a pinned pen's toolbar beside Wi-Fi, its buttons in the bar's rows by
-finger and pen), `y_status_side_left_wide` (the toolbar on the left, the widest time moved under Wi-Fi),
+finger and pen, then upright with Wi-Fi beside the toolbar on the band), `y_status_side_left_wide` (the toolbar on the
+left, the widest time moved under Wi-Fi),
 `z_toolbar_edges` (the toolbar at row 0 above the band, its buttons by finger and pen), `y_status_restart_1_upgrade_off`
 to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it),
 `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in a fast frame) and `z_home_ruled`
@@ -3832,13 +3836,15 @@ display_fbink.rs, was compiled, never run. What only the panel shows:
 7. **Things under the bar, and the toolbar above it.** Drag the toolbar to the top, upright: it shows whole over the
    bar's rows, the band round it with no white corners at its top; its collapse button there works by a finger and by
    the pen, the bar staying shown, and its press shows. While dragging, the band does not turn grainy. Pin a pen and
-   turn the Scribe sideways with Show the whole page off (the band across): the taller toolbar's head shows whole in
-   the bar's rows and its buttons work the same way. Open the tool picker with the toolbar at the top: its top shows
-   whole over the band and takes the pen. With the bar shown, tap the pen on the band away from the toolbar: a small
-   dot of ink is written under the band, shown once the bar is hidden. Lasso some ink near the top, drawing the lasso
-   up through the bar: its line stops at the band's edge. Write a line from just under the band to the foot of the
-   page and lasso it: the selection's bar sits whole under the band. Open Paper sideways, and New notebook on the home
-   upright and sideways: each sheet starts below the band, its title whole, and the band is unbroken above it.
+   turn the Scribe sideways with Show the whole page off (the band across): the taller toolbar's head shows whole in the
+   bar's rows and its buttons work the same way. Open the tool picker with the toolbar at the top: its top shows whole
+   over the band and takes the pen. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to
+   its left, nothing of them under it or cut at its edge; with the tool picker open over them they are gone while it is
+   up, and back whole when it closes. With the bar shown, tap the pen on the band away from the toolbar: a small dot of
+   ink is written under the band, shown once the bar is hidden. Lasso some ink near the top, drawing the lasso up
+   through the bar: its line stops at the band's edge. Write a line from just under the band to the foot of the page and
+   lasso it: the selection's bar sits whole under the band. Open Paper sideways, and New notebook on the home upright
+   and sideways: each sheet starts below the band, its title whole, and the band is unbroken above it.
 8. **Side mode.** Turn a notebook sideways with Show the whole page on, in Gothic and Classic, at each bar size and on
    the 12-hour clock: no band over the page; the time and the date at the top left of the desk, Wi-Fi, Bluetooth and
    the battery at its top right, black (an off radio gray) on the desk's gray and easy to read at arm's length, with no

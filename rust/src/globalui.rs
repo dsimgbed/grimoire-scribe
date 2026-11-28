@@ -980,14 +980,96 @@ pub fn gui_status_bar(c: &mut Canvas, aw: i32, now: i64) {
     gui_status_bar_in(c, aw, now, true, true);
 }
 
-/// The notebook's status bar (#337): the same band, drawn over the page and anything else there but what stands
-/// above the bar (`above`: the toolbar, a popup it opened), around which the band is drawn, never over it. The page
-/// goes on beneath it (ink written there stays in the page), and a tap on the bar hides it (status.rs), which shows
-/// that part of the page.
-pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64, above: &[Rect]) {
+/// Where a notebook's band puts the bar's two groups (#337), each as wide as it is at its widest
+/// (gui_status_side_widths): the time and the date from the left edge padding, Wi-Fi, Bluetooth and the battery to the
+/// right one, as on every screen. A box is empty where its group is not drawn: the device has none of its items, the
+/// band has no room for it beside the toolbar, or a popup the toolbar opened stands over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusBand {
+    pub left: Rect,
+    pub right: Rect,
+}
+
+impl StatusBand {
+    /// The two boxes (empty where a group is not drawn).
+    pub fn boxes(&self) -> [Rect; 2] {
+        [self.left, self.right]
+    }
+}
+
+/// The band's layout (#337) on a screen aw wide, for groups lw and rw wide at their widest, the toolbar at `panel`
+/// (where it rests; empty when there is none). Where the toolbar stands in the band's rows within gui_gap of a group,
+/// that group steps aside along the band, gui_gap clear of it: the time and the date to its right, Wi-Fi, Bluetooth
+/// and the battery to its left (and clear of the time and the date). A group the band has no room for is left out
+/// (its box empty), so the toolbar never cuts one. With the toolbar nowhere near either group both stand where every
+/// screen's bar has them.
+pub fn gui_status_band_layout(aw: i32, panel: Rect, lw: i32, rw: i32) -> StatusBand {
     let h = gui_status_h();
     let m = gui_margin();
-    let band = GUI_GRAY_STATUS_BAND;
+    let g = gui_gap();
+    let home = StatusBand {
+        left: if lw > 0 { Rect::new(m, 0, lw, h) } else { RECT_EMPTY },
+        right: if rw > 0 { Rect::new(aw - m - rw, 0, rw, h) } else { RECT_EMPTY },
+    };
+    // (the toolbar's columns widened by the gap, in the band's rows: what a group keeps clear of)
+    let near = |r: Rect| Rect::new(r.x - g, 0, r.w + 2 * g, h);
+    if rect_is_empty(panel) || !rect_overlaps(panel, Rect::new(0, 0, aw, h)) {
+        return home;
+    }
+    let tb = near(panel);
+    if home.boxes().iter().all(|b| !rect_overlaps(tb, *b)) {
+        return home;
+    }
+    let left = if rect_is_empty(home.left) || !rect_overlaps(tb, home.left) {
+        home.left
+    } else if tb.x + tb.w + lw <= aw - m {
+        Rect::new(tb.x + tb.w, 0, lw, h)
+    } else {
+        RECT_EMPTY
+    };
+    let mut keep = vec![tb];
+    if !rect_is_empty(left) {
+        keep.push(near(left));
+    }
+    let right = if rect_is_empty(home.right) {
+        RECT_EMPTY
+    } else {
+        // (each step moves the group left of what it met, so this ends)
+        let mut end = aw - m;
+        loop {
+            let b = Rect::new(end - rw, 0, rw, h);
+            match keep.iter().filter(|k| rect_overlaps(**k, b)).map(|k| k.x).min() {
+                None => break b,
+                Some(x) if x - rw >= m => end = x,
+                Some(_) => break RECT_EMPTY,
+            }
+        }
+    };
+    StatusBand { left, right }
+}
+
+/// The band's two groups where `band` puts them (gui_status_band_layout), on its gray `paper`, inside c's clip.
+fn status_band_groups(c: &mut Canvas, aw: i32, now: i64, band: &StatusBand, paper: u8, items: StatusItems) {
+    let m = gui_margin();
+    let b = band.left;
+    if !rect_is_empty(b) {
+        // (the date's text ends at the middle of the screen where it stands at the edge padding, as on every screen)
+        let date_end = if b.x == m { aw / 2 } else { b.x + b.w + gui_gap() };
+        status_left_group(Some(&mut *c), b.x, b.y, b.h, now, date_end);
+    }
+    let b = band.right;
+    if !rect_is_empty(b) {
+        status_right_group(Some(&mut *c), b.x + b.w, b.y, b.h, true, paper, items);
+    }
+}
+
+/// The notebook's status bar (#337): the same band, drawn over the page and anything else there but what stands
+/// above the bar (`above`: the toolbar, a popup it opened), around which the band is drawn, never over it; its groups
+/// where `band` puts them, clear of the toolbar (gui_status_band_layout). The page goes on beneath it (ink written
+/// there stays in the page), and a tap on the bar hides it (status.rs), which shows that part of the page.
+pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64, above: &[Rect], band: &StatusBand) {
+    let h = gui_status_h();
+    let gray = GUI_GRAY_STATUS_BAND;
     let items = status_items();
     status_under_save(c, aw, h);
     let clip = c.clip;
@@ -996,9 +1078,8 @@ pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64, above: &[Rect
         if rect_is_empty(c.clip) {
             continue;
         }
-        canvas_fill(c, Rect::new(0, 0, aw, h), band);
-        status_left_group(Some(&mut *c), m, 0, h, now, aw / 2);
-        status_right_group(Some(&mut *c), aw - m, 0, h, true, band, items);
+        canvas_fill(c, Rect::new(0, 0, aw, h), gray);
+        status_band_groups(c, aw, now, band, gray, items);
     }
     c.clip = clip;
     strip_save(&STATUS_DRAWN, c, aw, h);
@@ -1007,10 +1088,9 @@ pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64, above: &[Rect
 /// The notebook's band (#337) inside `under` alone, where something that stands above the bar (the toolbar, a popup it
 /// opened) is drawn next, over it: its edges, blended with what is under them, take the band's gray, as they would
 /// over any other gray. Nothing is kept of it (gui_status_bar_over_page keeps the bar).
-pub fn gui_status_band_under(c: &mut Canvas, aw: i32, now: i64, under: &[Rect]) {
+pub fn gui_status_band_under(c: &mut Canvas, aw: i32, now: i64, under: &[Rect], band: &StatusBand) {
     let h = gui_status_h();
-    let m = gui_margin();
-    let band = GUI_GRAY_STATUS_BAND;
+    let gray = GUI_GRAY_STATUS_BAND;
     let items = status_items();
     let clip = c.clip;
     for r in under {
@@ -1018,9 +1098,8 @@ pub fn gui_status_band_under(c: &mut Canvas, aw: i32, now: i64, under: &[Rect]) 
         if rect_is_empty(c.clip) {
             continue;
         }
-        canvas_fill(c, Rect::new(0, 0, aw, h), band);
-        status_left_group(Some(&mut *c), m, 0, h, now, aw / 2);
-        status_right_group(Some(&mut *c), aw - m, 0, h, true, band, items);
+        canvas_fill(c, Rect::new(0, 0, aw, h), gray);
+        status_band_groups(c, aw, now, band, gray, items);
     }
     c.clip = clip;
 }
@@ -1249,6 +1328,9 @@ pub struct StatusSide {
     /// the page's columns on the screen, page_l..page_r
     pub page_l: i32,
     pub page_r: i32,
+    /// each group left out of its box while a popup the toolbar opened stands over the box (editor.rs
+    /// editor_status_side), so the popup never cuts it: the left one, the right one
+    pub out: [bool; 2],
 }
 
 impl StatusSide {
@@ -1406,13 +1488,14 @@ pub fn gui_status_side_layout(aw: i32, page_l: i32, page_r: i32, panel: Rect, lw
         let under_left = in_left(rw).then(|| Rect::new(m, if left.x == m && left.y == 0 { h } else { 0 }, rw, h));
         [top_right(rw), under_left].into_iter().flatten().find(|r| clear(*r) && !rect_overlaps(*r, left))?
     };
-    Some(StatusSide { left, right, page_l, page_r })
+    Some(StatusSide { left, right, page_l, page_r, out: [false; 2] })
 }
 
 /// The bar in side mode (#337): each group in its box, the box filled with the desk's gray (`desk`) first, so the
 /// items never stand on anything else (a page a pinch is growing passes under them), nothing over the page, and
-/// nothing inside `above` (the toolbar, a popup it opened), which stands above the bar. The time and the date are
-/// drawn at `now`. Only inside the canvas's clip: the caller clips to what it composed.
+/// nothing inside `above` (the toolbar, a popup it opened), which stands above the bar; a group left out of its box
+/// (StatusSide::out: a popup over it) is not drawn at all. The time and the date are drawn at `now`. Only inside
+/// the canvas's clip: the caller clips to what it composed.
 pub fn gui_status_bar_side(c: &mut Canvas, now: i64, side: &StatusSide, desk: u8, above: &[Rect]) {
     let clip = c.clip;
     let items = status_items();
@@ -1428,6 +1511,9 @@ pub fn gui_status_bar_side(c: &mut Canvas, now: i64, side: &StatusSide, desk: u8
                 continue;
             }
             canvas_fill(c, b, desk);
+            if side.out[k] {
+                continue;
+            }
             if k == 0 {
                 status_left_group(Some(&mut *c), x, b.y, b.h, now, b.x + b.w + gui_gap());
             } else {
@@ -1900,6 +1986,82 @@ mod tests {
         gui_status_style(1, false);
     }
 
+    // Where the band puts each group (#337), the small bar on a Scribe upright (1860 wide): where every screen's bar has
+    // them while the toolbar is nowhere near either (below the band's rows, or in its rows between the groups); a
+    // group the toolbar comes within gui_gap of in the band's rows steps aside, gui_gap clear of it (the right group to
+    // its left, the time and the date to its right), and is left out where the band has no room for it.
+    #[test]
+    fn the_bands_groups_step_aside_from_the_toolbar_or_are_left_out() {
+        ui_init(300.0);
+        gui_status_style(0, false);
+        let (h, m, g) = (gui_status_h(), gui_margin(), gui_gap());
+        assert_eq!((h, m, g), (72, 50, 24));
+        let (lw, rw) = (263, 262);
+        let lay = |aw: i32, panel: Rect| gui_status_band_layout(aw, panel, lw, rw);
+        let home = StatusBand { left: Rect::new(m, 0, lw, h), right: Rect::new(1810 - rw, 0, rw, h) };
+        assert_eq!(lay(1860, RECT_EMPTY), home);
+        assert_eq!(lay(1860, Rect::new(1704, 126, 128, 1716)), home, "below the band's rows");
+        assert_eq!(lay(1860, Rect::new(1704, 72, 128, 1770)), home, "just below them");
+        assert_eq!(lay(1860, Rect::new(870, 0, 128, 1842)), home, "between the groups");
+        assert_eq!(lay(1860, Rect::new(1810 - rw - g - 128, 0, 128, 1842)), home, "the gap from the right group");
+        // at the top right, from row 41 (a pinned pen) or 0: the right group whole at its left
+        for y in [41, 0] {
+            let b = lay(1860, Rect::new(1704, y, 128, 1842 - y));
+            assert_eq!(b, StatusBand { left: home.left, right: Rect::new(1704 - g - rw, 0, rw, h) }, "row {y}");
+        }
+        // within the gap of the right group's left end: it steps aside all the same
+        let b = lay(1860, Rect::new(1810 - rw - g - 127, 0, 128, 1842));
+        assert_eq!(b.right, Rect::new(1810 - rw - g - 127 - g - rw, 0, rw, h));
+        // collapsed in the top right corner
+        assert_eq!(lay(1860, Rect::new(1732, 0, 120, 120)).right, Rect::new(1732 - g - rw, 0, rw, h));
+        // at the top left: the time and the date at its right
+        let b = lay(1860, Rect::new(8, 0, 128, 1842));
+        assert_eq!(b, StatusBand { left: Rect::new(8 + 128 + g, 0, lw, h), right: home.right });
+        // no room: left out, never cut
+        let b = lay(1000, Rect::new(560, 0, 128, 1842));
+        assert_eq!(b, StatusBand { left: home.left, right: RECT_EMPTY }, "the right group meets the time beside it");
+        let b = gui_status_band_layout(600, Rect::new(8, 0, 128, 1842), 500, rw);
+        assert!(rect_is_empty(b.left), "{b:?}");
+        // no right group (no radio, no battery read)
+        assert_eq!(gui_status_band_layout(1860, Rect::new(1704, 0, 128, 1842), lw, 0).right, RECT_EMPTY);
+        gui_status_style(1, false);
+    }
+
+    // The band with its groups where gui_status_band_layout puts them for a toolbar in its rows: each group drawn whole
+    // in its box (as much ink as at its home with no toolbar), none of it under the toolbar or between it and the box.
+    #[test]
+    fn the_band_draws_each_group_whole_beside_the_toolbar() {
+        utc();
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        ui_set_theme(UiTheme::Gothic);
+        gui_status_style(0, false);
+        gui_status_items_for_test(Some((87, true, true)));
+        let (lw, rw) = gui_status_side_widths();
+        let at = |c: &Canvas, x: i32, y: i32| c.px[(y * c.stride + x) as usize];
+        let dark = |c: &Canvas, r: Rect| (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).filter(|&(x, y)| at(c, x, y) < 17).count();
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1860, 200), 0);
+        let t = 1_795_772_460;
+        let home = gui_status_band_layout(1860, RECT_EMPTY, lw, rw);
+        gui_status_bar_over_page(&mut c, 1860, t, &[], &home);
+        let (left_ink, right_ink) = (dark(&c, home.left), dark(&c, home.right));
+        assert!(left_ink > 100 && right_ink > 100);
+        for tb in [Rect::new(1704, 0, 128, 1842), Rect::new(1704, 41, 128, 1801), Rect::new(8, 0, 128, 1842)] {
+            canvas_fill(&mut c, Rect::new(0, 0, 1860, 200), 255);
+            let b = gui_status_band_layout(1860, tb, lw, rw);
+            gui_status_bar_over_page(&mut c, 1860, t, &[tb], &b);
+            assert_eq!((dark(&c, b.left), dark(&c, b.right)), (left_ink, right_ink), "{tb:?}: {b:?}");
+            assert_eq!(dark(&c, Rect::new(0, 0, 1860, 72)), left_ink + right_ink, "{tb:?}: no ink anywhere else");
+            for y in tb.y..72 {
+                assert_eq!(at(&c, tb.x + tb.w / 2, y).min(at(&c, tb.x + 3, y)), 255, "{tb:?}: nothing in the toolbar's rect");
+            }
+        }
+        canvas_free(&mut c);
+        gui_status_items_for_test(None);
+        gui_status_style(1, false);
+    }
+
     // Side mode draws each group in its box on the desk's gray and nothing anywhere else: not between the boxes (the
     // page's top), not in what stands above the bar (the toolbar there). The band is drawn around the toolbar the
     // same way: its rows where the toolbar is are the toolbar's.
@@ -1934,7 +2096,7 @@ mod tests {
         // the band round a toolbar from row 41: above it and beside it, never in it
         canvas_fill(&mut c, Rect::new(0, 0, 2480, 300), 130);
         let tb = Rect::new(1962, 41, 128, 1819);
-        gui_status_bar_over_page(&mut c, 2480, 1_795_772_460, &[tb]);
+        gui_status_bar_over_page(&mut c, 2480, 1_795_772_460, &[tb], &gui_status_band_layout(2480, tb, lw, rw));
         for x in 0..2480 {
             for y in 0..72 {
                 let v = at(&c, x, y);

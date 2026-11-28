@@ -152,8 +152,9 @@ pub enum BarLook {
     Off,
     /// The bar is hidden (a tap, or the Status bar page's "Hide status bar inside Notebooks").
     Hidden,
-    /// The band across the top of the screen, over the page.
-    Band,
+    /// The band across the top of the screen, over the page, its groups where the toolbar leaves them room
+    /// (globalui.rs gui_status_band_layout, editor.rs editor_status_band).
+    Band(crate::globalui::StatusBand),
     /// Side mode: sideways, the page leaving room on the desk at both sides, the time and the date at the top of
     /// the left margin and Wi-Fi, Bluetooth and the battery at the top of the right one, with no band
     /// (globalui.rs gui_status_side_layout, editor.rs editor_status_side).
@@ -165,15 +166,16 @@ impl BarLook {
     /// nothing.
     pub fn zone(&self, aw: i32) -> Rect {
         match self {
-            BarLook::Band => Rect::new(0, 0, aw, crate::globalui::gui_status_h()),
+            BarLook::Band(_) => Rect::new(0, 0, aw, crate::globalui::gui_status_h()),
             BarLook::Side(s) => s.zone(),
             BarLook::Off | BarLook::Hidden => RECT_EMPTY,
         }
     }
 }
 
-/// The look of a notebook's bar now. Side mode is decided by the view at rest and the toolbar where it was put
-/// (editor_status_side), so a pinch or a drag of the toolbar keeps the look it started with until it ends.
+/// The look of a notebook's bar now. Side mode, and where the band's groups stand, are decided by the view at rest
+/// and the toolbar where it was put (editor_status_side, editor_status_band), so a pinch or a drag of the toolbar keeps
+/// the look it started with until it ends.
 pub fn status_look(a: &App) -> BarLook {
     if a.scr != ScreenId::Editor || !crate::editor::editor_page_composed(a) {
         return BarLook::Off;
@@ -183,7 +185,7 @@ pub fn status_look(a: &App) -> BarLook {
     }
     match crate::editor::editor_status_side(a) {
         Some(s) => BarLook::Side(s),
-        None => BarLook::Band,
+        None => BarLook::Band(crate::editor::editor_status_band(a)),
     }
 }
 
@@ -193,7 +195,7 @@ pub fn status_look(a: &App) -> BarLook {
 /// lasso there go under the band (editor.rs lasso_clip), and the Kindle's padded pen region keeps off them
 /// (display_keep_top).
 pub fn status_band_rows(a: &App) -> i32 {
-    if status_look(a) == BarLook::Band {
+    if matches!(status_look(a), BarLook::Band(_)) {
         crate::globalui::gui_status_h()
     } else {
         0
@@ -207,7 +209,7 @@ pub fn status_band_rows(a: &App) -> i32 {
 pub fn status_keep(a: &App) -> Vec<Rect> {
     let look = status_look(a);
     let zones: Vec<Rect> = match look {
-        BarLook::Band => vec![look.zone(a.w)],
+        BarLook::Band(_) => vec![look.zone(a.w)],
         BarLook::Side(s) => s.boxes().into_iter().filter(|b| !rect_is_empty(*b)).collect(),
         BarLook::Off | BarLook::Hidden => return Vec::new(),
     };
@@ -301,7 +303,7 @@ pub fn status_strip_at(a: &App, x: f32, y: f32) -> bool {
     if y < 0.0 || y >= h {
         return false;
     }
-    if look == BarLook::Band {
+    if matches!(look, BarLook::Band(_)) {
         return !crate::editor::editor_bar_above(a).iter().any(|r| rect_contains(*r, xi, yi));
     }
     !crate::editor::editor_control_at(a, x, y)
@@ -494,7 +496,7 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
         "look" => match status_look(a) {
             BarLook::Off => csnprintf!(out, cap, "off"),
             BarLook::Hidden => csnprintf!(out, cap, "hidden"),
-            BarLook::Band => csnprintf!(out, cap, "band"),
+            BarLook::Band(_) => csnprintf!(out, cap, "band"),
             BarLook::Side(s) => {
                 let (l, r) = (s.left, s.right);
                 csnprintf!(out, cap, "side %d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
@@ -503,6 +505,19 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
         "widths" => {
             let (l, r) = crate::globalui::gui_status_side_widths();
             csnprintf!(out, cap, "%d %d", l, r)
+        }
+        // where the groups are drawn (#337): the band's two boxes, or side mode's but a box a popup leaves its group
+        // out of, each "0 0 0 0" where its group is not drawn; empty for any other look
+        "groups" => {
+            let boxes = match status_look(a) {
+                BarLook::Band(b) => Some(b.boxes()),
+                BarLook::Side(s) => Some([0, 1].map(|k| if s.out[k] { RECT_EMPTY } else { s.boxes()[k] })),
+                BarLook::Off | BarLook::Hidden => None,
+            };
+            match boxes.map(|b| b.map(|r| if rect_is_empty(r) { RECT_EMPTY } else { r })) {
+                Some([l, r]) => csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h),
+                None => csnprintf!(out, cap, "%s", ""),
+            }
         }
         _ => return -1,
     };
