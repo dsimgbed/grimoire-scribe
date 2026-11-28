@@ -1608,7 +1608,7 @@ drawable beneath, user dismisses to access that part of the screen."
   corner's group; on the left with a pinned pen it leaves the time and the date 316 px, and wider (Classic's large bar
   on the 12-hour clock in Spanish, 372 px at its widest) they move under the right group. The band comes back where
   neither place is clear, where the desk is too narrow (on a Scribe pinched in past a zoom of about 0.95 to 0.83, as
-  the wider group needs 360 to 470 px of desk) and where the page is as wide as the screen ("Show the whole page"
+  the wider group needs 351 to 470 px of desk) and where the page is as wide as the screen ("Show the whole page"
   off); upright
   and on every other screen nothing changes. The look is decided at rest (`bar_view`): a pinch's preview frames, and
   a pen's pan or zoom, keep the look the gesture started with (each box filled with the desk's gray, so the items
@@ -1641,7 +1641,9 @@ drawable beneath, user dismisses to access that part of the screen."
   lies under the strip stays, covered by the band while it is shown (but the toolbar and its popups, above it). A tap
   over Settings, the Pages view, the Graph or a picker changes nothing. In side mode one switch serves both looks: a
   tap on either group, or where one would be (its box, out to the screen's edge beside it: `StatusSide::hits`), hides
-  or shows both, saved the same way, and refreshes the two boxes alone; the rest of the top is the page's.
+  or shows both, saved the same way, and refreshes the two boxes alone; the rest of the top is the page's. Quick
+  settings' one-finger pull starts in the same places (quick.rs asks `status_strip_at`): from a box, never from the
+  page's top.
 - **The minute** is as before: a grays refresh of the strip, which in a notebook waits for the pen (`status_busy`),
   counted toward the cleaning full refresh like any other. In side mode it refreshes the two boxes alone, each its own
   grays refresh (`side_boxes_present`: the app's dirty region is one rect, and both together would refresh the top of

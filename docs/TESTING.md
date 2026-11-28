@@ -3788,7 +3788,8 @@ tool picker leaving a group out while it is up, in the band and in side mode; th
 under the band; a tap hides the bar and a tap brings it back, each saved for the next notebook, a reopen and a restart,
 each one grays refresh of the strip alone, Link to... docked at the top following it; the Status bar row on while a tap
 has the bar hidden, and turning it off bringing the bar back; side mode on a page shown whole sideways and the band
-pinched in, across the screen and upright; side mode's taps, its two boxes' refreshes counted once, a pinch keeping its
+pinched in, across the screen and upright; side mode's taps, Quick settings' pull from its boxes alone (from anywhere on
+the band upright), its two boxes' refreshes counted once, a pinch keeping its
 look until it settles, no fast refresh and no grown pen region at the zoom where side mode just holds reaching a box),
 test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as on once and saved so, its
 `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), test_fbpack.rs (the padded pen mode's
@@ -3854,7 +3855,8 @@ display_fbink.rs, was compiled, never run. What only the panel shows:
    the battery at its top right, black (an off radio gray) on the desk's gray and easy to read at arm's length, with no
    patch of another gray round them; the ink at the page's top shows. Tap the time: both groups go, without a flash of
    the screen; tap where they were: both come back; tap the battery: both go again. A tap at the top of the page
-   changes nothing about the bar. Pin a pen: the taller toolbar stands beside Wi-Fi and the battery, whole. Drag the
+   changes nothing about the bar. A one-finger pull down from the time, or from the battery, opens Quick settings; one
+   from the top of the page does not. Pin a pen: the taller toolbar stands beside Wi-Fi and the battery, whole. Drag the
    toolbar into the top right corner: at the lift Wi-Fi, Bluetooth and the battery stand under the time; into the top
    left corner: the time and the date stand under them on the right. On the left with a pinned pen at the large bar on
    the 12-hour clock in Spanish: the time and the date stand on the right under the battery, their right ends lined

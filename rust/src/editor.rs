@@ -17117,6 +17117,37 @@ mod tests {
         crate::globalui::gui_status_items_for_test(None);
     }
 
+    // Quick settings' pull in a notebook (#337): upright, with the band, a one-finger pull down from anywhere on the
+    // band opens it; sideways in side mode only from the time's or the battery's box (each out to the screen's edge),
+    // the top of the page being the page's.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn quick_settings_pulls_down_from_side_modes_boxes_and_anywhere_on_the_band() {
+        let pull = |a: &mut App, x: f32, t: u32| -> bool {
+            crate::app::app_event(a, &InEvent { type_: InType::TouchDown, x, y: 30.0, t_ms: t, k_ms: t, ..Default::default() });
+            crate::app::app_event(a, &InEvent { type_: InType::TouchMove, x, y: 160.0, t_ms: t + 80, k_ms: t + 80, ..Default::default() });
+            crate::app::app_event(a, &InEvent { type_: InType::TouchUp, x, y: 160.0, t_ms: t + 120, k_ms: t + 120, ..Default::default() });
+            app_flush(a);
+            let open = a.quick.open;
+            if open {
+                crate::quick::quick_close_silent(a);
+                app_flush(a);
+            }
+            open
+        };
+        let t = now_ms();
+        let mut a = bar_notebook(true, true, 0);
+        assert!(matches!(crate::status::status_look(&a), BarLook::Side(_)));
+        for (k, (x, opens)) in [(100.0, true), (1000.0, false), (1240.0, false), (2440.0, true)].into_iter().enumerate() {
+            assert_eq!(pull(&mut a, x, t + 400 * k as u32), opens, "sideways, from x {x}");
+        }
+        let mut a = bar_notebook(false, true, 0);
+        for (k, x) in [100.0, 930.0, 1500.0].into_iter().enumerate() {
+            assert!(pull(&mut a, x, t + 400 * k as u32), "upright, from x {x}");
+        }
+        crate::globalui::gui_status_items_for_test(None);
+    }
+
     // Side mode's refreshes (#337): the minute's (editor_tick) and a tap's are its two boxes alone, each its own grays
     // refresh (the app's dirty region is one rect, and the two together would be one refresh across the top of the
     // page), counted once toward the cleaning flash; a group moved by the toolbar put down in its corner is refreshed

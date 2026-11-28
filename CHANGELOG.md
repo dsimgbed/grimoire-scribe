@@ -38,8 +38,9 @@
   waits while the pen is writing or near the screen, and comes once the pen has left (#242).
   Sideways with the whole page shown, the bar has no band over the page: the time and date stand at the top of the
   desk left of the page, and Wi-Fi, Bluetooth and the battery at the top right (or under the other side's items
-  where the toolbar is in their corner), a tap on them hiding them and a tap where they were bringing them back, and
-  zoomed in until they no longer fit the band is back.
+  where the toolbar is in their corner), a tap on them hiding them and a tap where they were bringing them back, a
+  pull down from them opening Quick settings (the top of the page is the page's there), and zoomed in until they no
+  longer fit the band is back.
   Settings > Sleep & Clock > Status bar (was Clock settings) has Hide status bar inside Notebooks (hidden in every
   notebook until it is turned off again), Display time as 12 hour and its size: small (92% of medium, #319; the
   default, #329), medium or large; the corner rows are gone. After the update from 2.2 or earlier the bar shows in
