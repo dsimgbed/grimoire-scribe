@@ -148,11 +148,11 @@ expect status.visible is 1
 expect status.zone is 0 0 1860 78
 expect quick is 0
 shot 05-notebook-status-back-from-row
-# A tap on the notebook's bar hides it; another tap on the top strip brings it back. (Since #337 the
-# hiding lasts while the notebook is open and is not saved: status_on stays 1.)
+# A tap on the notebook's bar hides it; another tap on the top strip brings it back. Each is saved
+# (status_on).
 tap 930 40
 wait 300
-expect settings.status_on is 1
+expect settings.status_on is 0
 expect status.visible is 0
 expect quick is 0
 shot 06-notebook-bar-hidden

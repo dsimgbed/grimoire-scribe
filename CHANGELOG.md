@@ -32,9 +32,10 @@
   band of gray across the top (a radio that is off in a lighter gray). In a notebook the bar is drawn over the page,
   on by default: what is under it stays hidden, and you can still write there (the pen there writes on the page,
   even over a toolbar dragged under the bar, which a finger reaches by tapping the bar away). Sheets and the
-  selection's bar open below it. A tap on it hides it, showing that part of the page, until the notebook is closed (the next notebook opened, or this one opened again, shows it), and
-  a tap on the top strip brings it back; neither flashes the screen. There its minute's refresh waits while the pen
-  is writing or near the screen, and comes once the pen has left (#242). Settings > Sleep & Clock > Status bar (was
+  selection's bar open below it. A tap on it hides it, showing that part of the page, and a tap on the top strip
+  brings it back; neither flashes the screen, and the choice is kept for every notebook and after a restart. There
+  its minute's refresh waits while the pen is writing or near the screen, and comes once the pen has left (#242).
+  Settings > Sleep & Clock > Status bar (was
   Clock settings) has Hide status bar inside Notebooks (hidden in every notebook until it is turned off again),
   Display time as 12 hour and its size: small (92% of medium, #319; the default, #329), medium or large; the corner
   rows are gone. After the update from 2.2 or earlier a bar at medium (the

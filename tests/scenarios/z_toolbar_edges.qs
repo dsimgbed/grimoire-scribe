@@ -22,7 +22,7 @@ tap panel display.done
 wait 300
 expect editor.modal is none
 # The status bar is drawn over the page (#337), so it covers the toolbar's top at y 0, and a contact there is the
-# bar's: a tap hides the bar while the notebook is open, and the grip under it takes the drag.
+# bar's: a tap hides the bar, and the grip under it takes the drag.
 tap 1737 40
 wait 300
 expect status.visible is 0

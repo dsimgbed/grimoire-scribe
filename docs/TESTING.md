@@ -3776,11 +3776,12 @@ goes into the page while every live frame starts at the band's lower edge; every
 stops there too: one that reached into the bar's rows, a whole screen of them, a press under the bar, a selection
 bar button's press, the toolbar dragged to the top, the lasso, a frame that meets Live view's chip; a pen contact
 under the band writes on the page and presses no control there; the selection's bar under the band; a tap hides the
-bar until the notebook is opened again, each tap one grays refresh of the strip alone, Link to... docked at the top
-following it; a saved `status_on=0` does not hide it, nor turn the Status bar row on), test_fbpack.rs (the padded pen
+bar and a tap brings it back, each saved for the next notebook, a reopen and a restart, each one grays refresh of the
+strip alone, Link to... docked at the top following it; the Status bar row on while a tap has the bar hidden, and
+turning it off bringing the bar back), test_fbpack.rs (the padded pen
 mode's grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
-`y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, reopened,
-sideways, Settings and Files), `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in
+`y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, dismissed and
+reopened still hidden, brought back, sideways, Settings and Files), `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in
 a fast frame) and `z_home_ruled` (the marks' ends, the panel dark at both ends of the outer rules). The Kindle's own part, the padded region's move in display_fbink.rs,
 was compiled, never run. What only the panel shows:
 
@@ -3793,14 +3794,16 @@ was compiled, never run. What only the panel shows:
 2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
    upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
    the chips end at the margins.
-3. **On by default.** After the update, open a notebook: the bar is there, even where an earlier version hid it with a
-   tap. Settings > Sleep & Clock > Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also after
-   a restart; off again: the bar is back.
+3. **On by default, then as left.** Open a notebook: the bar is there. Tap it away, open another notebook, open the
+   first again, and restart Grimoire: no bar in each; tap the top strip: the bar is back, and stays through the same
+   steps. Settings > Sleep & Clock > Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also
+   after a restart; off again: the bar is back.
 4. **Writing under the bar.** In a notebook write across the bar and just under it, then pause, with Ink edges at
    Solid and again at Smooth. While writing nothing appears on the band and it does not flicker or turn grainy; the
    ink under the band appears at once; at the pause the band stays flat. Tap the bar: it goes without a flash of the
    whole screen and the ink written under it is there; tap the top strip: the bar comes back over it, again without a
-   flash. Close the notebook and open it again: the bar is shown; a tap shows the ink still there. Failure: dots or
+   flash. Tap the bar away, close the notebook and open it again: the bar is still hidden and the ink is there; tap
+   the top strip: the bar comes back over it. Failure: dots or
    ink on the band, a band left grainy until a page turn, a whole-screen flash at the tap, ink missing after the
    reopen.
 5. **The minute.** Watch the time change on the band (home and notebook): only the digits change, the band stays flat,

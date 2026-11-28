@@ -5038,7 +5038,6 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
         return;
     }
     s.open = true;
-    crate::status::status_bar_back(); // (a bar a tap hid in the notebook before shows again, #337)
     nav_load(s.nb.id.as_str(), &mut s.nav);
     s.dl = doclinks_load(s.nb.id.as_str());
     doclinks_prune(&mut s.dl, &s.nb); // (a tab to a page deleted since the last write is not a tab)
@@ -15973,8 +15972,8 @@ mod tests {
     #[cfg(feature = "sim")]
     fn bar_app() -> App {
         let mut a = fshape_app_of(1860, 2480);
+        a.settings.status_on = true;
         a.settings.status_in_notebooks = true;
-        crate::status::status_bar_back();
         compose_all(&mut a, RefreshMode::Full);
         app_flush(&mut a);
         let _ = bar_presents();
@@ -16119,7 +16118,6 @@ mod tests {
         app_invalidate(&mut a, Rect::new(100, 10, 300, 100), RefreshMode::Fast);
         app_flush(&mut a);
         assert_eq!(bar_presents(), "fast 100 10 300 100");
-        crate::status::status_bar_back();
     }
 
     // Live view's chip stands level with the toolbar's head, so with the toolbar near the top it crosses the band's
@@ -16174,7 +16172,6 @@ mod tests {
         assert_eq!(ed_ref(&a).lt.rect, before);
         assert_eq!(bar_presents(), format!("ui {} {} {} {}", r.x, r.y, r.w, r.h));
         assert!(layers_ok(&mut a));
-        crate::status::status_bar_back();
     }
 
     // A pen stroke as tall as the screen at x 600 on the open page of `bar_app`, the screen drawn again.
@@ -16242,7 +16239,6 @@ mod tests {
         app_flush(&mut a);
         let _ = bar_presents();
         assert!(ed_ref(&a).sel.bar.y >= band, "{:?}", ed_ref(&a).sel.bar);
-        crate::status::status_bar_back();
     }
 
     // A pen contact the bar's band covers is the page's, never a control's (#337, the owner: "drawn over any elements
@@ -16297,7 +16293,6 @@ mod tests {
         app_flush(&mut a);
         assert!(ed_ref(&a).collapsed, "the toolbar collapsed");
         assert_eq!(strokes(&a), before + 1, "no ink");
-        crate::status::status_bar_back();
         // a selection's bar button put under the band (layout_bar keeps it under the band): a pen there presses
         // nothing
         let mut a = bar_app();
@@ -16310,22 +16305,25 @@ mod tests {
         pen_event(&mut a, InType::PenUp, false, 150.0, (band / 2) as f32, t + 340);
         app_flush(&mut a);
         assert_eq!(strokes(&a), before, "Delete under the band did not act");
-        crate::status::status_bar_back();
     }
 
-    // A tap on a notebook's bar hides it while that notebook is open (#337, the owner: "user dismisses to access that
-    // part of the screen"), and a tap brings it back; each refreshes the bar's strip alone, in grays (no flash of the
-    // whole screen). The next notebook opened, or this one opened again, shows it; a status_on=0 an earlier version
-    // saved does not hide it; Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" does, for
-    // good, and a tap that brings the bar back then turns that row off. Over the Pages view a tap changes nothing.
+    // A tap on a notebook's bar hides it (#337, the owner: "user dismisses to access that part of the screen"), and a
+    // tap brings it back; each refreshes the bar's strip alone, in grays (no flash of the whole screen). The choice is
+    // saved (settings.ini status_on), as the owner asked after the device test ("make the status bar save the previous
+    // setting on/off when in notebooks"): the next notebook opened, this one opened again and a restart keep it.
+    // Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on while a tap has the bar hidden,
+    // and turning it off brings the bar back; turned on, it hides the bar too, and a tap that brings the bar back
+    // then turns that row off. Over the Pages view a tap changes nothing.
     #[cfg(feature = "sim")]
     #[test]
-    fn a_tap_on_the_bar_hides_it_while_its_notebook_is_open_and_refreshes_its_strip_alone() {
+    fn a_tap_on_the_bar_hides_or_shows_it_saved_for_every_notebook_and_refreshes_its_strip_alone() {
         let root = std::env::temp_dir().join(format!("grimoire-bar-dismiss-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(store_init(root.to_str().unwrap()), 0);
         let mut nb = NotebookInfo::default();
         assert_eq!(store_create("Under the bar", "", PAPER_BLANK, &mut nb), 0);
+        let mut other = NotebookInfo::default();
+        assert_eq!(store_create("Another", "", PAPER_BLANK, &mut other), 0);
         let (mut w, mut h) = (0, 0);
         crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
         let mut a = app(1860, 2480, 1860, 2480);
@@ -16341,45 +16339,63 @@ mod tests {
         let visible = |a: &App| crate::status::status_bar_visible(a);
         let band = gui_status_h();
         let strip = Rect::new(0, 0, 1860, band);
+        // what settings.ini holds, as a restart reads it
+        let saved = || {
+            let mut t = Settings::default();
+            assert_eq!(settings_load(&mut t), 0);
+            (t.status_on, t.status_in_notebooks)
+        };
         assert!(visible(&a) && crate::status::status_band_rows(&a) == band);
-        // a tap hides it: its strip alone, in grays, the page there shown; nothing saved
+        // a tap hides it: its strip alone, in grays, the page there shown; saved
         crate::status::status_toggle(&mut a);
         assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
         assert_eq!((a.dirty, a.dirty_mode), (strip, RefreshMode::Ui));
         app_flush(&mut a);
         assert_eq!(bar_presents(), format!("ui 0 0 1860 {band}"));
         assert_ne!(screen_px(&a, 930, 10), crate::globalui::GUI_GRAY_STATUS_BAND);
-        assert!(a.settings.status_on && a.settings.status_in_notebooks);
-        // another brings it back, the same way
+        assert!(!a.settings.status_on && a.settings.status_in_notebooks);
+        assert_eq!(saved(), (false, true));
+        // another brings it back, the same way, and saves that
         crate::status::status_toggle(&mut a);
         assert!(visible(&a));
         assert_eq!((a.dirty, a.dirty_mode), (strip, RefreshMode::Ui));
         app_flush(&mut a);
         assert_eq!(bar_presents(), format!("ui 0 0 1860 {band}"));
         assert_eq!(screen_px(&a, 930, 2), crate::globalui::GUI_GRAY_STATUS_BAND);
-        // hidden, then the notebook opened again: shown
+        assert_eq!(saved(), (true, true));
+        // hidden, then this notebook opened again, another notebook, and a restart: still hidden
         crate::status::status_toggle(&mut a);
         assert!(!visible(&a));
         editor_open_notebook(&mut a, nb.id.as_str());
-        assert!(visible(&a));
-        // a status_on=0 an earlier version saved does not hide it, nor turn Settings > Sleep & Clock > Status bar's
-        // "Hide status bar inside Notebooks" on: a tap on that row hides the bar
-        a.settings.status_on = false;
-        assert!(visible(&a));
+        assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
+        editor_open_notebook(&mut a, other.id.as_str());
+        assert!(ed_ref(&a).open && !visible(&a));
+        assert_eq!(settings_load(&mut a.settings), 0);
+        editor_open_notebook(&mut a, nb.id.as_str());
+        assert!(!visible(&a));
+        // Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on then: a tap on that row
+        // turns it off, and the bar is back, saved
         let mut m = crate::dispmenu::DispMenu::default();
-        crate::dispmenu::dispmenu_open_statusbar(&mut m, &mut a);
-        crate::dispmenu::dispmenu_draw(&mut m, &mut a);
-        let (x, y) = crate::dispmenu::dispmenu_control_point(&m, "notebooks").expect("the row");
-        let mut d = RECT_EMPTY;
-        crate::dispmenu::dispmenu_pointer(&mut m, &mut a, 0, x, y, 1, &mut d);
-        crate::dispmenu::dispmenu_pointer(&mut m, &mut a, 2, x, y, 2, &mut d);
+        let mut tap_row = |a: &mut App| {
+            crate::dispmenu::dispmenu_open_statusbar(&mut m, a);
+            crate::dispmenu::dispmenu_draw(&mut m, a);
+            let (x, y) = crate::dispmenu::dispmenu_control_point(&m, "notebooks").expect("the row");
+            let mut d = RECT_EMPTY;
+            crate::dispmenu::dispmenu_pointer(&mut m, a, 0, x, y, 1, &mut d);
+            crate::dispmenu::dispmenu_pointer(&mut m, a, 2, x, y, 2, &mut d);
+        };
+        tap_row(&mut a);
+        assert!(a.settings.status_on && a.settings.status_in_notebooks && visible(&a), "the row's tap brought the bar back");
+        assert_eq!(saved(), (true, true));
+        // the row turned on hides it, through a reopen
+        tap_row(&mut a);
         assert!(!a.settings.status_in_notebooks && !visible(&a), "the row's tap hid the bar");
-        // the row hides it for good, through a reopen
         editor_open_notebook(&mut a, nb.id.as_str());
         assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
         // and a tap brings it back then, turning the row off
         crate::status::status_toggle(&mut a);
-        assert!(visible(&a) && a.settings.status_in_notebooks);
+        assert!(visible(&a) && a.settings.status_on && a.settings.status_in_notebooks);
+        assert_eq!(saved(), (true, true));
         // over the Pages view (which draws its own bar) no rows are the band's, and a tap changes nothing
         ed(&mut a).pv.open = true;
         assert_eq!(crate::status::status_band_rows(&a), 0);
@@ -16387,6 +16403,7 @@ mod tests {
         crate::status::status_toggle(&mut a);
         ed(&mut a).pv.open = false;
         assert!(visible(&a));
+        assert_eq!(saved(), (true, true));
         ed(&mut a).info_dirty = false;
         let _ = std::fs::remove_dir_all(&root);
     }

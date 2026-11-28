@@ -65,11 +65,11 @@ const D_DONE: i32 = 7;
 const D_STATUS: i32 = 8;
 const D_FIT: i32 = 9;
 
-/// Whether the Status bar page's "Hide status bar inside Notebooks" row is on, which its tap turns round: it is
-/// status_in_notebooks alone (#337). A `status_on=0` an earlier version saved, when a tap's hiding lasted, no longer
-/// hides the bar, so it does not turn the row on either.
+/// Whether the Status bar page's "Hide status bar inside Notebooks" row is on, which its tap turns round: a
+/// notebook hides its bar, whether the row hid it (status_in_notebooks off) or a tap on the bar did (status_on off,
+/// saved as the row is: status.rs status_notebook_bar).
 fn hides_in_notebooks(s: &Settings) -> bool {
-    !s.status_in_notebooks
+    !(s.status_on && s.status_in_notebooks)
 }
 
 pub fn dispmenu_control_point(m:&DispMenu,name:&str)->Option<(f32,f32)> {
@@ -517,14 +517,13 @@ pub fn dispmenu_pointer(m: &mut DispMenu, a: &mut App, phase: i32, x: f32, y: f3
             return DmResult::Changed;
         }
         D_NOTEBOOKS => {
-            // The row asks to hide, and lasts (#337: a tap's hiding lasts while its notebook is open):
-            // turning it off brings the notebook's bar back, whatever hid it before (the row or a tap).
+            // The row asks to hide: turning it off brings the notebook's bar back, whatever hid it
+            // before (the row or a tap).
             if !hides_in_notebooks(&a.settings) {
                 a.settings.status_in_notebooks = false;
             } else {
                 a.settings.status_on = true;
                 a.settings.status_in_notebooks = true;
-                crate::status::status_bar_back();
             }
             settings_save(&a.settings);
         }

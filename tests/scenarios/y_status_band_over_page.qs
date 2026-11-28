@@ -8,10 +8,12 @@
 # while the pen writes, the panel's band rows stay what the screen holds (no live frame reaches them), and after
 # the settle the dark pixels of the strip are the bar's own, as before the ink. A tap on the bar hides it with one
 # grays refresh of its strip alone (no flash of the whole screen) and the ink shows; a tap on the top strip brings it
-# back the same way. A lasso drawn up through the bar's rows keeps its line under the band. Hidden, the notebook
-# closed and opened again: the bar is back over the ink, which was kept, and a tap shows it. Sideways the band runs
-# across the whole width. Then the band on Settings > Sleep & Clock > Status bar and on Files. The clock is held
-# still, so the shots are the same on every run.
+# back the same way. Each tap is saved (settings.ini status_on). A lasso drawn up through the bar's rows keeps its
+# line under the band. Hidden, the notebook closed and opened again: still hidden (the owner: "make the status bar
+# save the previous setting on/off when in notebooks"), the ink under it, which was kept, showing; a tap on the top
+# strip brings the bar back over the ink and saves that. Sideways the band runs across the whole width. Then the band
+# on Settings > Sleep & Clock > Status bar and on Files. The clock is held still, so the shots are the same on every
+# run.
 clock 1795772460
 wait 3600
 expect screen is library
@@ -30,10 +32,12 @@ expect editor.strokes is 37
 tap 600 36
 wait 400
 expect status.visible is 0
+expect settings.status_on is 0
 expect display.dark.0.0.1860.72 is 0
 tap 600 36
 wait 400
 expect status.visible is 1
+expect settings.status_on is 1
 expect display.dark.0.0.1860.72 is 1696
 pen line 150 22 820 48 40 0.7 0.7
 wait 200
@@ -99,29 +103,35 @@ pen leave
 wait 2500
 expect display.stale.0.0.1860.2480 is 0
 expect display.dark.0.0.1860.72 is 1696
-# hidden, the notebook left and opened again: the bar is back over the ink, which was kept
+# hidden, the notebook left and opened again: still hidden, the ink under it, which was kept, showing; a tap on the
+# top strip brings the bar back over it, saved
 tap 600 36
 wait 400
 expect status.visible is 0
+expect settings.status_on is 0
 tap panel library
 wait 600
 expect screen is library
+expect status.visible is 1
 tap library notebook.ideas
 wait 800
 expect screen is editor
-expect status.visible is 1
+expect status.visible is 0
+expect status.zone is 0 0 0 0
+expect settings.status_on is 0
 expect editor.strokes is 39
 waitfor display.stale.0.0.1860.2480 is 0
-expect display.dark.0.0.1860.72 is 1696
-shot 05-reopened-bar-over-ink
-tap 600 36
-wait 400
-expect status.visible is 0
 expect display.dark.0.0.1860.72 not 0
-shot 06-reopened-dismissed
+shot 05-reopened-dismissed
+expect display.presents not -1
 tap 600 36
 wait 400
 expect status.visible is 1
+expect settings.status_on is 1
+expect display.presents is ui 0 0 1860 72
+expect display.stale.0.0.1860.2480 is 0
+expect display.dark.0.0.1860.72 is 1696
+shot 06-reopened-bar-over-ink
 # sideways: the band across the whole width, over the page and the desk beside it
 rotate 1
 wait 800

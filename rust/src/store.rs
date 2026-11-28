@@ -133,11 +133,10 @@ pub struct Settings {
     /// The pen in use when the eraser was last picked on the panel, a tool id or -1 for none: where
     /// a tap on the eraser in use goes back to while that pen is still on the panel.
     pub before_eraser: i32,
-    /// settings.ini status_on, read and written so an owner's file keeps it. Until #337 a tap on a
-    /// notebook's bar saved it off and the bar stayed hidden; now that tap lasts while the notebook is
-    /// open (status.rs), and a `status_on=0` an earlier version saved does not hide the bar. A tap that
-    /// brings the bar back writes it on again. Whether a notebook shows the bar for good is
-    /// status_in_notebooks (Settings > Sleep & Clock > Status bar).
+    /// A notebook shows the shared status bar (settings.ini status_on; status.rs). A tap on the bar
+    /// hides it there, and another tap on the top strip brings it back; the state is saved, so every
+    /// notebook and a restart keep it. Settings > Sleep & Clock > Status bar can also turn it back on.
+    /// The other screens' bars are always shown.
     pub status_on: bool,
     /// and how large it is: 0 small (the default since 2.3, #329), 1 medium, 2 large (settings.ini status_size). The
     /// size scales the whole top status bar too, not just the corner clock (globalui.rs).
@@ -149,7 +148,8 @@ pub struct Settings {
     /// "14:32", in the top status bar. The Status bar page's "Display time as 12 hour" row.
     pub clock_12h: bool,
     /// A notebook shows the shared status bar over its page (settings.ini status_in_notebooks, on by
-    /// default). Its background there is transparent, so ink under it still shows.
+    /// default), on its gray band (#337): ink written under it goes into the page and shows when the bar
+    /// is hidden.
     pub status_in_notebooks: bool,
     /// Rotation to hold while locked (settings.ini rotation_lock): 0 follows the Kindle, 1..=4
     /// hold the current rotation plus one. The app resolves the current orientation at lock time.
