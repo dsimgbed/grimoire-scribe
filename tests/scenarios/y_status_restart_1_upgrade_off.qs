@@ -227,7 +227,8 @@ wait 100
 tap panel quick.settings
 wait 300
 expect editor.modal is settings
-expect status.visible is 1
+# (Settings draws its own bar; status.visible there follows the notebook's, which is hidden)
+expect status.visible is 0
 tap 600 36
 wait 300
 expect settings.status_on is 0

@@ -118,8 +118,8 @@ fn paper_grid_layouts() {
     let mut r = paper_sheet_rect(&a, &mut g);
     check!(g.cols == 6 && g.rows == 3 && g.tw == 249 && g.th == 332);
     check!(r.y >= 0 && r.y + r.h <= a.h && r.x >= 0 && r.x + r.w <= a.w);
-    // Sideways the sheet starts under the status bar's band (#337; the medium bar here), its tiles fitted to the room
-    // left (274 x 365 before).
+    // Sideways the sheet starts under the status bar (#337; the medium bar here), its tiles fitted to the room left
+    // (274 x 365 before).
     a.w = 2480;
     a.h = 1860;
     r = paper_sheet_rect(&a, &mut g);

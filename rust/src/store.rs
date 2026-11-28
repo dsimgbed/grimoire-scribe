@@ -134,9 +134,8 @@ pub struct Settings {
     /// a tap on the eraser in use goes back to while that pen is still on the panel.
     pub before_eraser: i32,
     /// A notebook shows the shared status bar (settings.ini status_on; status.rs). A tap on the bar
-    /// hides it there, and another tap on the top strip brings it back; the state is saved, so every
-    /// notebook and a restart keep it. Settings > Sleep & Clock > Status bar can also turn it back on.
-    /// The other screens' bars are always shown.
+    /// hides it there, and another tap on the top strip brings it back; the state is saved. Settings
+    /// > Sleep & Clock > Status bar can also turn it back on. The other screens' bars are always shown.
     pub status_on: bool,
     /// and how large it is: 0 small (the default since 2.3, #329), 1 medium, 2 large (settings.ini status_size). The
     /// size scales the whole top status bar too, not just the corner clock (globalui.rs).
@@ -148,8 +147,7 @@ pub struct Settings {
     /// "14:32", in the top status bar. The Status bar page's "Display time as 12 hour" row.
     pub clock_12h: bool,
     /// A notebook shows the shared status bar over its page (settings.ini status_in_notebooks, on by
-    /// default), on its gray band (#337): ink written under it goes into the page and shows when the bar
-    /// is hidden.
+    /// default). Its background there is transparent, so ink under it still shows.
     pub status_in_notebooks: bool,
     /// Rotation to hold while locked (settings.ini rotation_lock): 0 follows the Kindle, 1..=4
     /// hold the current rotation plus one. The app resolves the current orientation at lock time.
@@ -5525,11 +5523,10 @@ fn settings_upgrade(s: &mut Settings) {
         qlog!("settings: status bar size updated medium -> small");
         s.status_size = 0;
     }
-    // And a notebook's status bar is on the first time 2.3 starts (#337: its bar is drawn over the page on a band,
-    // and the owner asked for it "still on the first time"): such a file has status_on=1 once, whatever it held (0
-    // there was 2.2's clock and battery corner turned off). From then on the file is version 5, and keeps what a tap
-    // on the bar saves. status_in_notebooks (Hide status bar inside Notebooks) stays as it is, and so does a file
-    // without settings_version.
+    // And a notebook's status bar is on the first time 2.3 starts (#337: the owner asked for it "still on the first
+    // time"): such a file has status_on=1 once, whatever it held (0 there was 2.2's clock and battery corner turned
+    // off). From then on the file is version 5, and keeps what a tap on the bar saves. status_in_notebooks (Hide
+    // status bar inside Notebooks) stays as it is, and so does a file without settings_version.
     if s.version >= 1 && !s.status_on {
         qlog!("settings: status bar shown in notebooks once after the update");
         s.status_on = true;

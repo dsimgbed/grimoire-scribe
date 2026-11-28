@@ -1144,7 +1144,7 @@ mod tests {
         }
         assert_eq!(rect_subtract(strip, &[]), vec![strip]);
         assert_eq!(rect_subtract(RECT_EMPTY, &[Rect::new(0, 0, 5, 5)]), Vec::<Rect>::new());
-        // a toolbar from row 41: the band left of it, above it, and right of it
+        // a toolbar from row 41: the strip left of it, above it, and right of it
         assert_eq!(
             rect_subtract(strip, &[Rect::new(1962, 41, 128, 1819)]),
             vec![Rect::new(0, 0, 2480, 41), Rect::new(0, 41, 1962, 31), Rect::new(2090, 41, 390, 31)]

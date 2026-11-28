@@ -10,7 +10,6 @@
 use crate::browser::{Browser, BrowserResult, FilesPrefs, PickSpec};
 use crate::globalui::gui_status_h;
 use crate::kithost::{kit_keep, KitEvent};
-use crate::status::BarLook;
 use crate::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -418,9 +417,9 @@ pub struct EditorState {
     open: bool,
     /// compose leaves the panel out (editor_live_under_panel: Live view's page under it)
     live_no_panel: bool,
-    /// the look of the bar the screen holds (#337): set where compose drew the whole of it over the whole of the one
-    /// before; the flush draws the bar again where the look has changed since (editor_bar_heal)
-    bar_drawn: crate::status::BarLook,
+    /// where the screen holds the bar's two groups (#337): set where compose drew the whole bar; the flush draws the
+    /// groups again where they have moved since (editor_bar_heal)
+    bar_drawn: Option<crate::globalui::StatusGroups>,
     pb: PenButtons,
     pb_pen: PbPen,
     pb_buttons: u8,
@@ -3845,8 +3844,6 @@ fn compose(a: &mut App, r: Rect) {
     draw_area_wait(a, r);
     draw_card_border(a, r);
     draw_widgets(a, r);
-    let bar = bar_pass(a, r);
-    compose_bar_under(a, r, bar);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
         // Only the part of the panel inside r: the page was blitted there alone, and the rest of the panel (and
         // whatever menu is over it) is on the screen as it was; drawn again, the panel would lay itself over
@@ -3858,155 +3855,62 @@ fn compose(a: &mut App, r: Rect) {
     }
     draw_menus(a, r);
     sel_draw(a, r);
-    compose_bar(a, r, bar);
-}
-
-/// The look of the notebook's bar for one compose of r and the time it is drawn with (#337): the band's whole strip,
-/// or side mode's time box, inside r takes the clock's time; a part repeats the time the whole was drawn with
-/// (status_bar_time), so while the minute's refresh waits for the pen a refresh of the page under the bar never puts
-/// part of the next minute on the panel.
-fn bar_pass(a: &App, r: Rect) -> (BarLook, i64) {
-    let look = if editor_page_composed(a) { crate::status::status_look(a) } else { BarLook::Off };
-    let whole = match look {
-        BarLook::Band(_) => rect_contains_rect(r, look.zone(a.w)),
-        BarLook::Side(sd) => rect_contains_rect(r, sd.left),
-        BarLook::Off | BarLook::Hidden => return (look, 0),
-    };
-    (look, if rect_overlaps(r, look.zone(a.w)) { status_bar_time(whole) } else { 0 })
-}
-
-/// The bar under what stands above it (editor_bar_above), before those are drawn over it: inside r, where the toolbar
-/// or a popup it opened meets the band or a box, so their edges blend with the bar's gray as with any other.
-fn compose_bar_under(a: &mut App, r: Rect, (look, now): (BarLook, i64)) {
-    let zone = rect_intersect(r, look.zone(a.w));
-    if rect_is_empty(zone) {
-        return;
-    }
-    let under: Vec<Rect> = editor_bar_above(a).iter().map(|t| rect_intersect(*t, zone)).filter(|u| !rect_is_empty(*u)).collect();
-    match look {
-        BarLook::Band(band) => crate::globalui::gui_status_band_under(&mut a.screen, a.w, now, &under, &band),
-        BarLook::Side(sd) => {
-            let clip = a.screen.clip;
-            for u in under {
-                a.screen.clip = rect_intersect(clip, u);
-                crate::globalui::gui_status_bar_side(&mut a.screen, now, &sd, DESK_GRAY, &[]);
-            }
-            a.screen.clip = clip;
+    let strip = Rect::new(0, 0, a.w, gui_status_h());
+    let whole = rect_contains_rect(r, strip);
+    if a.settings.status_on && a.settings.status_in_notebooks && rect_overlaps(r, strip) {
+        // The page continues beneath the bar. It is drawn without a background, so the ink under it
+        // still shows; a tap hides it, and another on the top strip brings it back (status.rs).
+        // A draw of part of the strip repeats the time the whole strip was drawn with (status_bar_time).
+        // The toolbar and the popups it opens stand above the bar (#337): it is drawn round them, its
+        // groups clear of the toolbar (editor_status_groups). Only inside r, where the page was drawn
+        // again under it: drawn over itself outside r, its text's edges would darken on the screen, and
+        // a refresh of the groups where they moved, or of anything joined with them, would show that.
+        let groups = editor_status_groups(a);
+        let above = editor_bar_above(a);
+        let clip = a.screen.clip;
+        canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
+        crate::globalui::gui_status_bar_transparent(&mut a.screen, a.w, status_bar_time(whole), &above, &groups);
+        a.screen.clip = clip;
+        if whole {
+            ed(a).bar_drawn = Some(groups);
         }
-        BarLook::Off | BarLook::Hidden => {}
+    } else if whole {
+        ed(a).bar_drawn = None;
     }
 }
 
-/// The notebook's bar where r meets it (#337), over everything compose drew but the toolbar and the popups it
-/// opened (editor_bar_above), which stand above the bar: the band is drawn around them (and under them first:
-/// compose_bar_under), and no group of the bar's stands under them: each look places its groups clear of the toolbar
-/// where it rests and leaves a group out while a popup stands over its box. The band: over the page (the page
-/// continues beneath it, and ink written there goes into the page, shown once a tap hides the bar; another tap on the
-/// top strip brings it back), drawn whole where r meets it. Side mode: each group in its box on the desk's gray, only
-/// inside r (the rest of a box is on the screen as it was). Both at the time bar_pass gave. Where r holds the whole of
-/// what the screen held before and of the look now, the screen holds the look (bar_drawn).
-fn compose_bar(a: &mut App, r: Rect, (look, now): (BarLook, i64)) {
-    if look == BarLook::Off {
-        return;
-    }
-    let above = editor_bar_above(a);
-    match look {
-        BarLook::Band(band) => {
-            if rect_overlaps(r, look.zone(a.w)) {
-                crate::globalui::gui_status_bar_over_page(&mut a.screen, a.w, now, &above, &band);
-            }
-        }
-        BarLook::Side(sd) => {
-            if rect_overlaps(r, sd.zone()) {
-                let clip = a.screen.clip;
-                canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
-                crate::globalui::gui_status_bar_side(&mut a.screen, now, &sd, DESK_GRAY, &above);
-                a.screen.clip = clip;
-            }
-        }
-        BarLook::Off | BarLook::Hidden => {}
-    }
-    let drawn = ed_ref(a).bar_drawn;
-    if rect_contains_rect(r, rect_union(look.zone(a.w), drawn.zone(a.w))) {
-        ed(a).bar_drawn = look;
-    }
-}
-
-/// The gray of the desk round a page smaller than the screen (blit_view and its kin fill it), the gray side mode's
-/// items stand on (#337): the panel shows it as 204, the band's level.
-const DESK_GRAY: u8 = 205;
-
-/// Where side mode puts the bar's groups now (#337), shown or hidden (the look's choice, status.rs status_look; a tap
-/// where a group would be brings the bar back, quick.rs): sideways, a notebook's page composed, its page leaving
-/// room on the desk at both sides for both groups clear of it and of the toolbar (globalui.rs
-/// gui_status_side_layout). None upright, over a screen that covers the page, and where the desk cannot hold the
-/// groups (the page zoomed in, or as wide as the screen: "Show the whole page" off): the band, as it is upright.
-/// Decided at rest: with the view a pinch or a pen's pan or zoom started from (bar_view), and the toolbar where a drag
-/// of it started, so a gesture never flips the look in its middle; its end decides again. A popup the toolbar opened
-/// that stands over a box leaves that box's group out while it is up (StatusSide::out).
-pub fn editor_status_side(a: &App) -> Option<crate::globalui::StatusSide> {
-    if a.w <= a.h || a.scr != ScreenId::Editor || !editor_page_composed(a) {
-        return None;
-    }
+/// Where a notebook's bar puts its two groups now (#337, globalui.rs gui_status_groups_layout): clear of the toolbar
+/// where it rests (where a drag of it started, while the drag goes on, so the groups keep their place until the
+/// lift), and a group left out (its box empty) while a popup the toolbar opened stands over its box, so neither ever
+/// cuts a group.
+pub fn editor_status_groups(a: &App) -> crate::globalui::StatusGroups {
+    let (lw, rw) = crate::globalui::gui_status_group_widths();
     let s = ed_ref(a);
-    let (zoom, ox) = bar_view(a);
-    let page_l = ((-ox * zoom).floor() as i32).clamp(0, a.w);
-    let page_r = (((s.pgw as f32 - ox) * zoom).ceil() as i32).clamp(0, a.w);
-    let (lw, rw) = crate::globalui::gui_status_side_widths();
-    let mut sd = crate::globalui::gui_status_side_layout(a.w, page_l, page_r, bar_panel_at_rest(a), lw, rw)?;
+    let panel = if s.dragging { s.drag_start_rect } else { s.panel };
+    let mut groups = crate::globalui::gui_status_groups_layout(a.w, panel, lw, rw);
     let popups = editor_bar_popups(a);
-    sd.out = sd.boxes().map(|b| popups.iter().any(|p| rect_overlaps(*p, b)));
-    Some(sd)
-}
-
-/// Where the band puts the bar's groups now (#337, globalui.rs gui_status_band_layout): clear of the toolbar where it
-/// rests (where a drag of it started, while it goes on), and a group left out (its box empty) while a popup the
-/// toolbar opened stands over its box, so neither ever cuts a group.
-pub fn editor_status_band(a: &App) -> crate::globalui::StatusBand {
-    let (lw, rw) = crate::globalui::gui_status_side_widths();
-    let mut band = crate::globalui::gui_status_band_layout(a.w, bar_panel_at_rest(a), lw, rw);
-    let popups = editor_bar_popups(a);
-    for b in [&mut band.left, &mut band.right] {
+    for b in [&mut groups.left, &mut groups.right] {
         if popups.iter().any(|p| rect_overlaps(*p, *b)) {
             *b = RECT_EMPTY;
         }
     }
-    band
+    groups
 }
 
-/// The toolbar's rect the bar's look is decided with: where a drag of it started while the drag goes on, else where
-/// it is (collapsed or not).
-fn bar_panel_at_rest(a: &App) -> Rect {
-    let s = ed_ref(a);
-    if s.dragging {
-        s.drag_start_rect
-    } else {
-        s.panel
-    }
+/// The groups of the bar compose draws over the notebook's page now (editor_status_groups), or None: the bar is
+/// hidden, or something that covers the page is in front (Settings, the picture pick, the destination picker, the
+/// Graph, the Pages view but its overlay), which draws its own bar or none.
+pub fn editor_bar_groups(a: &App) -> Option<crate::globalui::StatusGroups> {
+    let s = a.ed.as_deref()?;
+    let covered = crate::library::library_settings_active(a) || s.files.open || s.destination.open || s.map.open || (s.pv.open && !s.pv.overlay);
+    let shown = a.settings.status_on && a.settings.status_in_notebooks && crate::globalui::gui_status_visible();
+    (a.scr == ScreenId::Editor && s.open && !covered && shown).then(|| editor_status_groups(a))
 }
 
-/// The view (zoom, ox) the bar's look is decided with: the page looked at from the Links bar at the view it rests
-/// in, the view a pinch or a pen's pan or zoom started from while it goes on, else the view now.
-fn bar_view(a: &App) -> (f32, f32) {
-    let s = ed_ref(a);
-    if s.peek.active {
-        let (zoom, ox, _) = peek_view(a.w, a.h, s.pgw, s.pgh, a.settings.landscape_fit);
-        return (zoom, ox);
-    }
-    if s.pinching {
-        return (s.pinch_start.0, s.pinch_start.1);
-    }
-    if let Some(d) = s.pb_drag.as_ref().filter(|d| d.action == GESTURE_PAN || d.action == GESTURE_ZOOM) {
-        return (d.zoom, d.ox);
-    }
-    (s.zoom, s.ox)
-}
-
-/// What stands above a notebook's bar (#337, the owner: "the toolbar must be above the sideways statusbar"): the
-/// toolbar, grip and all, while compose draws it, and the popups it opens beside it (the tool picker, the widgets
-/// popup, a pen's quick sizes card). The band is drawn around them, side mode's items never under them, their
-/// controls take a finger and the pen there, and the bar's refreshes leave their rects to them (status.rs).
-pub fn editor_bar_above(a: &App) -> Vec<Rect> {
+/// What stands above a notebook's bar (#337, the owner: the toolbar "must be above" the bar): the toolbar, grip and
+/// all, while compose draws it, and the popups it opens beside it (the tool picker, the Widgets popup, a pen's quick
+/// sizes card). The bar is drawn round them, and its groups never under the toolbar (editor_status_groups).
+fn editor_bar_above(a: &App) -> Vec<Rect> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
     let mut v = editor_bar_popups(a);
     if !s.live_no_panel && !s.pv.open && !rect_is_empty(s.panel) {
@@ -4015,7 +3919,7 @@ pub fn editor_bar_above(a: &App) -> Vec<Rect> {
     v
 }
 
-/// The popups the toolbar opens beside it that are up now (the tool picker, the widgets popup, a pen's quick sizes
+/// The popups the toolbar opens beside it that are up now (the tool picker, the Widgets popup, a pen's quick sizes
 /// card): they stand above the bar (editor_bar_above), and the bar leaves out a group whose box one stands over.
 fn editor_bar_popups(a: &App) -> Vec<Rect> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
@@ -4033,145 +3937,33 @@ fn editor_bar_popups(a: &App) -> Vec<Rect> {
     v
 }
 
-/// The screen pixels the page covers (page_on_screen): what a fast refresh cut at the bar keeps most of (status.rs).
-pub fn editor_page_on_screen(a: &App) -> Rect {
-    if a.ed.as_deref().is_none_or(|s| !s.open) {
+/// The bar's groups have moved since the screen took them (#337: the toolbar put down near one, collapsed or grown by
+/// a pin, a popup opened over one or closed): the groups' old and new boxes are composed again and returned, one
+/// rect in the bar's rows, for app.rs app_flush to refresh in grays with what it sends. Empty while nothing moved,
+/// the bar is hidden, or a screen that covers the page is in front; and while the pen is near or a stroke or another
+/// gesture goes on (status_busy, as the bar's minute waits: a grays refresh would end the pen's mode), until then.
+pub fn editor_bar_heal(a: &mut App) -> Rect {
+    if a.scr != ScreenId::Editor || status_busy(a) {
         return RECT_EMPTY;
     }
-    page_on_screen(a)
-}
-
-/// The bar's look has changed since the screen took it (a toolbar put down in a box's corner, collapsed or grown by a
-/// pin, a popup opened over a group, a view come to rest past where side mode starts or stops): what changed is
-/// composed again, and returned for app.rs band_keep to refresh in grays, each part alone where it is not in what that
-/// flush sends anyway (the app's dirty region is one rect, and the parts together would refresh what lies between).
-/// The parts: on the band, the groups' old and new boxes, one rect in the band's rows; in side mode, the boxes that
-/// changed, one rect in each margin, never the page's top between them; from one look to another, both looks'
-/// places.
-pub fn editor_bar_heal(a: &mut App) -> Vec<Rect> {
-    if a.scr != ScreenId::Editor || a.ed.as_deref().is_none_or(|s| !s.open) {
-        return Vec::new();
+    let Some(now) = editor_bar_groups(a) else { return RECT_EMPTY };
+    let Some(drawn) = ed_ref(a).bar_drawn else { return RECT_EMPTY };
+    if now == drawn {
+        return RECT_EMPTY;
     }
-    let look = crate::status::status_look(a);
-    let drawn = ed_ref(a).bar_drawn;
-    if look == BarLook::Off || look == drawn {
-        return Vec::new();
+    let r = (0..2)
+        .filter(|&k| drawn.boxes()[k] != now.boxes()[k])
+        .fold(RECT_EMPTY, |u, k| rect_union(u, rect_union(drawn.boxes()[k], now.boxes()[k])));
+    if !rect_is_empty(r) {
+        // (within r alone: a menu over it, as the tool picker, would otherwise draw itself whole again, its blended
+        // edges over themselves outside r, which this refresh does not send)
+        let clip = a.screen.clip;
+        canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
+        compose(a, r);
+        a.screen.clip = clip;
     }
-    let parts: Vec<Rect> = match (drawn, look) {
-        // (the band's groups moved, or one left or came back: their old and new boxes; the band between them is the
-        // band's gray in both)
-        (BarLook::Band(o), BarLook::Band(n)) => vec![(0..2)
-            .filter(|&k| o.boxes()[k] != n.boxes()[k])
-            .fold(RECT_EMPTY, |u, k| rect_union(u, rect_union(o.boxes()[k], n.boxes()[k])))],
-        // (a box that moved, or whose group a popup left out or gave back, where it was and where it is, joined in
-        // its margin)
-        (BarLook::Side(o), BarLook::Side(n)) => {
-            let mut margins = [RECT_EMPTY; 2];
-            for k in 0..2 {
-                if (o.boxes()[k], o.out[k]) == (n.boxes()[k], n.out[k]) {
-                    continue;
-                }
-                for (sd, b) in [(o, o.boxes()[k]), (n, n.boxes()[k])] {
-                    let m = &mut margins[usize::from(b.x + b.w > sd.page_l)];
-                    *m = rect_union(*m, b);
-                }
-            }
-            margins.to_vec()
-        }
-        _ => vec![rect_union(look.zone(a.w), drawn.zone(a.w))],
-    };
-    let parts: Vec<Rect> = parts.into_iter().filter(|r| !rect_is_empty(*r)).collect();
-    for r in &parts {
-        compose(a, *r);
-    }
-    ed(a).bar_drawn = look;
-    parts
-}
-
-/// Whether compose draws the notebook's page now, and so the bar over it (#337): not while Settings, the picture
-/// pick, the destination picker, the Graph or the Pages view (but its overlay) covers the screen. Each of those but
-/// the destination picker (Link to...'s notebooks, which fills the screen from its top with no bar) draws its own bar.
-pub fn editor_page_composed(a: &App) -> bool {
-    !crate::library::library_settings_active(a)
-        && a.ed.as_deref().is_some_and(|s| {
-            s.open && !s.files.open && !s.destination.open && !s.map.open && !(s.pv.open && !s.pv.overlay)
-        })
-}
-
-/// A tap hid the notebook's bar or brought it back (status.rs status_toggle, #337): the bar's strip is composed
-/// again and refreshed alone, in grays, with no flash: the page's ink under it shows, or the band covers it again
-/// (in side mode its two boxes alone: side_boxes_present). Link to..., docked under the bar when it is at the top,
-/// follows it: its old place and its new one go in the same refresh. Whatever else is under the strip (a card)
-/// stays where it is, covered by the band while the bar is shown; the toolbar and the popups it opens stand above
-/// the band (editor_bar_above).
-pub fn editor_bar_toggled(a: &mut App) {
-    let strip = Rect::new(0, 0, a.w, gui_status_h());
-    let lt = |a: &App| ed_ref(a).lt.open.then(|| ed_ref(a).lt.rect).unwrap_or(RECT_EMPTY);
-    let before = lt(a);
-    if let Some(sd) = editor_status_side(a) {
-        // Side mode (#337): its two boxes alone, as at the minute (side_boxes_present); the top of the page has
-        // nothing on it to show or cover.
-        side_boxes_present(a, &sd);
-        let after = lt(a);
-        if before != after {
-            let moved = rect_union(before, after);
-            compose(a, moved);
-            app_invalidate(a, moved, RefreshMode::Ui);
-        }
-        return;
-    }
-    compose(a, strip);
-    let after = lt(a);
-    let mut r = strip;
-    if before != after {
-        let moved = rect_union(before, after);
-        compose(a, moved);
-        r = rect_union(r, moved);
-    }
-    app_invalidate(a, r, RefreshMode::Ui);
-}
-
-/// Side mode's two boxes composed and refreshed in grays (#337: the minute's refresh, a tap's), each its own
-/// refresh, or one of both where they are in one margin: the app's dirty region is one rect, and both in one would
-/// refresh the top of the page between them. The first goes out now (app_flush), the second at the next flush,
-/// not counted toward the cleaning flash (app_invalidate_uncounted), so the bar's refresh counts once. Each box is
-/// the group's widest, so whatever its text was before is drawn over.
-fn side_boxes_present(a: &mut App, sd: &crate::globalui::StatusSide) {
-    let drawn = ed_ref(a).bar_drawn;
-    if rect_contains_rect(sd.zone(), drawn.zone(a.w)) {
-        ed(a).bar_drawn = crate::status::status_look(a);
-    }
-    let (l, r) = (sd.left, sd.right);
-    if rect_is_empty(r) || sd.one_margin() {
-        let u = sd.zone();
-        compose(a, u);
-        app_invalidate(a, u, RefreshMode::Ui);
-        return;
-    }
-    compose(a, l);
-    app_invalidate(a, l, RefreshMode::Ui);
-    app_flush(a);
-    compose(a, r);
-    if rect_is_empty(a.dirty) {
-        app_invalidate_uncounted(a, r);
-    } else {
-        app_invalidate(a, r, RefreshMode::Ui);
-    }
-}
-
-/// The bar again where r reaches it (app.rs app_flush, #337): something may have drawn there since the bar was (a
-/// selection's outline, a press let go), and the band or side mode's boxes must hold the bar when it goes out (but
-/// where the toolbar or a popup it opened stands above it: status.rs status_keep). On the band the bar as it was last
-/// drawn is put back (gui_status_drawn_put), nothing else drawn again, and only where no bar of this size was drawn
-/// yet is that part composed; in a box that part is composed.
-pub fn editor_bar_over(a: &mut App, r: Rect) {
-    let band = crate::status::status_band_rows(a) > 0;
-    for k in crate::status::status_keep(a) {
-        let q = rect_intersect(r, k);
-        if !rect_is_empty(q) && !(band && crate::globalui::gui_status_drawn_put(&mut a.screen, q)) {
-            compose(a, q);
-        }
-    }
+    ed(a).bar_drawn = Some(now);
+    r
 }
 
 /// Every menu, sheet and bar that is up, over the page and the panel, in the order they stack: Paper, Templates,
@@ -4394,15 +4186,7 @@ pub fn editor_live_under_panel(a: &mut App, r: Rect, push: Rect) {
 
 // A page-space change: recompose what it covers on screen and refresh it.
 fn show(a: &mut App, page_rect: Rect, m: RefreshMode) {
-    let mut r = page_to_screen(a, page_rect);
-    if m == RefreshMode::Fast {
-        // A pen's live frames (ink, an erase, a shape's preview) keep below the bar while it is drawn over the
-        // page (#337): the ink goes into the page there, the screen and the panel keep the bar, and no fast
-        // refresh (black and white only) ever dithers its band. The settle's grays refresh of the stroke's rect
-        // finds the bar as the panel shows it. (Cut here, before the compose, the bar is not drawn again for
-        // each frame.)
-        r = crate::status::status_below_band(a, r);
-    }
+    let r = page_to_screen(a, page_rect);
     if rect_is_empty(r) {
         return;
     }
@@ -7558,11 +7342,10 @@ fn lasso_screen_pt(s: &EditorState, p: (f32, f32)) -> (f32, f32) {
     ((p.0 - s.ox) * s.zoom, (p.1 - s.oy) * s.zoom)
 }
 
-/// Where the lasso may draw on the screen: the page, below the status bar while it is drawn over the page
-/// (#337: status_band_rows; the lasso's line goes on under the bar, where the band covers it).
+/// Where the lasso may draw on the screen: the page, below the status bar.
 fn lasso_clip(a: &App) -> Rect {
     let s = ed_ref(a);
-    let top = status_reserved(a).max(crate::status::status_band_rows(a));
+    let top = status_reserved(a);
     let page = page_to_screen(a, Rect { x: 0, y: 0, w: s.pgw, h: s.pgh ,
         },
     );
@@ -13077,12 +12860,6 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             }
             lasso_cancel(a);
         }
-        // While a notebook's bar is drawn over the page its band covers whatever lies under it (#337, the owner:
-        // "drawn over any elements below but still drawable beneath, user dismisses to access that part of the
-        // screen"): a pen contact there is never a control's (a widget's frame, a menu's row, the selection's bar),
-        // it is the page's, as anywhere else on it. (A finger there is the bar's: quick.rs.) The toolbar and the
-        // popups it opens stand above the band (editor_bar_above): a contact on them is theirs.
-        let covered = pen && crate::status::status_band_at(a, ev.x as i32, ev.y as i32);
         let s = ed(a);
         s.owner_is_pen = pen;
         // A contact made while the toolbar's batch was being written: let go, down to its lift. Then the
@@ -13229,15 +13006,6 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
         }
         // The Widgets popup takes every contact while it is up: a row opens or raises, anything else
         // closes it with nothing else done (the panel included).
-        // (Either, under the band, as outside it: closed at once, the pen's stroke swallowed.)
-        if covered && (s.widgets_open || s.tools_open) {
-            s.owner = Owner::Outside;
-            close_widgets(a);
-            if ed_ref(a).tools_open {
-                close_tools(a);
-            }
-            return;
-        }
         if s.widgets_open {
             s.owner = Owner::Widgets;
             press_begin(&mut s.widgets_press, ev.x, ev.y, ev.t_ms);
@@ -13297,11 +13065,11 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             }
             s.owner = Owner::Modal;
             ui_pointer(a, 0, ev, true);
-        } else if !covered && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso) && rect_contains(s.lm.strip, ev.x as i32, ev.y as i32) {
+        } else if (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso) && rect_contains(s.lm.strip, ev.x as i32, ev.y as i32) {
             // The strip takes a finger or the pen: its Cancel, or nothing (never the lasso).
             s.owner = Owner::Strip;
             strip_pointer(a, 0, ev);
-        } else if !covered && rect_contains(s.panel, ev.x as i32, ev.y as i32) {
+        } else if rect_contains(s.panel, ev.x as i32, ev.y as i32) {
             s.owner = Owner::Panel;
             // A stroke just ended: Undo/Clear may have become available, but the panel (and its
             // hit list) is only rebuilt at the settle. Settle now so the tap finds the live buttons.
@@ -13309,7 +13077,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
                 settle_now(a);
             }
             ui_pointer(a, 0, ev, false);
-        } else if let Some((index, part)) = s.widgets.hit(ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32).filter(|_| !covered) {
+        } else if let Some((index, part)) = s.widgets.hit(ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32) {
             widget_down(a, index, part, ev, pen);
         } else if s.lm.state == LmState::Off && sel_takes(s, pen, ev.x, ev.y) {
             // Select mode: the bar, a drag of the selection, or the pen's lasso (never ink).
@@ -13940,15 +13708,10 @@ pub fn editor_tick(a: &mut App, now: u32) {
     // the pen near, a stroke or a drag in progress, or the driver in pen mode). The minute is not
     // read until then (library_app_minute stores the one it reads), so when the pen has left the
     // refresh comes once, with the minute that is current then.
-    // In side mode (#337) the refresh is the two boxes', not the strip's (side_boxes_present).
     if !a.asleep && crate::status::status_bar_visible(a) && !status_busy(a) && crate::library::library_app_minute(a) {
-        if let BarLook::Side(sd) = crate::status::status_look(a) {
-            side_boxes_present(a, &sd);
-        } else {
-            let r=Rect::new(0,0,a.w,crate::globalui::gui_status_h());
-            compose(a,r);
-            app_invalidate(a,r,RefreshMode::Ui);
-        }
+        let r=Rect::new(0,0,a.w,crate::globalui::gui_status_h());
+        compose(a,r);
+        app_invalidate(a,r,RefreshMode::Ui);
     }
     // (the picture pick over the page: its listing, rows and hold, and the page's idle save as over any sheet; the
     // page's other work waits until it closes)
@@ -15732,7 +15495,7 @@ mod tests {
         }
         let mut a = app(w, h, w, h);
         a.scr = ScreenId::Editor;
-        a.settings.status_in_notebooks = false; // (no bar over the page: the page alone)
+        a.settings.status_on = false;
         a.settings.status_mode = 2;
         a.settings.gestures = true;
         a.settings.hints |= HINT_FSHAPE;
@@ -16243,13 +16006,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // A notebook's page on the simulated panel's 1860 x 2480 screen with its bar drawn over it (#337), composed and on
-    // the panel, with the refreshes read so far.
+    // A notebook's page on the simulated panel's 1860 x 2480 screen with its bar drawn over it, composed and on the
+    // panel, with the refreshes read so far.
     #[cfg(feature = "sim")]
     fn bar_app() -> App {
         let mut a = fshape_app_of(1860, 2480);
         a.settings.status_on = true;
         a.settings.status_in_notebooks = true;
+        crate::globalui::gui_status_shown(true);
         compose_all(&mut a, RefreshMode::Full);
         app_flush(&mut a);
         let _ = bar_presents();
@@ -16259,11 +16023,12 @@ mod tests {
     fn bar_presents() -> String {
         crate::sim_sdl::display_probe_read("display.presents").unwrap_or_default()
     }
-    // The rects of the fast refreshes in a display.presents answer.
+    // The rects of the refreshes of one kind ("fast", "ui") in a display.presents answer.
     #[cfg(feature = "sim")]
-    fn fast_rects(p: &str) -> Vec<Rect> {
+    fn presents_of(p: &str, kind: &str) -> Vec<Rect> {
+        let head = format!("{kind} ");
         p.split(", ")
-            .filter_map(|e| e.strip_prefix("fast "))
+            .filter_map(|e| e.strip_prefix(head.as_str()))
             .map(|e| {
                 let n: Vec<i32> = e.split(' ').map(|v| v.parse().unwrap()).collect();
                 Rect::new(n[0], n[1], n[2], n[3])
@@ -16274,384 +16039,82 @@ mod tests {
     fn screen_px(a: &App, x: i32, y: i32) -> u8 {
         a.screen.px[(y * a.screen.stride + x) as usize]
     }
+    // The screen's pixels in r, row by row.
+    #[cfg(feature = "sim")]
+    fn screen_rect(a: &App, r: Rect) -> Vec<u8> {
+        (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| screen_px(a, x, y)).collect()
+    }
+    // The dark pixels (under 17) of the screen in r.
+    #[cfg(feature = "sim")]
+    fn screen_dark(a: &App, r: Rect) -> usize {
+        screen_rect(a, r).iter().filter(|&&v| v < 17).count()
+    }
 
-    // In a notebook the bar is drawn over the page (#337, the owner: "Status bar background drawn over any elements
-    // below but still drawable beneath"): a stroke written in the bar's rows goes into the page there, not refused
-    // and not moved, while its live frames stop at the band's lower edge, so the screen and the panel keep the bar
-    // and no fast refresh (black and white only) dithers its gray.
+    // A notebook's bar is see-through over its page (#337: drawn with no background): a stroke written
+    // in the bar's rows goes into the page there, its live frames reach the bar's rows as they do anywhere on the page,
+    // and the screen shows its ink there between the bar's items, which stay as they were.
     #[cfg(feature = "sim")]
     #[test]
-    fn ink_written_under_the_bar_goes_into_the_page_and_its_live_frames_stop_at_the_band() {
+    fn ink_written_under_the_bar_shows_through_it_live_and_after() {
         let mut a = bar_app();
-        let band = gui_status_h();
-        assert_eq!(crate::status::status_band_rows(&a), band);
+        let bar = gui_status_h();
+        let strip = Rect::new(0, 0, 1860, bar);
+        let groups = editor_bar_groups(&a).expect("the bar drawn");
+        let left = screen_rect(&a, groups.left);
+        assert!(screen_dark(&a, groups.left) > 100, "the time and the date");
+        // (the pixels under 128: the bar's items, and the ink, which a live frame draws in grays at its edges)
+        let inked = |a: &App, r: Rect| screen_rect(a, r).iter().filter(|&&v| v < 128).count();
+        let before = inked(&a, strip);
+        assert_eq!(inked(&a, Rect::new(790, 0, 500, bar)), 0, "nothing of the bar's between its groups");
         tool_params_default(TOOL_BALLPOINT, &mut a.settings.tools[TOOL_BALLPOINT.0 as usize]);
         a.settings.current_tool = TOOL_BALLPOINT;
         a.settings.draw_tool = TOOL_BALLPOINT;
-        let before = ed_ref(&a).open_page().unwrap().strokes.len();
-        // a zigzag from inside the bar's rows down across its lower edge and up again, each move flushed as the main
-        // loop does
+        let strokes = ed_ref(&a).open_page().unwrap().strokes.len();
+        // a zigzag from inside the bar's rows down across its lower edge and up again, between its two groups, each
+        // move flushed as the main loop does
         let t = now_ms();
-        let mut ev = InEvent { type_: InType::PenDown, x: 300.0, y: 20.0, pressure: 0.6, t_ms: t, ..Default::default() };
+        let mut ev = InEvent { type_: InType::PenDown, x: 800.0, y: 20.0, pressure: 0.6, t_ms: t, ..Default::default() };
         editor_event(&mut a, &ev);
         app_flush(&mut a);
-        let mut fast = fast_rects(&bar_presents());
+        let mut fast = presents_of(&bar_presents(), "fast");
         ev.type_ = InType::PenMove;
         for k in 1..=24 {
-            ev.x = 300.0 + 25.0 * k as f32;
-            ev.y = if k % 2 == 1 { band as f32 + 40.0 } else { 15.0 };
+            ev.x = 800.0 + 20.0 * k as f32;
+            ev.y = if k % 2 == 1 { bar as f32 + 40.0 } else { 15.0 };
             ev.t_ms = t + 8 * k;
             editor_event(&mut a, &ev);
             app_flush(&mut a);
-            fast.extend(fast_rects(&bar_presents()));
+            fast.extend(presents_of(&bar_presents(), "fast"));
         }
         ev.type_ = InType::PenUp;
         app_pen_feedback_end(&mut a);
         editor_event(&mut a, &ev);
         app_flush(&mut a);
-        fast.extend(fast_rects(&bar_presents()));
-        // (show cuts each frame before it is composed, which spares drawing the bar again for every frame that
-        // reaches its rows, and band_keep cuts it again at the flush: this holds what the two make together)
-        assert!(!fast.is_empty() && fast.iter().all(|r| r.y >= band), "the live frames start under the band: {fast:?}");
-        assert!(fast.iter().any(|r| r.y == band), "{fast:?}");
-        // the stroke is in the page, its points in the bar's rows where they were written
+        fast.extend(presents_of(&bar_presents(), "fast"));
+        // its live frames in the bar's rows, nothing cut at the bar
+        assert!(fast.iter().any(|r| r.y < 20), "{fast:?}");
+        // the stroke in the page, its points in the bar's rows where they were written
         let s = ed_ref(&a);
         let page = s.open_page().unwrap();
-        assert_eq!(page.strokes.len(), before + 1);
+        assert_eq!(page.strokes.len(), strokes + 1);
         let top = page.strokes.last().unwrap().pts.iter().map(|p| p.y).fold(f32::MAX, f32::min);
         assert!((top - s.oy) * s.zoom < 25.0, "written at the top of the screen: {top}");
-        // the screen holds the band in the bar's rows, and the panel shows what the screen holds there
-        for y in [0, 20, band - 1] {
-            assert_eq!((screen_px(&a, 1, y), screen_px(&a, 1859, y)), (crate::globalui::GUI_GRAY_STATUS_BAND, crate::globalui::GUI_GRAY_STATUS_BAND), "row {y}");
-        }
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, &format!("display.stale.0.0.1860.{band}")).as_deref(), Some("0"));
+        // the ink shows in the bar's rows; the time and the date stand as they were
+        assert!(inked(&a, strip) > before + 1000, "{} {before}", inked(&a, strip));
+        assert!(inked(&a, Rect::new(790, 0, 500, bar)) > 1000, "the zigzag in the bar's rows");
+        assert_eq!(screen_rect(&a, groups.left), left);
     }
 
-    // Every fast refresh in a notebook stops at the bar's band while the bar is drawn over the page (#337), whoever
-    // asks for it: one that reached into its rows (a selection's outline, a press let go, drawn over again at the
-    // flush), a whole screen of them (a pinch: compose_all_fast), a press look on a control under the bar
-    // (app_press_feedback), the toolbar dragged up into its rows (move_panel_to: the toolbar stands above the band and
-    // keeps its own rect, never the band beside it), the lasso (lasso_clip). Grays refreshes are not cut. With the bar
-    // hidden fast refreshes reach the top again.
+    // A tap on a notebook's bar hides it, and a tap on the top strip brings it back (status.rs status_toggle); the
+    // choice is saved (settings.ini status_on), as the owner asked ("make the status bar save the previous setting
+    // on/off when in notebooks"): the next notebook opened, this one opened again and a restart keep it. Settings >
+    // Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on while a tap has the bar hidden, and
+    // turning it off brings the bar back; turned on, it hides the bar too, and a tap that brings the bar back then
+    // turns that row off. Hidden, the page has the bar's rows.
     #[cfg(feature = "sim")]
     #[test]
-    fn every_fast_refresh_in_a_notebook_stops_at_the_bars_band() {
-        let mut a = bar_app();
-        let band = gui_status_h();
-        let stale = |a: &mut App| crate::sim_sdl::display_stale_read(a, "display.stale.0.0.1860.2480").unwrap_or_default();
-        // drawn into the bar's rows and refreshed fast: the band holds the bar again, and the refresh starts under it
-        canvas_fill(&mut a.screen, Rect::new(100, 10, 300, 100), 0);
-        app_invalidate(&mut a, Rect::new(100, 10, 300, 100), RefreshMode::Fast);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("fast 100 {band} 300 {}", 110 - band));
-        assert_eq!(screen_px(&a, 150, 20), crate::globalui::GUI_GRAY_STATUS_BAND);
-        assert_eq!(stale(&mut a), "0");
-        // the whole screen at once
-        compose_all_fast(&mut a);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("fast 0 {band} 1860 {}", 2480 - band));
-        assert_eq!(stale(&mut a), "0");
-        // a press on a control the bar covers: its look below the bar alone, and its lift drawn over again
-        crate::app::app_press_feedback(&mut a, Rect::new(100, 0, 200, 150));
-        assert_eq!(bar_presents(), format!("fast 100 {band} 200 {}", 150 - band));
-        assert_eq!(screen_px(&a, 150, 20), crate::globalui::GUI_GRAY_STATUS_BAND);
-        let mut pressed = Some(Rect::new(100, 0, 200, 150));
-        let back = crate::app::app_press_release(&mut a, &mut pressed);
-        app_invalidate(&mut a, back, RefreshMode::Ui);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), "ui 100 0 200 150");
-        assert_eq!(screen_px(&a, 150, 20), crate::globalui::GUI_GRAY_STATUS_BAND);
-        assert_eq!(stale(&mut a), "0");
-        // a selection bar button's press look, sent at once (layout_bar keeps the bar under the band, and a pen
-        // contact the band covers presses none: this is the guard behind those), below the band alone
-        bar_press_show(&mut a, Rect::new(300, 0, 200, 150));
-        assert_eq!(bar_presents(), format!("fast 300 {band} 200 {}", 150 - band));
-        assert_eq!(stale(&mut a), "0");
-        // the toolbar dragged up to the top: it stands above the band (the owner: "the toolbar must be above the
-        // sideways statusbar"), drawn whole, and its frames may take its own rect but never the band beside it
-        let x = 1704;
-        move_panel_to(&mut a, x, 0, RefreshMode::Fast);
-        app_flush(&mut a);
-        let p = ed_ref(&a).panel;
-        let frames = fast_rects(&bar_presents());
-        let beside = |f: &Rect| rect_subtract(rect_intersect(*f, Rect::new(0, 0, a.w, band)), &[p]);
-        assert!(!frames.is_empty() && frames.iter().all(|f| beside(f).is_empty()), "{frames:?}");
-        assert_eq!(p.y, 0);
-        assert_eq!(screen_px(&a, x + p.w / 2, 4), 255, "the toolbar's, not the band's");
-        assert_eq!(screen_px(&a, x - 3, 2), crate::globalui::GUI_GRAY_STATUS_BAND);
-        assert_eq!(screen_px(&a, x + 1, 1), crate::globalui::GUI_GRAY_STATUS_BAND, "its corner on the band");
-        // (its fast frames leave the toolbar's grays dithered until the drag's grays refresh; the band's rows beside it
-        // are as the screen holds them)
-        let band_stale = crate::sim_sdl::display_stale_read(&mut a, &format!("display.stale.0.0.{}.{band}", p.x));
-        assert_eq!(band_stale.as_deref(), Some("0"));
-        // the lasso draws below the bar
-        assert_eq!(lasso_clip(&a).y, band);
-        // a grays refresh is not cut
-        app_invalidate(&mut a, Rect::new(0, 0, 500, 200), RefreshMode::Ui);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), "ui 0 0 500 200");
-        // the bar hidden by a tap: fast refreshes and the lasso reach the top again
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        let _ = bar_presents();
-        assert_eq!(crate::status::status_band_rows(&a), 0);
-        assert!(lasso_clip(&a).y < band);
-        canvas_fill(&mut a.screen, Rect::new(100, 10, 300, 100), 0);
-        app_invalidate(&mut a, Rect::new(100, 10, 300, 100), RefreshMode::Fast);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), "fast 100 10 300 100");
-    }
-
-    // The toolbar dragged through the bar's rows (#337): each drag frame's fast refresh is cut clear of the band, or of
-    // side mode's boxes, and what the cut leaves out of the toolbar (its head: the grip under the finger, the collapse
-    // button) goes out at once as a fast refresh of its own, so at every step the panel shows the toolbar whole where
-    // it is, never the band or a box in its place; no fast refresh reaches the band or a box. Upright along row 0 (the
-    // band), and sideways from beside the page into the top right corner (side mode).
-    #[cfg(feature = "sim")]
-    #[test]
-    fn a_toolbar_dragged_through_the_bars_rows_shows_whole_at_each_step() {
-        let stale = |a: &mut App, r: Rect| crate::sim_sdl::display_stale_read(a, &format!("display.stale.{}.{}.{}.{}", r.x, r.y, r.w, r.h));
-        for (sideways, row, to) in [(false, 0, (1300.0, 30.0)), (true, 220, (2440.0, 40.0))] {
-            let mut a = bar_notebook(sideways, true, 0);
-            let band = gui_status_h();
-            let x = ed_ref(&a).panel.x;
-            move_panel_to(&mut a, x, row, RefreshMode::Ui);
-            app_flush(&mut a);
-            let _ = bar_presents();
-            let p = ed_ref(&a).panel;
-            let (gx, gy) = ((p.x + 33) as f32, (p.y + 30) as f32);
-            assert!(panel_hit_at(ed_ref(&a), gx, gy).is_some_and(|h| h.id == P_GRIP), "sideways {sideways}");
-            let keep = crate::status::status_keep(&a);
-            let t = now_ms();
-            crate::app::app_event(&mut a, &InEvent { type_: InType::TouchDown, x: gx, y: gy, t_ms: t, k_ms: t, ..Default::default() });
-            app_flush(&mut a);
-            let mut heads = 0;
-            for k in 1..=8u32 {
-                let f = k as f32 / 8.0;
-                let (x, y) = (gx + (to.0 - gx) * f, gy + (to.1 - gy) * f);
-                let tk = t + 80 * k;
-                crate::app::app_event(&mut a, &InEvent { type_: InType::TouchMove, x, y, t_ms: tk, k_ms: tk, ..Default::default() });
-                app_flush(&mut a);
-                let p = ed_ref(&a).panel;
-                let at = format!("sideways {sideways} step {k}: {p:?}");
-                let fast = fast_rects(&bar_presents());
-                assert!(!fast.is_empty(), "{at}");
-                // (the boxes, or the band, where the drag started: the look keeps them until the lift)
-                assert!(fast.iter().all(|f| keep.iter().all(|r| rect_subtract(rect_intersect(*f, *r), &[p]).is_empty())), "{at}: {fast:?}");
-                let head = rect_intersect(p, Rect::new(0, 0, a.w, band));
-                if !rect_is_empty(head) {
-                    heads += 1;
-                    assert_eq!(stale(&mut a, head).as_deref(), Some("0"), "{at}: its head on the panel, {fast:?}");
-                }
-            }
-            assert!(heads >= 4, "sideways {sideways}: {heads}");
-            crate::app::app_event(&mut a, &InEvent { type_: InType::TouchUp, x: to.0, y: to.1, t_ms: t + 800, k_ms: t + 800, ..Default::default() });
-            app_flush(&mut a);
-            let all = Rect::new(0, 0, a.w, a.h);
-            assert_eq!(stale(&mut a, all).as_deref(), Some("0"), "sideways {sideways}: settled at the lift");
-            crate::globalui::gui_status_items_for_test(None);
-        }
-    }
-
-    // Live view's chip stands level with the toolbar's head, so with the toolbar near the top it crosses the band's
-    // lower edge; a fast refresh below the band that meets it is joined with it at the flush (the chip is drawn over
-    // what it covers for each present), and is cut at the band again after that join, so no fast refresh reaches the
-    // band's rows beside the chip.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn live_views_chip_never_takes_a_fast_refresh_into_the_band() {
-        let mut a = bar_app();
-        let band = gui_status_h();
-        let x = ed_ref(&a).panel.x;
-        move_panel_to(&mut a, x, 40, RefreshMode::Ui);
-        app_flush(&mut a);
-        assert_eq!(crate::live::live_start(a.w, a.h), 0);
-        app_flush(&mut a);
-        let _ = bar_presents();
-        let chip = a.chip_at;
-        assert!(chip.y < band && chip.y + chip.h > band, "the chip across the band's lower edge: {chip:?}");
-        let r = Rect::new(chip.x, band, 300, 40);
-        canvas_fill(&mut a.screen, r, 0);
-        app_invalidate(&mut a, r, RefreshMode::Fast);
-        app_flush(&mut a);
-        let fast = fast_rects(&bar_presents());
-        crate::live::live_stop();
-        assert!(!fast.is_empty() && fast.iter().all(|f| f.y >= band), "{fast:?}");
-        let beside = format!("display.stale.{}.0.250.{band}", chip.x + chip.w + 2);
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, &beside).as_deref(), Some("0"));
-    }
-
-    // Link to..., docked under the bar at the top, follows a tap that hides or brings back the bar: its old place and
-    // its new one go in the same grays refresh as the strip, so the screen shows it where it takes its taps.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn link_to_docked_at_the_top_follows_the_bars_tap() {
-        let mut a = bar_app();
-        let band = gui_status_h();
-        lt_open_for(&mut a, 2000, "", false);
-        app_flush(&mut a);
-        let _ = bar_presents();
-        let before = ed_ref(&a).lt.rect;
-        assert!(ed_ref(&a).lt.open && ed_ref(&a).lt.top && before.y > band, "{before:?}");
-        crate::status::status_toggle(&mut a);
-        let after = ed_ref(&a).lt.rect;
-        assert!(after.y < band, "up into the strip: {after:?}");
-        let r = rect_union(Rect::new(0, 0, a.w, band), rect_union(before, after));
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("ui {} {} {} {}", r.x, r.y, r.w, r.h));
-        assert!(layers_ok(&mut a), "Link to... drawn where it is, nothing of it left where it was");
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        assert_eq!(ed_ref(&a).lt.rect, before);
-        assert_eq!(bar_presents(), format!("ui {} {} {} {}", r.x, r.y, r.w, r.h));
-        assert!(layers_ok(&mut a));
-    }
-
-    // A pen stroke as tall as the screen at x 600 on the open page of `bar_app`, the screen drawn again.
-    #[cfg(feature = "sim")]
-    fn tall_stroke(a: &mut App) {
-        let s = ed(a);
-        let (mut x0, mut y0, mut x1, mut y1) = (0.0, 0.0, 0.0, 0.0);
-        to_page(s, 600.0, 150.0, &mut x0, &mut y0);
-        to_page(s, 600.0, 2420.0, &mut x1, &mut y1);
-        let ip = s.page_ix().unwrap();
-        let page = s.hist[ip].page.as_deref_mut().unwrap();
-        let mut prm = ToolParams::default();
-        tool_params_default(TOOL_BALLPOINT, &mut prm);
-        let mut st = stroke_new(TOOL_BALLPOINT, &prm, 0x337);
-        for i in 0..60 {
-            let t = i as f32 / 59.0;
-            stroke_append(&mut st, &PenSample { x: x0, y: y0 + (y1 - y0) * t, pressure: 0.7, ..Default::default() }, 300.0);
-        }
-        page_add(page, st);
-        render_page_full(a);
-        compose_all(a, RefreshMode::Ui);
-        app_flush(a);
-        let _ = bar_presents();
-    }
-
-    // A pen lasso round the tall stroke: Select mode entered, a ring from above the stroke's top to below its foot.
-    #[cfg(feature = "sim")]
-    fn select_tall_stroke(a: &mut App) {
-        sel_toggle(a);
-        assert_eq!(ed_ref(a).sel.state, SelState::Armed);
-        let ring = [(520.0, 110.0), (700.0, 110.0), (700.0, 1200.0), (700.0, 2450.0), (520.0, 2450.0), (520.0, 1200.0), (520.0, 115.0)];
-        let t = now_ms();
-        pen_event(a, InType::PenDown, false, ring[0].0, ring[0].1, t);
-        for (k, &(x, y)) in ring.iter().enumerate().skip(1) {
-            pen_event(a, InType::PenMove, false, x, y, t + 10 * k as u32);
-        }
-        pen_event(a, InType::PenUp, false, 520.0, 115.0, t + 100);
-        app_flush(a);
-        let _ = bar_presents();
-        assert_eq!(ed_ref(a).sel.state, SelState::Selected);
-    }
-
-    // The selection's bar keeps out of the top strip, which is the status bar's (#337: a finger there shows or hides
-    // the bar, and while it is shown its band is drawn over what lies under it): a selection as tall as the screen,
-    // with no room for the bar under it, gets it over its box no higher than under the band, every button whole on
-    // the screen, with the bar shown or hidden.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn the_selection_bar_keeps_under_the_status_bars_band() {
-        let mut a = bar_app();
-        let band = gui_status_h();
-        tall_stroke(&mut a);
-        select_tall_stroke(&mut a);
-        let s = ed_ref(&a);
-        assert!(s.sel.bar.y >= band && !s.sel.btns.is_empty(), "the bar at {:?}", s.sel.bar);
-        assert!(s.sel.btns.iter().all(|(r, _)| r.y >= band), "{:?}", s.sel.btns);
-        assert!(s.sel.bar.y < 300, "over the box, at the top: {:?}", s.sel.bar);
-        // its buttons drawn whole under the band: dark pixels in each button's top row
-        let copy = s.sel.btns.iter().find(|(_, k)| *k == SelBtn::Copy).map(|(r, _)| *r).unwrap();
-        assert!((copy.x..copy.x + copy.w).any(|x| screen_px(&a, x, copy.y + 2) < 128), "Copy's frame at {copy:?}");
-        // hidden by a tap, the bar still keeps out of the strip
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        compose_all(&mut a, RefreshMode::Ui);
-        app_flush(&mut a);
-        let _ = bar_presents();
-        assert!(ed_ref(&a).sel.bar.y >= band, "{:?}", ed_ref(&a).sel.bar);
-    }
-
-    // A pen contact the bar's band covers is the page's, never a control's (#337, the owner: "drawn over any elements
-    // below but still drawable beneath, user dismisses to access that part of the screen"): on the band beside the
-    // toolbar dragged up into its rows it writes ink where it touches. The toolbar and the tool picker it opens stand
-    // above the band (the owner: "the toolbar must be above the sideways statusbar"): a pen contact on a control of
-    // theirs in the band's rows presses it, and writes nothing. A selection bar's button under the band takes no pen
-    // contact there.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn a_pen_contact_under_the_band_is_the_pages_never_a_controls() {
-        let mut a = bar_app();
-        let band = gui_status_h();
-        tool_params_default(TOOL_BALLPOINT, &mut a.settings.tools[TOOL_BALLPOINT.0 as usize]);
-        a.settings.current_tool = TOOL_BALLPOINT;
-        a.settings.draw_tool = TOOL_BALLPOINT;
-        let x = ed_ref(&a).panel.x;
-        move_panel_to(&mut a, x, 0, RefreshMode::Ui);
-        app_flush(&mut a);
-        let p = ed_ref(&a).panel;
-        assert_eq!(p.y, 0);
-        let strokes = |a: &App| ed_ref(a).open_page().unwrap().strokes.len();
-        let before = strokes(&a);
-        let t = now_ms();
-        // on the band beside the toolbar: ink on the page under the band
-        pen_event(&mut a, InType::PenDown, false, (p.x - 200) as f32, (band / 2) as f32, t);
-        pen_event(&mut a, InType::PenUp, false, (p.x - 200) as f32, (band / 2) as f32, t + 40);
-        app_flush(&mut a);
-        assert_eq!(strokes(&a), before + 1, "a dot of ink on the page under the band");
-        // the tool picker the toolbar opens beside it, its top in the band's rows too: a pen contact on its control
-        // there is the picker's
-        open_tools(&mut a);
-        app_flush(&mut a);
-        let (tool, pin) = (a.settings.current_tool, ed_ref(&a).pin_mode);
-        let (mx, my) = ed_ref(&a).tools_hits.h.iter().find(|h| h.r.y + 8 < band).map(|h| (h.r.x + h.r.w / 2, (h.r.y.max(0) + band) / 2)).expect("a control of the picker's in the band's rows");
-        pen_event(&mut a, InType::PenDown, false, mx as f32, my as f32, t + 100);
-        pen_event(&mut a, InType::PenUp, false, mx as f32, my as f32, t + 140);
-        app_flush(&mut a);
-        let s = ed_ref(&a);
-        assert!((s.tools_open, a.settings.current_tool, s.pin_mode) != (false, tool, pin), "the picker's control pressed");
-        assert_eq!(strokes(&a), before + 1, "no ink");
-        if ed_ref(&a).tools_open {
-            close_tools(&mut a);
-            app_flush(&mut a);
-        }
-        // the toolbar's collapse button in the band's rows: the pen collapses the toolbar, and writes nothing
-        let (cx, cy) = (p.x..p.x + p.w)
-            .map(|x| (x, band / 2))
-            .find(|&(x, y)| panel_hit_at(ed_ref(&a), x as f32, y as f32).is_some_and(|h| h.id == P_COLLAPSE))
-            .expect("the collapse button in the band's rows");
-        pen_event(&mut a, InType::PenDown, false, cx as f32, cy as f32, t + 200);
-        pen_event(&mut a, InType::PenUp, false, cx as f32, cy as f32, t + 240);
-        app_flush(&mut a);
-        assert!(ed_ref(&a).collapsed, "the toolbar collapsed");
-        assert_eq!(strokes(&a), before + 1, "no ink");
-        // a selection's bar button put under the band (layout_bar keeps it under the band): a pen there presses
-        // nothing
-        let mut a = bar_app();
-        tall_stroke(&mut a);
-        select_tall_stroke(&mut a);
-        let strokes = |a: &App| ed_ref(a).open_page().unwrap().strokes.len();
-        let before = strokes(&a);
-        ed(&mut a).sel.btns = vec![(Rect::new(100, 0, 250, band + 20), SelBtn::Delete)];
-        pen_event(&mut a, InType::PenDown, false, 150.0, (band / 2) as f32, t + 300);
-        pen_event(&mut a, InType::PenUp, false, 150.0, (band / 2) as f32, t + 340);
-        app_flush(&mut a);
-        assert_eq!(strokes(&a), before, "Delete under the band did not act");
-    }
-
-    // A tap on a notebook's bar hides it (#337, the owner: "user dismisses to access that part of the screen"), and a
-    // tap brings it back; each refreshes the bar's strip alone, in grays (no flash of the whole screen). The choice is
-    // saved (settings.ini status_on), as the owner asked after the device test ("make the status bar save the previous
-    // setting on/off when in notebooks"): the next notebook opened, this one opened again and a restart keep it.
-    // Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on while a tap has the bar hidden,
-    // and turning it off brings the bar back; turned on, it hides the bar too, and a tap that brings the bar back
-    // then turns that row off. Over the Pages view a tap changes nothing.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn a_tap_on_the_bar_hides_or_shows_it_saved_for_every_notebook_and_refreshes_its_strip_alone() {
-        let root = std::env::temp_dir().join(format!("grimoire-bar-dismiss-{}", std::process::id()));
+    fn a_tap_on_the_bar_hides_or_shows_it_saved_for_every_notebook() {
+        let root = std::env::temp_dir().join(format!("grimoire-bar-tap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(store_init(root.to_str().unwrap()), 0);
         let mut nb = NotebookInfo::default();
@@ -16663,45 +16126,39 @@ mod tests {
         let mut a = app(1860, 2480, 1860, 2480);
         settings_default(&mut a.settings);
         assert!(a.settings.status_on && a.settings.status_in_notebooks, "on by default");
+        crate::globalui::gui_status_shown(a.settings.status_on);
         a.scr = ScreenId::Editor;
         nav_init(&mut ed(&mut a).nav);
         editor_open_notebook(&mut a, nb.id.as_str());
         assert!(ed_ref(&a).open);
         compose_all(&mut a, RefreshMode::Full);
         app_flush(&mut a);
-        let _ = bar_presents();
         let visible = |a: &App| crate::status::status_bar_visible(a);
-        let band = gui_status_h();
-        let strip = Rect::new(0, 0, 1860, band);
+        let time = editor_bar_groups(&a).expect("the bar drawn").left;
         // what settings.ini holds, as a restart reads it
         let saved = || {
             let mut t = Settings::default();
             assert_eq!(settings_load(&mut t), 0);
             (t.status_on, t.status_in_notebooks)
         };
-        assert!(visible(&a) && crate::status::status_band_rows(&a) == band);
-        // a tap hides it: its strip alone, in grays, the page there shown; saved
+        assert!(visible(&a) && screen_dark(&a, time) > 100);
+        // a tap hides it, the page in its rows; saved
         crate::status::status_toggle(&mut a);
-        assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
-        assert_eq!((a.dirty, a.dirty_mode), (strip, RefreshMode::Ui));
         app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("ui 0 0 1860 {band}"));
-        assert_ne!(screen_px(&a, 930, 10), crate::globalui::GUI_GRAY_STATUS_BAND);
+        assert!(!visible(&a) && editor_bar_groups(&a).is_none());
+        assert_eq!(screen_dark(&a, time), 0);
         assert!(!a.settings.status_on && a.settings.status_in_notebooks);
         assert_eq!(saved(), (false, true));
-        // another brings it back, the same way, and saves that
+        // another brings it back, and saves that
         crate::status::status_toggle(&mut a);
-        assert!(visible(&a));
-        assert_eq!((a.dirty, a.dirty_mode), (strip, RefreshMode::Ui));
         app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("ui 0 0 1860 {band}"));
-        assert_eq!(screen_px(&a, 930, 2), crate::globalui::GUI_GRAY_STATUS_BAND);
+        assert!(visible(&a) && screen_dark(&a, time) > 100);
         assert_eq!(saved(), (true, true));
         // hidden, then this notebook opened again, another notebook, and a restart: still hidden
         crate::status::status_toggle(&mut a);
         assert!(!visible(&a));
         editor_open_notebook(&mut a, nb.id.as_str());
-        assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
+        assert!(!visible(&a));
         editor_open_notebook(&mut a, other.id.as_str());
         assert!(ed_ref(&a).open && !visible(&a));
         assert_eq!(settings_load(&mut a.settings), 0);
@@ -16725,18 +16182,10 @@ mod tests {
         tap_row(&mut a);
         assert!(!a.settings.status_in_notebooks && !visible(&a), "the row's tap hid the bar");
         editor_open_notebook(&mut a, nb.id.as_str());
-        assert!(!visible(&a) && crate::status::status_band_rows(&a) == 0);
+        assert!(!visible(&a));
         // and a tap brings it back then, turning the row off
         crate::status::status_toggle(&mut a);
         assert!(visible(&a) && a.settings.status_on && a.settings.status_in_notebooks);
-        assert_eq!(saved(), (true, true));
-        // over the Pages view (which draws its own bar) no rows are the band's, and a tap changes nothing
-        ed(&mut a).pv.open = true;
-        assert_eq!(crate::status::status_band_rows(&a), 0);
-        app_flush(&mut a);
-        crate::status::status_toggle(&mut a);
-        ed(&mut a).pv.open = false;
-        assert!(visible(&a));
         assert_eq!(saved(), (true, true));
         ed(&mut a).info_dirty = false;
         let _ = std::fs::remove_dir_all(&root);
@@ -16764,8 +16213,9 @@ mod tests {
             a.settings.pins[i] = TOOL_HIGHLIGHTER;
         }
         gesturemap_defaults(&mut a.gestures);
+        crate::globalui::gui_status_shown(true);
         crate::globalui::gui_status_style(0, false);
-        crate::globalui::gui_status_items_for_test(Some((87, false, true)));
+        crate::globalui::gui_status_items_for_test(Some((87, Some(false), Some(true))));
         let s = ed(&mut a);
         nav_init(&mut s.nav);
         s.open = true;
@@ -16795,83 +16245,81 @@ mod tests {
         app_flush(a);
     }
 
-    // The screen's pixels in r, row by row.
-    #[cfg(feature = "sim")]
-    fn screen_rect(a: &App, r: Rect) -> Vec<u8> {
-        (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| screen_px(a, x, y)).collect()
-    }
-
-    // The dark pixels (under 17) of the screen in r.
-    #[cfg(feature = "sim")]
-    fn screen_dark(a: &App, r: Rect) -> usize {
-        screen_rect(a, r).iter().filter(|&&v| v < 17).count()
-    }
-
-    // The toolbar stands above the notebook's bar in every look (#337, the owner: "the toolbar must be above the
-    // sideways statusbar - if it's drawn instead of the elements just being there, it would cover the toolbar"): with
-    // a pinned pen's taller toolbar from row 41 and with the toolbar dragged to row 0, upright (the band), sideways with
-    // the page shown whole (side mode) and sideways with the page across the screen (the band), the whole toolbar shows
-    // in the bar's rows, as it does with the bar hidden; the band, or side mode's items, show round it; its button there
-    // shows its press uncut, and takes a finger (through the top strip's rule, quick.rs) and the pen, writing nothing.
+    // The toolbar stands above a notebook's bar (#337, the owner: "the toolbar must be above" it): with a pinned pen's
+    // taller toolbar from row 41 and with the toolbar dragged to row 0, upright and sideways (the page shown whole or
+    // across the screen), the whole toolbar shows in the bar's rows, as it does with the bar hidden, and the bar's
+    // groups show beside it; mid drag over the time and the date, which keep their place until the lift, the toolbar
+    // is drawn over them, never they over it. Its button there shows its press whole, and takes a finger (through the
+    // top strip's rule, quick.rs: a notebook's control keeps its contact) and the pen, writing nothing; the tool picker
+    // it opens takes the pen in the bar's rows too.
     #[cfg(feature = "sim")]
     #[test]
     fn the_toolbar_stands_above_the_bar_and_takes_a_finger_and_the_pen_there() {
-        let band_gray = crate::globalui::GUI_GRAY_STATUS_BAND;
-        for (sideways, fit, side) in [(false, true, false), (true, true, true), (true, false, false)] {
+        for (sideways, fit) in [(false, true), (true, true), (true, false)] {
             for (pins, y) in [(1, 41), (0, 0)] {
                 let at = format!("sideways {sideways} fit {fit} pins {pins} row {y}");
                 let mut a = bar_notebook(sideways, fit, pins);
-                let band = gui_status_h();
+                let bar = gui_status_h();
                 let x = ed_ref(&a).panel.x;
                 move_panel_to(&mut a, x, y, RefreshMode::Ui);
                 compose_all(&mut a, RefreshMode::Ui);
                 app_flush(&mut a);
                 let p = ed_ref(&a).panel;
                 assert_eq!(p.y, y, "{at}");
-                let look = crate::status::status_look(&a);
-                assert_eq!(matches!(look, BarLook::Side(_)), side, "{at}: {look:?}");
-                assert_eq!(matches!(look, BarLook::Band(_)), !side, "{at}");
-                // the whole toolbar in the bar's rows, as with the bar hidden (but for its outline's edge and its
-                // chamfered corners, which blend with what is under them: the bar's gray)
-                let inner = rect_intersect(Rect::new(p.x + 24, p.y + 6, p.w - 48, p.h), Rect::new(0, 0, a.w, band));
-                let shown = screen_rect(&a, inner);
-                let corner = screen_px(&a, p.x + 1, p.y + 1);
-                assert_ne!(corner, 255, "{at}: its corner on the bar's gray (or an item's ink), not the page's white");
-                a.settings.status_on = false;
-                compose_all(&mut a, RefreshMode::Ui);
-                app_flush(&mut a);
-                assert_eq!(screen_rect(&a, inner), shown, "{at}: the toolbar drawn whole over the bar's rows");
-                a.settings.status_on = true;
-                compose_all(&mut a, RefreshMode::Ui);
-                app_flush(&mut a);
-                let _ = bar_presents();
-                // the bar round it
-                if let BarLook::Side(sd) = look {
-                    assert!(screen_dark(&a, sd.left) > 100 && screen_dark(&a, sd.right) > 100, "{at}: both groups");
-                    let near = rect_inflate(p, crate::globalui::gui_gap());
-                    assert!(sd.boxes().iter().all(|b| !rect_overlaps(near, *b)), "{at}: the groups clear of it: {sd:?}");
-                    assert_eq!(screen_px(&a, 1000, 5), 255, "{at}: nothing over the page");
-                } else {
-                    assert_eq!(screen_px(&a, p.x - 3, 2), band_gray, "{at}: the band left of it");
-                    if y > 0 {
-                        assert_eq!(screen_px(&a, p.x + p.w / 2, 2), band_gray, "{at}: the band above it");
-                    }
-                    if p.x + p.w + 3 < a.w {
-                        assert_eq!(screen_px(&a, p.x + p.w + 2, 2), band_gray, "{at}: the band right of it");
-                    }
+                // the whole toolbar in the bar's rows, as with the bar hidden
+                let shown_or_hidden = |a: &mut App, r: Rect| {
+                    let shown = screen_rect(a, r);
+                    a.settings.status_on = false;
+                    compose_all(a, RefreshMode::Ui);
+                    app_flush(a);
+                    let hidden = screen_rect(a, r);
+                    a.settings.status_on = true;
+                    compose_all(a, RefreshMode::Ui);
+                    app_flush(a);
+                    let _ = bar_presents();
+                    (shown, hidden)
+                };
+                let inner = rect_intersect(Rect::new(p.x + 4, p.y, p.w - 8, p.h), Rect::new(0, 0, a.w, bar));
+                let (shown, hidden) = shown_or_hidden(&mut a, inner);
+                assert!(shown == hidden, "{at}: the toolbar drawn whole over the bar's rows");
+                // the bar's groups beside it, clear of it
+                let g = editor_bar_groups(&a).expect("the bar drawn");
+                assert!(screen_dark(&a, g.left) > 100 && screen_dark(&a, g.right) > 100, "{at}: both groups {g:?}");
+                let near = rect_inflate(p, crate::globalui::gui_gap());
+                assert!(g.boxes().iter().all(|b| !rect_overlaps(near, *b)), "{at}: the groups clear of it: {g:?}");
+                // mid drag over the time and the date: the toolbar over them
+                if y == 0 {
+                    let q = panel_rect_at(&a, g.left.x + 20, y);
+                    let s = ed(&mut a);
+                    s.dragging = true;
+                    s.drag_start_rect = p;
+                    s.panel = q;
+                    assert!(rect_overlaps(q, g.left) && editor_bar_groups(&a) == Some(g), "{at}: {q:?} {g:?}");
+                    compose_all(&mut a, RefreshMode::Ui);
+                    app_flush(&mut a);
+                    let inner = rect_intersect(Rect::new(q.x + 4, q.y, q.w - 8, q.h), Rect::new(0, 0, a.w, bar));
+                    let (shown, hidden) = shown_or_hidden(&mut a, inner);
+                    assert!(shown == hidden, "{at}: mid drag, the toolbar drawn whole over the time and the date");
+                    assert!(screen_dark(&a, rect_intersect(g.left, Rect::new(0, 0, q.x, bar))) > 0, "{at}: the time beside it");
+                    let s = ed(&mut a);
+                    s.dragging = false;
+                    s.panel = p;
+                    compose_all(&mut a, RefreshMode::Ui);
+                    app_flush(&mut a);
+                    let _ = bar_presents();
                 }
                 // its collapse button, in the bar's rows
                 let (cx, cy) = (p.x..p.x + p.w)
-                    .flat_map(|x| (y..band).map(move |y| (x, y)))
+                    .flat_map(|x| (y..bar).map(move |y| (x, y)))
                     .find(|&(x, y)| panel_hit_at(ed_ref(&a), x as f32, y as f32).is_some_and(|h| h.id == P_COLLAPSE))
-                    .map(|(x, y)| (x + 20, (y + band) / 2))
+                    .map(|(x, y)| (x + 20, (y + bar) / 2))
                     .expect("the collapse button in the bar's rows");
                 let hit = panel_hit_at(ed_ref(&a), cx as f32, cy as f32).unwrap();
                 assert_eq!(hit.id, P_COLLAPSE, "{at}");
-                // a finger: its press shows uncut, and its tap collapses the toolbar
+                // a finger: its press shows whole, and its tap collapses the toolbar
                 let t = now_ms();
                 crate::app::app_event(&mut a, &InEvent { type_: InType::TouchDown, x: cx as f32, y: cy as f32, t_ms: t, k_ms: t, ..Default::default() });
-                assert_eq!(fast_rects(&bar_presents()), vec![hit.r], "{at}: the press look");
+                assert_eq!(presents_of(&bar_presents(), "fast"), vec![hit.r], "{at}: the press look");
                 crate::app::app_event(&mut a, &InEvent { type_: InType::TouchUp, x: cx as f32, y: cy as f32, t_ms: t + 60, k_ms: t + 60, ..Default::default() });
                 app_flush(&mut a);
                 assert!(ed_ref(&a).collapsed, "{at}: a finger collapsed it");
@@ -16886,26 +16334,41 @@ mod tests {
                 app_flush(&mut a);
                 assert!(ed_ref(&a).collapsed, "{at}: the pen collapsed it");
                 assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), strokes, "{at}: no ink");
+                // expanded again: the tool picker it opens, where its top is in the bar's rows, takes the pen there
+                let b = ed_ref(&a).panel;
+                finger_tap(&mut a, (b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32, t + 1200);
+                assert!(!ed_ref(&a).collapsed, "{at}: expanded");
+                open_tools(&mut a);
+                app_flush(&mut a);
+                let (tool, pin) = (a.settings.current_tool, ed_ref(&a).pin_mode);
+                let in_bar = ed_ref(&a).tools_hits.h.iter().find(|h| h.r.y + 8 < bar).map(|h| (h.r.x + h.r.w / 2, (h.r.y.max(0) + bar) / 2));
+                assert!(in_bar.is_some() || y > 0 || sideways, "{at}: upright from row 0, the picker reaches the bar's rows");
+                if let Some((mx, my)) = in_bar {
+                    pen_event(&mut a, InType::PenDown, false, mx as f32, my as f32, t + 1600);
+                    pen_event(&mut a, InType::PenUp, false, mx as f32, my as f32, t + 1640);
+                    app_flush(&mut a);
+                    let s = ed_ref(&a);
+                    assert!((s.tools_open, a.settings.current_tool, s.pin_mode) != (true, tool, pin), "{at}: the picker's control pressed");
+                    assert_eq!(s.open_page().unwrap().strokes.len(), strokes, "{at}: no ink");
+                }
                 crate::globalui::gui_status_items_for_test(None);
             }
         }
     }
 
-    // The band's groups stand clear of the toolbar and of the popups it opens (#337): put down in the band's rows near
-    // Wi-Fi, Bluetooth and the battery (a pinned pen's toolbar from row 41, the toolbar at row 0; upright, sideways
-    // with the page across the screen, zoomed in sideways in the top right corner), the toolbar has that group step
-    // aside, whole, gui_gap clear of it, nothing of it left where it was, its old and new place refreshed in grays
-    // apart from the toolbar's; the tool picker opened over the group leaves it out while it is up (nothing of it
-    // beside the picker), and back whole once it closes; the toolbar put away from both groups has it back home.
+    // The bar's groups stand clear of the toolbar and of the popups it opens (#337): put down in the bar's rows near
+    // Wi-Fi, Bluetooth and the battery (a pinned pen's toolbar from row 41, the toolbar at row 0; upright, sideways with
+    // the page across the screen, zoomed in sideways in the top right corner), the toolbar has that group step aside,
+    // whole, gui_gap clear of it, nothing of it left where it was, its old and new place refreshed in grays with the
+    // toolbar's; the tool picker opened over the group leaves it out while it is up (nothing of it beside the picker),
+    // and back whole once it closes; with the pen near that waits until the pen leaves; the toolbar put away from both
+    // groups has it back home. The panel holds what the screen holds after each step.
     #[cfg(feature = "sim")]
     #[test]
-    fn the_bands_groups_stand_clear_of_the_toolbar_and_its_popups() {
+    fn the_bars_groups_step_aside_from_the_toolbar_and_a_popup_over_one_leaves_it_out() {
         let g = crate::globalui::gui_gap();
-        // (the panel's pixels that differ from the screen's in its top `rows`)
-        let stale = |a: &mut App, rows: i32| {
-            let (w, h) = (a.w, rows.min(a.h));
-            crate::sim_sdl::display_stale_read(a, &format!("display.stale.0.0.{w}.{h}"))
-        };
+        let all = |a: &mut App| crate::sim_sdl::display_stale_read(a, &format!("display.stale.0.0.{}.{}", a.w, a.h));
+        let mut held = 0;
         for (sideways, fit, pins, y, zoom) in [(false, true, 1, 41, 1.0), (false, true, 0, 0, 1.0), (true, false, 1, 41, 1.0), (true, true, 0, 0, 1.9)] {
             let at = format!("sideways {sideways} fit {fit} pins {pins} row {y} zoom {zoom}");
             let mut a = bar_notebook(sideways, fit, pins);
@@ -16916,11 +16379,11 @@ mod tests {
                 app_flush(&mut a);
                 let _ = bar_presents();
             }
-            let band = gui_status_h();
-            let (lw, rw) = crate::globalui::gui_status_side_widths();
-            let home = crate::globalui::StatusBand { left: Rect::new(50, 0, lw, band), right: Rect::new(a.w - 50 - rw, 0, rw, band) };
+            let bar = gui_status_h();
+            let (lw, rw) = crate::globalui::gui_status_group_widths();
+            let home = crate::globalui::StatusGroups { left: Rect::new(50, 0, lw, bar), right: Rect::new(a.w - 50 - rw, 0, rw, bar) };
             // (as it starts: a pinned pen's toolbar sideways stands from row 41 already)
-            let BarLook::Band(start) = crate::status::status_look(&a) else { panic!("{at}") };
+            let start = editor_bar_groups(&a).unwrap();
             let ink = (screen_dark(&a, start.left), screen_dark(&a, start.right));
             assert!(ink.0 > 100 && ink.1 > 100, "{at}: {ink:?}");
             // put down at the top right
@@ -16930,394 +16393,68 @@ mod tests {
             app_flush(&mut a);
             let p = ed_ref(&a).panel;
             assert_eq!(p.y, y, "{at}");
-            let BarLook::Band(moved) = crate::status::status_look(&a) else { panic!("{at}") };
+            let moved = editor_bar_groups(&a).unwrap();
             assert_eq!(moved.left, home.left, "{at}");
-            assert_eq!(moved.right, Rect::new(p.x - g - rw, 0, rw, band), "{at}");
+            assert_eq!(moved.right, Rect::new(p.x - g - rw, 0, rw, bar), "{at}");
             assert_eq!((screen_dark(&a, moved.left), screen_dark(&a, moved.right)), ink, "{at}: whole");
             let end = moved.right.x + moved.right.w;
-            assert_eq!(screen_dark(&a, Rect::new(end, 0, p.x - end, band)), 0, "{at}: nothing between it and the toolbar");
+            assert_eq!(screen_dark(&a, Rect::new(end, 0, p.x - end, bar)), 0, "{at}: nothing between it and the toolbar");
             if p.x + p.w < a.w {
-                assert_eq!(screen_dark(&a, Rect::new(p.x + p.w, 0, a.w - p.x - p.w, band)), 0, "{at}: nothing right of it");
+                assert_eq!(screen_dark(&a, Rect::new(p.x + p.w, 0, a.w - p.x - p.w, bar)), 0, "{at}: nothing right of it");
             }
-            // (the toolbar's old and new place in one grays refresh, the group's old and new place in it or its own)
+            // (the toolbar's old and new place and the group's old and new place in one grays refresh)
             let presents = bar_presents();
-            let ui: Vec<Rect> = presents.split(", ").filter_map(|e| e.strip_prefix("ui ")).map(|e| {
-                let n: Vec<i32> = e.split(' ').map(|v| v.parse().unwrap()).collect();
-                Rect::new(n[0], n[1], n[2], n[3])
-            }).collect();
-            let (trail, moved_from) = (rect_union(before, p), rect_union(start.right, moved.right));
-            assert!(ui.contains(&trail) && ui.iter().all(|u| *u == trail || *u == moved_from), "{at}: {presents}");
-            assert!(start == moved || ui.iter().any(|u| rect_contains_rect(*u, moved_from)), "{at}: {presents}");
-            assert!(!presents.contains("fast"), "{at}: {presents}");
-            assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"), "{at}");
+            let trail = rect_union(before, p);
+            let want = if start == moved { trail } else { rect_union(trail, rect_union(start.right, moved.right)) };
+            assert_eq!(presents, format!("ui {} {} {} {}", want.x, want.y, want.w, want.h), "{at}");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
             // the tool picker over the group: left out while it is up
             open_tools(&mut a);
             app_flush(&mut a);
             let tr = ed_ref(&a).tools_rect;
             if rect_overlaps(tr, moved.right) {
-                let BarLook::Band(open) = crate::status::status_look(&a) else { panic!("{at}") };
+                let open = editor_bar_groups(&a).unwrap();
                 assert_eq!((open.left, open.right), (moved.left, RECT_EMPTY), "{at}");
                 let beside: usize = rect_subtract(moved.right, &[tr]).into_iter().map(|r| screen_dark(&a, r)).sum();
                 assert_eq!(beside, 0, "{at}: nothing of it beside the picker {tr:?}");
-                assert_eq!(stale(&mut a, band).as_deref(), Some("0"), "{at}");
+                assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
             } else {
                 assert!(sideways, "{at}: upright the picker opens over the group: {tr:?} {moved:?}");
             }
             close_tools(&mut a);
             app_flush(&mut a);
-            assert_eq!(crate::status::status_look(&a), BarLook::Band(moved), "{at}");
+            assert_eq!(editor_bar_groups(&a), Some(moved), "{at}");
             assert_eq!(screen_dark(&a, moved.right), ink.1, "{at}: back whole");
-            assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"), "{at}");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+            // with the pen near (status_busy, as the minute) the groups wait: the picker opened over the group leaves
+            // it as it was beside the picker until the pen leaves, and then it goes, in a grays refresh (where some of
+            // the group stands beside the picker)
+            let beside = |a: &App| -> usize { rect_subtract(moved.right, &[tr]).into_iter().map(|r| screen_dark(a, r)).sum() };
+            if rect_overlaps(tr, moved.right) && beside(&a) > 0 {
+                held += 1;
+                crate::status::status_pen(&InEvent { type_: InType::PenHover, ..Default::default() });
+                open_tools(&mut a);
+                app_flush(&mut a);
+                assert!(beside(&a) > 0, "{at}: held while the pen is near");
+                let _ = bar_presents();
+                crate::status::status_pen(&InEvent { type_: InType::PenLeave, ..Default::default() });
+                app_flush(&mut a);
+                assert_eq!(beside(&a), 0, "{at}: gone once the pen left");
+                assert!(bar_presents().starts_with("ui "), "{at}");
+                assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+                close_tools(&mut a);
+                app_flush(&mut a);
+            }
             // put away from both groups: home again
             move_panel_to(&mut a, p.x - 700, y, RefreshMode::Ui);
             app_flush(&mut a);
-            assert_eq!(crate::status::status_look(&a), BarLook::Band(home), "{at}");
+            assert_eq!(editor_bar_groups(&a), Some(home), "{at}");
             assert_eq!(screen_dark(&a, home.right), ink.1, "{at}");
-            assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"), "{at}");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
             let _ = bar_presents();
             crate::globalui::gui_status_items_for_test(None);
         }
-        // side mode the same: the tool picker opened from the toolbar at the page's top reaches the right box, and
-        // leaves its group out while it is up
-        let mut a = bar_notebook(true, true, 0);
-        move_panel_to(&mut a, 1050, 0, RefreshMode::Ui);
-        app_flush(&mut a);
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!() };
-        assert_eq!(sd.out, [false, false]);
-        let ink = screen_dark(&a, sd.right);
-        open_tools(&mut a);
-        app_flush(&mut a);
-        let tr = ed_ref(&a).tools_rect;
-        assert!(rect_overlaps(tr, sd.right), "{tr:?} {sd:?}");
-        assert_eq!(crate::status::status_look(&a), BarLook::Side(crate::globalui::StatusSide { out: [false, true], ..sd }));
-        let beside: usize = rect_subtract(sd.right, &[tr]).into_iter().map(|r| screen_dark(&a, r)).sum();
-        assert_eq!(beside, 0, "nothing of it beside the picker");
-        assert_eq!(stale(&mut a, gui_status_h()).as_deref(), Some("0"));
-        close_tools(&mut a);
-        app_flush(&mut a);
-        assert_eq!(crate::status::status_look(&a), BarLook::Side(sd));
-        assert_eq!(screen_dark(&a, sd.right), ink, "back whole");
-        assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"));
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // Sideways, with the page shown whole, a notebook's bar has no band (#337, the owner: "in sideways view, since it
-    // just blends, can't we do a mode there where the info goes on the verymost left and right sides so there's not a
-    // visible status bar blocking the top of the page?"): the time and the date stand at the top of the left margin
-    // from the edge padding, Wi-Fi, Bluetooth and the battery at the top of the right one to it, on the desk's gray;
-    // the page's top rows are the page's (no band rows, the lasso to its top, nothing for Live view's bar layer).
-    // Pinched in so the desk cannot hold them, and with the page across the screen, the band is back as it is upright;
-    // shown whole again, side mode is back.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn sideways_a_whole_page_has_the_bars_items_on_the_desk_and_no_band() {
-        let mut a = bar_notebook(true, true, 0);
-        let look = crate::status::status_look(&a);
-        let BarLook::Side(sd) = look else { panic!("{look:?}") };
-        let (lw, rw) = crate::globalui::gui_status_side_widths();
-        assert_eq!((sd.page_l, sd.page_r), (542, 1938));
-        assert_eq!(sd.left, Rect::new(50, 0, lw, 72));
-        assert_eq!(sd.right, Rect::new(2430 - rw, 0, rw, 72));
-        assert_eq!(crate::status::status_band_rows(&a), 0);
-        assert_eq!(crate::status::status_zone(&a), sd.zone());
-        assert!(rect_is_empty(crate::status::status_live_zone(&a)));
-        assert_eq!(lasso_clip(&a).y, 0);
-        // the page's top is the page's, the desk the desk's, and the items on it
-        for x in [600, 1000, 1900] {
-            assert_eq!(screen_px(&a, x, 5), 255, "column {x}");
-        }
-        assert_eq!((screen_px(&a, 5, 5), screen_px(&a, 2475, 5), screen_px(&a, 400, 30)), (DESK_GRAY, DESK_GRAY, DESK_GRAY));
-        assert!(screen_dark(&a, sd.left) > 100 && screen_dark(&a, sd.right) > 100);
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
-        // pinched in past where the desk holds them: the band, over the page
-        let s = ed(&mut a);
-        s.zoom = 1.2;
-        view_clamp(&mut a);
-        compose_all(&mut a, RefreshMode::Ui);
-        app_flush(&mut a);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Band(_)));
-        assert_eq!(crate::status::status_band_rows(&a), 72);
-        assert_eq!((screen_px(&a, 1000, 2), screen_px(&a, 100, 2)), (crate::globalui::GUI_GRAY_STATUS_BAND, crate::globalui::GUI_GRAY_STATUS_BAND));
-        // whole again: side mode
-        view_reset(&mut a);
-        compose_all(&mut a, RefreshMode::Ui);
-        app_flush(&mut a);
-        assert_eq!(crate::status::status_look(&a), look);
-        assert_eq!(screen_px(&a, 1000, 2), 255);
-        // the page across the screen ("Show the whole page" off): the band
-        a.settings.landscape_fit = false;
-        editor_fit_changed(&mut a, true);
-        app_flush(&mut a);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Band(_)));
-        assert_eq!(screen_px(&a, 1000, 2), crate::globalui::GUI_GRAY_STATUS_BAND);
-        // upright: the band
-        let a = bar_notebook(false, true, 0);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Band(_)));
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // Side mode's taps (#337): a tap on either group hides both, saved (status_on), as the band's tap does; a tap where
-    // a group would be brings them back. Where the toolbar put down in the top right corner moved the right group
-    // under the time and the date, its box there takes the tap. A finger at the top of the page is the page's, not the
-    // bar's (nothing covers it), and so is the pen there: ink written in the bar's rows over the page, its live frames
-    // to the top of the screen.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn in_side_mode_a_tap_on_a_group_hides_both_and_the_page_top_is_the_pages() {
-        let mut a = bar_notebook(true, true, 0);
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!() };
-        let visible = |a: &App| crate::status::status_bar_visible(a);
-        let t = now_ms();
-        for (x, y) in [(200.0, 36.0), (2300.0, 36.0), (10.0, 5.0), (2470.0, 60.0)] {
-            finger_tap(&mut a, x, y, t);
-            assert!(!visible(&a) && !a.settings.status_on, "({x}, {y}) hid it");
-            assert_eq!(crate::status::status_look(&a), BarLook::Hidden);
-            assert!(screen_dark(&a, sd.left) == 0 && screen_dark(&a, sd.right) == 0, "({x}, {y}): the desk plain");
-            finger_tap(&mut a, x, y, t + 400);
-            assert!(visible(&a) && a.settings.status_on, "({x}, {y}) brought it back");
-            assert!(screen_dark(&a, sd.left) > 100);
-        }
-        // the top of the page: the page's, the bar left as it is
-        let _ = bar_presents();
-        finger_tap(&mut a, 1000.0, 30.0, t + 800);
-        assert!(visible(&a), "the bar left as it was");
-        assert!(!crate::status::status_strip_at(&a, 1000.0, 30.0) && !crate::status::status_strip_at(&a, 400.0, 30.0));
-        tool_params_default(TOOL_BALLPOINT, &mut a.settings.tools[TOOL_BALLPOINT.0 as usize]);
-        a.settings.current_tool = TOOL_BALLPOINT;
-        a.settings.draw_tool = TOOL_BALLPOINT;
-        let before = ed_ref(&a).open_page().unwrap().strokes.len();
-        let mut fast = Vec::new();
-        pen_event(&mut a, InType::PenDown, false, 700.0, 20.0, t + 1000);
-        for k in 1..=10 {
-            pen_event(&mut a, InType::PenMove, false, 700.0 + 40.0 * k as f32, 20.0 + (k % 2) as f32 * 30.0, t + 1000 + 8 * k);
-            app_flush(&mut a);
-            fast.extend(fast_rects(&bar_presents()));
-        }
-        pen_event(&mut a, InType::PenUp, false, 1100.0, 20.0, t + 1100);
-        app_flush(&mut a);
-        assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), before + 1);
-        assert!(fast.iter().any(|r| r.y < 20), "its live frames at the top: {fast:?}");
-        // the toolbar put down in the top right corner: the right group under the time and the date, its box a tap's
-        let x = a.w;
-        move_panel_to(&mut a, x, 0, RefreshMode::Ui);
-        app_flush(&mut a);
-        let BarLook::Side(moved) = crate::status::status_look(&a) else { panic!() };
-        assert_eq!(moved.right, Rect::new(50, 72, sd.right.w, 72));
-        assert!(screen_dark(&a, moved.right) > 100, "drawn where it moved to");
-        let tb = ed_ref(&a).panel;
-        assert_eq!(screen_dark(&a, Rect::new(sd.right.x, 0, tb.x - sd.right.x, 72)), 0, "and gone from where it was");
-        // (both margins on the panel as the screen has them; the stroke at the page's top settles at its own pause)
-        for m in ["display.stale.0.0.542.1860", "display.stale.1938.0.542.1860"] {
-            assert_eq!(crate::sim_sdl::display_stale_read(&mut a, m).as_deref(), Some("0"), "{m}");
-        }
-        finger_tap(&mut a, 100.0, 108.0, t + 1400);
-        assert!(!visible(&a));
-        finger_tap(&mut a, 100.0, 108.0, t + 1800);
-        assert!(visible(&a));
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // Quick settings' pull in a notebook (#337): upright, with the band, a one-finger pull down from anywhere on the
-    // band opens it; sideways in side mode only from the time's or the battery's box (each out to the screen's edge),
-    // the top of the page being the page's.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn quick_settings_pulls_down_from_side_modes_boxes_and_anywhere_on_the_band() {
-        let pull = |a: &mut App, x: f32, t: u32| -> bool {
-            crate::app::app_event(a, &InEvent { type_: InType::TouchDown, x, y: 30.0, t_ms: t, k_ms: t, ..Default::default() });
-            crate::app::app_event(a, &InEvent { type_: InType::TouchMove, x, y: 160.0, t_ms: t + 80, k_ms: t + 80, ..Default::default() });
-            crate::app::app_event(a, &InEvent { type_: InType::TouchUp, x, y: 160.0, t_ms: t + 120, k_ms: t + 120, ..Default::default() });
-            app_flush(a);
-            let open = a.quick.open;
-            if open {
-                crate::quick::quick_close_silent(a);
-                app_flush(a);
-            }
-            open
-        };
-        let t = now_ms();
-        let mut a = bar_notebook(true, true, 0);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Side(_)));
-        for (k, (x, opens)) in [(100.0, true), (1000.0, false), (1240.0, false), (2440.0, true)].into_iter().enumerate() {
-            assert_eq!(pull(&mut a, x, t + 400 * k as u32), opens, "sideways, from x {x}");
-        }
-        let mut a = bar_notebook(false, true, 0);
-        for (k, x) in [100.0, 930.0, 1500.0].into_iter().enumerate() {
-            assert!(pull(&mut a, x, t + 400 * k as u32), "upright, from x {x}");
-        }
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // Side mode's refreshes (#337): the minute's (editor_tick) and a tap's are its two boxes alone, each its own grays
-    // refresh (the app's dirty region is one rect, and the two together would be one refresh across the top of the
-    // page), counted once toward the cleaning flash; a group moved by the toolbar put down in its corner is refreshed
-    // where it went on its own; where both boxes are in one margin one refresh of both.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn side_modes_boxes_refresh_each_alone_and_count_once() {
-        let mut a = bar_notebook(true, true, 0);
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!() };
-        let rect = |r: Rect| format!("ui {} {} {} {}", r.x, r.y, r.w, r.h);
-        let two = format!("{}, {}", rect(sd.left), rect(sd.right));
-        // the minute (the first editor_tick reads it)
-        a.lib = Some(Box::default());
-        let count = a.ui_refreshes_since_full;
-        editor_tick(&mut a, now_ms());
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), two);
-        assert_eq!(a.ui_refreshes_since_full, count + 1, "counted once");
-        // a tap's, each way
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), two);
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), two);
-        assert_eq!(a.ui_refreshes_since_full, count + 3);
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
-        // the 30th is the cleaning flash, once, with the first box
-        a.ui_refreshes_since_full = 28;
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), format!("ui {} {} {} {}, {}", sd.left.x, sd.left.y, sd.left.w, sd.left.h, rect(sd.right)));
-        assert_eq!(a.ui_refreshes_since_full, 29);
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        let p = bar_presents();
-        assert!(p.starts_with("full ") && p.ends_with(&rect(sd.right)), "{p}");
-        assert_eq!(a.ui_refreshes_since_full, 0);
-        // the toolbar put down in the top right corner: its old and new place in one grays refresh (the right box's
-        // old place inside it), and the right group's new place under the time its own, never one refresh across the
-        // page's top between them
-        let before = ed_ref(&a).panel;
-        move_panel_to(&mut a, 2480, 0, RefreshMode::Ui);
-        app_flush(&mut a);
-        let BarLook::Side(moved) = crate::status::status_look(&a) else { panic!() };
-        assert_eq!(bar_presents(), format!("{}, {}", rect(rect_union(before, ed_ref(&a).panel)), rect(moved.right)));
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
-        // both boxes in the left margin: one refresh of both
-        assert!(moved.one_margin());
-        crate::status::status_toggle(&mut a);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), rect(moved.zone()));
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // A pinch's look is the one it started with until it ends (#337): its preview frames (fast, nearest-neighbour)
-    // keep side mode's items on the desk's gray in their boxes even where the growing page passes under them, and
-    // keep off the boxes; the settle decides again and shows the band once the desk cannot hold the items. Pinched
-    // back out, the band stays through the preview frames and side mode comes with the settle.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn a_pinch_keeps_the_bars_look_until_it_settles() {
-        let mut a = bar_notebook(true, true, 0);
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!() };
-        let band_gray = crate::globalui::GUI_GRAY_STATUS_BAND;
-        let pinch = |a: &mut App, d0: f32, d1: f32, t: u32| -> Vec<Rect> {
-            let mut ev = InEvent { type_: InType::PinchBegin, x: 1240.0 - d0 / 2.0, y: 900.0, x2: 1240.0 + d0 / 2.0, y2: 900.0, value: 1, t_ms: t, ..Default::default() };
-            editor_event(a, &ev);
-            ev.type_ = InType::PinchMove;
-            let mut fast = Vec::new();
-            for k in 1..=4 {
-                let d = d0 + (d1 - d0) * k as f32 / 4.0;
-                ev.x = 1240.0 - d / 2.0;
-                ev.x2 = 1240.0 + d / 2.0;
-                ev.t_ms = t + 200 * k;
-                editor_event(a, &ev);
-                editor_tick(a, ev.t_ms);
-                app_flush(a);
-                fast.extend(fast_rects(&bar_presents()));
-            }
-            fast
-        };
-        let fast = pinch(&mut a, 400.0, 700.0, 10_000);
-        assert!(ed_ref(&a).pinching && ed_ref(&a).zoom > 1.0, "{}", ed_ref(&a).zoom);
-        assert_eq!(crate::status::status_look(&a), BarLook::Side(sd), "the look it started with");
-        assert!(!fast.is_empty() && fast.iter().all(|f| sd.boxes().iter().all(|b| !rect_overlaps(*b, *f))), "{fast:?}");
-        assert_eq!(screen_px(&a, sd.left.x + sd.left.w - 2, 2), DESK_GRAY, "the box keeps its paper over the page");
-        assert_eq!(screen_px(&a, 1000, 2), 255, "no band in a preview frame");
-        let ev = InEvent { type_: InType::PinchEnd, t_ms: 11_000, ..Default::default() };
-        editor_event(&mut a, &ev);
-        app_flush(&mut a);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Band(_)));
-        assert_eq!((screen_px(&a, 1000, 2), screen_px(&a, sd.left.x + sd.left.w - 2, 2)), (band_gray, band_gray));
-        // back out to the whole page: the band through the preview, side mode at the settle
-        let fast = pinch(&mut a, 700.0, 300.0, 20_000);
-        assert!(ed_ref(&a).zoom < 0.8, "{}", ed_ref(&a).zoom);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Band(_)));
-        assert!(fast.iter().all(|f| f.y >= 72), "{fast:?}");
-        let ev = InEvent { type_: InType::PinchEnd, t_ms: 21_000, ..Default::default() };
-        editor_event(&mut a, &ev);
-        app_flush(&mut a);
-        assert!(matches!(crate::status::status_look(&a), BarLook::Side(_)));
-        assert_eq!(screen_px(&a, 1000, 2), 255);
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
-        crate::globalui::gui_status_items_for_test(None);
-    }
-
-    // No fast refresh reaches side mode's boxes (#337): one that something drew into a box is cut beside or below it,
-    // the box put back. Nor does the Kindle's pen region: a stroke's frames at the page's top corners, at the zoom
-    // where side mode just holds (the box 48 px from the page), grown as the padded pen mode grows a small frame
-    // (fbpack_pen_region, on the panel turned either way), never meet a box.
-    #[cfg(feature = "sim")]
-    #[test]
-    fn fast_refreshes_and_the_pen_region_keep_off_side_modes_boxes() {
-        let mut a = bar_notebook(true, true, 0);
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!() };
-        let held = screen_rect(&a, sd.left);
-        canvas_fill(&mut a.screen, Rect::new(100, 40, 400, 100), 0);
-        app_invalidate(&mut a, Rect::new(100, 40, 400, 100), RefreshMode::Fast);
-        app_flush(&mut a);
-        assert_eq!(bar_presents(), "fast 100 72 400 68");
-        assert_eq!(screen_rect(&a, sd.left), held, "the box put back");
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, &format!("display.stale.{}.0.{}.72", sd.left.x, sd.left.w)).as_deref(), Some("0"));
-        // the zoom where side mode just holds
-        let (lw, rw) = crate::globalui::gui_status_side_widths();
-        let need = crate::globalui::gui_margin() + lw.max(rw) + crate::globalui::STATUS_SIDE_PAGE_GAP;
-        let s = ed(&mut a);
-        s.zoom = (2480 - 2 * need) as f32 / 1860.0 - 0.0005;
-        view_clamp(&mut a);
-        compose_all(&mut a, RefreshMode::Ui);
-        app_flush(&mut a);
-        let _ = bar_presents();
-        let BarLook::Side(sd) = crate::status::status_look(&a) else { panic!("{:?}", crate::status::status_look(&a)) };
-        let gaps = (sd.page_l - (sd.left.x + sd.left.w), sd.right.x - sd.page_r);
-        let gap = crate::globalui::STATUS_SIDE_PAGE_GAP;
-        assert!(gaps.0.min(gaps.1) >= gap && gaps.0.min(gaps.1) <= gap + 1, "{gaps:?} {sd:?}");
-        tool_params_default(TOOL_BALLPOINT, &mut a.settings.tools[TOOL_BALLPOINT.0 as usize]);
-        a.settings.current_tool = TOOL_BALLPOINT;
-        a.settings.draw_tool = TOOL_BALLPOINT;
-        let mut fast = Vec::new();
-        let t = now_ms();
-        for (k, x0) in [(0u32, sd.page_l as f32 + 1.0), (1, sd.page_r as f32 - 2.0)] {
-            pen_event(&mut a, InType::PenDown, false, x0, 2.0, t + 1000 * k);
-            for j in 1..=12 {
-                pen_event(&mut a, InType::PenMove, false, x0, 2.0 + 6.0 * j as f32, t + 1000 * k + 8 * j);
-                app_flush(&mut a);
-                fast.extend(fast_rects(&bar_presents()));
-            }
-            pen_event(&mut a, InType::PenUp, false, x0, 80.0, t + 1000 * k + 200);
-            app_flush(&mut a);
-        }
-        assert!(fast.len() >= 12, "{fast:?}");
-        // and the worst case the gap is chosen for (globalui.rs STATUS_SIDE_PAGE_GAP): a frame of one pixel 5 px past
-        // the page's edge on either side, which page_to_screen's pad of a few pixels never passes, grown about its
-        // centre to the pen region's 80 px (a gap of 44 would meet a box here)
-        fast.extend([Rect::new(sd.page_l - 5, 2, 1, 1), Rect::new(sd.page_r + 4, 2, 1, 1)]);
-        // (the panel is 1860 x 2480; a sideways screen's top rows are its left or right columns)
-        let (pw, ph) = (1860, 2480);
-        let turns: [(fn(Rect) -> Rect, fn(Rect) -> Rect); 2] = [
-            (|r| Rect::new(1860 - r.y - r.h, r.x, r.h, r.w), |q| Rect::new(q.y, 1860 - q.x - q.w, q.h, q.w)),
-            (|r| Rect::new(r.y, 2480 - r.x - r.w, r.h, r.w), |q| Rect::new(2480 - q.y - q.h, q.x, q.h, q.w)),
-        ];
-        for f in &fast {
-            for (to, back) in turns {
-                assert_eq!(back(to(*f)), *f);
-                let grown = back(crate::fbpack::fbpack_pen_region(to(*f), pw, ph));
-                assert!(sd.boxes().iter().all(|b| !rect_overlaps(*b, grown)), "{f:?} grown to {grown:?}: {sd:?}");
-            }
-        }
-        crate::globalui::gui_status_items_for_test(None);
+        assert!(held > 0, "the pen's hold seen");
     }
 
     fn fshape_event(a: &mut App, type_: InType, x: f32, y: f32, t_ms: u32) {
@@ -19236,7 +18373,7 @@ mod tests {
         paper_set_panel_ppi(0.0, 300.0);
         let mut a = app(aw, ah, pw, ph);
         a.scr = ScreenId::Editor;
-        a.settings.status_in_notebooks = false; // (no bar over the page: the page alone)
+        a.settings.status_on = false;
         a.settings.landscape_fit = true;
         let s = ed(&mut a);
         nav_init(&mut s.nav);

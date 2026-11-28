@@ -2554,7 +2554,7 @@ fn draw_base(a: &mut App) {
 /// Where a sheet `h` px tall goes on a screen (Files' Delete question is drawn in the same place: browser.rs).
 pub(crate) fn sheet_rect(aw: i32, ah: i32, mut h: i32) -> Rect {
     let m = ui_px(70.0);
-    // (its top under the status bar's band, which is drawn over everything on its rows: #337)
+    // (its top under the status bar, never over its items: #337)
     let top = gui_sheet_top();
     if h > sheet_room(ah) {
         h = sheet_room(ah); // landscape: keep it on screen
@@ -2566,7 +2566,7 @@ pub(crate) fn sheet_rect(aw: i32, ah: i32, mut h: i32) -> Rect {
     Rect::new((aw - w) / 2, ((ah - h) / 3).max(top), w, h)
 }
 
-/// The tallest card sheet_rect gives on a screen ah tall: from under the status bar's band (gui_sheet_top) to a
+/// The tallest card sheet_rect gives on a screen ah tall: from under the status bar (gui_sheet_top) to a
 /// margin above the bottom edge.
 pub(crate) fn sheet_room(ah: i32) -> i32 {
     ah - gui_sheet_top() - ui_px(40.0)
@@ -5540,11 +5540,7 @@ fn wifi_sheet_scroll(a: &mut App, ph: i32, ev: &InEvent) -> bool {
         }
         lib(a).wifi.scroll_drag = Some(d);
         if repaint {
-            // (its fast frames below the status bar alone: black and white only, they would dither its gray band,
-            // #337; the lift's grays refresh is the whole screen)
-            draw_front(a);
-            let top = gui_status_h();
-            app_invalidate(a, Rect::new(0, top, a.w, a.h - top), RefreshMode::Fast);
+            redraw(a, RefreshMode::Fast);
         }
         true
     } else if d.on {
@@ -12916,13 +12912,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // A sheet's card starts under the status bar's band (#337: the band is drawn over everything on its rows, so a
-    // card that rose into them broke the band and lost its top): the home's sheets, New notebook (the tallest) among
-    // them, upright and sideways at every status bar size, whole on the screen; New notebook drawn on the home leaves
-    // the band whole.
+    // A sheet's card starts under the status bar (#337, the owner: sheets "start below the status bar"): the home's
+    // sheets, New notebook (the tallest) among them, upright and sideways at every status bar size, whole on the
+    // screen; New notebook drawn on the home, and its Custom music sheet over it, leave the bar's rows as they are
+    // with no sheet up.
     #[test]
-    fn the_homes_sheets_start_under_the_status_bars_band() {
-        let root = std::env::temp_dir().join(format!("grimoire-sheets-band-{}", std::process::id()));
+    fn the_homes_sheets_start_under_the_status_bar() {
+        let root = std::env::temp_dir().join(format!("grimoire-sheets-bar-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(store_init(root.to_str().unwrap()), 0);
         let mut a = pen_record_app();
@@ -12932,35 +12928,36 @@ mod tests {
         reload(&mut a);
         for size in 0..crate::status::STATUS_SIZES {
             crate::globalui::gui_status_style(size, false);
-            let band = gui_status_h();
+            let bar = gui_status_h();
             for (w, h) in [(1860, 2480), (2480, 1860), (1986, 2648), (2648, 1986)] {
                 let at = format!("size {size} {w}x{h}");
                 for want in [ui_px(620.0), ui_px(1500.0), ui_px(2300.0), 5000] {
                     let r = sheet_rect(w, h, want);
-                    assert!(r.y >= band + ui_px(20.0) && r.y + r.h <= h - ui_px(40.0), "{at}: {want} high at {r:?}");
+                    assert!(r.y >= bar + ui_px(20.0) && r.y + r.h <= h - ui_px(40.0), "{at}: {want} high at {r:?}");
                 }
                 a.w = w;
                 a.h = h;
-                // New notebook on the home: every column of the band's last row is the band's gray or one of the
-                // bar's items, never the card's white
                 canvas_free(&mut a.screen);
                 assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                // (the bar's rows of the home with no sheet up)
+                let strip = |a: &App| a.screen.px[..(bar * a.screen.stride) as usize].to_vec();
+                lib(&mut a).modal = Modal::None;
+                redraw(&mut a, RefreshMode::Ui);
+                let bare = strip(&a);
+                assert!(bare.iter().any(|&v| v < 128), "{at}: the bar's items");
+                // New notebook on the home
                 lib(&mut a).modal = Modal::New;
                 redraw(&mut a, RefreshMode::Ui);
-                let px = |x: i32, y: i32| a.screen.px[(y * a.screen.stride + x) as usize];
-                let light = (0..w).filter(|&x| px(x, band - 1) > crate::globalui::GUI_GRAY_STATUS_BAND).count();
-                assert_eq!(light, 0, "{at}: New notebook's card in the band's rows");
+                assert!(strip(&a) == bare, "{at}: New notebook's card in the bar's rows");
                 // and its Custom music sheet over it, which has a place of its own (musicbuild.rs)
                 let mut mb = std::mem::take(&mut lib(&mut a).mb);
                 crate::musicbuild::musicbuild_open(&mut mb, &mut a, PAPER_BLANK);
                 lib(&mut a).mb = mb;
                 lib(&mut a).modal = Modal::Music;
                 redraw(&mut a, RefreshMode::Ui);
-                let px = |x: i32, y: i32| a.screen.px[(y * a.screen.stride + x) as usize];
-                let light = (0..w).filter(|&x| px(x, band - 1) > crate::globalui::GUI_GRAY_STATUS_BAND).count();
-                assert_eq!(light, 0, "{at}: Custom music's sheet in the band's rows");
+                assert!(strip(&a) == bare, "{at}: Custom music's sheet in the bar's rows");
                 let mb = &lib(&mut a).mb;
-                assert!(mb.rect.y >= band + ui_px(8.0) && mb.rect.y + mb.rect.h <= h - ui_px(8.0), "{at}: Custom music at {:?}", mb.rect);
+                assert!(mb.rect.y >= bar + ui_px(8.0) && mb.rect.y + mb.rect.h <= h - ui_px(8.0), "{at}: Custom music at {:?}", mb.rect);
                 lib(&mut a).modal = Modal::None;
             }
         }
@@ -12971,22 +12968,22 @@ mod tests {
     }
 
     // The editor's Paper sheet (and the Templates and Photos sheets, which take its place) starts under a notebook's
-    // status bar band too (#337: sideways it started at y 27, its title half under the band at the large bar), whole
-    // on the screen and its tiles fitted to the room left, upright and sideways at every status bar size. Upright it
+    // status bar too (#337: sideways it started at y 27, its title half in the bar's rows at the large bar), whole on
+    // the screen and its tiles fitted to the room left, upright and sideways at every status bar size. Upright it
     // stays where it was.
     #[test]
-    fn the_paper_sheet_starts_under_the_status_bars_band() {
+    fn the_paper_sheet_starts_under_the_status_bar() {
         let mut a = pen_record_app();
         for size in 0..crate::status::STATUS_SIZES {
             crate::globalui::gui_status_style(size, false);
-            let band = gui_status_h();
+            let bar = gui_status_h();
             for (w, h) in [(1860, 2480), (2480, 1860), (1986, 2648), (2648, 1986)] {
                 let at = format!("size {size} {w}x{h}");
                 a.w = w;
                 a.h = h;
                 let mut g = crate::tplsheet::PaperGrid::default();
                 let paper = crate::tplsheet::paper_sheet_rect(&a, &mut g);
-                assert!(paper.y >= band + ui_px(20.0) && paper.y + paper.h <= h, "{at}: the Paper sheet at {paper:?}");
+                assert!(paper.y >= bar + ui_px(20.0) && paper.y + paper.h <= h, "{at}: the Paper sheet at {paper:?}");
                 assert!(g.rows >= 1 && g.th > ui_px(200.0), "{at}: its tiles {g:?}");
                 if (w, h) == (1860, 2480) {
                     assert_eq!(paper.y, 267, "{at}");
