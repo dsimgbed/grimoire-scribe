@@ -3765,54 +3765,41 @@ shows:
 8. **Every status bar size.** Settings > Sleep & Clock > Status bar, small, medium and large: upright the cards are
    two rows at each, nothing overlaps a rule, and sideways one row.
 
-## 2.3, the status bar's band and the home's rules edge to edge (issue #337): device checks
+## 2.3, the status bar, the toolbar above it and the home's rules edge to edge (issue #337): device checks
 
-Not run on a Scribe. The Mac's tests hold the drawing, the refreshes and the taps: globalui.rs's unit tests (the band of
-gray 204 the bar's full width and height at every size, both themes, upright and sideways, the time and the date each
-black in its own box, and an off radio in gray 102 on it; side mode's boxes the groups' widest over every minute and
-every day in each theme, size, clock and language, a page shown whole sideways holding both; where each group goes by
-the toolbar; the band's groups stepping aside from the toolbar in its rows, whole, or left out where there is no room;
-side mode and the band drawing nothing where the toolbar stands), library.rs's (the title and foot rules
-from x 0 to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and
-the editor's Paper sheet starting under the band, New notebook leaving it whole), status.rs's (a fast refresh cut clear
-of the band and of side mode's boxes, the page kept first), editor.rs's (ink written under the bar goes into the page
-while every live frame starts at the band's lower edge; every other fast refresh in a notebook stops there too: one
-that reached into the bar's rows, a whole screen of them, a press under the bar, a selection bar button's press, the
-lasso, a frame that meets Live view's chip, the toolbar dragged to the top keeping its own rect, and dragged along the
-bar's rows upright and into side mode's corner showing whole on the panel at every step; a pen contact under
-the band writes on the page and presses no control there but the toolbar's and its popups'; the toolbar standing above
-the bar with a pinned pen from row 41 and dragged to row 0, upright, sideways with the page shown whole and sideways
-across the screen, drawn whole there, its press look whole, its button taking a finger and the pen; the band's groups
-standing whole clear of the toolbar put down in its rows, upright, across the screen and zoomed in sideways, and the
-tool picker leaving a group out while it is up, in the band and in side mode; the selection's bar
-under the band; a tap hides the bar and a tap brings it back, each saved for the next notebook, a reopen and a restart,
-each one grays refresh of the strip alone, Link to... docked at the top following it; the Status bar row on while a tap
-has the bar hidden, and turning it off bringing the bar back; side mode on a page shown whole sideways and the band
-pinched in, across the screen and upright; side mode's taps, Quick settings' pull from its boxes alone (from anywhere on
-the band upright), its two boxes' refreshes counted once, a pinch keeping its
-look until it settles, no fast refresh and no grown pen region at the zoom where side mode just holds reaching a box),
+Not run on a Scribe. A gray band behind the status bar and, sideways, its items on the desk beside the page were
+tried in this issue and dropped for 2.3: the bar is the plain one again, white, and in a notebook drawn over the page
+with no background. The Mac's tests hold the drawing and the taps: globalui.rs's unit tests (the bar white across its
+top and bottom rows at every size, both themes, upright and sideways, its time, date and percent one size, the time's,
+standing on the same rows and centred in the bar, the time black, the date gray 90 and an off radio gray 170; the
+date's box holding the widest time and date of a year in English, Spanish, Japanese and Polish on the narrow side, the
+fit check hearing of no cut; the groups' widest widths holding every minute, day and percent; the groups stepping
+aside from the toolbar in the bar's rows, whole, or left out where there is no room; the notebook's bar drawn whole
+beside the toolbar and nothing of it inside the toolbar or a popup), library.rs's (the title and foot rules from x 0
+to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and the
+editor's Paper sheet starting under the bar, New notebook and Custom music leaving the bar's rows as they were),
+editor.rs's (ink written under the bar goes into the page and shows through it, its live frames reaching the bar's
+rows; a tap hides the bar and a tap brings it back, each saved for the next notebook, a reopen and a restart, the
+Status bar row on while a tap has the bar hidden and turning it off bringing the bar back; the toolbar standing above
+the bar with a pinned pen from row 41 and dragged to row 0, upright and sideways, drawn whole there, also mid drag over
+the time and the date, its press look whole, its collapse button taking a finger and the pen, the tool picker taking
+the pen in the bar's rows; the bar's groups standing whole clear of the toolbar put down in its rows, upright, across
+the screen and zoomed in sideways, refreshed with it, and the tool picker leaving a group out while it is up),
 test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as on once and saved so, its
-`status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), test_fbpack.rs (the padded pen mode's
-grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
-`y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, dismissed and
-reopened still hidden, brought back, sideways in side mode, pinched in to the band and its tap, Settings and Files),
-`y_status_side_desk` (side mode: ink at the page's top, the minute's two refreshes, the taps, pinched in and out, the
-toolbar in the corner), `y_status_side_toolbar` (a pinned pen's toolbar beside Wi-Fi, its buttons in the bar's rows by
-finger and pen at rows 41 and 0, then upright with Wi-Fi beside the toolbar on the band), `y_status_side_left_wide`
-(the toolbar on the left, the widest time moved under Wi-Fi),
-`z_toolbar_edges` (the toolbar at row 0 above the band, its buttons by finger and pen, its head on
-the panel at each step of a drag along the top), `y_status_restart_1_upgrade_off`
-to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it),
-`y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in a fast frame) and `z_home_ruled`
-(the marks' ends, the panel dark at both ends of the outer rules). The Kindle's own part, the padded region's move in
-display_fbink.rs, was compiled, never run. What only the panel shows:
+`status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), and the scenarios
+`y_status_bar_over_ink` (writing under the bar, which shows through it while writing and after; dismissed, back,
+dismissed and reopened still hidden, brought back; sideways; Settings and Files), `y_status_bar_toolbar` (a pinned
+pen's toolbar dragged to the top right, Wi-Fi beside it and home again, its buttons by finger and pen), `z_toolbar_edges`
+(the toolbar at row 0, its buttons in the bar's rows by finger and pen, the bar left shown),
+`y_status_restart_1_upgrade_off` to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts
+after it) and `z_home_ruled` (the marks' ends, the panel dark at both ends of the outer rules). What only the panel
+shows:
 
-1. **The band on the panel.** On the home, Settings and Files, in Gothic and Classic: the bar on one flat gray from
-   edge to edge, even (no dots, no stripes, no lighter or darker patches), the time, the date, the percent and the
-   battery black on it and easy to read at arm's length; Wi-Fi black while on and gray while off; Bluetooth gray
-   while it is off, still plain to see. Sideways the band runs across the whole width. In a notebook turned sideways
-   and pinched in (check 8 has the page shown whole) the band is the same gray as the desk beside the page, with no
-   seam where they meet. With Invert colors on, the band turns dark and the items light, and they read.
+1. **The bar and its one size of text.** On the home, Settings, Files and in a notebook, in Gothic and Classic, at each
+   bar size and on the 12-hour clock: the bar is white as before; the time, the date and the battery's percent are one
+   height (the time bold, the date gray), on one line, centred in the bar with room above and below, nothing cut
+   short; the date ends well before the middle of the screen upright. In Spanish, Japanese and Polish the same.
+   Sideways the bar runs across the whole width.
 2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
    upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
    the chips end at the margins.
@@ -3821,62 +3808,23 @@ display_fbink.rs, was compiled, never run. What only the panel shows:
    no bar in each; tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock >
    Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also after a restart; off again: the bar is
    back.
-4. **Writing under the bar.** In a notebook write across the bar and just under it, then pause, with Ink edges at Solid
-   and again at Smooth. While writing nothing appears on the band and it does not flicker or turn grainy; the ink under
-   the band appears at once; at the pause the band stays flat. Tap the bar: it goes without a flash of the whole screen
-   and the ink written under it is there; tap the top strip: the bar comes back over it, again without a flash. Tap the
-   bar away, close the notebook and open it again: the bar is still hidden and the ink is there; tap the top strip: the
-   bar comes back over it. Failure: dots or ink on the band, a band left grainy until a page turn, a whole-screen flash
-   at the tap, ink missing after the reopen.
-5. **The minute.** Watch the time change on the band (home and notebook): only the digits change, the band stays flat,
-   nothing else on the screen flashes. In a notebook it changes only once the pen has left, as before.
-6. **The Kindle's live frames under the bar.** Keep a root shell over SSH. With the default pen mode, write quick
-   small marks and zigzags right under the band's lower edge, at its left end, middle and right end, upright and
-   turned both ways: the band stays flat. Then `echo padded > /mnt/us/grimoire/pen-mode`, start Grimoire fresh and do
-   the same: the band stays flat, with no stripe or patch appearing in it while writing or at the pause. After each,
-   `dmesg | grep -i -E "hwtcon|lut collision|WARNING"` shows nothing new (the failure lines of the Ink edges checks
-   below). Remove `/mnt/us/grimoire/pen-mode` after.
-7. **Things under the bar, and the toolbar above it.** Drag the toolbar to the top, upright: it shows whole over the
-   bar's rows, the band round it with no white corners at its top; its collapse button there works by a finger and by
-   the pen, the bar staying shown, and its press shows. While dragging, the band does not turn grainy. Drag it along the
-   top to the left and back: its head (the grip and the collapse button) follows the finger at every step, with no gray
-   band showing where it is and no copy of it left behind where it was once it is let go. Pin a pen and turn the Scribe
-   sideways with Show the whole page off (the band across): the taller toolbar's head shows whole in the bar's rows and
-   its buttons work the same way. Open the tool picker with the toolbar at the top: its top shows whole over the band
-   and takes the pen. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to its left,
-   nothing of them under it or cut at its edge; with the tool picker open over them they are gone while it is up, and
-   back whole when it closes. With the bar shown, tap the pen on the band away from the toolbar: a small dot of ink is
-   written under the band, shown once the bar is hidden. Lasso some ink near the top, drawing the lasso up through the
-   bar: its line stops at the band's edge. Write a line from just under the band to the foot of the page and lasso it:
-   the selection's bar sits whole under the band. Open Paper sideways, and New notebook on the home upright and
-   sideways: each sheet starts below the band, its title whole, and the band is unbroken above it.
-8. **Side mode.** Turn a notebook sideways with Show the whole page on, in Gothic and Classic, at each bar size and on
-   the 12-hour clock: no band over the page; the time and the date at the top left of the desk, Wi-Fi, Bluetooth and
-   the battery at its top right, black (an off radio gray) on the desk's gray and easy to read at arm's length, with no
-   patch of another gray round them; the ink at the page's top shows. Tap the time: both groups go, without a flash of
-   the screen; tap where they were: both come back; tap the battery: both go again. A tap at the top of the page
-   changes nothing about the bar. A one-finger pull down from the time, or from the battery, opens Quick settings; one
-   from the top of the page does not. Pin a pen: the taller toolbar stands beside Wi-Fi and the battery, whole. Drag the
-   toolbar into the top right corner: at the lift Wi-Fi, Bluetooth and the battery stand under the time; into the top
-   left corner: the time and the date stand under them on the right. On the left with a pinned pen at the large bar on
-   the 12-hour clock in Spanish: the time and the date stand on the right under the battery, their right ends lined
-   up. Failure: an item under or over the toolbar, a patch of band left behind, a group that does not move back when
-   the toolbar is dragged away.
-9. **Side mode's minute.** Write some ink at the page's top, then watch a minute change: only the time's digits change
-   in their box; the page's top between the boxes does not redraw or flash, and the boxes stay flat (no dots). Where
-   the battery's percent changed, the right box shows it at the same minute. Hidden, the bar's boxes stay plain desk.
-10. **Writing near the page's edge in side mode.** Pinch in until just before the band comes back (the items still on
-   the desk), then write quick small marks and zigzags at the page's top left and top right corners and down its edges
-   beside the boxes, turned both ways, with the default pen mode and again with `echo padded >
-   /mnt/us/grimoire/pen-mode` and Grimoire started fresh: the time, the date, Wi-Fi and the battery never flicker,
-   turn grainy or get a stripe, while writing or at the pause. `dmesg | grep -i -E "hwtcon|lut collision|WARNING"`
-   shows nothing new. Remove `/mnt/us/grimoire/pen-mode` after.
-11. **A pinch across the switch.** From the whole page sideways, pinch in slowly past where the band comes back, and
-   lift: through the pinch the look stays as it was (no band appearing over the page in the middle of the gesture, the
-   items staying on their gray even where the page grows under them); at the lift the band comes in the one grays
-   refresh of the whole screen. Pinch back out to the whole page: the band stays through the pinch and the items are
-   back at the lift. Failure: the band or the items flickering in and out during the pinch, ink at the page's top
-   blinking.
+4. **Writing under the bar.** In a notebook write across the bar's rows and just under them, then pause, with Ink edges
+   at Solid and again at Smooth: the ink shows through the bar at once and stays, the time and the date standing as
+   they were, with no trace left round them. Tap the bar: it goes and the ink written under it is there alone; tap the
+   top strip: the bar comes back over it. Tap the bar away, close the notebook and open it again: the bar is still
+   hidden and the ink is there. Failure: a patch or a ghost of the bar's items where they were, text that turns bolder
+   after writing near it, ink missing after the reopen.
+5. **The toolbar above the bar.** Drag the toolbar to the top, upright: it shows whole over the bar's rows, nothing of
+   the bar on it; its collapse button there works by a finger and by the pen, the bar staying shown, and its press
+   shows. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to its left, nothing of them
+   under it or cut at its edge, and nothing left where they were; drag it away and they are back at the right end. With
+   the tool picker open over them they are gone while it is up, and back whole when it closes. Pin a pen and turn the
+   Scribe sideways: the taller toolbar's head in the bar's rows shows whole and its buttons work the same way. Dragged
+   through the bar's rows the toolbar is drawn over the time and the date; let go near them, they step aside whole.
+6. **Sheets below the bar.** Open Paper sideways, and New notebook and its Custom music on the home upright and
+   sideways: each sheet starts below the bar, its title whole, and the bar's items are whole above it.
+7. **The minute.** Watch the time change (home and notebook): only the digits change, nothing else on the screen
+   flashes. In a notebook it changes only once the pen has left, as before.
 
 ## 2.3, Ink edges (issue #320): device checks
 
