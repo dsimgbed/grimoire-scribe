@@ -3857,7 +3857,9 @@ fn compose(a: &mut App, r: Rect) {
     sel_draw(a, r);
     let strip = Rect::new(0, 0, a.w, gui_status_h());
     let whole = rect_contains_rect(r, strip);
-    if a.settings.status_on && a.settings.status_in_notebooks && rect_overlaps(r, strip) {
+    // (the Display sheet is a full screen with a bar of its own, dispmenu_draw: the notebook's is not drawn over it,
+    // its groups placed for a toolbar the sheet hides)
+    if a.settings.status_on && a.settings.status_in_notebooks && !ed_ref(a).dm.open && rect_overlaps(r, strip) {
         // The page continues beneath the bar. It is drawn without a background, so the ink under it
         // still shows; a tap hides it, and another on the top strip brings it back (status.rs).
         // A draw of part of the strip repeats the time the whole strip was drawn with (status_bar_time).
@@ -3899,10 +3901,10 @@ pub fn editor_status_groups(a: &App) -> crate::globalui::StatusGroups {
 
 /// The groups of the bar compose draws over the notebook's page now (editor_status_groups), or None: the bar is
 /// hidden, or something that covers the page is in front (Settings, the picture pick, the destination picker, the
-/// Graph, the Pages view but its overlay), which draws its own bar or none.
+/// Graph, the Display sheet, the Pages view but its overlay), which draws its own bar or none.
 pub fn editor_bar_groups(a: &App) -> Option<crate::globalui::StatusGroups> {
     let s = a.ed.as_deref()?;
-    let covered = crate::library::library_settings_active(a) || s.files.open || s.destination.open || s.map.open || (s.pv.open && !s.pv.overlay);
+    let covered = crate::library::library_settings_active(a) || s.files.open || s.destination.open || s.map.open || s.dm.open || (s.pv.open && !s.pv.overlay);
     let shown = a.settings.status_on && a.settings.status_in_notebooks && crate::globalui::gui_status_visible();
     (a.scr == ScreenId::Editor && s.open && !covered && shown).then(|| editor_status_groups(a))
 }
