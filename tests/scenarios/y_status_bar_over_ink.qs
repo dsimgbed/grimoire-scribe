@@ -6,9 +6,10 @@
 # Ink written in the bar's rows (a line inside them, a zigzag across their lower edge, between the bar's two groups)
 # goes into the page and shows through the bar: while the pen writes (its live frames reach the bar's rows) and after
 # the settle, the time and the date standing as they were. A tap on the bar hides it, and the ink there shows alone;
-# a tap on the top strip brings it back. Each tap is saved (settings.ini status_on). Hidden, the notebook closed and
-# opened again: still hidden (the owner: "make the status bar save the previous setting on/off when in notebooks"),
-# and a tap on the top strip brings the bar back over the ink and saves that. Sideways the bar runs across the top,
+# a tap on the top strip brings it back. Each tap sets status_on (settings.status_on reads the app's settings; that
+# the tap writes settings.ini is the editor unit test's). Hidden, the notebook closed and opened again: still hidden
+# (the owner: "make the status bar save the previous setting on/off when in notebooks"), and a tap on the top strip
+# brings the bar back over the ink. Sideways the bar runs across the top,
 # over the page and the desk, the page showing through it there too. Then the bar on Settings > Sleep & Clock >
 # Status bar and on Files. The clock is held still, so the shots are the same on every run.
 clock 1795772460

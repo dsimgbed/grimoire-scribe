@@ -1546,7 +1546,8 @@ band kept traces of what was drawn onto it or taken off it, which on white do no
   anywhere on the page. A draw of part of the strip repeats the time the whole strip was drawn with
   (`status_bar_time`). The bar is drawn only inside the rect being composed, where the page was just drawn again
   under it: drawn over itself outside it, its text's edges would darken on the screen, and a later refresh of that
-  part would show them darker.
+  part would show them darker. A screen that covers the page draws a bar of its own (Settings, the Pages view, the
+  editor's Display sheet), and the notebook's is not drawn over it.
 - **One size of text.** The time, the date and the battery's percent are all at `status_text_px`, the time's size (the
   owner: "make the time and date the same size as well as the batt percentage", "all text in status bar same size"):
   38 px at the medium bar, scaled with the bar's size (35 px small, 45 px large); only the time is bold, the date is
@@ -1571,8 +1572,10 @@ band kept traces of what was drawn onto it or taken off it, which on white do no
   refresh in grays; it waits while the pen is near or a stroke goes on (`status_busy`), as the minute does. Their
   controls take a finger there as any notebook control in the top strip does (quick.rs asks `editor_control_at`) and
   the pen as anywhere, and a press look on one is sent whole.
-- **Sheets start below the bar.** A sheet's card starts a gap under the bar (`gui_sheet_top`: `sheet_rect`,
-  `paper_sheet_rect`, Custom music's place), so no sheet stands over the bar's items.
+- **Sheets start below the bar.** A sheet's card starts a gap under the bar (`gui_sheet_top`, 20 px: `sheet_rect`,
+  `paper_sheet_rect`, the Files Delete question's move), and Custom music, the tallest sheet, 8 px under it
+  (musicbuild.rs `sheet_top`), so sideways at the small bar it keeps the rows it had; no sheet stands over the bar's
+  items.
 - **Hiding it.** A tap on the bar hides it (`status_on` off) and a tap on the top strip brings it back (`status_on` and
   `status_in_notebooks` on), each saved, so the next notebook opened, this one opened again and a restart keep the
   choice; the owner: "make the status bar save the previous setting on/off when in notebooks but still on the first

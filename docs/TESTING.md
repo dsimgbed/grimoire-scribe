@@ -3767,33 +3767,33 @@ shows:
 
 ## 2.3, the status bar, the toolbar above it and the home's rules edge to edge (issue #337): device checks
 
-Not run on a Scribe. A gray band behind the status bar and, sideways, its items on the desk beside the page were
-tried in this issue and dropped for 2.3: the bar is the plain one again, white, and in a notebook drawn over the page
-with no background. The Mac's tests hold the drawing and the taps: globalui.rs's unit tests (the bar white across its
-top and bottom rows at every size, both themes, upright and sideways, its time, date and percent one size, the time's,
-standing on the same rows and centred in the bar, the time black, the date gray 90 and an off radio gray 170; the
-date's box holding the widest time and date of a year in English, Spanish, Japanese and Polish on the narrow side, the
-fit check hearing of no cut; the groups' widest widths holding every minute, day and percent; the groups stepping
-aside from the toolbar in the bar's rows, whole, or left out where there is no room; the notebook's bar drawn whole
-beside the toolbar and nothing of it inside the toolbar or a popup), library.rs's (the title and foot rules from x 0
-to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and the
-editor's Paper sheet starting under the bar, New notebook and Custom music leaving the bar's rows as they were),
-editor.rs's (ink written under the bar goes into the page and shows through it, its live frames reaching the bar's
-rows; a tap hides the bar and a tap brings it back, each saved for the next notebook, a reopen and a restart, the
-Status bar row on while a tap has the bar hidden and turning it off bringing the bar back; the toolbar standing above
-the bar with a pinned pen from row 41 and dragged to row 0, upright and sideways, drawn whole there, also mid drag over
-the time and the date, its press look whole, its collapse button taking a finger and the pen, the tool picker taking
-the pen in the bar's rows; the bar's groups standing whole clear of the toolbar put down in its rows, upright, across
-the screen and zoomed in sideways, refreshed with it, and the tool picker leaving a group out while it is up),
-test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as on once and saved so, its
-`status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), and the scenarios
-`y_status_bar_over_ink` (writing under the bar, which shows through it while writing and after; dismissed, back,
-dismissed and reopened still hidden, brought back; sideways; Settings and Files), `y_status_bar_toolbar` (a pinned
-pen's toolbar dragged to the top right, Wi-Fi beside it and home again, its buttons by finger and pen), `z_toolbar_edges`
-(the toolbar at row 0, its buttons in the bar's rows by finger and pen, the bar left shown),
-`y_status_restart_1_upgrade_off` to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts
-after it) and `z_home_ruled` (the marks' ends, the panel dark at both ends of the outer rules). What only the panel
-shows:
+Not run on a Scribe. The bar is the plain one, white, and in a notebook drawn over the page with no background. The
+Mac's tests hold the drawing and the taps: globalui.rs's unit tests (the bar white across its top and bottom rows at
+every size, both themes, upright and sideways, its time, date and percent one size, the time's, standing on the same
+rows and centred in the bar, the time black, the date gray 90 and an off radio gray 170; the date's box holding the
+widest time and date of a year in English, Spanish, Japanese and Polish on the narrow side, the fit check hearing of no
+cut; the groups' widest widths holding every minute, day and percent, a battery's room there from its first read; the
+groups stepping aside from the toolbar in the bar's rows, whole, or left out where there is no room; the notebook's bar
+drawn whole beside the toolbar and nothing of it inside the toolbar or a popup), library.rs's (the title and foot rules
+from x 0 to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and
+the editor's Paper sheet starting under the bar, New notebook and Custom music leaving the bar's rows as they were),
+browser.rs's (the Files Delete question never moving up into the bar's rows), editor.rs's (ink written under the bar
+goes into the page and shows through it, its live frames reaching the bar's rows; a tap hides the bar and a tap brings
+it back, each saved for the next notebook, a reopen and a restart, the Status bar row on while a tap has the bar hidden
+and turning it off bringing the bar back; the toolbar standing above the bar with a pinned pen from row 41 and dragged
+to row 0, upright and sideways, drawn whole there, also mid drag over the time and the date, its press look whole, its
+collapse button taking a finger and the pen, the tool picker taking the pen in the bar's rows; the bar's groups standing
+whole clear of the toolbar put down in its rows, upright, across the screen and zoomed in sideways, refreshed with it,
+and the tool picker leaving a group out while it is up), test_store.rs (a settings.ini of 2.2 or earlier with
+`status_on=0` read as on once and saved so, its `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh
+start on), and the scenarios `y_status_bar_over_ink` (writing under the bar, which shows through it while writing and
+after; dismissed, back, dismissed and reopened still hidden, brought back; sideways; Settings and Files),
+`y_status_bar_toolbar` (a pinned pen's toolbar dragged to the top right, Wi-Fi beside it and home again, its buttons by
+finger and pen), `y_status_bar_display_sheet` (the editor's Display sheet over that notebook showing Wi-Fi once, also a
+minute on), `z_toolbar_edges` (the toolbar at row 0 dark on the panel, also at each step of a drag along the top, its
+buttons in the bar's rows by finger and pen, the bar left shown), `y_status_restart_1_upgrade_off` to
+`y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it) and `z_home_ruled` (the
+marks' ends, the panel dark at both ends of the outer rules). What only the panel shows:
 
 1. **The bar and its one size of text.** On the home, Settings, Files and in a notebook, in Gothic and Classic, at each
    bar size and on the 12-hour clock: the bar is white as before; the time, the date and the battery's percent are one

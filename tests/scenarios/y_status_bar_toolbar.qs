@@ -7,8 +7,9 @@
 # env: GRIMOIRE_SIM_ADDRS=wlan0=192.168.0.20
 # The toolbar stands above a notebook's status bar (#337, the owner: "the toolbar must be above" it). Upright, a
 # pinned pen's toolbar dragged to the top right: Wi-Fi, at the bar's right end, steps aside to the toolbar's left,
-# whole, never under it, its old and new place refreshed with the toolbar's; the toolbar's buttons in the bar's rows
-# take a finger and the pen, the bar left shown. Dragged back down, Wi-Fi is back at the right end. (Wi-Fi is turned
+# whole, never under it, and once the panel settles it is dark there (the refresh itself, one of the toolbar's trail
+# and Wi-Fi's old and new place, is the editor unit test's); the toolbar's buttons in the bar's rows take a finger and
+# the pen, the bar left shown. Dragged back down, Wi-Fi is back at the right end. (Wi-Fi is turned
 # on first, through Share, so its icon is black and display.dark counts it.)
 clock 1795772460
 wait 3600
