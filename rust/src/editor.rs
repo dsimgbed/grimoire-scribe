@@ -588,6 +588,8 @@ pub struct EditorState {
     zbar_cite: Rect,
     /// the Sync ink button on the floating Zotero PDF bar (Phase 4)
     zbar_sync: Rect,
+    /// where the bar has been painted since it last moved, so a move can clear it (zotero_bar_follow)
+    zbar_painted: Rect,
     /// active press on the floating Zotero PDF bar: 0 = none, 1 = Back, 2 = Cite, 4 = Sync
     zbar_pressed: u8,
     /// Phase 4: the open Zotero-bound PDF's ink sync state (`zotero_ink_sync.json`), cached overlays come from it
@@ -1833,6 +1835,9 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
 
     let status_z = status_zone(a);
     let panel_z = if rect_is_empty(s.panel) { RECT_EMPTY } else { rect_inflate(s.panel, ui_px(8.0)) };
+    // The bar is drawn and hit-tested over widgets, so it gives way to them, or their title bars
+    // and buttons would be out of reach (zotero_bar_follow repaints it when one changes).
+    let widgets: Vec<Rect> = s.widgets.frames.iter().map(|f| rect_inflate(f.rect(), ui_px(8.0))).collect();
     let clear = |r: Rect| -> bool {
         r.x >= margin_x
             && r.x + r.w <= a.w - margin_x
@@ -1840,6 +1845,7 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
             && r.y + r.h <= a.h - ui_px(16.0)
             && (rect_is_empty(status_z) || !rect_overlaps(r, status_z))
             && (rect_is_empty(panel_z) || !rect_overlaps(r, panel_z))
+            && !widgets.iter().any(|&w| rect_overlaps(r, w))
     };
 
     let mut cands = Vec::with_capacity(6);
@@ -1850,6 +1856,10 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
     }
     if !rect_is_empty(panel_z) && rect_overlaps(Rect::new(right_x, top_y, total_w, bh), panel_z) {
         cands.push(Rect::new((panel_z.x - gap - total_w).max(margin_x), top_y, total_w, bh));
+    }
+    for w in &widgets {
+        cands.push(Rect::new((w.x - gap - total_w).max(margin_x), top_y, total_w, bh));
+        cands.push(Rect::new(w.x + w.w + gap, top_y, total_w, bh));
     }
     cands.push(Rect::new(margin_x, top_y, total_w, bh));
     // Centered between left/right obstacles in the top band.
@@ -1867,6 +1877,12 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
     if right_bound - left_bound >= total_w {
         let cx = left_bound + (right_bound - left_bound - total_w) / 2;
         cands.push(Rect::new(cx, top_y, total_w, bh));
+    }
+    // Under a widget, when the top band has no room left.
+    for w in &widgets {
+        let y = w.y + w.h + gap;
+        cands.push(Rect::new(right_x, y, total_w, bh));
+        cands.push(Rect::new(margin_x, y, total_w, bh));
     }
 
     let bar_rect = cands
@@ -1928,6 +1944,7 @@ fn zotero_bar_draw(a: &mut App, dirty: Rect) {
             s.zbar_back = RECT_EMPTY;
             s.zbar_cite = RECT_EMPTY;
             s.zbar_sync = RECT_EMPTY;
+            s.zbar_painted = RECT_EMPTY;
         }
         return;
     };
@@ -1943,6 +1960,8 @@ fn zotero_bar_draw(a: &mut App, dirty: Rect) {
     if !rect_overlaps(dirty, bar_rect) {
         return;
     }
+    let s = ed(a);
+    s.zbar_painted = if rect_is_empty(s.zbar_painted) { bar_rect } else { rect_union(s.zbar_painted, bar_rect) };
     let clip = a.screen.clip;
     canvas_set_clip(&mut a.screen, dirty);
     let c = &mut a.screen;
@@ -1982,6 +2001,24 @@ fn zotero_bar_draw(a: &mut App, dirty: Rect) {
         ui_button(c, sync_rect, IconKind::None, lbl, st);
     }
     a.screen.clip = clip;
+}
+
+/// A widget opened, moved, resized, minimized or closed, so the bar may have another place now:
+/// repaints where it was painted and where it goes.
+fn zotero_bar_follow(a: &mut App) {
+    let now = zotero_bar_layout_full(a).map_or(RECT_EMPTY, |l| l.0);
+    let was = ed_ref(a).zbar_painted;
+    if now == was {
+        return;
+    }
+    ed(a).zbar_painted = RECT_EMPTY;
+    let r = match (rect_is_empty(was), rect_is_empty(now)) {
+        (true, _) => now,
+        (_, true) => was,
+        _ => rect_union(was, now),
+    };
+    compose(a, r);
+    app_invalidate(a, r, RefreshMode::Ui);
 }
 
 /// Recompute and repaint the floating Zotero PDF bar (called after setting `a.zotero_return`).
@@ -9726,6 +9763,7 @@ fn widgets_spawn(a: &mut App, def: &'static WidgetDef) {
     let r = widgets_union(ed(a));
     compose(a, r);
     app_invalidate(a, r, RefreshMode::Ui);
+    zotero_bar_follow(a);
     ed(a).widgets.save();
 }
 
@@ -10112,6 +10150,7 @@ fn widget_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
     ed(a).widget_drag_view = WidgetDragView::default();
     compose(a, redraw);
     app_invalidate(a, redraw, RefreshMode::Ui);
+    zotero_bar_follow(a);
     if save {
         ed(a).widgets.save();
     }
