@@ -1000,6 +1000,65 @@ fn test_8_background_sync_tap(a: &mut App, mock: &Mock) {
     check!(st.as_ref().is_some_and(|s| s.local.len() == 1 && s.attachment_key == "ATTINK08"));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Test 17: a page with a kept drawing (.page-previews/pN.full, which Grimoire reads back instead of drawing a
+// slow page) shows the overlays as they are after a sync, not as they were when the drawing was kept. Seen on the
+// Kindle: an orphan conflict copy deleted by a sync stayed on screen, baked into p3.full.
+// ---------------------------------------------------------------------------------------------
+
+fn darkest_near(a: &mut App, x: f64, y: f64) -> u8 {
+    let mut d = 255u8;
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            d = d.min(page_screen_px(a, x + dx as f64, y + dy as f64));
+        }
+    }
+    d
+}
+
+fn test_17_kept_drawing_follows_overlays(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_REMOTE);
+    let nb = make_pdf_nb("Ink Kept Drawing", "ATTINK17", 2, 0x1101);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    check!(probe_n(a, "editor.zotero.ink.remote") == 1);
+    let g = make_pdf_page_geo(0, "1");
+    let fit = page_fit_for(&g, W, H);
+    let (ix, iy) = user_to_grimoire(&g, &fit, 200.0, 320.0);
+    check!(darkest_near(a, ix, iy) < 100); // the remote ink shows
+    // keep a drawing of the page as it is now (with the overlay in it), as a slow page's open or leave does
+    let pid = nb.page_ids[0];
+    check!(store_save_page_render(&nb, pid, &a.screen, false));
+    // the remote ink goes away in Zotero; the next sync must show the page without it
+    mock.cmd("_vanish", "RMTA2222");
+    let t = sync(a);
+    check!(!t.contains("failed"));
+    check!(probe_n(a, "editor.zotero.ink.remote") == 0);
+    let d = darkest_near(a, ix, iy);
+    if d < 200 {
+        eprintln!("  stale overlay pixel {d} after the sync");
+    }
+    check!(d >= 200);
+    // and reopening the notebook does not bring the old drawing back
+    open_nb(a, &nb);
+    check!(darkest_near(a, ix, iy) >= 200);
+    // a drawing kept with other overlays than the cached ones now (an older build kept it, or the sidecar changed
+    // while the notebook was closed) is not read back at open either
+    mock.reset(SEED_REMOTE);
+    check!(sync(a).contains("synced"));
+    check!(darkest_near(a, ix, iy) < 100);
+    check!(store_save_page_render(&nb, pid, &a.screen, false));
+    let mut st = ink_sync_load(nb.id.as_str()).unwrap();
+    st.remote_ink.clear();
+    check!(ink_sync_save(nb.id.as_str(), &st).is_ok());
+    open_nb(a, &nb);
+    let d = darkest_near(a, ix, iy);
+    if d < 200 {
+        eprintln!("  stale kept drawing pixel {d} at open");
+    }
+    check!(d >= 200);
+}
+
 fn test_7_bar_layout_and_screenshots(a: &mut App, mock: &Mock) {
     // The sync toasts' arrows and dash must exist in every UI face (no tofu on the Scribe).
     for face in [FontFace::Regular, FontFace::Bold, FontFace::Caps] {
@@ -1421,6 +1480,7 @@ fn main() {
     run_test("test_6_offline", || test_6_offline(&mut a, &mock));
     run_test("test_7_bar_layout_and_screenshots", || test_7_bar_layout_and_screenshots(&mut a, &mock));
     run_test("test_8_background_sync_tap", || test_8_background_sync_tap(&mut a, &mock));
+    run_test("test_17_kept_drawing_follows_overlays", || test_17_kept_drawing_follows_overlays(&mut a, &mock));
     run_test("test_9_partial_erase_updates", || test_9_partial_erase_updates(&mut a, &mock));
     run_test("test_10_highlighter_is_a_highlight", || test_10_highlighter_is_a_highlight(&mut a, &mock));
     run_test("test_11_confirmed_remote_delete_erases", || test_11_confirmed_remote_delete_erases(&mut a, &mock));

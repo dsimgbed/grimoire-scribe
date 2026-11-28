@@ -1541,6 +1541,56 @@ fn zotero_ink_register(s: &EditorState) {
     crate::zotero_ink::overlay_set(s.nb.id.as_str(), ov);
 }
 
+/// The overlays the open notebook's pages draw now, as one fingerprint (what each overlay is: key and version).
+fn zotero_overlay_fp(st: Option<&crate::zotero_ink::InkSyncState>) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut eat = |s: &str| {
+        for b in s.bytes().chain(std::iter::once(0u8)) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    };
+    if let Some(st) = st {
+        for r in &st.remote_ink {
+            eat(&r.key);
+            eat(&r.version.to_string());
+        }
+        eat("|");
+        for r in &st.remote_highlights {
+            eat(&r.key);
+            eat(&r.version.to_string());
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// Where the fingerprint of the overlays the kept drawings were made with is kept: beside them, in the previews'
+/// cache (a cache cleared takes the fingerprint with it, and the drawings are then made again anyway).
+fn zotero_overlay_fp_path(s: &EditorState) -> Option<String> {
+    let dir = crate::zotero_sync::notebook_dir_verified(s.nb.id.as_str()).ok()?;
+    Some(format!("{dir}/.page-previews/zotero-overlays"))
+}
+
+/// The kept drawings (and Pages previews) of a Zotero-bound notebook go when they were made with other overlays than
+/// those it draws now (an older build kept them, a sync changed the overlays, or the sidecar changed while the notebook
+/// was closed): read back, they would show ink and highlights Zotero no longer has. `force` drops them in any case.
+fn zotero_overlay_drawings_check(s: &EditorState, force: bool) {
+    if s.zotero_src.is_none() {
+        return;
+    }
+    let Some(path) = zotero_overlay_fp_path(s) else { return };
+    let fp = zotero_overlay_fp(s.zink.as_ref());
+    if !force && std::fs::read_to_string(&path).ok().as_deref() == Some(fp.as_str()) {
+        return;
+    }
+    for &pid in s.nb.page_ids.iter() {
+        store_forget_page_render(&s.nb, pid);
+    }
+    if let Some(dir) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, fp.as_bytes());
+}
+
 /// At notebook open: the cached zotero_ink_sync.json of a Zotero-bound PDF (no network, never blocks the open).
 fn zotero_ink_load_overlays(s: &mut EditorState) {
     s.zink_busy = false;
@@ -1550,6 +1600,7 @@ fn zotero_ink_load_overlays(s: &mut EditorState) {
         None => None,
     };
     zotero_ink_register(s);
+    zotero_overlay_drawings_check(s, false);
 }
 
 /// The overlays changed: every drawing that may hold the old ones goes (kept drawings, the peeks' caches, the
@@ -1559,9 +1610,8 @@ fn zotero_ink_redraw(a: &mut App) {
     if !s.open {
         return;
     }
-    for &pid in s.nb.page_ids.iter() {
-        store_retire_page_render(&s.nb, pid);
-    }
+    // (store_retire_page_render only drops 2.0.0/2.0.1 drawings: a current one would come back with the old overlays)
+    zotero_overlay_drawings_check(s, true);
     cache_free(s);
     s.canvas_page = 0;
     s.paper_stale = true;

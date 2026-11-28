@@ -4384,6 +4384,17 @@ pub fn store_retire_page_render(nb: &NotebookInfo, pid: u32) -> bool {
     }
     true
 }
+/// Page pid's kept drawing and Pages preview dropped, current or not: true when there was a drawing. For a change to
+/// what the page shows that is not in its file (the Zotero overlays, zotero_ink.rs): a drawing kept before it would
+/// be read back as current (it goes by the page file's stamp alone). Both are made again from the page as it draws now.
+pub fn store_forget_page_render(nb: &NotebookInfo, pid: u32) -> bool {
+    let (Some((_, image, stamp)), Some((_, small, small_stamp))) = (page_render_files(nb, pid), page_preview_files(nb, pid)) else { return false };
+    let had = std::path::Path::new(&image).exists();
+    for file in [stamp, image, small_stamp, small] {
+        let _ = std::fs::remove_file(file);
+    }
+    had
+}
 /// Whether page pid has a current kept drawing (it is kept fresh from then on, at every save).
 pub fn store_page_render_kept(nb: &NotebookInfo, pid: u32, w: i32, h: i32, layered: bool) -> bool {
     let Some((source, _, stamp)) = page_render_files(nb, pid) else { return false };
