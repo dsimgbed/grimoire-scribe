@@ -14,6 +14,9 @@ wait 300
 expect editor.panel_rect is 1704 0 128 1734
 expect editor.layers is ok
 expect editor.panel_at.1737.30 is grip
+# (its head in the bar's rows is the toolbar's, its grip and collapse button dark on the panel, not the band's gray)
+waitfor display.stale.0.0.1860.2480 is 0
+expect display.dark.1704.0.128.72 not 0
 expect editor.panel_at.1768.138 is tool-picker
 action display
 wait 300
