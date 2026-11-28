@@ -243,6 +243,24 @@ pub fn status_below_band(a: &App, r: Rect) -> Rect {
     fast_cut(r, &keep, crate::editor::editor_page_on_screen(a))
 }
 
+/// What a fast refresh of `before`, cut to `after` (status_below_band), left out of what stands above the bar (the
+/// toolbar, a popup it opened: editor.rs editor_bar_above), one rect for each: the part of its rect in `before` but not
+/// in `after`, as one rect round it. Each lies inside the toolbar's or the popup's rect, and so clear of status_keep:
+/// app.rs sends each as a fast refresh of its own, and a toolbar dragged through the bar's rows shows whole on the
+/// panel, its head too.
+pub fn status_cut_above(a: &App, before: Rect, after: Rect) -> Vec<Rect> {
+    if rect_contains_rect(after, before) {
+        return Vec::new();
+    }
+    crate::editor::editor_bar_above(a)
+        .into_iter()
+        .map(|t| rect_intersect(t, before))
+        .filter(|q| !rect_is_empty(*q) && !rect_contains_rect(after, *q))
+        .map(|q| rect_subtract(q, &[after]).into_iter().fold(RECT_EMPTY, rect_union))
+        .filter(|r| !rect_is_empty(*r))
+        .collect()
+}
+
 /// The largest part of r that meets none of `keep`, the most of `page` first, then the most pixels; at each rect of
 /// keep r meets, the parts of r below it, right of it, left of it and above it are weighed in that order (a tie
 /// keeps the earlier).

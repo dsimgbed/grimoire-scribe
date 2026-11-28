@@ -16384,6 +16384,57 @@ mod tests {
         assert_eq!(bar_presents(), "fast 100 10 300 100");
     }
 
+    // The toolbar dragged through the bar's rows (#337): each drag frame's fast refresh is cut clear of the band, or of
+    // side mode's boxes, and what the cut leaves out of the toolbar (its head: the grip under the finger, the collapse
+    // button) goes out at once as a fast refresh of its own, so at every step the panel shows the toolbar whole where
+    // it is, never the band or a box in its place; no fast refresh reaches the band or a box. Upright along row 0 (the
+    // band), and sideways from beside the page into the top right corner (side mode).
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_toolbar_dragged_through_the_bars_rows_shows_whole_at_each_step() {
+        let stale = |a: &mut App, r: Rect| crate::sim_sdl::display_stale_read(a, &format!("display.stale.{}.{}.{}.{}", r.x, r.y, r.w, r.h));
+        for (sideways, row, to) in [(false, 0, (1300.0, 30.0)), (true, 220, (2440.0, 40.0))] {
+            let mut a = bar_notebook(sideways, true, 0);
+            let band = gui_status_h();
+            let x = ed_ref(&a).panel.x;
+            move_panel_to(&mut a, x, row, RefreshMode::Ui);
+            app_flush(&mut a);
+            let _ = bar_presents();
+            let p = ed_ref(&a).panel;
+            let (gx, gy) = ((p.x + 33) as f32, (p.y + 30) as f32);
+            assert!(panel_hit_at(ed_ref(&a), gx, gy).is_some_and(|h| h.id == P_GRIP), "sideways {sideways}");
+            let keep = crate::status::status_keep(&a);
+            let t = now_ms();
+            crate::app::app_event(&mut a, &InEvent { type_: InType::TouchDown, x: gx, y: gy, t_ms: t, k_ms: t, ..Default::default() });
+            app_flush(&mut a);
+            let mut heads = 0;
+            for k in 1..=8u32 {
+                let f = k as f32 / 8.0;
+                let (x, y) = (gx + (to.0 - gx) * f, gy + (to.1 - gy) * f);
+                let tk = t + 80 * k;
+                crate::app::app_event(&mut a, &InEvent { type_: InType::TouchMove, x, y, t_ms: tk, k_ms: tk, ..Default::default() });
+                app_flush(&mut a);
+                let p = ed_ref(&a).panel;
+                let at = format!("sideways {sideways} step {k}: {p:?}");
+                let fast = fast_rects(&bar_presents());
+                assert!(!fast.is_empty(), "{at}");
+                // (the boxes, or the band, where the drag started: the look keeps them until the lift)
+                assert!(fast.iter().all(|f| keep.iter().all(|r| rect_subtract(rect_intersect(*f, *r), &[p]).is_empty())), "{at}: {fast:?}");
+                let head = rect_intersect(p, Rect::new(0, 0, a.w, band));
+                if !rect_is_empty(head) {
+                    heads += 1;
+                    assert_eq!(stale(&mut a, head).as_deref(), Some("0"), "{at}: its head on the panel, {fast:?}");
+                }
+            }
+            assert!(heads >= 4, "sideways {sideways}: {heads}");
+            crate::app::app_event(&mut a, &InEvent { type_: InType::TouchUp, x: to.0, y: to.1, t_ms: t + 800, k_ms: t + 800, ..Default::default() });
+            app_flush(&mut a);
+            let all = Rect::new(0, 0, a.w, a.h);
+            assert_eq!(stale(&mut a, all).as_deref(), Some("0"), "sideways {sideways}: settled at the lift");
+            crate::globalui::gui_status_items_for_test(None);
+        }
+    }
+
     // Live view's chip stands level with the toolbar's head, so with the toolbar near the top it crosses the band's
     // lower edge; a fast refresh below the band that meets it is joined with it at the flush (the chip is drawn over
     // what it covers for each present), and is cut at the band again after that join, so no fast refresh reaches the

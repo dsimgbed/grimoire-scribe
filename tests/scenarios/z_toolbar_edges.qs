@@ -41,6 +41,29 @@ wait 300
 expect editor.panel is expanded
 expect status.visible is 1
 expect editor.panel_rect is 1704 0 128 1734
+# Dragged along the top, the toolbar's head shows on the panel at every step: what the band's cut leaves out of each
+# drag frame's fast refresh, the toolbar's head, goes out on its own (#337).
+pen leave
+wait 1100
+waitfor display.stale.0.0.1860.2480 is 0
+finger 1 down 1737 30
+frame 100
+finger 1 move 1637 30
+frame 100
+expect editor.panel_rect is 1604 0 128 1734
+expect display.stale.1604.0.128.72 is 0
+finger 1 move 1537 30
+frame 100
+expect editor.panel_rect is 1504 0 128 1734
+expect display.stale.1504.0.128.72 is 0
+finger 1 up 1537 30
+frame
+wait 300
+expect editor.panel_rect is 1504 0 128 1734
+waitfor display.stale.0.0.1860.2480 is 0
+drag touch 1537 30 1737 30 5
+wait 300
+expect editor.panel_rect is 1704 0 128 1734
 # The foot on the bottom edge (2480 less the panel's 1734).
 drag touch 1737 40 1737 2470 5
 wait 300

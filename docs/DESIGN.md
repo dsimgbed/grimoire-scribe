@@ -1569,8 +1569,10 @@ drawable beneath, user dismisses to access that part of the screen."
   leaves their rects to them) and the pen (`status_band_at` is false on them), and a press look on one is sent whole.
   The bar's refreshes leave their rects to them: what a fast refresh may not reach is the strip but their rects
   (`status_keep`), the drawn bar is put back only there, and the padded pen mode's region keeps off the band's rows as
-  before. Until this, the band covered a pinned pen's taller toolbar from row 41 sideways and a toolbar dragged to the
-  top, and a pen contact on it wrote ink.
+  before; where a fast refresh's cut (one rect) leaves part of one out, as a drag of the toolbar along the bar's rows
+  does with its head, that part goes out right after as a fast refresh of its own (`status_cut_above`, app.rs `bar_cut`
+  and `dirty_next`), so the toolbar shows whole at every step of the drag. Until this, the band covered a pinned pen's
+  taller toolbar from row 41 sideways and a toolbar dragged to the top, and a pen contact on it wrote ink.
 - **No fast refresh reaches the band** while the bar is drawn over the page (`status_band_rows`: the bar's height,
   0 while it is hidden, in side mode, or while Settings, the Pages view, the Graph or a picker covers the page;
   `status_keep`, `status_below_band`): the pen's live frames are cut before they are composed (`show`), the lasso

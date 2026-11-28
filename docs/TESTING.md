@@ -3778,7 +3778,8 @@ the editor's Paper sheet starting under the band, New notebook leaving it whole)
 of the band and of side mode's boxes, the page kept first), editor.rs's (ink written under the bar goes into the page
 while every live frame starts at the band's lower edge; every other fast refresh in a notebook stops there too: one
 that reached into the bar's rows, a whole screen of them, a press under the bar, a selection bar button's press, the
-lasso, a frame that meets Live view's chip, the toolbar dragged to the top keeping its own rect; a pen contact under
+lasso, a frame that meets Live view's chip, the toolbar dragged to the top keeping its own rect, and dragged along the
+bar's rows upright and into side mode's corner showing whole on the panel at every step; a pen contact under
 the band writes on the page and presses no control there but the toolbar's and its popups'; the toolbar standing above
 the bar with a pinned pen from row 41 and dragged to row 0, upright, sideways with the page shown whole and sideways
 across the screen, drawn whole there, its press look whole, its button taking a finger and the pen; the band's groups
@@ -3798,7 +3799,8 @@ reopened still hidden, brought back, sideways in side mode, pinched in to the ba
 toolbar in the corner), `y_status_side_toolbar` (a pinned pen's toolbar beside Wi-Fi, its buttons in the bar's rows by
 finger and pen, then upright with Wi-Fi beside the toolbar on the band), `y_status_side_left_wide` (the toolbar on the
 left, the widest time moved under Wi-Fi),
-`z_toolbar_edges` (the toolbar at row 0 above the band, its buttons by finger and pen), `y_status_restart_1_upgrade_off`
+`z_toolbar_edges` (the toolbar at row 0 above the band, its buttons by finger and pen, its head on
+the panel at each step of a drag along the top), `y_status_restart_1_upgrade_off`
 to `y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it),
 `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in a fast frame) and `z_home_ruled`
 (the marks' ends, the panel dark at both ends of the outer rules). The Kindle's own part, the padded region's move in
@@ -3835,16 +3837,18 @@ display_fbink.rs, was compiled, never run. What only the panel shows:
    below). Remove `/mnt/us/grimoire/pen-mode` after.
 7. **Things under the bar, and the toolbar above it.** Drag the toolbar to the top, upright: it shows whole over the
    bar's rows, the band round it with no white corners at its top; its collapse button there works by a finger and by
-   the pen, the bar staying shown, and its press shows. While dragging, the band does not turn grainy. Pin a pen and
-   turn the Scribe sideways with Show the whole page off (the band across): the taller toolbar's head shows whole in the
-   bar's rows and its buttons work the same way. Open the tool picker with the toolbar at the top: its top shows whole
-   over the band and takes the pen. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to
-   its left, nothing of them under it or cut at its edge; with the tool picker open over them they are gone while it is
-   up, and back whole when it closes. With the bar shown, tap the pen on the band away from the toolbar: a small dot of
-   ink is written under the band, shown once the bar is hidden. Lasso some ink near the top, drawing the lasso up
-   through the bar: its line stops at the band's edge. Write a line from just under the band to the foot of the page and
-   lasso it: the selection's bar sits whole under the band. Open Paper sideways, and New notebook on the home upright
-   and sideways: each sheet starts below the band, its title whole, and the band is unbroken above it.
+   the pen, the bar staying shown, and its press shows. While dragging, the band does not turn grainy. Drag it along the
+   top to the left and back: its head (the grip and the collapse button) follows the finger at every step, with no gray
+   band showing where it is and no copy of it left behind where it was once it is let go. Pin a pen and turn the Scribe
+   sideways with Show the whole page off (the band across): the taller toolbar's head shows whole in the bar's rows and
+   its buttons work the same way. Open the tool picker with the toolbar at the top: its top shows whole over the band
+   and takes the pen. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to its left,
+   nothing of them under it or cut at its edge; with the tool picker open over them they are gone while it is up, and
+   back whole when it closes. With the bar shown, tap the pen on the band away from the toolbar: a small dot of ink is
+   written under the band, shown once the bar is hidden. Lasso some ink near the top, drawing the lasso up through the
+   bar: its line stops at the band's edge. Write a line from just under the band to the foot of the page and lasso it:
+   the selection's bar sits whole under the band. Open Paper sideways, and New notebook on the home upright and
+   sideways: each sheet starts below the band, its title whole, and the band is unbroken above it.
 8. **Side mode.** Turn a notebook sideways with Show the whole page on, in Gothic and Classic, at each bar size and on
    the 12-hour clock: no band over the page; the time and the date at the top left of the desk, Wi-Fi, Bluetooth and
    the battery at its top right, black (an off radio gray) on the desk's gray and easy to read at arm's length, with no

@@ -104,6 +104,11 @@ pub struct App {
     /// what waits to be flushed is only the second part of a refresh already counted (app_invalidate_uncounted):
     /// its Ui is not counted toward the cleaning Full, nor made it
     pub dirty_uncounted: bool,
+    /// refreshes that go out right after the one being flushed, each its own present (app_flush): the app's dirty
+    /// region is one rect, and these joined to it would refresh what lies between (#337: a notebook bar's heal away
+    /// from what else is flushed, the toolbar's part a fast refresh's cut at the bar left out); a Ui among them is
+    /// the second part of a refresh, not counted toward the cleaning Full
+    pub dirty_next: Vec<(Rect, RefreshMode)>,
     /// what fast refreshes left on the panel that only a flash wipes (display.rs, issue #11): the
     /// editor adds to it and cleans it; every Full, and a Clean over it, wipes it here at the flush
     pub du_wear: DuWear,
@@ -2654,9 +2659,23 @@ pub fn app_invalidate_all(a: &mut App, m: RefreshMode) {
     );
 }
 
-/// presents dirty rect (if any)
+/// presents dirty rect (if any), then each refresh that goes out right after it (dirty_next), alone
 pub fn app_flush(a: &mut App) {
     app_flush_in(a);
+    // (only once the present went out: a flush held back keeps them for the next; a few at most, as each follows a
+    // present of its own and asks for none)
+    for _ in 0..8 {
+        if a.dirty_next.is_empty() || !rect_is_empty(a.dirty) {
+            break;
+        }
+        let (r, m) = a.dirty_next.remove(0);
+        if m == RefreshMode::Ui {
+            app_invalidate_uncounted(a, r);
+        } else {
+            app_invalidate(a, r, m);
+        }
+        app_flush_in(a);
+    }
     work_pump_mark(); // (a present's waits are the panel's, not work that should pump)
 }
 
@@ -2748,7 +2767,7 @@ fn app_flush_in(a: &mut App) {
     // The chip, the notice and the toast joined in after band_keep cut a fast refresh to below a notebook bar's band:
     // cut again, so the band is never in one (the chip's own pixels there went out in grays: live_chip_sync).
     if m == RefreshMode::Fast {
-        a.dirty = crate::status::status_below_band(a, a.dirty);
+        bar_cut(a);
     }
     // (never the cleaning Full, nor a refresh with anything asked for in it)
     // (said only with its present: a flush that sends nothing, as after a settle with nothing to send, says nothing;
@@ -2793,8 +2812,8 @@ fn app_flush_in(a: &mut App) {
 // holds too. The display then never has the bar in a fast frame (display_fbink.rs, the RAM shadow and the settle's
 // record agree), and the padded pen mode's refresh region keeps clear of the band's rows (display_keep_top; side mode's
 // boxes keep their gap from the page instead, globalui.rs STATUS_SIDE_PAGE_GAP). The toolbar and the popups it opens
-// stand above the bar, and keep their rects. A look that changed since the screen took it is drawn again first
-// (editor_bar_heal).
+// stand above the bar, and keep their rects: what a fast refresh's cut leaves out of them goes out right after
+// (bar_cut). A look that changed since the screen took it is drawn again first (editor_bar_heal).
 fn band_keep(a: &mut App) {
     crate::editor::editor_bar_heal(a);
     let band = crate::status::status_band_rows(a);
@@ -2809,7 +2828,19 @@ fn band_keep(a: &mut App) {
     }
     crate::editor::editor_bar_over(a, touched);
     if a.dirty_mode == RefreshMode::Fast {
-        a.dirty = crate::status::status_below_band(a, a.dirty);
+        bar_cut(a);
+    }
+}
+
+// A fast refresh cut to the largest part clear of a notebook's bar (status.rs status_below_band); what the cut left out
+// of the toolbar or a popup it opened, which stand above the bar and keep their rects (a toolbar dragged through the
+// bar's rows: its head), goes out right after as a fast refresh of its own (dirty_next), so it shows on the panel as
+// the screen has it.
+fn bar_cut(a: &mut App) {
+    let before = a.dirty;
+    a.dirty = crate::status::status_below_band(a, before);
+    for r in crate::status::status_cut_above(a, before, a.dirty) {
+        a.dirty_next.push((r, RefreshMode::Fast));
     }
 }
 
