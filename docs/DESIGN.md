@@ -1613,8 +1613,12 @@ drawable beneath, user dismisses to access that part of the screen."
   and on every other screen nothing changes. The look is decided at rest (`bar_view`): a pinch's preview frames, and
   a pen's pan or zoom, keep the look the gesture started with (each box filled with the desk's gray, so the items
   never stand on the growing page), and its settle, which composes the whole screen, decides again; a drag of the
-  toolbar keeps the look of where the drag started. `editor_bar_heal` draws the bar again, in grays, wherever its look
-  changed since the screen took it (the toolbar put down, collapsed or grown by a pin, a setting changed).
+  toolbar keeps the look of where the drag started. `editor_bar_heal` draws the bar again where its look changed since
+  the screen took it (the toolbar put down, collapsed or grown by a pin, a popup opened over a group, a setting
+  changed) and refreshes that in grays: in side mode the boxes that changed, where they were and where they are, one
+  refresh in each margin and never the page's top between them; on the band the groups' old and new places. A part
+  goes out in the present that flush sends where that present holds it already, else on its own right after it
+  (app.rs `dirty_next`).
   Nothing covers the page's top: its rows are the page's for the pen and the finger (ink, a lasso, a selection, a page
   turn), and no fast refresh reaches a box (`status_keep`: a fast rect is cut beside or below a box, the most of the
   page kept, so a whole screen of a pinch's frames keeps the page and leaves the boxes' columns). The Kindle's padded

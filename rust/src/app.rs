@@ -2815,7 +2815,16 @@ fn app_flush_in(a: &mut App) {
 // stand above the bar, and keep their rects: what a fast refresh's cut leaves out of them goes out right after
 // (bar_cut). A look that changed since the screen took it is drawn again first (editor_bar_heal).
 fn band_keep(a: &mut App) {
-    crate::editor::editor_bar_heal(a);
+    for r in crate::editor::editor_bar_heal(a) {
+        // (each part of the heal in grays: with this present where it holds the part already, as this present where
+        // nothing else waits, else right after it, alone)
+        let flushed = rect_union(a.dirty, with(|s| s.self_dirty));
+        if rect_is_empty(flushed) {
+            app_invalidate(a, r, RefreshMode::Ui);
+        } else if !(a.dirty_mode.strength() >= RefreshMode::Ui.strength() && rect_contains_rect(a.dirty, r)) {
+            a.dirty_next.push((r, RefreshMode::Ui));
+        }
+    }
     let band = crate::status::status_band_rows(a);
     display_keep_top(band);
     let keep = crate::status::status_keep(a);

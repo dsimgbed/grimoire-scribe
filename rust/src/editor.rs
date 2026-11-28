@@ -4042,32 +4042,50 @@ pub fn editor_page_on_screen(a: &App) -> Rect {
 }
 
 /// The bar's look has changed since the screen took it (a toolbar put down in a box's corner, collapsed or grown by a
-/// pin, a view come to rest past where side mode starts or stops): the place of each look is composed again and
-/// refreshed in grays, once (app.rs app_flush, before each present).
-pub fn editor_bar_heal(a: &mut App) {
+/// pin, a popup opened over a group, a view come to rest past where side mode starts or stops): what changed is
+/// composed again, and returned for app.rs band_keep to refresh in grays, each part alone where it is not in what that
+/// flush sends anyway (the app's dirty region is one rect, and the parts together would refresh what lies between).
+/// The parts: on the band, the groups' old and new boxes, one rect in the band's rows; in side mode, the boxes that
+/// changed, one rect in each margin, never the page's top between them; from one look to another, both looks'
+/// places.
+pub fn editor_bar_heal(a: &mut App) -> Vec<Rect> {
     if a.scr != ScreenId::Editor || a.ed.as_deref().is_none_or(|s| !s.open) {
-        return;
+        return Vec::new();
     }
     let look = crate::status::status_look(a);
     let drawn = ed_ref(a).bar_drawn;
     if look == BarLook::Off || look == drawn {
-        return;
+        return Vec::new();
     }
-    let u = match (drawn, look) {
+    let parts: Vec<Rect> = match (drawn, look) {
         // (the band's groups moved, or one left or came back: their old and new boxes; the band between them is the
         // band's gray in both)
-        (BarLook::Band(o), BarLook::Band(n)) => (0..2)
+        (BarLook::Band(o), BarLook::Band(n)) => vec![(0..2)
             .filter(|&k| o.boxes()[k] != n.boxes()[k])
-            .fold(RECT_EMPTY, |u, k| rect_union(u, rect_union(o.boxes()[k], n.boxes()[k]))),
-        _ => rect_union(look.zone(a.w), drawn.zone(a.w)),
+            .fold(RECT_EMPTY, |u, k| rect_union(u, rect_union(o.boxes()[k], n.boxes()[k])))],
+        // (a box that moved, or whose group a popup left out or gave back, where it was and where it is, joined in
+        // its margin)
+        (BarLook::Side(o), BarLook::Side(n)) => {
+            let mut margins = [RECT_EMPTY; 2];
+            for k in 0..2 {
+                if (o.boxes()[k], o.out[k]) == (n.boxes()[k], n.out[k]) {
+                    continue;
+                }
+                for (sd, b) in [(o, o.boxes()[k]), (n, n.boxes()[k])] {
+                    let m = &mut margins[usize::from(b.x + b.w > sd.page_l)];
+                    *m = rect_union(*m, b);
+                }
+            }
+            margins.to_vec()
+        }
+        _ => vec![rect_union(look.zone(a.w), drawn.zone(a.w))],
     };
-    if rect_is_empty(u) {
-        ed(a).bar_drawn = look;
-        return;
+    let parts: Vec<Rect> = parts.into_iter().filter(|r| !rect_is_empty(*r)).collect();
+    for r in &parts {
+        compose(a, *r);
     }
-    compose(a, u);
     ed(a).bar_drawn = look;
-    app_invalidate(a, u, RefreshMode::Ui);
+    parts
 }
 
 /// Whether compose draws the notebook's page now, and so the bar over it (#337): not while Settings, the picture
@@ -16876,9 +16894,9 @@ mod tests {
     // The band's groups stand clear of the toolbar and of the popups it opens (#337): put down in the band's rows near
     // Wi-Fi, Bluetooth and the battery (a pinned pen's toolbar from row 41, the toolbar at row 0; upright, sideways
     // with the page across the screen, zoomed in sideways in the top right corner), the toolbar has that group step
-    // aside, whole, gui_gap clear of it, nothing of it left where it was, in one grays refresh with the toolbar's own;
-    // the tool picker opened over the group leaves it out while it is up (nothing of it beside the picker), and back
-    // whole once it closes; the toolbar dragged away has it back home.
+    // aside, whole, gui_gap clear of it, nothing of it left where it was, its old and new place refreshed in grays
+    // apart from the toolbar's; the tool picker opened over the group leaves it out while it is up (nothing of it
+    // beside the picker), and back whole once it closes; the toolbar put away from both groups has it back home.
     #[cfg(feature = "sim")]
     #[test]
     fn the_bands_groups_stand_clear_of_the_toolbar_and_its_popups() {
@@ -16899,26 +16917,37 @@ mod tests {
                 let _ = bar_presents();
             }
             let band = gui_status_h();
-            let BarLook::Band(home) = crate::status::status_look(&a) else { panic!("{at}") };
-            let ink = (screen_dark(&a, home.left), screen_dark(&a, home.right));
+            let (lw, rw) = crate::globalui::gui_status_side_widths();
+            let home = crate::globalui::StatusBand { left: Rect::new(50, 0, lw, band), right: Rect::new(a.w - 50 - rw, 0, rw, band) };
+            // (as it starts: a pinned pen's toolbar sideways stands from row 41 already)
+            let BarLook::Band(start) = crate::status::status_look(&a) else { panic!("{at}") };
+            let ink = (screen_dark(&a, start.left), screen_dark(&a, start.right));
             assert!(ink.0 > 100 && ink.1 > 100, "{at}: {ink:?}");
             // put down at the top right
             let x = if zoom != 1.0 { a.w } else { ed_ref(&a).panel.x };
+            let before = ed_ref(&a).panel;
             move_panel_to(&mut a, x, y, RefreshMode::Ui);
             app_flush(&mut a);
             let p = ed_ref(&a).panel;
             assert_eq!(p.y, y, "{at}");
             let BarLook::Band(moved) = crate::status::status_look(&a) else { panic!("{at}") };
             assert_eq!(moved.left, home.left, "{at}");
-            assert_eq!(moved.right, Rect::new(p.x - g - home.right.w, 0, home.right.w, band), "{at}");
+            assert_eq!(moved.right, Rect::new(p.x - g - rw, 0, rw, band), "{at}");
             assert_eq!((screen_dark(&a, moved.left), screen_dark(&a, moved.right)), ink, "{at}: whole");
             let end = moved.right.x + moved.right.w;
             assert_eq!(screen_dark(&a, Rect::new(end, 0, p.x - end, band)), 0, "{at}: nothing between it and the toolbar");
             if p.x + p.w < a.w {
                 assert_eq!(screen_dark(&a, Rect::new(p.x + p.w, 0, a.w - p.x - p.w, band)), 0, "{at}: nothing right of it");
             }
+            // (the toolbar's old and new place in one grays refresh, the group's old and new place in it or its own)
             let presents = bar_presents();
-            assert_eq!(presents.matches("ui ").count(), 1, "{at}: {presents}");
+            let ui: Vec<Rect> = presents.split(", ").filter_map(|e| e.strip_prefix("ui ")).map(|e| {
+                let n: Vec<i32> = e.split(' ').map(|v| v.parse().unwrap()).collect();
+                Rect::new(n[0], n[1], n[2], n[3])
+            }).collect();
+            let (trail, moved_from) = (rect_union(before, p), rect_union(start.right, moved.right));
+            assert!(ui.contains(&trail) && ui.iter().all(|u| *u == trail || *u == moved_from), "{at}: {presents}");
+            assert!(start == moved || ui.iter().any(|u| rect_contains_rect(*u, moved_from)), "{at}: {presents}");
             assert!(!presents.contains("fast"), "{at}: {presents}");
             assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"), "{at}");
             // the tool picker over the group: left out while it is up
@@ -16939,8 +16968,8 @@ mod tests {
             assert_eq!(crate::status::status_look(&a), BarLook::Band(moved), "{at}");
             assert_eq!(screen_dark(&a, moved.right), ink.1, "{at}: back whole");
             assert_eq!(stale(&mut a, i32::MAX).as_deref(), Some("0"), "{at}");
-            // dragged down off the band's rows: home again
-            move_panel_to(&mut a, p.x, 300, RefreshMode::Ui);
+            // put away from both groups: home again
+            move_panel_to(&mut a, p.x - 700, y, RefreshMode::Ui);
             app_flush(&mut a);
             assert_eq!(crate::status::status_look(&a), BarLook::Band(home), "{at}");
             assert_eq!(screen_dark(&a, home.right), ink.1, "{at}");
@@ -17077,7 +17106,10 @@ mod tests {
         assert!(screen_dark(&a, moved.right) > 100, "drawn where it moved to");
         let tb = ed_ref(&a).panel;
         assert_eq!(screen_dark(&a, Rect::new(sd.right.x, 0, tb.x - sd.right.x, 72)), 0, "and gone from where it was");
-        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
+        // (both margins on the panel as the screen has them; the stroke at the page's top settles at its own pause)
+        for m in ["display.stale.0.0.542.1860", "display.stale.1938.0.542.1860"] {
+            assert_eq!(crate::sim_sdl::display_stale_read(&mut a, m).as_deref(), Some("0"), "{m}");
+        }
         finger_tap(&mut a, 100.0, 108.0, t + 1400);
         assert!(!visible(&a));
         finger_tap(&mut a, 100.0, 108.0, t + 1800);
@@ -17087,8 +17119,8 @@ mod tests {
 
     // Side mode's refreshes (#337): the minute's (editor_tick) and a tap's are its two boxes alone, each its own grays
     // refresh (the app's dirty region is one rect, and the two together would be one refresh across the top of the
-    // page), counted once toward the cleaning flash; where both boxes are in one margin (the toolbar in the right
-    // group's corner) one refresh of both.
+    // page), counted once toward the cleaning flash; a group moved by the toolbar put down in its corner is refreshed
+    // where it went on its own; where both boxes are in one margin one refresh of both.
     #[cfg(feature = "sim")]
     #[test]
     fn side_modes_boxes_refresh_each_alone_and_count_once() {
@@ -17123,11 +17155,16 @@ mod tests {
         let p = bar_presents();
         assert!(p.starts_with("full ") && p.ends_with(&rect(sd.right)), "{p}");
         assert_eq!(a.ui_refreshes_since_full, 0);
-        // both boxes in the left margin: one refresh of both
+        // the toolbar put down in the top right corner: its old and new place in one grays refresh (the right box's
+        // old place inside it), and the right group's new place under the time its own, never one refresh across the
+        // page's top between them
+        let before = ed_ref(&a).panel;
         move_panel_to(&mut a, 2480, 0, RefreshMode::Ui);
         app_flush(&mut a);
-        let _ = bar_presents();
         let BarLook::Side(moved) = crate::status::status_look(&a) else { panic!() };
+        assert_eq!(bar_presents(), format!("{}, {}", rect(rect_union(before, ed_ref(&a).panel)), rect(moved.right)));
+        assert_eq!(crate::sim_sdl::display_stale_read(&mut a, "display.stale.0.0.2480.1860").as_deref(), Some("0"));
+        // both boxes in the left margin: one refresh of both
         assert!(moved.one_margin());
         crate::status::status_toggle(&mut a);
         app_flush(&mut a);
