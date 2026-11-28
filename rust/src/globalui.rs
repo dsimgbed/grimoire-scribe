@@ -1313,26 +1313,27 @@ pub fn gui_status_group_widths() -> (i32, i32) {
 }
 
 thread_local! {
-    /// The right group's items the device has (a battery read once, Bluetooth's helper, Wi-Fi's) and when they were
-    /// last looked at (status_presence).
-    static PRESENCE: Cell<(u32, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
+    /// Whether Bluetooth's helper is there and when that was last looked at (status_presence).
+    static BT_PRESENCE: Cell<(u32, bool)> = const { Cell::new((0, false)) };
 }
 
-/// Which of the right group's items the device has, looked at again every half minute as the battery is
-/// (battery_cached): a notebook's bar asks at every flush (editor.rs editor_bar_heal), and whether Bluetooth's
-/// helper is there is a look at a file.
+/// Which of the right group's items the device has: a battery once one was read and Wi-Fi's helper, both known in
+/// memory and taken as they are now, so the group's box makes room for a battery as soon as one has been read; and
+/// Bluetooth's helper, looked at again every half minute as the battery is (battery_cached), since a notebook's bar
+/// asks at every flush (editor.rs editor_bar_heal) and that is a look at a file.
 fn status_presence() -> (bool, bool, bool) {
     const REFRESH_MS: u32 = 30_000;
-    PRESENCE.with(|cell| {
-        let (at, items) = cell.get();
+    let bluetooth = BT_PRESENCE.with(|cell| {
+        let (at, present) = cell.get();
         let now = now_ms();
         if at != 0 && now.wrapping_sub(at) < REFRESH_MS {
-            return items;
+            return present;
         }
-        let items = (BATTERY_SEEN.with(|s| s.get()), bt_present(), wifi_available());
-        cell.set((now.max(1), items));
-        items
-    })
+        let present = bt_present();
+        cell.set((now.max(1), present));
+        present
+    });
+    (BATTERY_SEEN.with(|s| s.get()), bluetooth, wifi_available())
 }
 
 fn status_group_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i32, i32) {
@@ -1850,6 +1851,28 @@ mod tests {
         // a device with no radios and no battery read has no right group
         gui_status_items_for_test(None);
         assert_eq!(status_group_widths_for((false, false, false)).1, 0);
+        gui_status_style(1, false);
+    }
+
+    // The right group's box makes room for a battery as soon as one has been read (#337): a battery read for the first
+    // time after the box was last measured (a read at start that failed, then one that works) widens the box at the
+    // next look, the next flush's (editor.rs editor_bar_heal, which draws the group again in it), not up to half a
+    // minute later, so the group is not left drawn wider than its box beside the toolbar.
+    #[test]
+    fn the_right_groups_box_takes_a_battery_from_its_first_read() {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        gui_status_style(0, false);
+        gui_status_items_for_test(None);
+        BATTERY_SEEN.with(|s| s.set(false));
+        // (the unit tests have no battery, no Bluetooth helper and no Wi-Fi helper)
+        assert_eq!(status_presence(), (false, false, false));
+        assert_eq!(gui_status_group_widths().1, 0, "no battery read yet: no right group");
+        // the first battery read that works (battery_cached)
+        BATTERY_SEEN.with(|s| s.set(true));
+        let (_, rw) = gui_status_group_widths();
+        assert_eq!(rw, status_group_widths_for((true, false, false)).1, "the battery's room at once");
+        assert!(rw > 0);
         gui_status_style(1, false);
     }
 
