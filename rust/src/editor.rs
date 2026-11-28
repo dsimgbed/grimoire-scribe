@@ -596,6 +596,10 @@ pub struct EditorState {
     zink: Option<crate::zotero_ink::InkSyncState>,
     /// a background Sync ink (zk-sync ink-pull / ink-upsert / push) is running for this editor
     zink_busy: bool,
+    /// the first pass's summary while its follow-up pass runs (InkSyncOutcome.rerun): one toast says both
+    zink_carry: Option<crate::zotero_ink::InkSyncSummary>,
+    /// the sync in progress runs on the main thread (the blocking control), so its follow-up does too
+    zink_blocking: bool,
     zbar_press: Press,
     /// Link to... (linkbar.rs in pick mode): where a new link goes, while its area waits (lm Pick)
     lt: LinkBar,
@@ -1587,6 +1591,7 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
     let page_count = src.page_count.max(src.pages.len() as u32);
     let map = crate::zotero_ink::pdf_page_index_map(&papers, page_count);
     let mut local = Vec::new();
+    let mut local_hl = Vec::new();
     let mut fresh = Vec::new();
     let mut live: Vec<u32> = Vec::new();
     for (i, pdf) in map.iter().enumerate() {
@@ -1595,15 +1600,16 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
         let Some(&pid) = s.nb.page_ids.get(i) else { continue };
         live.push(pid);
         let stamp = store_page_stamp(&s.nb, pid);
-        let buckets = if i as i32 == s.index {
+        let (buckets, hls) = if i as i32 == s.index {
             match s.open_page() {
-                Some(p) => crate::zotero_ink::page_local_buckets(p, pid, pi, geom, dpi),
+                Some(p) => crate::zotero_ink::page_local_sync(p, pid, pi, geom, dpi),
                 None => continue,
             }
         } else {
             let Some(st) = stamp.as_deref() else { continue }; // no page file: a blank page, no ink
-            if let Some(ps) = state.page_stamps.iter().find(|ps| ps.page_id == pid && ps.stamp == st && ps.buckets.iter().all(|b| b.2 == pi)) {
+            if let Some(ps) = state.page_stamps.iter().find(|ps| ps.page_id == pid && ps.stamp == st && ps.buckets.iter().all(|b| b.2 == pi) && ps.highlights.iter().all(|h| h.1 == pi)) {
                 local.extend(crate::zotero_ink::local_buckets_from_stamp(ps));
+                local_hl.extend(crate::zotero_ink::local_highlights_from_stamp(ps));
                 continue;
             }
             let mut out: Option<Box<Page>> = None;
@@ -1611,7 +1617,7 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
                 continue;
             }
             match out.as_deref() {
-                Some(p) => crate::zotero_ink::page_local_buckets(p, pid, pi, geom, dpi),
+                Some(p) => crate::zotero_ink::page_local_sync(p, pid, pi, geom, dpi),
                 None => continue,
             }
         };
@@ -1620,9 +1626,11 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
                 page_id: pid,
                 stamp: st,
                 buckets: buckets.iter().map(|b| (b.bucket.clone(), b.hash.clone(), b.page_index, b.width, b.color.clone())).collect(),
+                highlights: hls.iter().map(|h| (h.hash.clone(), h.page_index)).collect(),
             });
         }
         local.extend(buckets);
+        local_hl.extend(hls);
     }
     state.page_stamps.retain(|ps| live.contains(&ps.page_id));
     let nb_dir = crate::zotero_sync::notebook_dir_verified(s.nb.id.as_str())
@@ -1634,6 +1642,7 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
         state,
         local,
         fresh_stamps: fresh,
+        highlights: local_hl,
     })
 }
 
@@ -1680,10 +1689,185 @@ fn zotero_ink_sync_blocking(a: &mut App) -> bool {
         }
     };
     let nb_id = job.nb_id.clone();
+    ed(a).zink_blocking = true;
     let res = crate::zotero_sync::run_ink_sync(job);
     let ok = res.is_ok();
     editor_zotero_ink_sync_done(a, &nb_id, res);
+    if let Some(s) = a.ed.as_deref_mut() {
+        s.zink_blocking = false;
+    }
     ok
+}
+
+/// Start the follow-up pass of a sync (InkSyncOutcome.rerun), carrying the first pass's summary; false when it did
+/// not start (the caller then reports the first pass alone).
+fn zotero_ink_follow_up(a: &mut App, first: &crate::zotero_ink::InkSyncSummary) -> bool {
+    ed(a).zink_carry = Some(first.clone());
+    let started = if ed_ref(a).zink_blocking {
+        match zotero_ink_sync_job(a) {
+            Ok(job) => {
+                let nb_id = job.nb_id.clone();
+                let res = crate::zotero_sync::run_ink_sync(job);
+                editor_zotero_ink_sync_done(a, &nb_id, res);
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        zotero_ink_sync_start(a)
+    };
+    if !started {
+        ed(a).zink_carry = None;
+    }
+    started
+}
+
+/// A follow-up pass's summary with the first pass's added in.
+fn zotero_ink_merge_carry(a: &mut App, s: &mut crate::zotero_ink::InkSyncSummary) {
+    if let Some(c) = a.ed.as_deref_mut().and_then(|e| e.zink_carry.take()) {
+        s.up += c.up;
+        s.down += c.down;
+        s.conflicts += c.conflicts;
+        s.erased += c.erased;
+        s.offline |= c.offline;
+        s.pushed |= c.pushed;
+    }
+}
+
+/// The targets of page `pid` applied to `p`: (strokes removed, targets that removed something).
+fn zotero_erase_page(p: &mut Page, pid: u32, targets: &[crate::zotero_ink::EraseTarget], src: &ZoteroNotebookSource, dpi: f32) -> (usize, u32) {
+    let (mut strokes, mut done) = (0usize, 0u32);
+    for t in targets.iter().filter(|t| t.page_id == pid) {
+        if let Some(g) = src.pages.iter().find(|g| g.page_index == t.page_index) {
+            let n = crate::zotero_ink::page_erase_matching(p, pid, t.page_index, g, dpi, &t.what);
+            if n > 0 {
+                strokes += n;
+                done += 1;
+            }
+        }
+    }
+    (strokes, done)
+}
+
+/// Executes a sync's confirmed remote deletions on the open notebook's pages (main thread, before the new state is
+/// adopted): per page the file is backed up to zotero-erased/ first, a bucket is erased only while it still hashes to
+/// what was synced, and the page's stamp is dropped from `out.state` (the sidecar is saved again).
+fn zotero_ink_erase(a: &mut App, out: &mut crate::zotero_sync::InkSyncOutcome) {
+    let dpi = a.dpi;
+    let targets = std::mem::take(&mut out.erase);
+    out.summary.erased = 0;
+    let mut pids: Vec<u32> = Vec::new();
+    for t in &targets {
+        if !pids.contains(&t.page_id) {
+            pids.push(t.page_id);
+        }
+    }
+    let Some(src) = ed_ref(a).zotero_src.clone() else { return };
+    let nb_dir = crate::zotero_sync::notebook_dir_verified(ed_ref(a).nb.id.as_str()).unwrap_or_default();
+    let mut touched: Vec<u32> = Vec::new();
+    let mut done_targets = 0u32;
+    for pid in pids {
+        let Some(idx) = ed_ref(a).nb.page_ids.iter().position(|&p| p == pid) else { continue };
+        let is_open = idx as i32 == ed_ref(a).index && ed_ref(a).open_page().is_some();
+        if is_open && !save_page(a) {
+            continue;
+        }
+        let s = ed_ref(a);
+        if nb_dir.is_empty() {
+            continue;
+        }
+        let file = store_page_file_path(&s.nb, pid);
+        if !std::path::Path::new(&file).is_file() {
+            continue; // no page file: nothing to erase
+        }
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let bdir = format!("{nb_dir}/zotero-erased");
+        let bak = format!("{bdir}/p{pid}-{ms}.qpg");
+        let backed = std::fs::create_dir_all(&bdir).is_ok()
+            && std::fs::OpenOptions::new().write(true).create_new(true).open(&bak).is_ok()
+            && std::fs::copy(&file, &bak).is_ok();
+        if !backed {
+            qlog!("zotero: erase skipped for page %u: backup failed", pid);
+            continue;
+        }
+        let mut removed = 0usize;
+        let mut loaded: Option<Box<Page>> = None;
+        let mut in_mem = false;
+        {
+            let s = ed(a);
+            if let Some(e) = s.hist.iter().position(|e| e.page_id == pid && e.page.is_some()) {
+                in_mem = true;
+                if let Some(p) = s.hist[e].page.as_deref_mut() {
+                    if !p.readonly {
+                        let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi);
+                        removed += n;
+                        done_targets += d;
+                    }
+                }
+                if removed > 0 {
+                    history_clear(&mut s.hist[e].h);
+                }
+            }
+        }
+        if !in_mem {
+            let s = ed_ref(a);
+            if store_load_page(&s.nb, idx as i32, s.pgw, s.pgh, &mut loaded) != 0 {
+                continue;
+            }
+            if let Some(p) = loaded.as_deref_mut() {
+                if p.readonly {
+                    continue;
+                }
+                let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi);
+                removed += n;
+                done_targets += d;
+            }
+        }
+        if removed == 0 {
+            let _ = std::fs::remove_file(&bak); // nothing was erased: the backup this call made is not needed
+            continue;
+        }
+        if in_mem {
+            if is_open {
+                mark_changed(ed(a));
+                save_page(a);
+            } else {
+                // a page kept in memory but not open: written now, nothing else saves it
+                let s = ed_ref(a);
+                let ok = s.hist.iter().find(|e| e.page_id == pid).and_then(|e| e.page.as_deref()).is_some_and(|p| store_save_page(&s.nb, idx as i32, p) == 0);
+                if !ok {
+                    qlog!("zotero: erase not saved for page %u", pid);
+                }
+            }
+        } else if let Some(p) = loaded.as_deref() {
+            let s = ed_ref(a);
+            if store_save_page(&s.nb, idx as i32, p) != 0 {
+                qlog!("zotero: erase not saved for page %u", pid);
+                continue;
+            }
+        }
+        qlog!("zotero: erased %u stroke(s) on page %u (deleted in Zotero)", removed as u32, pid);
+        touched.push(pid);
+    }
+    out.summary.erased = done_targets; // what was really erased (a page drawn on since, or unsaved, is skipped)
+    if touched.is_empty() {
+        return;
+    }
+    out.state.page_stamps.retain(|ps| !touched.contains(&ps.page_id));
+    let saved = if nb_dir.is_empty() {
+        Ok(())
+    } else {
+        crate::zotero_ink::ink_sync_save_in_dir(&nb_dir, &out.state)
+    };
+    if let Err(e) = saved {
+        out.save_error = Some(crate::zotero_sync::scrub_error_message(&e));
+    }
+    if touched.iter().any(|&p| ed_ref(a).page == Some(p)) {
+        zotero_ink_redraw(a);
+    }
 }
 
 /// Phase 4: a Sync ink finished (background or blocking): adopt its state, repaint the overlays, say what it did.
@@ -1698,12 +1882,16 @@ pub fn editor_zotero_ink_sync_done(
     app_notice_clear(a, NoticeKey::Zotero);
     let here = editor_has_open(a, nb_id) && ed_ref(a).zotero_src.is_some();
     match result {
-        Ok(out) => {
+        Ok(mut out) => {
+            if here && !out.erase.is_empty() {
+                zotero_ink_erase(a, &mut out);
+            }
             let mut msg = crate::zotero_ink::summary_toast(&out.summary);
             if let Some(e) = out.save_error.as_deref() {
                 qlog!("zotero: zotero_ink_sync.json not written for %s: %s", nb_id, &crate::zotero_sync::scrub_error_message(e));
                 msg.push_str(" (state not saved)");
             }
+            let rerun = out.rerun;
             if here {
                 let s = ed(a);
                 let changed = s.zink.as_ref().is_none_or(|old| {
@@ -1714,10 +1902,22 @@ pub fn editor_zotero_ink_sync_done(
                     zotero_ink_register(ed_ref(a));
                     zotero_ink_redraw(a);
                 }
+                // One follow-up pass at most (the carry marks it), so a page the stamp cache skipped is sent now, not
+                // on the next tap.
+                if rerun && out.save_error.is_none() && ed_ref(a).zink_carry.is_none() && zotero_ink_follow_up(a, &out.summary) {
+                    return;
+                }
+            }
+            if out.save_error.is_none() {
+                zotero_ink_merge_carry(a, &mut out.summary);
+                msg = crate::zotero_ink::summary_toast(&out.summary);
             }
             app_toast(a, &msg, 3000);
         }
         Err(e) => {
+            if let Some(s) = a.ed.as_deref_mut() {
+                s.zink_carry = None;
+            }
             let m = crate::zotero_sync::scrub_error_message(&e.message());
             qlog!("zotero: ink sync failed for %s: %s", nb_id, &m);
             app_toast(a, &format!("Zotero sync failed: {m}"), 4000);

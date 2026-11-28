@@ -1123,6 +1123,11 @@ fn page_path(nb: &NotebookInfo, pid: u32) -> String {
     cformat!("%s/notebooks/%s/p%u.qpg", &g_root(), &nb.id, pid)
 }
 
+/// The page file of page `pid` of notebook `nb` (it may not exist: a blank page has none).
+pub fn store_page_file_path(nb: &NotebookInfo, pid: u32) -> String {
+    page_path(nb, pid)
+}
+
 fn write_page_at(path: &str, p: &Page) -> i32 {
     let mut data = Vec::new();
     if page_serialize(p, &mut data) != 0 {

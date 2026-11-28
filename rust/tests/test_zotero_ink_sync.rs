@@ -86,10 +86,26 @@ if not args:
     fail("usage", 2)
 cmd = args[0]
 
-if cmd == "ink-pull":
+def pub_hl(h):
+    o = dict(h)
+    o.pop("deleted", None)
+    o.pop("dirty", None)
+    return o
+
+if cmd == "capabilities":
+    if os.path.exists(os.path.join(H, "oldzk")):
+        fail("unknown command", 2)
+    sys.stdout.write(json.dumps({"schema_version": 1, "features": ["ink-pull.deleted-since", "ink-upsert.highlight"]}))
+elif cmd == "ink-pull":
     local_only = "--local-only" in args
     if offline and not local_only:
         fail("network error: connection refused apiKey=SECRET123 (https://api.zotero.org/users/1/items?key=SECRET123)")
+    since = "--deleted-since" in args
+    if since and not local_only:
+        import time
+        t0 = time.time()
+        while os.path.exists(os.path.join(H, "hold")) and time.time() - t0 < 20:
+            time.sleep(0.05)
     st = load()
     ink = []
     for r in st["ink"]:
@@ -97,10 +113,19 @@ if cmd == "ink-pull":
             continue
         o = dict(r)
         o.pop("deleted", None)
-        o["conflict"] = False
+        o["conflict"] = bool(r.get("conflict", False))
+        o["conflictOf"] = r.get("conflictOf", "")
+        o["localOnly"] = bool(r.get("localOnly", False))
         ink.append(o)
     out = {"schema_version": 1, "attachment_key": args[1], "synced": not local_only, "ink": ink,
-           "highlights": st["highlights"], "other_counts": {"note": 0, "image": 0, "text": 0}}
+           "highlights": [pub_hl(h) for h in st["highlights"] if not h.get("deleted")],
+           "other_counts": {"note": 0, "image": 0, "text": 0}}
+    if since and not local_only:
+        out["deleted_checked"] = True
+        out["deleted_keys"] = st.get("deleted_keys", [])
+    else:
+        out["deleted_checked"] = False
+        out["deleted_keys"] = []
     sys.stdout.write(json.dumps(out))
 elif cmd == "ink-upsert":
     st = load()
@@ -123,9 +148,53 @@ elif cmd == "ink-upsert":
             r["deleted"] = True
             r["dirty"] = True
 
+    hby = {h["key"]: h for h in st["highlights"]}
     for i, a in enumerate(payload.get("annotations", [])):
         key = a.get("key", "")
         paths = a.get("paths", [])
+        if a.get("type") == "highlight":
+            rects = [[rnd(v) for v in r] for r in a.get("rects", [])]
+            if key and key in hby:
+                h = hby[key]
+                if rects == []:
+                    if h.get("deleted"):
+                        act = "unchanged"
+                    else:
+                        if h["version"] == 0:
+                            st["highlights"] = [x for x in st["highlights"] if x["key"] != key]
+                        else:
+                            h["deleted"] = True; h["dirty"] = True
+                        act = "deleted"
+                elif h["rects"] == rects and h["color"] == a["color"] and h["pageIndex"] == a["pageIndex"]:
+                    act = "unchanged"
+                else:
+                    h.update({"rects": rects, "color": a["color"], "pageIndex": a["pageIndex"], "dirty": True})
+                    act = "updated"
+                res.append({"index": i, "key": key, "action": act, "version": h["version"], "dirty": h.get("dirty", False)})
+                counts[act] += 1
+                continue
+            if rects == []:
+                res.append({"index": i, "key": key, "action": "unchanged", "version": 0, "dirty": False})
+                counts["unchanged"] += 1
+                continue
+            hit = None
+            for h in st["highlights"]:
+                if not h.get("deleted") and h["key"] not in matched and h["rects"] == rects and h["color"] == a["color"] and h["pageIndex"] == a["pageIndex"]:
+                    hit = h; break
+            if hit is None:
+                k = key or mint(st)
+                hit = {"key": k, "version": 0, "type": "highlight", "pageIndex": a["pageIndex"],
+                       "pageLabel": str(a["pageIndex"] + 1), "sortIndex": a.get("sortIndex") or sort_index(a["pageIndex"]),
+                       "color": a["color"], "text": a.get("text", ""), "comment": a.get("comment", ""),
+                       "tags": a.get("tags", []), "rects": rects, "dirty": True}
+                st["highlights"].append(hit); hby[k] = hit
+                act = "created"
+            else:
+                act = "unchanged"
+            matched.add(hit["key"])
+            res.append({"index": i, "key": hit["key"], "action": act, "version": hit["version"], "dirty": hit.get("dirty", False)})
+            counts[act] += 1
+            continue
         if key:
             r = by_key.get(key)
             if r is not None:
@@ -187,6 +256,15 @@ elif cmd == "ink-upsert":
                 counts["created"] += 1
     for k in payload.get("delete_keys", []):
         r = by_key.get(k)
+        h = hby.get(k)
+        if r is None and h is not None and not h.get("deleted"):
+            if h["version"] == 0:
+                st["highlights"] = [x for x in st["highlights"] if x["key"] != k]
+            else:
+                h["deleted"] = True; h["dirty"] = True
+            res.append({"key": k, "action": "deleted", "version": h["version"], "dirty": True})
+            counts["deleted"] += 1
+            continue
         if r is None or r.get("deleted"):
             res.append({"key": k, "action": "unchanged", "version": 0, "dirty": False})
             counts["unchanged"] += 1
@@ -216,6 +294,15 @@ elif cmd == "push":
             r["dirty"] = False
         keep.append(r)
     st["ink"] = keep
+    keeph = []
+    for h in st["highlights"]:
+        if h.get("deleted"):
+            continue
+        if h.get("dirty"):
+            h["version"] = v
+            h["dirty"] = False
+        keeph.append(h)
+    st["highlights"] = keeph
     save(st)
     sys.stdout.write("pushed\n")
 elif cmd == "_edit":
@@ -227,6 +314,31 @@ elif cmd == "_edit":
             r["paths"] = [[rnd(v) + 10.0 for v in p] for p in r["paths"]]
             r["version"] = mx + 1
             r["dirty"] = False
+    save(st)
+elif cmd == "_delete":
+    # a confirmed remote permanent delete of KEY: row gone, key listed by /deleted
+    st = load()
+    st["ink"] = [r for r in st["ink"] if r["key"] != args[1]]
+    st["highlights"] = [h for h in st["highlights"] if h["key"] != args[1]]
+    st.setdefault("deleted_keys", []).append(args[1])
+    save(st)
+elif cmd == "_vanish":
+    # KEY disappears without /deleted knowing (unconfirmed)
+    st = load()
+    st["ink"] = [r for r in st["ink"] if r["key"] != args[1]]
+    st["highlights"] = [h for h in st["highlights"] if h["key"] != args[1]]
+    save(st)
+elif cmd == "_conflict":
+    # a dirty Grimoire key deleted remotely: zk-sync's removeKey leaves a local-only conflict copy
+    st = load()
+    for r in list(st["ink"]):
+        if r["key"] == args[1]:
+            st["ink"].remove(r)
+            c = dict(r)
+            c.update({"key": "CNFC222" + ALPHA[st["seq"] % len(ALPHA)], "version": 0, "dirty": False,
+                      "conflict": True, "conflictOf": args[1], "localOnly": True})
+            st["seq"] += 1
+            st["ink"].append(c)
     save(st)
 else:
     fail("unknown command", 2)
@@ -288,9 +400,20 @@ impl Mock {
             let _ = std::fs::remove_file(&f);
         }
     }
+    fn flag(&self, name: &str, on: bool) {
+        let f = self.dir().join(name);
+        if on {
+            std::fs::write(&f, b"1").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
     fn remote_edit(&self, key: &str) {
+        self.cmd("_edit", key);
+    }
+    fn cmd(&self, name: &str, key: &str) {
         let st = std::process::Command::new(&self.bin)
-            .args(["_edit", key])
+            .args([name, key])
             .env("ZK_HOME", &self.home)
             .status()
             .unwrap();
@@ -590,12 +713,12 @@ fn test_2_simplify_width_exclusion() {
     check!(page.strokes.len() == 4);
 
     let buckets = page_local_buckets(&page, 7, 3, &g, DPI);
-    check!(buckets.len() == 2); // eraser + floor marker excluded
+    check!(buckets.len() == 1); // eraser + floor marker excluded; the highlighter is a highlight, not a bucket
     check!(buckets.iter().all(|b| b.page_id == 7 && b.page_index == 3));
 
     let pen_b = buckets.iter().find(|b| b.color == "#000000");
     let hl_b = buckets.iter().find(|b| b.color == ZOTERO_HIGHLIGHTER_COLOR);
-    check!(pen_b.is_some() && hl_b.is_some());
+    check!(pen_b.is_some() && hl_b.is_none());
     if let Some(b) = pen_b {
         let paths = b.paths.as_ref().expect("paths loaded");
         check!(paths.len() == 1);
@@ -616,11 +739,7 @@ fn test_2_simplify_width_exclusion() {
         check!(b.bucket == format!("#000000|{:.2}", b.width));
         check!(b.hash.len() == 16 && b.hash.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
-    if let Some(b) = hl_b {
-        check!(b.bucket.starts_with("#ffd400|"));
-        check!(b.paths.as_ref().is_some_and(|p| p.len() == 1 && p[0].len() == 4));
-        check!(b.width > 0.5);
-    }
+    check!(grimoire::zotero_ink::page_local_highlights(&page, 7, 3, &g, DPI).len() == 1);
     // the width clamp
     check_near!(width_px_to_pt(0.0001, &fit), 0.5, 1e-9);
     check_near!(width_px_to_pt(1.0e9, &fit), 200.0, 1e-9);
@@ -964,6 +1083,294 @@ fn test_7_bar_layout_and_screenshots(a: &mut App, mock: &Mock) {
     a.settings.status_corner = orig_status_corner;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Phase 5: highlights, precise erase, remote deletions
+// ---------------------------------------------------------------------------------------------
+
+/// A straight stroke of `tool` along `pts`, `size_mm` wide.
+fn poly_stroke(tool: ToolKind, pts: &[(f32, f32)], size_mm: f32, seed: u32) -> Box<Stroke> {
+    let mut prm = ToolParams::default();
+    tool_params_default(tool, &mut prm);
+    prm.size_min_mm = size_mm;
+    prm.size_max_mm = size_mm;
+    let mut s = stroke_new(tool, &prm, seed);
+    let mut k = 0;
+    for w in pts.windows(2) {
+        for j in 0..16 {
+            let f = j as f32 / 16.0;
+            let pt = PenSample {
+                x: w[0].0 + (w[1].0 - w[0].0) * f,
+                y: w[0].1 + (w[1].1 - w[0].1) * f,
+                pressure: 0.8,
+                t_ms: k * 8,
+                ..Default::default()
+            };
+            stroke_append(&mut s, &pt, DPI);
+            k += 1;
+        }
+    }
+    if let Some(l) = pts.last() {
+        stroke_append(&mut s, &PenSample { x: l.0, y: l.1, pressure: 0.8, t_ms: k * 8, ..Default::default() }, DPI);
+    }
+    s
+}
+
+fn ink_line(y: f32, seed: u32) -> Box<Stroke> {
+    poly_stroke(TOOL_BALLPOINT, &[(300.0, y), (900.0, y)], 0.6, seed)
+}
+
+fn hl_line(y: f32, seed: u32) -> Box<Stroke> {
+    poly_stroke(TOOL_HIGHLIGHTER, &[(300.0, y), (900.0, y)], 6.0, seed)
+}
+
+/// Rewrite page `idx` of `nb` from `strokes` (a Zotero-bound document-image page keeps its paper).
+fn write_page(nb: &NotebookInfo, idx: i32, base_id: u32, strokes: Vec<Box<Stroke>>) {
+    let mut pg = page_new(W, H, paper_image(PAPER_ROLE_DOCUMENT, base_id + idx as u32));
+    for s in strokes {
+        page_add(&mut pg, s);
+    }
+    assert_eq!(store_save_page(nb, idx, &pg), 0);
+}
+
+fn stroke_count_on_disk(nb: &NotebookInfo, idx: i32) -> usize {
+    let mut out: Option<Box<Page>> = None;
+    assert_eq!(store_load_page(nb, idx, W, H, &mut out), 0);
+    out.map(|p| p.strokes.len()).unwrap_or(0)
+}
+
+fn nb_dir_of(nb: &NotebookInfo) -> PathBuf {
+    Path::new(&std::env::var("GRIMOIRE_TEST_STORE").unwrap_or_default()).join("notebooks").join(nb.id.as_str())
+}
+
+fn backups(nb: &NotebookInfo) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(nb_dir_of(nb).join("zotero-erased"))
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn mock_state(mock: &Mock) -> String {
+    std::fs::read_to_string(mock.dir().join("state.json")).unwrap_or_default()
+}
+
+fn test_9_partial_erase_updates(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb("Ink Precise", "ATTINK09", 2, 0x901);
+    write_page(&nb, 1, 0x901, vec![ink_line(900.0, 1)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.len() == 1);
+    let key = st.local[0].key.clone();
+    // the precise eraser cut the middle of the line (an erase stroke, the ink stays in the file)
+    write_page(
+        &nb,
+        1,
+        0x901,
+        vec![ink_line(900.0, 1), poly_stroke(TOOL_ERASER, &[(600.0, 800.0), (600.0, 1000.0)], 3.0, erase_seed(TOOL_ERASER, 3))],
+    );
+    let t = sync(a);
+    check!(t.contains("synced"));
+    let ups = mock.upsert_files();
+    check!(ups.len() == 2);
+    check!(ups[1].contains(&format!("\"key\":\"{key}\"")));
+    let paths = ups[1].split("\"paths\":").nth(1).unwrap_or("");
+    check!(paths.starts_with("[[") && paths.contains("],["));
+    check!(mock.result(2).contains("\"updated\": 1"));
+    check!(stroke_count_on_disk(&nb, 1) == 2); // nothing local was removed
+    check!(sync(a) == "Zotero: up to date");
+}
+
+fn test_10_highlighter_is_a_highlight(a: &mut App, mock: &Mock) {
+    // an old Grimoire uploaded a highlighter stroke as #ffd400 ink: that binding goes away
+    mock.reset(
+        r##"{"ink":[{"key":"OLDY2222","version":3,"pageIndex":0,"paths":[[100,300,200,320]],"width":25.0,"color":"#ffd400","comment":"","tags":[],"sortIndex":"00000|000000|00300","pageLabel":"1","dirty":false}],"highlights":[],"seq":0,"pushes":0,"upserts":0}"##,
+    );
+    let nb = make_pdf_nb("Ink Highlight", "ATTINK10", 2, 0xA01);
+    write_page(&nb, 0, 0xA01, vec![hl_line(700.0, 1)]);
+    let old = InkSyncState {
+        schema_version: 1,
+        attachment_key: "ATTINK10".to_string(),
+        local: vec![InkBinding {
+            key: "OLDY2222".to_string(),
+            page_id: nb.page_ids[0],
+            page_index: 0,
+            bucket: "#ffd400|25.00".to_string(),
+            hash: grimoire::zotero_ink::canonical_hash(0, 25.0, "#ffd400", &[vec![100.0, 300.0, 200.0, 320.0]]),
+            version: 3,
+        }],
+        ..Default::default()
+    };
+    check!(ink_sync_save(nb.id.as_str(), &old).is_ok());
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let ups = mock.upsert_files();
+    check!(ups.len() == 1);
+    check!(ups[0].contains("\"type\":\"highlight\"") && ups[0].contains("\"rects\":[["));
+    check!(ups[0].contains("\"delete_keys\":[") && ups[0].contains("OLDY2222"));
+    check!(!ups[0].contains("\"paths\":[["));
+    let state = mock_state(mock);
+    check!(state.contains("\"type\": \"highlight\"") && !state.contains("OLDY2222"));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.is_empty() && st.local_highlights.len() == 1);
+    check!(probe_n(a, "editor.zotero.ink.highlights") == 0); // Grimoire's own highlight is not drawn twice
+    check!(probe_n(a, "editor.zotero.ink.remote") == 0);
+    check!(sync(a) == "Zotero: up to date");
+    check!(mock.count("ink-upsert") == 1);
+}
+
+/// Two pages (0 open, 1 not open), one ink line each, synced; both keys returned.
+fn two_synced_pages(a: &mut App, mock: &Mock, name: &str, att: &str, base: u32) -> (NotebookInfo, Vec<String>) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb(name, att, 2, base);
+    write_page(&nb, 0, base, vec![ink_line(700.0, 1)]);
+    write_page(&nb, 1, base, vec![ink_line(900.0, 2)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.len() == 2 && st.local.iter().all(|b| b.version > 0));
+    let keys = st.local.iter().map(|b| b.key.clone()).collect();
+    (nb, keys)
+}
+
+fn test_11_confirmed_remote_delete_erases(a: &mut App, mock: &Mock) {
+    let (nb, keys) = two_synced_pages(a, mock, "Ink Erase", "ATTINK11", 0xB01);
+    check!(probe_n(a, "editor.strokes") == 1 && stroke_count_on_disk(&nb, 1) == 1);
+    for k in &keys {
+        mock.cmd("_delete", k);
+    }
+    let t = sync(a);
+    check!(t.contains("erased"));
+    check!(mock.calls().iter().any(|l| l.starts_with("ink-pull") && l.contains("--deleted-since")));
+    check!(probe_n(a, "editor.strokes") == 0); // open page
+    check!(stroke_count_on_disk(&nb, 1) == 0); // non-open page
+    let b = backups(&nb);
+    check!(b.len() == 2 && b.iter().all(|n| n.ends_with(".qpg") && n.starts_with('p')));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.is_empty());
+    check!(mock.count("ink-upsert") == 1); // nothing re-uploaded
+    check!(sync(a) == "Zotero: up to date");
+}
+
+fn test_12_remote_delete_with_local_change_is_conflict(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb("Ink Conflict Del", "ATTINK12", 2, 0xC01);
+    write_page(&nb, 1, 0xC01, vec![ink_line(900.0, 1)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let k = ink_sync_load(nb.id.as_str()).unwrap().local[0].key.clone();
+    mock.cmd("_delete", &k);
+    write_page(&nb, 1, 0xC01, vec![ink_line(900.0, 1), ink_line(1000.0, 2)]); // drawn more meanwhile
+    let t = sync(a);
+    check!(t.contains("conflict"));
+    check!(!t.contains("erased"));
+    check!(stroke_count_on_disk(&nb, 1) == 2);
+    check!(backups(&nb).is_empty());
+    let ups = mock.upsert_files();
+    check!(ups.len() == 2 && ups[1].contains("\"key\":\"\""));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.len() == 1 && st.local[0].key != k);
+}
+
+fn test_13_missing_key_unconfirmed_is_recreated(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb("Ink Vanish", "ATTINK13", 2, 0xD01);
+    write_page(&nb, 1, 0xD01, vec![ink_line(900.0, 1)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let k = ink_sync_load(nb.id.as_str()).unwrap().local[0].key.clone();
+    mock.cmd("_vanish", &k); // gone, but /deleted does not list it
+    let t = sync(a);
+    check!(!t.contains("erased"));
+    // the page came from the stamp cache: the same tap's follow-up pass reads it and sends the strokes again
+    check!(stroke_count_on_disk(&nb, 1) == 1);
+    check!(backups(&nb).is_empty());
+    check!(mock.count("ink-upsert") == 2);
+    check!(mock_state(mock).contains("\"paths\""));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.len() == 1);
+}
+
+fn test_14_drawn_since_the_job_is_not_erased(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb("Ink Race", "ATTINK14", 2, 0xE01);
+    open_nb(a, &nb);
+    draw_sample_ink(a, 700.0, 1);
+    check!(sync(a).contains("synced"));
+    let k = ink_sync_load(nb.id.as_str()).unwrap().local[0].key.clone();
+    mock.cmd("_delete", &k);
+    // the sync is under way (held in ink-pull) while the user draws more with the same pen
+    mock.flag("hold", true);
+    zk_bg_reset();
+    check!(editor_zotero_control(a, "ink.sync", ""));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    draw_sample_ink(a, 1000.0, 1);
+    check!(probe_n(a, "editor.strokes") == 2);
+    mock.flag("hold", false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while probe_n(a, "editor.zotero.ink.busy") == 1 && std::time::Instant::now() < deadline {
+        app_tick(a, now_ms());
+        app_flush(a);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    check!(probe_n(a, "editor.zotero.ink.busy") == 0);
+    check!(probe_n(a, "editor.strokes") == 2); // nothing erased
+    check!(backups(&nb).is_empty());
+    check!(!probe(a, "toast").contains("erased"));
+    // the bucket is simply uploaded again
+    check!(sync(a).contains("synced"));
+    check!(mock.count("ink-upsert") == 2);
+    check!(probe_n(a, "editor.strokes") == 2);
+}
+
+fn test_15_orphan_conflict_copy_deleted(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    let nb = make_pdf_nb("Ink Orphan", "ATTINK15", 2, 0xF01);
+    write_page(&nb, 1, 0xF01, vec![ink_line(900.0, 1)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let k = ink_sync_load(nb.id.as_str()).unwrap().local[0].key.clone();
+    mock.cmd("_conflict", &k);
+    check!(mock_state(mock).contains("CNFC222"));
+    let t = sync(a);
+    check!(t.contains("conflict") && !t.contains("erased"));
+    check!(!mock_state(mock).contains("CNFC222")); // the copy was deleted...
+    // (one tap: its follow-up pass reads the page the stamp cache skipped and sends its strokes)
+    let state = mock_state(mock);
+    check!(state.contains("\"paths\"")); // ...and the strokes are up again under a new key
+    check!(probe_n(a, "editor.zotero.ink.remote") == 0); // never drawn as someone else's ink
+    check!(stroke_count_on_disk(&nb, 1) == 1 && backups(&nb).is_empty());
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.remote_ink.is_empty() && st.local.len() == 1 && st.local[0].key != k);
+    check!(sync(a) == "Zotero: up to date");
+}
+
+fn test_16_old_zk_sync_no_highlights_no_erase(a: &mut App, mock: &Mock) {
+    mock.reset(SEED_EMPTY);
+    mock.flag("oldzk", true);
+    let nb = make_pdf_nb("Ink Old ZK", "ATTINK16", 2, 0x1001);
+    write_page(&nb, 0, 0x1001, vec![ink_line(700.0, 1), hl_line(1000.0, 2)]);
+    write_page(&nb, 1, 0x1001, vec![ink_line(900.0, 3)]);
+    open_nb(a, &nb);
+    check!(sync(a).contains("synced"));
+    let ups = mock.upsert_files();
+    check!(ups.len() == 1 && !ups[0].contains("highlight") && ups[0].contains("\"paths\":[["));
+    check!(!mock.calls().iter().any(|l| l.contains("--deleted-since")));
+    let st = ink_sync_load(nb.id.as_str()).unwrap();
+    check!(st.local.len() == 2 && st.local_highlights.is_empty());
+    for b in st.local.iter() {
+        mock.cmd("_delete", &b.key);
+    }
+    let t = sync(a);
+    check!(!t.contains("erased"));
+    check!(!mock.calls().iter().any(|l| l.contains("--deleted-since")));
+    check!(probe_n(a, "editor.strokes") == 2 && stroke_count_on_disk(&nb, 1) == 1);
+    check!(backups(&nb).is_empty());
+    mock.flag("oldzk", false);
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--list") {
         println!("zotero_ink_sync: test");
@@ -1014,6 +1421,14 @@ fn main() {
     run_test("test_6_offline", || test_6_offline(&mut a, &mock));
     run_test("test_7_bar_layout_and_screenshots", || test_7_bar_layout_and_screenshots(&mut a, &mock));
     run_test("test_8_background_sync_tap", || test_8_background_sync_tap(&mut a, &mock));
+    run_test("test_9_partial_erase_updates", || test_9_partial_erase_updates(&mut a, &mock));
+    run_test("test_10_highlighter_is_a_highlight", || test_10_highlighter_is_a_highlight(&mut a, &mock));
+    run_test("test_11_confirmed_remote_delete_erases", || test_11_confirmed_remote_delete_erases(&mut a, &mock));
+    run_test("test_12_remote_delete_with_local_change_is_conflict", || test_12_remote_delete_with_local_change_is_conflict(&mut a, &mock));
+    run_test("test_13_missing_key_unconfirmed_is_recreated", || test_13_missing_key_unconfirmed_is_recreated(&mut a, &mock));
+    run_test("test_14_drawn_since_the_job_is_not_erased", || test_14_drawn_since_the_job_is_not_erased(&mut a, &mock));
+    run_test("test_15_orphan_conflict_copy_deleted", || test_15_orphan_conflict_copy_deleted(&mut a, &mock));
+    run_test("test_16_old_zk_sync_no_highlights_no_erase", || test_16_old_zk_sync_no_highlights_no_erase(&mut a, &mock));
 
     font_set_overflow_hook(None);
     let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

@@ -947,12 +947,40 @@ fn checked_stdout(out: &CmdOutput, what: &str) -> Result<(), ZkSyncError> {
     Ok(())
 }
 
+/// `zk-sync capabilities`: what this zk-sync can do. Any failure (an old zk-sync lacks the command) = nothing.
+pub fn zk_sync_capabilities() -> crate::zotero_ink::SyncCaps {
+    let cfg = zk_sync_config();
+    let Ok(out) = run_zk_sync(&cfg, &["capabilities"], cfg.local_timeout_ms) else {
+        return Default::default();
+    };
+    if out.code != 0 || out.stdout.contains(&0) {
+        return Default::default();
+    }
+    let Ok(text) = std::str::from_utf8(&out.stdout) else { return Default::default() };
+    crate::zotero_ink::SyncCaps {
+        highlights: text.contains("\"ink-upsert.highlight\""),
+        deletions: text.contains("\"ink-pull.deleted-since\""),
+    }
+}
+
 /// `zk-sync ink-pull <key> [--local-only]`: ink + highlight annotations for an attachment.
 pub fn zk_sync_ink_pull(attachment_key: &str, local_only: bool) -> Result<ZkInkPull, ZkSyncError> {
+    zk_sync_ink_pull_since(attachment_key, local_only, None)
+}
+
+/// ink-pull with `--deleted-since N` (only when not local-only and `deleted_since` is given).
+pub fn zk_sync_ink_pull_since(
+    attachment_key: &str,
+    local_only: bool,
+    deleted_since: Option<u64>,
+) -> Result<ZkInkPull, ZkSyncError> {
     check_att_key(attachment_key)?;
     let cfg = zk_sync_config();
     let out = if local_only {
         run_zk_sync(&cfg, &["ink-pull", attachment_key, "--local-only"], cfg.local_timeout_ms)?
+    } else if let Some(n) = deleted_since {
+        let n = n.to_string();
+        run_zk_sync(&cfg, &["ink-pull", attachment_key, "--deleted-since", &n], cfg.network_timeout_ms)?
     } else {
         run_zk_sync(&cfg, &["ink-pull", attachment_key], cfg.network_timeout_ms)?
     };
@@ -1073,6 +1101,7 @@ pub struct InkSyncJob {
     pub state: InkSyncState,
     pub local: Vec<LocalBucket>,
     pub fresh_stamps: Vec<PageStamp>,
+    pub highlights: Vec<crate::zotero_ink::LocalHighlight>,
     /// The notebook's directory, resolved on the main thread (the store root is per thread): where a background
     /// run writes zotero_ink_sync.json. Empty = resolve from nb_id (only works on the store's own thread).
     pub nb_dir: String,
@@ -1084,6 +1113,11 @@ pub struct InkSyncOutcome {
     pub state: InkSyncState,
     pub summary: InkSyncSummary,
     pub save_error: Option<String>,
+    /// Local strokes a confirmed remote deletion asks the editor to erase (checked against the page again there).
+    pub erase: Vec<crate::zotero_ink::EraseTarget>,
+    /// A page came from the stamp cache but needed its strokes (a re-upload or a create): its stamp is dropped, and a
+    /// second pass, which reads it, finishes the work. The editor runs that pass at once.
+    pub rerun: bool,
 }
 
 fn ink_now_ms() -> u64 {
@@ -1097,7 +1131,19 @@ fn ink_now_ms() -> u64 {
 pub fn run_ink_sync(job: InkSyncJob) -> Result<InkSyncOutcome, ZkSyncError> {
     let att = job.attachment_key.as_str();
     let mut offline = false;
-    let pull = match zk_sync_ink_pull(att, false) {
+    let caps = zk_sync_capabilities();
+    let since = if caps.deletions {
+        job.state
+            .local
+            .iter()
+            .map(|b| b.version)
+            .chain(job.state.local_highlights.iter().map(|b| b.version))
+            .filter(|&v| v > 0)
+            .min()
+    } else {
+        None
+    };
+    let pull = match zk_sync_ink_pull_since(att, false, since) {
         Ok(p) => p,
         Err(e @ (ZkSyncError::InvalidArgument(_) | ZkSyncError::Unavailable(_))) => return Err(e),
         Err(_) => {
@@ -1105,7 +1151,13 @@ pub fn run_ink_sync(job: InkSyncJob) -> Result<InkSyncOutcome, ZkSyncError> {
             zk_sync_ink_pull(att, true)?
         }
     };
-    let plan = plan_ink_sync(&job.state, &pull, &job.local);
+    let plan = plan_ink_sync(
+        &job.state,
+        &pull,
+        &job.local,
+        &job.highlights,
+        caps,
+    );
     let result = if !plan.payload.is_empty() {
         Some(zk_sync_ink_upsert(att, &plan.payload)?)
     } else {
@@ -1155,7 +1207,10 @@ pub fn run_ink_sync(job: InkSyncJob) -> Result<InkSyncOutcome, ZkSyncError> {
                     .suppressed
                     .iter()
                     .any(|s| s.page_id == fs.page_id && &s.bucket == bucket && &s.hash == hash)
-        });
+        }) && fs
+            .highlights
+            .iter()
+            .all(|(hash, _)| st.local_highlights.iter().any(|b| b.page_id == fs.page_id && &b.hash == hash));
         stamps.retain(|s| s.page_id != fs.page_id);
         if covered {
             stamps.push(fs.clone());
@@ -1173,7 +1228,9 @@ pub fn run_ink_sync(job: InkSyncJob) -> Result<InkSyncOutcome, ZkSyncError> {
         crate::zotero_ink::ink_sync_save_in_dir(&job.nb_dir, &st)
     };
     let save_error = saved.err().map(|e| scrub_error_message(&e));
-    Ok(InkSyncOutcome { nb_id: job.nb_id, state: st, summary, save_error })
+    let erase_pages: Vec<u32> = plan.erase.iter().map(|t| t.page_id).collect();
+    let rerun = plan.stale_pages.iter().any(|p| !erase_pages.contains(p));
+    Ok(InkSyncOutcome { nb_id: job.nb_id, state: st, summary, save_error, erase: plan.erase.clone(), rerun })
 }
 
 // ---- non-blocking single-flight background runner for UI ----
