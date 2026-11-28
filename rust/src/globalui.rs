@@ -91,11 +91,11 @@ pub const GUI_GRAY_RULE: u8 = 140;
 const STATUS_SCALE: [f32; 3] = [0.92, 1.0, 1.18];
 
 /// The gray of the status bar's band (#337), behind the whole bar on every screen: one of the panel's sixteen
-/// levels (11 x 17), so a grays refresh shows it flat. It is one level darker than the desk a notebook's page
-/// lies on (205, which the panel shows as 204), so sideways the band stays apart from the desk beside the page.
-pub const GUI_GRAY_STATUS_BAND: u8 = 187;
+/// levels (12 x 17), so a grays refresh shows it flat. It is the panel level of the desk a notebook's page lies
+/// on (205, which the panel shows as 204), so sideways the band and the desk beside the page are one gray.
+pub const GUI_GRAY_STATUS_BAND: u8 = 204;
 
-/// The gray of a status bar icon whose radio is off (Wi-Fi or Bluetooth): a panel level (6 x 17) five levels
+/// The gray of a status bar icon whose radio is off (Wi-Fi or Bluetooth): a panel level (6 x 17) six levels
 /// darker than the band and six lighter than the black of one that is on, so it reads on the band and tells
 /// off from on.
 pub const GUI_GRAY_STATUS_OFF: u8 = 102;
@@ -1385,14 +1385,16 @@ mod tests {
         ui_set_theme(UiTheme::Gothic);
     }
 
-    // The status bar stands on a band of gray 187 (#337, the owner's pick: "204 or even a step darker") its full
-    // width and height, at every size, in both themes, upright and sideways, and on nothing below it: a panel level,
-    // so a grays refresh shows it flat. The time and the date are black on it, an off radio's icon gray 102 (five
-    // levels darker than the band: it reads, and tells off from the black of on), the battery's body the band's gray.
+    // The status bar stands on a band of gray 204 (#337: 187 first, then one panel level lighter after the owner's
+    // test on the device) its full width and height, at every size, in both themes, upright and sideways, and on
+    // nothing below it: a panel level, so a grays refresh shows it flat. The time and the date are black on it, an
+    // off radio's icon gray 102 (six levels darker than the band: it reads, and tells off from the black of on), the
+    // battery's body the band's gray.
     #[test]
     fn the_status_bar_stands_on_a_band_of_one_panel_gray_its_full_width_and_height() {
         ui_init(300.0);
         assert_eq!(font_init(), 0);
+        assert_eq!(GUI_GRAY_STATUS_BAND, 204);
         assert_eq!(GUI_GRAY_STATUS_BAND % 17, 0);
         assert_eq!(GUI_GRAY_STATUS_OFF % 17, 0);
         assert!(GUI_GRAY_STATUS_BAND - GUI_GRAY_STATUS_OFF >= 4 * 17 && GUI_GRAY_STATUS_OFF >= 4 * 17);

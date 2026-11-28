@@ -1538,12 +1538,13 @@ moves everything under the header with it, and upright the cards stay two rows a
 in the status bar. Status bar background drawn over any elements below but still drawable beneath, user dismisses to
 access that part of the screen."
 
-- **The band.** Every screen's status bar stands on one gray, `GUI_GRAY_STATUS_BAND` (187, a panel level: 11 x 17),
-  its full width and height. The owner chose "204 or even a step darker": 187 is one level darker than the desk a
-  notebook's page lies on (205, which the panel shows as 204), so sideways the band stays apart from the desk beside
-  the page. On it the time (Bold) and the date (Regular) are black, the percent black, the battery black with its
-  body the band's gray, Wi-Fi and Bluetooth black while on and `GUI_GRAY_STATUS_OFF` (102, 6 x 17: five levels
-  darker than the band, six lighter than black) while off.
+- **The band.** Every screen's status bar stands on one gray, `GUI_GRAY_STATUS_BAND` (204, a panel level: 12 x 17),
+  its full width and height. The owner chose "204 or even a step darker", and after a build at 187 on the device,
+  "one step lighter on the gray": 204. That is the panel level of the desk a notebook's page lies on (205, which
+  the panel shows as 204), so sideways the band and the desk on either side of the page are one gray, and the band
+  reads as part of that frame; the desk is unchanged. On it the time (Bold) and the date (Regular) are black, the
+  percent black, the battery black with its body the band's gray, Wi-Fi and Bluetooth black while on and
+  `GUI_GRAY_STATUS_OFF` (102, 6 x 17: six levels darker than the band, six lighter than black) while off.
 - **Over a notebook's page.** `compose` draws the bar last, over the page and whatever else reaches the strip (the
   toolbar dragged to the top, a card, a menu); `status_reserved` stays 0, so the page keeps the whole screen beneath
   it. Ink written in the strip goes into the page, neither refused nor moved, and shows when the bar is hidden. A

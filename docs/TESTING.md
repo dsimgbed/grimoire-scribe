@@ -3768,7 +3768,7 @@ shows:
 ## 2.3, the status bar's band and the home's rules edge to edge (issue #337): device checks
 
 Not run on a Scribe. The Mac's tests hold the drawing, the refreshes and the taps: globalui.rs's unit tests (the band
-of gray 187 the bar's full width and height at every size, both themes, upright and sideways, the time and the date
+of gray 204 the bar's full width and height at every size, both themes, upright and sideways, the time and the date
 each black in its own box, and an off radio in gray 102 on it), library.rs's (the title and foot rules from x 0 to
 the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and the
 editor's Paper sheet starting under the band, New notebook leaving it whole), editor.rs's (ink written under the bar
@@ -3788,7 +3788,7 @@ was compiled, never run. What only the panel shows:
    edge to edge, even (no dots, no stripes, no lighter or darker patches), the time, the date, the percent and the
    battery black on it and easy to read at arm's length; Wi-Fi black while on and gray while off; Bluetooth gray
    while it is off, still plain to see. Sideways the band runs across the whole width. In a notebook turned sideways
-   the band is a shade darker than the gray beside the page, and the two read apart. With Invert colors on, the band
+   the band is the same gray as the desk beside the page, with no seam where they meet. With Invert colors on, the band
    turns dark and the items light, and they read.
 2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
    upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
