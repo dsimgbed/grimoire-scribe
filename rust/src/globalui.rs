@@ -933,8 +933,17 @@ fn battery_cached() -> Option<Battery> {
         }
         let b = battery_from_sysfs("/sys/class/power_supply");
         cell.set((now, b.map_or(-1, |b| b.percent), b.is_some_and(|b| b.charging)));
+        if b.is_some() {
+            BATTERY_SEEN.with(|s| s.set(true));
+        }
         b
     })
+}
+
+thread_local! {
+    /// A battery was read once: side mode's box for the right group keeps its room from then on (#337), so a read
+    /// that fails now and then never narrows it.
+    static BATTERY_SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The status bar's battery: the pixel-art kind of shape (a body with its terminal and a fill by
@@ -971,11 +980,49 @@ pub fn gui_status_bar(c: &mut Canvas, aw: i32, now: i64) {
     gui_status_bar_in(c, aw, now, true, true);
 }
 
-/// The notebook's status bar (#337): the same band, drawn over the page and anything else there. The
-/// page goes on beneath it (ink written there stays in the page), and a tap on the bar hides it for as
-/// long as the notebook is open (status.rs), which shows that part of the page.
-pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64) {
-    gui_status_bar_in(c, aw, now, true, true);
+/// The notebook's status bar (#337): the same band, drawn over the page and anything else there but what stands
+/// above the bar (`above`: the toolbar, a popup it opened), around which the band is drawn, never over it. The page
+/// goes on beneath it (ink written there stays in the page), and a tap on the bar hides it (status.rs), which shows
+/// that part of the page.
+pub fn gui_status_bar_over_page(c: &mut Canvas, aw: i32, now: i64, above: &[Rect]) {
+    let h = gui_status_h();
+    let m = gui_margin();
+    let band = GUI_GRAY_STATUS_BAND;
+    let items = status_items();
+    status_under_save(c, aw, h);
+    let clip = c.clip;
+    for piece in rect_subtract(Rect::new(0, 0, aw, h), above) {
+        c.clip = rect_intersect(clip, piece);
+        if rect_is_empty(c.clip) {
+            continue;
+        }
+        canvas_fill(c, Rect::new(0, 0, aw, h), band);
+        status_left_group(Some(&mut *c), m, 0, h, now, aw / 2);
+        status_right_group(Some(&mut *c), aw - m, 0, h, true, band, items);
+    }
+    c.clip = clip;
+    strip_save(&STATUS_DRAWN, c, aw, h);
+}
+
+/// The notebook's band (#337) inside `under` alone, where something that stands above the bar (the toolbar, a popup it
+/// opened) is drawn next, over it: its edges, blended with what is under them, take the band's gray, as they would
+/// over any other gray. Nothing is kept of it (gui_status_bar_over_page keeps the bar).
+pub fn gui_status_band_under(c: &mut Canvas, aw: i32, now: i64, under: &[Rect]) {
+    let h = gui_status_h();
+    let m = gui_margin();
+    let band = GUI_GRAY_STATUS_BAND;
+    let items = status_items();
+    let clip = c.clip;
+    for r in under {
+        c.clip = rect_intersect(clip, rect_intersect(*r, Rect::new(0, 0, aw, h)));
+        if rect_is_empty(c.clip) {
+            continue;
+        }
+        canvas_fill(c, Rect::new(0, 0, aw, h), band);
+        status_left_group(Some(&mut *c), m, 0, h, now, aw / 2);
+        status_right_group(Some(&mut *c), aw - m, 0, h, true, band, items);
+    }
+    c.clip = clip;
 }
 
 /// The same bar with only the connection icons at the right: kept for the retired corner's callers.
@@ -1059,7 +1106,29 @@ struct StatusItems {
     wifi: Option<bool>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A unit test's items for the bar's right end (the machine running it has no battery or radios of a Kindle's).
+    static TEST_ITEMS: Cell<Option<StatusItems>> = const { Cell::new(None) };
+}
+
+/// A unit test's battery (its percent), Bluetooth and Wi-Fi for the bar from now on, each on; None for the
+/// machine's own again.
+#[cfg(test)]
+pub(crate) fn gui_status_items_for_test(items: Option<(i32, bool, bool)>) {
+    let items = items.map(|(percent, bluetooth, wifi)| StatusItems {
+        battery: Some(Battery { percent, charging: false }),
+        bluetooth: bluetooth.then_some(true),
+        wifi: wifi.then_some(true),
+    });
+    TEST_ITEMS.with(|t| t.set(items));
+}
+
 fn status_items() -> StatusItems {
+    #[cfg(test)]
+    if let Some(items) = TEST_ITEMS.with(|t| t.get()) {
+        return items;
+    }
     StatusItems {
         battery: battery_cached(),
         bluetooth: bt_present().then(|| bt_state() != BtState::Stopped),
@@ -1072,8 +1141,6 @@ fn gui_status_bar_in(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bool)
 }
 
 fn gui_status_bar_items(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bool, items: StatusItems) {
-    let scale = status_scale();
-    let u = |v: f32| ui_px(v * scale);
     let h = gui_status_h();
     let m = gui_margin();
     let band = GUI_GRAY_STATUS_BAND;
@@ -1082,54 +1149,293 @@ fn gui_status_bar_items(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bo
         canvas_fill(c, Rect::new(0, 0, aw, h), band);
     }
     if clock {
-        let mut time = String::new();
-        format_clock_short(now, status_style().1, &mut time, 64);
-        let time_px = u(38.0);
-        let time_w = font_measure(FontFace::Bold, time_px as f32, &time) + u(2.0);
-        font_draw_left(c, FontFace::Bold, time_px as f32, Rect::new(m, 0, time_w, h), &time, 0);
-        let mut date = String::new();
-        format_date_short(now, &mut date, 64);
-        let date_x = m + time_w + u(18.0);
-        // (black on the band, as the time is: the face tells the date from the time)
-        font_draw_left(
-            c,
-            FontFace::Regular,
-            u(32.0) as f32,
-            Rect::new(date_x, 0, (aw / 2 - date_x).max(0), h),
-            &date,
-            0,
-        );
+        status_left_group(Some(&mut *c), m, 0, h, now, aw / 2);
     }
+    status_right_group(Some(&mut *c), aw - m, 0, h, clock, if fill { band } else { 255 }, items);
+    if fill && clock {
+        strip_save(&STATUS_DRAWN, c, aw, h);
+    }
+}
+
+/// The time and the date from x, in rows y..y + h, the date's text ending by date_end; returns the group's width,
+/// the date's own included. With no canvas it only measures.
+fn status_left_group(c: Option<&mut Canvas>, x: i32, y: i32, h: i32, now: i64, date_end: i32) -> i32 {
+    let u = |v: f32| ui_px(v * status_scale());
+    let mut time = String::new();
+    format_clock_short(now, status_style().1, &mut time, 64);
+    let time_px = u(38.0);
+    let time_w = font_measure(FontFace::Bold, time_px as f32, &time) + u(2.0);
+    let mut date = String::new();
+    format_date_short(now, &mut date, 64);
+    let date_px = u(32.0);
+    let date_x = x + time_w + u(18.0);
+    if let Some(c) = c {
+        font_draw_left(c, FontFace::Bold, time_px as f32, Rect::new(x, y, time_w, h), &time, 0);
+        // (black on the band, as the time is: the face tells the date from the time)
+        font_draw_left(c, FontFace::Regular, date_px as f32, Rect::new(date_x, y, (date_end - date_x).max(0), h), &date, 0);
+    }
+    date_x + font_measure(FontFace::Regular, date_px as f32, &date) - x
+}
+
+/// Wi-Fi, Bluetooth and (with `clock`) the battery and its percent, ending at x_end, in rows y..y + h, the
+/// battery's body filled with `paper` (the gray it stands on); returns the group's width, from its leftmost item to
+/// x_end (0 for none). With no canvas it only measures.
+fn status_right_group(mut c: Option<&mut Canvas>, x_end: i32, y: i32, h: i32, clock: bool, paper: u8, items: StatusItems) -> i32 {
+    let u = |v: f32| ui_px(v * status_scale());
     let isz = u(48.0);
-    let mut x = aw - m;
+    let mut x = x_end;
+    let mut left = x_end;
     if clock {
         if let Some(b) = items.battery {
             let bw = u(56.0);
             let bh = u(34.0);
             x -= bw + u(8.0);
-            gui_battery(c, Rect::new(x, (h - bh) / 2, bw, bh), b.percent, if fill { band } else { 255 });
+            if let Some(c) = c.as_deref_mut() {
+                gui_battery(c, Rect::new(x, y + (h - bh) / 2, bw, bh), b.percent, paper);
+            }
             x -= u(10.0);
             let mut pct = String::new();
             csnprintf!(&mut pct, 16, "%d%%", clampi(b.percent, 0, 100));
             let pct_px = u(30.0);
             let pw = font_measure(FontFace::Regular, pct_px as f32, &pct);
             x -= pw;
-            font_draw_left(c, FontFace::Regular, pct_px as f32, Rect::new(x, 0, pw + 2, h), &pct, 0);
+            if let Some(c) = c.as_deref_mut() {
+                font_draw_left(c, FontFace::Regular, pct_px as f32, Rect::new(x, y, pw + 2, h), &pct, 0);
+            }
+            left = x;
             x -= u(28.0);
         }
     }
     if let Some(on) = items.bluetooth {
         x -= isz;
-        ui_icon(c, IconKind::Bluetooth, Rect::new(x, (h - isz) / 2, isz, isz), if on { 0 } else { GUI_GRAY_STATUS_OFF });
+        if let Some(c) = c.as_deref_mut() {
+            ui_icon(c, IconKind::Bluetooth, Rect::new(x, y + (h - isz) / 2, isz, isz), if on { 0 } else { GUI_GRAY_STATUS_OFF });
+        }
+        left = x;
         x -= u(22.0);
     }
     if let Some(on) = items.wifi {
         x -= isz;
-        ui_icon(c, IconKind::Wifi, Rect::new(x, (h - isz) / 2, isz, isz), if on { 0 } else { GUI_GRAY_STATUS_OFF });
+        if let Some(c) = c.as_deref_mut() {
+            ui_icon(c, IconKind::Wifi, Rect::new(x, y + (h - isz) / 2, isz, isz), if on { 0 } else { GUI_GRAY_STATUS_OFF });
+        }
+        left = x;
     }
-    if fill && clock {
-        strip_save(&STATUS_DRAWN, c, aw, h);
+    x_end - left
+}
+
+// ---- side mode (#337) ----
+//
+// Sideways, a notebook whose page leaves desk on both sides wide enough for the bar's items has no band over the
+// page: the time and the date stand at the top of the left margin, Wi-Fi, Bluetooth and the battery at the top of the
+// right one, straight on the desk's gray, where they are on the band. Each group has a box of its own, as wide as
+// the group is at its widest, so the look never changes at a minute, a day, a battery percent or a radio coming on.
+
+/// Side mode's gap between the page and a box (#337): half the Kindle's smallest refresh in pen mode (80 px square:
+/// display_fbink.rs grows a smaller fast frame to it about its centre, fbpack_pen_region) and the few pixels a
+/// stroke's frame takes round its ink (editor.rs page_to_screen), so a stroke's frame at the page's edge, grown,
+/// never reaches a box. In panel pixels, as that refresh is.
+pub const STATUS_SIDE_PAGE_GAP: i32 = 48;
+
+/// Where side mode puts the bar's two groups (#337).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusSide {
+    /// the time and the date, as wide as they are at their widest (in it they stand at their margin's outer edge:
+    /// left aligned in the left margin, right aligned in the right one)
+    pub left: Rect,
+    /// Wi-Fi, Bluetooth and the battery, as wide as they are at their widest, at their margin's outer edge in it
+    /// (empty where the device has none of them)
+    pub right: Rect,
+    /// the page's columns on the screen, page_l..page_r
+    pub page_l: i32,
+    pub page_r: i32,
+}
+
+impl StatusSide {
+    /// Both boxes and what lies between them: what a refresh of both at once covers.
+    pub fn zone(&self) -> Rect {
+        rect_union(self.left, self.right)
     }
+    /// The two boxes (the right one empty where there is no right group).
+    pub fn boxes(&self) -> [Rect; 2] {
+        [self.left, self.right]
+    }
+    /// Both boxes in one margin: one refresh of both covers no part of the page.
+    pub fn one_margin(&self) -> bool {
+        let z = self.zone();
+        z.x + z.w <= self.page_l || z.x >= self.page_r
+    }
+    /// Where a finger's tap is the bar's: each box, out to the screen's edge beside it (its margin's padding).
+    pub fn hits(&self, aw: i32) -> [Rect; 2] {
+        self.boxes().map(|b| {
+            if rect_is_empty(b) {
+                RECT_EMPTY
+            } else if b.x + b.w <= self.page_l {
+                Rect::new(0, b.y, b.x + b.w, b.h)
+            } else {
+                Rect::new(b.x, b.y, aw - b.x, b.h)
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SideKey {
+    px: i32,
+    gothic: bool,
+    look: usize,
+    style: (i32, bool),
+    lang: &'static str,
+    items: (bool, bool, bool),
+}
+
+thread_local! {
+    /// The groups' widest widths and the settings they were measured for (status_side_widths_for).
+    static SIDE_W: Cell<Option<(SideKey, (i32, i32))>> = const { Cell::new(None) };
+}
+
+/// The widest the bar's two groups are at its size, clock (12 or 24 hours), theme, font and language now (#337):
+/// the time and the date over every minute of a day and every day of a leap year, and the right group with every
+/// item the device has (a battery once one was read, Bluetooth's helper, Wi-Fi's) at every percent. Measured once
+/// for those settings and kept.
+pub fn gui_status_side_widths() -> (i32, i32) {
+    #[allow(unused_mut)]
+    let mut items = status_presence();
+    #[cfg(test)]
+    if let Some(t) = TEST_ITEMS.with(|t| t.get()) {
+        items = (t.battery.is_some(), t.bluetooth.is_some(), t.wifi.is_some());
+    }
+    let key = SideKey {
+        px: ui_px(100.0),
+        gothic: gui_gothic(),
+        look: crate::font::font_look(),
+        style: status_style(),
+        lang: crate::i18n::i18n_current(),
+        items,
+    };
+    if let Some((k, w)) = SIDE_W.with(|c| c.get()) {
+        if k == key {
+            return w;
+        }
+    }
+    let w = status_side_widths_for(items);
+    SIDE_W.with(|c| c.set(Some((key, w))));
+    w
+}
+
+thread_local! {
+    /// The right group's items the device has (a battery read once, Bluetooth's helper, Wi-Fi's) and when they were
+    /// last looked at (status_presence).
+    static PRESENCE: Cell<(u32, (bool, bool, bool))> = const { Cell::new((0, (false, false, false))) };
+}
+
+/// Which of the right group's items the device has, looked at again every half minute as the battery is
+/// (battery_cached): side mode asks at every flush, and whether Bluetooth's helper is there is a look at a file.
+fn status_presence() -> (bool, bool, bool) {
+    const REFRESH_MS: u32 = 30_000;
+    PRESENCE.with(|cell| {
+        let (at, items) = cell.get();
+        let now = now_ms();
+        if at != 0 && now.wrapping_sub(at) < REFRESH_MS {
+            return items;
+        }
+        let items = (BATTERY_SEEN.with(|s| s.get()), bt_present(), wifi_available());
+        cell.set((now.max(1), items));
+        items
+    })
+}
+
+fn status_side_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i32, i32) {
+    let u = |v: f32| ui_px(v * status_scale());
+    let twelve = status_style().1;
+    let mut s = String::new();
+    // every minute of a day: 2026-01-15 from 00:00 UTC, a day no zone changes its clock on
+    let mut time = 0;
+    for k in 0..1440i64 {
+        s.clear();
+        format_clock_short(1_768_435_200 + k * 60, twelve, &mut s, 64);
+        time = time.max(font_measure(FontFace::Bold, u(38.0) as f32, &s));
+    }
+    // every day of 2024, a leap year, at noon UTC
+    let mut date = 0;
+    for k in 0..366i64 {
+        s.clear();
+        format_date_short(1_704_067_200 + k * 86_400 + 43_200, &mut s, 64);
+        date = date.max(font_measure(FontFace::Regular, u(32.0) as f32, &s));
+    }
+    let left = time + u(2.0) + u(18.0) + date;
+    let right = (0..=100)
+        .map(|percent| {
+            let items = StatusItems {
+                battery: battery.then_some(Battery { percent, charging: false }),
+                bluetooth: bluetooth.then_some(true),
+                wifi: wifi.then_some(true),
+            };
+            status_right_group(None, 0, 0, gui_status_h(), true, 255, items)
+        })
+        .max()
+        .unwrap_or(0);
+    (left, right)
+}
+
+/// Side mode's layout (#337) on a screen aw wide whose page spans page_l..page_r, the toolbar at `panel` (empty when
+/// there is none), for groups lw and rw wide (gui_status_side_widths): None where the desk cannot hold both groups
+/// clear of the page and of the toolbar, and the band comes back. Each group keeps the screen's edge padding at its
+/// outer side (gui_margin), STATUS_SIDE_PAGE_GAP from the page and gui_gap from the toolbar. The time and the date
+/// go at the top of the left margin, or, where the toolbar is there, under the right group in the right margin;
+/// Wi-Fi, Bluetooth and the battery at the top of the right margin, or, where the toolbar is there, under the time and
+/// the date in the left margin (at its top when they moved).
+pub fn gui_status_side_layout(aw: i32, page_l: i32, page_r: i32, panel: Rect, lw: i32, rw: i32) -> Option<StatusSide> {
+    let h = gui_status_h();
+    let m = gui_margin();
+    let g = gui_gap();
+    let pg = STATUS_SIDE_PAGE_GAP.max(g);
+    if lw <= 0 {
+        return None;
+    }
+    let in_left = |w: i32| m + w + pg <= page_l;
+    let in_right = |w: i32| page_r + pg + w + m <= aw;
+    let clear = |r: Rect| rect_is_empty(panel) || !rect_overlaps(rect_inflate(panel, g), r);
+    let top_left = |w: i32| in_left(w).then(|| Rect::new(m, 0, w, h));
+    let top_right = |w: i32| in_right(w).then(|| Rect::new(aw - m - w, 0, w, h));
+    let under_right = in_right(lw).then(|| Rect::new(aw - m - lw, if rw > 0 { h } else { 0 }, lw, h));
+    let left = [top_left(lw), under_right].into_iter().flatten().find(|r| clear(*r))?;
+    let right = if rw <= 0 {
+        RECT_EMPTY
+    } else {
+        let under_left = in_left(rw).then(|| Rect::new(m, if left.x == m && left.y == 0 { h } else { 0 }, rw, h));
+        [top_right(rw), under_left].into_iter().flatten().find(|r| clear(*r) && !rect_overlaps(*r, left))?
+    };
+    Some(StatusSide { left, right, page_l, page_r })
+}
+
+/// The bar in side mode (#337): each group in its box, the box filled with the desk's gray (`desk`) first, so the
+/// items never stand on anything else (a page a pinch is growing passes under them), nothing over the page, and
+/// nothing inside `above` (the toolbar, a popup it opened), which stands above the bar. The time and the date are
+/// drawn at `now`. Only inside the canvas's clip: the caller clips to what it composed.
+pub fn gui_status_bar_side(c: &mut Canvas, now: i64, side: &StatusSide, desk: u8, above: &[Rect]) {
+    let clip = c.clip;
+    let items = status_items();
+    for (k, b) in side.boxes().into_iter().enumerate() {
+        // (each group at its margin's outer edge: left aligned in the left margin, right aligned in the right one,
+        // wherever its box is)
+        let in_left = b.x + b.w <= side.page_l;
+        let w = if k == 0 { status_left_group(None, 0, 0, b.h, now, 0) } else { status_right_group(None, 0, 0, b.h, true, desk, items) };
+        let x = if in_left { b.x } else { b.x + b.w - w.min(b.w) };
+        for piece in rect_subtract(b, above) {
+            c.clip = rect_intersect(clip, piece);
+            if rect_is_empty(c.clip) {
+                continue;
+            }
+            canvas_fill(c, b, desk);
+            if k == 0 {
+                status_left_group(Some(&mut *c), x, b.y, b.h, now, b.x + b.w + gui_gap());
+            } else {
+                status_right_group(Some(&mut *c), x + w.min(b.w), b.y, b.h, true, desk, items);
+            }
+        }
+    }
+    c.clip = clip;
 }
 
 #[cfg(test)]
@@ -1453,5 +1759,192 @@ mod tests {
         }
         gui_status_style(1, false);
         ui_set_theme(UiTheme::Gothic);
+    }
+
+    fn utc() {
+        extern "C" {
+            fn tzset();
+        }
+        std::env::set_var("TZ", "UTC");
+        // SAFETY: tzset takes no arguments and only rereads TZ.
+        unsafe { tzset() }
+    }
+
+    // Side mode's boxes (#337) are the bar's groups at their widest, measured over every minute of a day and every
+    // day of a year (not one sample time), for each theme, size, clock and language: no minute, day or percent is
+    // wider, so the look never changes at one. Measured once per setting and kept (a change of size, clock or language
+    // measures again). At those widths a page fitted sideways on a Scribe (542 px of desk at each side) always holds
+    // both groups, at every size, theme, clock and language. The table prints with --nocapture.
+    #[test]
+    fn side_modes_boxes_are_the_groups_widest_over_every_minute_and_day() {
+        utc();
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (m, pg) = (gui_margin(), STATUS_SIDE_PAGE_GAP);
+        let all = (true, true, true);
+        let full = |percent: i32| StatusItems {
+            battery: Some(Battery { percent, charging: false }),
+            bluetooth: Some(false),
+            wifi: Some(true),
+        };
+        println!("theme size twelve lang | left (time and date) | right (Wi-Fi, Bluetooth, battery) | desk needed");
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            for size in 0..STATUS_SIZES {
+                for twelve in [false, true] {
+                    gui_status_style(size, twelve);
+                    for i in 0..crate::i18n::i18n_language_count() {
+                        let lang = crate::i18n::i18n_language_code(i).unwrap();
+                        crate::i18n::i18n_apply(lang);
+                        let (lw, rw) = status_side_widths_for(all);
+                        let at = format!("{theme:?} {size} {twelve} {lang}");
+                        // every third minute of a day and every day of 2023 and 2024, drawn as the bar draws them
+                        for k in (0..1440i64).step_by(3) {
+                            let t = 1_700_006_400 + k * 60;
+                            assert!(status_left_group(None, 0, 0, gui_status_h(), t, 0) <= lw, "{at}: minute {k}");
+                        }
+                        for k in 0..731i64 {
+                            let t = 1_672_574_400 + k * 86_400;
+                            assert!(status_left_group(None, 0, 0, gui_status_h(), t, 0) <= lw, "{at}: day {k}");
+                        }
+                        for p in 0..=100 {
+                            assert!(status_right_group(None, 0, 0, gui_status_h(), true, 255, full(p)) <= rw, "{at}: {p}%");
+                        }
+                        // the widest is one of them, not more
+                        let some = (0..1440i64).flat_map(|k| (0..12i64).map(move |d| 1_704_067_200 + 43_200 + d * 31 * 86_400 + k * 60));
+                        assert!(some.step_by(7).any(|t| status_left_group(None, 0, 0, gui_status_h(), t, 0) + 40 > lw), "{at}");
+                        println!("{at} | {lw} | {rw} | {} {}", m + lw + pg, pg + rw + m);
+                        assert!(m + lw + pg <= 542 && pg + rw + m <= 542, "{at}: a fitted page holds both, {lw} {rw}");
+                    }
+                }
+            }
+        }
+        // kept per setting: a change of size measures again, and back is the same
+        crate::i18n::i18n_apply("en");
+        ui_set_theme(UiTheme::Gothic);
+        gui_status_items_for_test(Some((87, true, true)));
+        gui_status_style(0, false);
+        let small = gui_status_side_widths();
+        gui_status_style(2, false);
+        let large = gui_status_side_widths();
+        assert!(large.0 > small.0 && large.1 > small.1, "{small:?} {large:?}");
+        gui_status_style(0, false);
+        assert_eq!(gui_status_side_widths(), small);
+        assert_eq!(small, status_side_widths_for(all));
+        // a device with no radios and no battery read has no right group
+        gui_status_items_for_test(None);
+        assert_eq!(status_side_widths_for((false, false, false)).1, 0);
+        gui_status_style(1, false);
+    }
+
+    // Where side mode puts each group (#337), on a Scribe turned sideways with its page fitted (the page from 542 to
+    // 1938 on 2480), the small bar: the time and the date at the top of the left margin, Wi-Fi, Bluetooth and the
+    // battery at the top of the right one. The toolbar beside the page (no pen pinned, from row 126) is under the
+    // right group; a pinned pen's taller toolbar (from row 41) is beside it while the group is at most 316 px wide;
+    // the toolbar dragged into a group's corner moves that group under the other one in the opposite margin; the
+    // toolbar on the left with a pinned pen leaves the time and the date 316 px, and wider they go under the right
+    // group; the band comes back only where neither place is clear, or the desk is too narrow (the page zoomed in,
+    // or as wide as the screen), with 48 px kept between the page and a box.
+    #[test]
+    fn side_mode_places_each_group_where_the_toolbar_leaves_room() {
+        ui_init(300.0);
+        gui_status_style(0, false);
+        let (h, m, g) = (gui_status_h(), gui_margin(), gui_gap());
+        assert_eq!((h, m, g), (72, 50, 24));
+        let lay = |panel: Rect, lw: i32, rw: i32| gui_status_side_layout(2480, 542, 1938, panel, lw, rw);
+        let boxes = |panel: Rect, lw: i32, rw: i32| lay(panel, lw, rw).map(|s| (s.left, s.right));
+        let (lw, rw) = (263, 262);
+        let top_left = Rect::new(m, 0, lw, h);
+        let top_right = Rect::new(2430 - rw, 0, rw, h);
+        let default = Rect::new(1962, 126, 128, 1734);
+        let pinned = Rect::new(1962, 41, 128, 1819);
+        assert_eq!(boxes(default, lw, rw), Some((top_left, top_right)));
+        assert_eq!(boxes(RECT_EMPTY, lw, rw), Some((top_left, top_right)));
+        // a pinned pen: beside the right group while it is at most 316 px wide (2430 less the toolbar's right edge
+        // 2090 and the gap)
+        assert_eq!(boxes(pinned, lw, rw), Some((top_left, top_right)));
+        assert_eq!(boxes(pinned, lw, 316), Some((top_left, Rect::new(2430 - 316, 0, 316, h))));
+        assert_eq!(boxes(pinned, lw, 317), Some((top_left, Rect::new(m, h, 317, h))));
+        // dragged into the top right corner: the right group under the time and the date
+        let s = lay(Rect::new(2352, 0, 128, 1734), lw, rw).unwrap();
+        assert_eq!((s.left, s.right), (top_left, Rect::new(m, h, rw, h)));
+        assert!(s.one_margin());
+        assert!(!lay(default, lw, rw).unwrap().one_margin());
+        // dragged into the top left corner: the time and the date under the right group
+        assert_eq!(boxes(Rect::new(0, 0, 128, 1734), lw, rw), Some((Rect::new(2430 - lw, h, lw, h), top_right)));
+        // collapsed into a corner: the same
+        assert_eq!(boxes(Rect::new(2360, 0, 120, 120), lw, rw), Some((top_left, Rect::new(m, h, rw, h))));
+        // on the left with a pinned pen (390 to 518 from row 41): 316 px for the time and the date
+        let left_pinned = Rect::new(390, 41, 128, 1819);
+        assert_eq!(boxes(left_pinned, 316, rw), Some((Rect::new(m, 0, 316, h), top_right)));
+        assert_eq!(boxes(left_pinned, 317, rw), Some((Rect::new(2430 - 317, h, 317, h), top_right)));
+        // on the left with no pin (from row 126): both at the top
+        assert_eq!(boxes(Rect::new(390, 126, 128, 1734), lw, rw), Some((top_left, top_right)));
+        // neither place clear: the band
+        assert_eq!(boxes(Rect::new(2352, 0, 128, 1734), lw, 445), None, "the left margin cannot hold it under the time");
+        assert_eq!(boxes(Rect::new(0, 0, 128, 1734), 445, rw), None);
+        // no desk, or too little: the band; side mode from the wider group's need, 48 px kept from the page
+        assert_eq!(gui_status_side_layout(2480, 0, 2480, RECT_EMPTY, lw, rw), None);
+        let need = m + lw.max(rw) + STATUS_SIDE_PAGE_GAP;
+        assert_eq!(gui_status_side_layout(2480, need - 1, 2480 - need + 1, RECT_EMPTY, lw, rw), None);
+        let at = gui_status_side_layout(2480, need, 2480 - need, RECT_EMPTY, lw, rw).unwrap();
+        assert_eq!(at.page_l - (at.left.x + at.left.w), STATUS_SIDE_PAGE_GAP);
+        // no right group (no radio, no battery read): the left box alone
+        assert_eq!(boxes(default, lw, 0), Some((top_left, RECT_EMPTY)));
+        assert_eq!(boxes(Rect::new(0, 0, 128, 1734), lw, 0), Some((Rect::new(2430 - lw, 0, lw, h), RECT_EMPTY)));
+        // a tap's places: each box out to the screen's edge beside it
+        let s = lay(default, lw, rw).unwrap();
+        assert_eq!(s.hits(2480), [Rect::new(0, 0, m + lw, h), Rect::new(2430 - rw, 0, rw + m, h)]);
+        let s = lay(Rect::new(2352, 0, 128, 1734), lw, rw).unwrap();
+        assert_eq!(s.hits(2480)[1], Rect::new(0, h, m + rw, h));
+        gui_status_style(1, false);
+    }
+
+    // Side mode draws each group in its box on the desk's gray and nothing anywhere else: not between the boxes (the
+    // page's top), not in what stands above the bar (the toolbar there). The band is drawn around the toolbar the
+    // same way: its rows where the toolbar is are the toolbar's.
+    #[test]
+    fn side_mode_and_the_band_draw_nothing_where_the_toolbar_stands() {
+        utc();
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        ui_set_theme(UiTheme::Gothic);
+        gui_status_style(0, false);
+        gui_status_items_for_test(Some((87, false, true)));
+        let (lw, rw) = gui_status_side_widths();
+        let side = gui_status_side_layout(2480, 542, 1938, Rect::new(1962, 41, 128, 1819), lw, rw).unwrap();
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 2480, 300), 0);
+        canvas_fill(&mut c, Rect::new(0, 0, 2480, 300), 130);
+        // a popup standing over part of the left box
+        let over = Rect::new(200, 20, 400, 300);
+        gui_status_bar_side(&mut c, 1_795_772_460, &side, 205, &[over]);
+        let at = |c: &Canvas, x: i32, y: i32| c.px[(y * c.stride + x) as usize];
+        for y in 0..300 {
+            for x in 0..2480 {
+                let in_box = side.boxes().iter().any(|b| rect_contains(*b, x, y)) && !rect_contains(over, x, y);
+                let v = at(&c, x, y);
+                assert!(if in_box { v <= 205 } else { v == 130 }, "({x}, {y}) {v}");
+            }
+        }
+        let dark = |c: &Canvas, r: Rect| (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).filter(|&(x, y)| at(c, x, y) < 17).count();
+        assert!(dark(&c, Rect::new(side.left.x, 0, 150, 72)) > 100, "the time");
+        assert!(dark(&c, side.right) > 100, "the battery and Wi-Fi");
+        assert_eq!((at(&c, side.left.x, 0), at(&c, side.right.x + side.right.w - 1, 71)), (205, 205), "on the desk's gray");
+        // the band round a toolbar from row 41: above it and beside it, never in it
+        canvas_fill(&mut c, Rect::new(0, 0, 2480, 300), 130);
+        let tb = Rect::new(1962, 41, 128, 1819);
+        gui_status_bar_over_page(&mut c, 2480, 1_795_772_460, &[tb]);
+        for x in 0..2480 {
+            for y in 0..72 {
+                let v = at(&c, x, y);
+                assert!(if rect_contains(tb, x, y) { v == 130 } else { v <= GUI_GRAY_STATUS_BAND }, "({x}, {y}) {v}");
+            }
+            assert_eq!(at(&c, x, 72), 130);
+        }
+        assert_eq!((at(&c, 2000, 40), at(&c, 1961, 50), at(&c, 2090, 50)), (GUI_GRAY_STATUS_BAND, GUI_GRAY_STATUS_BAND, GUI_GRAY_STATUS_BAND));
+        canvas_free(&mut c);
+        gui_status_items_for_test(None);
+        gui_status_style(1, false);
     }
 }

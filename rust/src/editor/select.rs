@@ -859,7 +859,7 @@ pub(super) fn sel_down(a: &mut App, ev: &InEvent, pen: bool) {
     }
     let (x, y) = (ev.x as i32, ev.y as i32);
     // (the bar keeps under the band, layout_bar; a contact the band covers is never its, #337)
-    let covered = y < crate::status::status_band_rows(a);
+    let covered = crate::status::status_band_at(a, x, y);
     let s = ed(a);
     s.owner = Owner::Select;
     if let Some(&(r, b)) = s.sel.btns.iter().find(|(r, _)| !covered && rect_contains(*r, x, y)) {

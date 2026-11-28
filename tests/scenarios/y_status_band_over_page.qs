@@ -11,9 +11,9 @@
 # back the same way. Each tap is saved (settings.ini status_on). A lasso drawn up through the bar's rows keeps its
 # line under the band. Hidden, the notebook closed and opened again: still hidden (the owner: "make the status bar
 # save the previous setting on/off when in notebooks"), the ink under it, which was kept, showing; a tap on the top
-# strip brings the bar back over the ink and saves that. Sideways the band runs across the whole width. Then the band
-# on Settings > Sleep & Clock > Status bar and on Files. The clock is held still, so the shots are the same on every
-# run.
+# strip brings the bar back over the ink and saves that. Sideways with the page shown whole the bar's items stand on
+# the desk beside the page (side mode); pinched in, the band is back. Then the band on Settings > Sleep & Clock >
+# Status bar and on Files. The clock is held still, so the shots are the same on every run.
 clock 1795772460
 wait 3600
 expect screen is library
@@ -132,24 +132,40 @@ expect display.presents is ui 0 0 1860 72
 expect display.stale.0.0.1860.2480 is 0
 expect display.dark.0.0.1860.72 is 1696
 shot 06-reopened-bar-over-ink
-# sideways: the band across the whole width, over the page and the desk beside it
+# sideways with the page shown whole: no band over the page (side mode, #337), the time and the date at the top of the
+# left margin on the desk's gray (the simulator has no battery and no radio for the right one), and the ink at the
+# page's top shows. A tap on the time hides it and another brings it back; a tap at the top of the page is the page's.
+# Pinched in until the desk is too narrow for them, the band is back over the page as it is upright.
 rotate 1
 wait 800
-expect status.zone is 0 0 2480 72
+expect status.look is side 50 0 189 72 0 0 0 0
+expect status.zone is 50 0 189 72
 expect status.visible is 1
-waitfor display.stale.0.0.2480.72 is 0
-expect display.dark.0.0.2480.72 is 1696
-shot 07-sideways-bar-over-ink
-tap 600 36
+waitfor display.stale.0.0.2480.1860 is 0
+expect display.dark.50.0.189.72 is 1696
+expect display.dark.542.0.1396.72 not 0
+shot 07-sideways-side-mode
+tap 900 36
+wait 400
+expect status.visible is 1
+tap 200 36
 wait 400
 expect status.visible is 0
-expect display.stale.0.0.2480.72 is 0
-expect display.dark.0.0.2480.72 not 1696
-expect display.dark.0.0.2480.72 not 0
+expect settings.status_on is 0
+expect display.stale.0.0.2480.1860 is 0
+expect display.dark.50.0.189.72 is 0
 shot 08-sideways-dismissed
-tap 600 36
+tap 200 36
 wait 400
 expect status.visible is 1
+expect settings.status_on is 1
+expect display.dark.50.0.189.72 is 1696
+pinch 1240 60 300 600 6
+wait 400
+waitfor display.stale.0.0.2480.1860 is 0
+expect status.look is band
+expect status.zone is 0 0 2480 72
+expect display.dark.0.0.2480.72 is 1696
 rotate 0
 wait 500
 # the band outside a notebook: Settings > Sleep & Clock > Status bar, and Files

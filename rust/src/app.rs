@@ -101,6 +101,9 @@ pub struct App {
     /// what waits to be flushed is only what nobody asked for (app_invalidate_filling, app_invalidate_unasked):
     /// its present goes out with display_unasked, as long as it is a Ui
     pub dirty_unasked: bool,
+    /// what waits to be flushed is only the second part of a refresh already counted (app_invalidate_uncounted):
+    /// its Ui is not counted toward the cleaning Full, nor made it
+    pub dirty_uncounted: bool,
     /// what fast refreshes left on the panel that only a flash wipes (display.rs, issue #11): the
     /// editor adds to it and cleans it; every Full, and a Clean over it, wipes it here at the flush
     pub du_wear: DuWear,
@@ -2585,7 +2588,23 @@ pub fn app_invalidate(a: &mut App, r: Rect, m: RefreshMode) {
     }
     a.dirty_filling = false; // (whatever else is waiting, this refresh is one something asked for)
     a.dirty_unasked = false;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, m);
+}
+
+/// The second part of one refresh sent in two (a notebook's status bar in side mode, #337: its two boxes, each its
+/// own present, so that together they are not one refresh across the page between them): a Ui refresh of `r` that
+/// the cleaning Full's count (app_flush: every 30th Ui) passes over, the first part having been counted. Only
+/// while nothing else waits to be flushed with it.
+pub fn app_invalidate_uncounted(a: &mut App, r: Rect) {
+    let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
+    if rect_is_empty(r) {
+        return;
+    }
+    a.dirty_filling = false;
+    a.dirty_unasked = false;
+    a.dirty_uncounted = rect_is_empty(a.dirty) || a.dirty_uncounted;
+    invalidate_in(a, r, RefreshMode::Ui);
 }
 
 /// A part of the screen that fills in by itself, nobody having touched anything (Files' Covers tiles as their
@@ -2601,6 +2620,7 @@ pub fn app_invalidate_filling(a: &mut App, r: Rect) {
     }
     a.dirty_filling = rect_is_empty(a.dirty) || a.dirty_filling;
     a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, RefreshMode::Ui);
 }
 
@@ -2615,6 +2635,7 @@ pub fn app_invalidate_unasked(a: &mut App, r: Rect) {
     }
     a.dirty_filling = false; // (counted and promoted as app_invalidate's: only the hint is its own)
     a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
+    a.dirty_uncounted = false;
     invalidate_in(a, r, RefreshMode::Ui);
 }
 
@@ -2678,7 +2699,9 @@ fn app_flush_in(a: &mut App) {
     let filling = std::mem::take(&mut a.dirty_filling) && rect_is_empty(self_dirty);
     // (and of what nobody asked for, alone, filling or redrawn on its own time: display_unasked says so)
     let unasked = std::mem::take(&mut a.dirty_unasked) && rect_is_empty(self_dirty);
-    if m == RefreshMode::Ui {
+    // (and the second part of a refresh counted already, alone: app_invalidate_uncounted)
+    let uncounted = std::mem::take(&mut a.dirty_uncounted) && rect_is_empty(self_dirty);
+    if m == RefreshMode::Ui && !uncounted {
         a.ui_refreshes_since_full += 1;
         if a.ui_refreshes_since_full >= 30 && !filling {
             m = RefreshMode::Full;
@@ -2763,20 +2786,25 @@ fn app_flush_in(a: &mut App) {
     crate::userfonts::userfonts_screen_drawn(); // (a custom font's first screen is on the panel: its guard mark goes)
 }
 
-// A notebook's bar drawn over the page (#337, status.rs status_band_rows) is in every present as the band and the
-// bar, never anything drawn into its rows since the bar was (a selection's outline, a press let go: the bar as it was
-// last drawn is put back over them, editor_bar_over), and a fast refresh (black and white only, which would dither its gray)
-// stops at its band: the panel keeps the bar from the last grays refresh, which the screen holds too. The
-// display then never has the band in a fast frame (display_fbink.rs, the RAM shadow and the settle's record agree),
-// and the padded pen mode's refresh region keeps clear of its rows (display_keep_top).
+// A notebook's bar drawn over the page (#337, status.rs status_band_rows), or in side mode beside it, is in every
+// present as the bar, never anything drawn into its band or boxes since the bar was (a selection's outline, a press let
+// go: the bar is put back over them, editor_bar_over), and a fast refresh (black and white only, which would dither its
+// gray) keeps off them (status.rs status_keep): the panel keeps the bar from the last grays refresh, which the screen
+// holds too. The display then never has the bar in a fast frame (display_fbink.rs, the RAM shadow and the settle's
+// record agree), and the padded pen mode's refresh region keeps clear of the band's rows (display_keep_top; side mode's
+// boxes keep their gap from the page instead, globalui.rs STATUS_SIDE_PAGE_GAP). The toolbar and the popups it opens
+// stand above the bar, and keep their rects. A look that changed since the screen took it is drawn again first
+// (editor_bar_heal).
 fn band_keep(a: &mut App) {
+    crate::editor::editor_bar_heal(a);
     let band = crate::status::status_band_rows(a);
     display_keep_top(band);
-    if band <= 0 {
+    let keep = crate::status::status_keep(a);
+    if keep.is_empty() {
         return;
     }
     let touched = rect_union(a.dirty, with(|s| s.self_dirty));
-    if rect_is_empty(touched) || touched.y >= band {
+    if rect_is_empty(touched) || keep.iter().all(|k| !rect_overlaps(*k, touched)) {
         return;
     }
     crate::editor::editor_bar_over(a, touched);
@@ -2825,9 +2853,10 @@ pub fn app_switch(a: &mut App, s: ScreenId) {
 }
 
 /// Pressed-state feedback for a tapped control: invert + FAST refresh now. In a notebook whose bar is drawn over
-/// the page (#337) only the part below the bar: a control under the band is covered by it, and the band is never
-/// inverted nor in a fast refresh (its lift, app_press_release or the caller's own invert, is drawn over again at
-/// the flush: band_keep).
+/// the page (#337) only the part clear of the bar (status.rs status_below_band): a control under the band is covered
+/// by it, and the band is never inverted nor in a fast refresh (its lift, app_press_release or the caller's own
+/// invert, is drawn over again at the flush: band_keep). The toolbar stands above the band: its controls show their
+/// press there.
 pub fn app_press_feedback(a: &mut App, r: Rect) {
     let r = crate::status::status_below_band(a, r);
     if rect_is_empty(r) {
