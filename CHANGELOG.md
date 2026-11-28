@@ -155,6 +155,10 @@
   opens nothing: the panel's controls are mostly the light's, which had nothing to set there. Settings is still
   on the home screen, Rotation lock is still an action for a button or gesture, and in a notebook a tap at the
   top still hides or shows the status bar.
+- **The status bar's battery and radios from the device's own system** (#343). Where the device's system reads
+  the battery or runs Wi-Fi and Bluetooth, and Grimoire cannot read or run them itself, the status bar now
+  shows what that system says: the battery and its percent, and Wi-Fi and Bluetooth, on or off. On a Kindle
+  nothing changes: the bar reads the battery and Grimoire's own Wi-Fi and Bluetooth as before.
 - Housekeeping: the Buttons and Gestures lists offer an action only where it acts (#282). On a platform kept in
   another crate whose system owns sleep (rust/PORTING.md), the Sleep settings page has one switch, Keep the screen
   on while Grimoire is open, the sleep screen is the page, and Sleep now, Sleep screen and Sleep after are not

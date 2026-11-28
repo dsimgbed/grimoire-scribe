@@ -926,7 +926,10 @@ fn battery_cached() -> Option<Battery> {
         if at != 0 && now.wrapping_sub(at) < REFRESH_MS {
             return (percent >= 0).then_some(Battery { percent, charging });
         }
-        let b = battery_from_sysfs("/sys/class/power_supply");
+        // The kernel's power supply class first, as always; where it cannot be read, what the
+        // platform's own system said (sys_status, which never waits; nothing on the built-in ones).
+        let b = battery_from_sysfs("/sys/class/power_supply")
+            .or_else(|| sys_status().battery.filter(|b| (0..=100).contains(&b.percent)));
         cell.set((now, b.map_or(-1, |b| b.percent), b.is_some_and(|b| b.charging)));
         b
     })
@@ -1025,6 +1028,26 @@ pub fn gui_status_under_put(c: &mut Canvas, r: Rect) -> bool {
     })
 }
 
+/// Wi-Fi and Bluetooth for the bar's right end: Grimoire's own helper where there is one (whether its
+/// radio is on), else what the platform's own system said (sys_status: nothing on the built-in
+/// platforms, so their bar is as it was). None: the bar leaves that radio out.
+fn status_radios() -> (Option<bool>, Option<bool>) {
+    let system = sys_status();
+    (
+        wifi_available().then(|| wifi_status().is_some_and(|s| s.enabled)).or(system.wifi),
+        bt_present().then(|| bt_state() != BtState::Stopped).or(system.bluetooth),
+    )
+}
+
+/// What the bar's right end shows, for the probe `status.items`: the battery's percent (-1 not
+/// shown) and whether it charges, then Wi-Fi and Bluetooth (1 on, 0 off, -1 not shown).
+pub fn gui_status_items() -> (i32, i32, i32, i32) {
+    let battery = battery_cached();
+    let (wifi, bluetooth) = status_radios();
+    let radio = |r: Option<bool>| r.map_or(-1, i32::from);
+    (battery.map_or(-1, |b| b.percent), battery.is_some_and(|b| b.charging) as i32, radio(wifi), radio(bluetooth))
+}
+
 fn gui_status_bar_in(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bool) {
     let scale = status_scale();
     let u = |v: f32| ui_px(v * scale);
@@ -1070,15 +1093,16 @@ fn gui_status_bar_in(c: &mut Canvas, aw: i32, now: i64, clock: bool, fill: bool)
             x -= u(28.0);
         }
     }
-    if bt_present() {
+    let (wifi, bluetooth) = status_radios();
+    if let Some(on) = bluetooth {
         x -= isz;
-        let fg = if bt_state() == BtState::Stopped { 170 } else { 0 };
+        let fg = if on { 0 } else { 170 };
         ui_icon(c, IconKind::Bluetooth, Rect::new(x, (h - isz) / 2, isz, isz), fg);
         x -= u(22.0);
     }
-    if wifi_available() {
+    if let Some(on) = wifi {
         x -= isz;
-        let fg = if wifi_status().is_some_and(|s| s.enabled) { 0 } else { 170 };
+        let fg = if on { 0 } else { 170 };
         ui_icon(c, IconKind::Wifi, Rect::new(x, (h - isz) / 2, isz, isz), fg);
     }
 }

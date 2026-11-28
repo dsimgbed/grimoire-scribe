@@ -37,6 +37,18 @@ impl Default for Battery {
     }
 }
 
+/// What a platform's own system last said of the battery and the radios (Platform::sys_status), for
+/// the status bar where the core cannot read them itself: the kernel's power supply class, and
+/// Grimoire's own Wi-Fi and Bluetooth helpers. Each part is None where the system does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub battery: Option<Battery>,
+    /// Wi-Fi's radio is on
+    pub wifi: Option<bool>,
+    /// Bluetooth is on
+    pub bluetooth: Option<bool>,
+}
+
 // ---- the text ----
 
 /// "Oct 10, 14:32  87%" (or "Oct 10, 2:32 PM  87%" on the 12-hour clock): the time as the app writes
@@ -306,6 +318,12 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
         "reserved" => csnprintf!(out, cap, "%d", status_reserved(a)),
         "live" | "controller" | "shown" => csnprintf!(out, cap, "0"),
         "visible" => csnprintf!(out, cap, "%d", status_bar_visible(a) as i32),
+        // What the bar's right end shows (globalui.rs, status_items): the battery's percent and
+        // whether it charges, then Wi-Fi and Bluetooth, each 1 on, 0 off and -1 not shown.
+        "items" => {
+            let (percent, charging, wifi, bluetooth) = crate::globalui::gui_status_items();
+            csnprintf!(out, cap, "%d %d %d %d", percent, charging, wifi, bluetooth)
+        }
         "text" | "rect" | "icon" | "fill" | "charging" => csnprintf!(out, cap, "%s", ""),
         "zone" => {
             let r = status_zone(a);
