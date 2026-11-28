@@ -1568,20 +1568,20 @@ access that part of the screen."
   Smooth's settle (a GL16 of the stroke's rect) drives only pixels that changed. The padded pen mode grows a small
   frame's refresh region to 6400 pixels (`fbpack_pen_region`); `app_flush` tells the display the rows to keep
   (`display_keep_top`) and the region is moved off them, its size kept (`fbpack_pen_region_clear`).
-- **Hiding it.** A tap on the bar hides it (`status_on` off) and a tap on the top strip brings it back (`status_on`
-  and `status_in_notebooks` on), each saved, so the next notebook opened, this one opened again and a restart keep
-  the choice; the owner, after a build where the hiding lasted only while that notebook was open: "make the status
-  bar save the previous setting on/off when in notebooks but still on the first time". The first time is a fresh
-  start (`status_on` is on by default) and the first start after an update from 2.2 or earlier: the version 5
-  upgrade (store.rs `settings_upgrade`, run after the retired `status_mode` is read) sets `status_on` once in a file
-  with a `settings_version` of 1 to 4, whatever it held (0 there was 2.2's corner clock turned off); a file at
-  version 5 keeps what a tap saved (docs/FORMAT.md). Settings > Sleep & Clock > Status bar's "Hide status bar inside
-  Notebooks" (`status_in_notebooks`) hides it too; its row is on while either hides the bar (`!(status_on &&
-  status_in_notebooks)`), and turning it off brings the bar back. Each tap draws the strip again and refreshes it
-  alone, in grays (`editor_bar_toggled`; Link to..., docked under the bar at the top,
-  follows it in the same refresh); until #337 it was `app_redraw`, a flashing refresh of the whole screen. Nothing
-  else moves when the bar comes and goes: what lies under the strip stays, covered by the band while it is shown. A
-  tap over Settings, the Pages view, the Graph or a picker changes nothing.
+- **Hiding it.** A tap on the bar hides it (`status_on` off) and a tap on the top strip brings it back (`status_on` and
+  `status_in_notebooks` on), each saved, so the next notebook opened, this one opened again and a restart keep the
+  choice; the owner, after a build where the hiding lasted only while that notebook was open: "make the status bar save
+  the previous setting on/off when in notebooks but still on the first time". The first time is a fresh start
+  (`status_on` is on by default) and the first start after an update from 2.2 or earlier: the version 5 upgrade
+  (store.rs `settings_upgrade`, run after the retired `status_mode` is read) sets `status_on` once in a file with a
+  `settings_version` of 1 to 4, whatever it held (0 there was 2.2's corner clock turned off); a file at version 5 keeps
+  what a tap saved (docs/FORMAT.md). Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks"
+  (`status_in_notebooks`) hides it too; its row is on while either hides the bar (`!(status_on &&
+  status_in_notebooks)`), and turning it off brings the bar back. Each tap draws the strip again and refreshes it alone,
+  in grays (`editor_bar_toggled`; Link to..., docked under the bar at the top, follows it in the same refresh); until
+  #337 it was `app_redraw`, a flashing refresh of the whole screen. Nothing else moves when the bar comes and goes: what
+  lies under the strip stays, covered by the band while it is shown. A tap over Settings, the Pages view, the Graph or a
+  picker changes nothing.
 - **The minute** is as before: a grays refresh of the strip, which in a notebook waits for the pen (`status_busy`),
   counted toward the cleaning full refresh like any other.
 

@@ -3767,25 +3767,25 @@ shows:
 
 ## 2.3, the status bar's band and the home's rules edge to edge (issue #337): device checks
 
-Not run on a Scribe. The Mac's tests hold the drawing, the refreshes and the taps: globalui.rs's unit tests (the band
-of gray 204 the bar's full width and height at every size, both themes, upright and sideways, the time and the date
-each black in its own box, and an off radio in gray 102 on it), library.rs's (the title and foot rules from x 0 to
-the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and the
-editor's Paper sheet starting under the band, New notebook leaving it whole), editor.rs's (ink written under the bar
-goes into the page while every live frame starts at the band's lower edge; every other fast refresh in a notebook
-stops there too: one that reached into the bar's rows, a whole screen of them, a press under the bar, a selection
-bar button's press, the toolbar dragged to the top, the lasso, a frame that meets Live view's chip; a pen contact
-under the band writes on the page and presses no control there; the selection's bar under the band; a tap hides the
-bar and a tap brings it back, each saved for the next notebook, a reopen and a restart, each one grays refresh of the
-strip alone, Link to... docked at the top following it; the Status bar row on while a tap has the bar hidden, and
-turning it off bringing the bar back), test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as
-on once and saved so, its `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on),
-test_fbpack.rs (the padded pen
-mode's grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
+Not run on a Scribe. The Mac's tests hold the drawing, the refreshes and the taps: globalui.rs's unit tests (the band of
+gray 204 the bar's full width and height at every size, both themes, upright and sideways, the time and the date each
+black in its own box, and an off radio in gray 102 on it), library.rs's (the title and foot rules from x 0 to the
+screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and the editor's
+Paper sheet starting under the band, New notebook leaving it whole), editor.rs's (ink written under the bar goes into
+the page while every live frame starts at the band's lower edge; every other fast refresh in a notebook stops there too:
+one that reached into the bar's rows, a whole screen of them, a press under the bar, a selection bar button's press, the
+toolbar dragged to the top, the lasso, a frame that meets Live view's chip; a pen contact under the band writes on the
+page and presses no control there; the selection's bar under the band; a tap hides the bar and a tap brings it back,
+each saved for the next notebook, a reopen and a restart, each one grays refresh of the strip alone, Link to... docked
+at the top following it; the Status bar row on while a tap has the bar hidden, and turning it off bringing the bar
+back), test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as on once and saved so, its
+`status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on), test_fbpack.rs (the padded pen mode's
+grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
 `y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, dismissed and
-reopened still hidden, brought back, sideways, Settings and Files), `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in
-a fast frame) and `z_home_ruled` (the marks' ends, the panel dark at both ends of the outer rules). The Kindle's own part, the padded region's move in display_fbink.rs,
-was compiled, never run. What only the panel shows:
+reopened still hidden, brought back, sideways, Settings and Files), `y_status_band_wifi_scroll` (Settings > Wi-Fi's list
+scrolled with the band never in a fast frame) and `z_home_ruled` (the marks' ends, the panel dark at both ends of the
+outer rules). The Kindle's own part, the padded region's move in display_fbink.rs, was compiled, never run. What only
+the panel shows:
 
 1. **The band on the panel.** On the home, Settings and Files, in Gothic and Classic: the bar on one flat gray from
    edge to edge, even (no dots, no stripes, no lighter or darker patches), the time, the date, the percent and the
@@ -3797,17 +3797,17 @@ was compiled, never run. What only the panel shows:
    upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
    the chips end at the margins.
 3. **On by default, then as left.** On 2.2, turn the clock and battery corner off with a tap in it, then update: the
-   first notebook opened shows the bar. Tap it away, open another notebook, open the first again, and restart Grimoire: no bar in each;
-   tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock > Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also
-   after a restart; off again: the bar is back.
-4. **Writing under the bar.** In a notebook write across the bar and just under it, then pause, with Ink edges at
-   Solid and again at Smooth. While writing nothing appears on the band and it does not flicker or turn grainy; the
-   ink under the band appears at once; at the pause the band stays flat. Tap the bar: it goes without a flash of the
-   whole screen and the ink written under it is there; tap the top strip: the bar comes back over it, again without a
-   flash. Tap the bar away, close the notebook and open it again: the bar is still hidden and the ink is there; tap
-   the top strip: the bar comes back over it. Failure: dots or
-   ink on the band, a band left grainy until a page turn, a whole-screen flash at the tap, ink missing after the
-   reopen.
+   first notebook opened shows the bar. Tap it away, open another notebook, open the first again, and restart Grimoire:
+   no bar in each; tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock >
+   Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also after a restart; off again: the bar is
+   back.
+4. **Writing under the bar.** In a notebook write across the bar and just under it, then pause, with Ink edges at Solid
+   and again at Smooth. While writing nothing appears on the band and it does not flicker or turn grainy; the ink under
+   the band appears at once; at the pause the band stays flat. Tap the bar: it goes without a flash of the whole screen
+   and the ink written under it is there; tap the top strip: the bar comes back over it, again without a flash. Tap the
+   bar away, close the notebook and open it again: the bar is still hidden and the ink is there; tap the top strip: the
+   bar comes back over it. Failure: dots or ink on the band, a band left grainy until a page turn, a whole-screen flash
+   at the tap, ink missing after the reopen.
 5. **The minute.** Watch the time change on the band (home and notebook): only the digits change, the band stays flat,
    nothing else on the screen flashes. In a notebook it changes only once the pen has left, as before.
 6. **The Kindle's live frames under the bar.** Keep a root shell over SSH. With the default pen mode, write quick
