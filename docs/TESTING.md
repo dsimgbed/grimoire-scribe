@@ -3778,7 +3778,9 @@ bar button's press, the toolbar dragged to the top, the lasso, a frame that meet
 under the band writes on the page and presses no control there; the selection's bar under the band; a tap hides the
 bar and a tap brings it back, each saved for the next notebook, a reopen and a restart, each one grays refresh of the
 strip alone, Link to... docked at the top following it; the Status bar row on while a tap has the bar hidden, and
-turning it off bringing the bar back), test_fbpack.rs (the padded pen
+turning it off bringing the bar back), test_store.rs (a settings.ini of 2.2 or earlier with `status_on=0` read as
+on once and saved so, its `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh start on),
+test_fbpack.rs (the padded pen
 mode's grown region kept off the bar's rows wherever the rotation puts them, its size kept), and the scenarios
 `y_status_band_over_page` (writing under the bar, dismissed, back, a lasso through the bar's rows, dismissed and
 reopened still hidden, brought back, sideways, Settings and Files), `y_status_band_wifi_scroll` (Settings > Wi-Fi's list scrolled with the band never in
@@ -3794,9 +3796,9 @@ was compiled, never run. What only the panel shows:
 2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
    upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
    the chips end at the margins.
-3. **On by default, then as left.** Open a notebook: the bar is there. Tap it away, open another notebook, open the
-   first again, and restart Grimoire: no bar in each; tap the top strip: the bar is back, and stays through the same
-   steps. Settings > Sleep & Clock > Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also
+3. **On by default, then as left.** On 2.2, turn the clock and battery corner off with a tap in it, then update: the
+   first notebook opened shows the bar. Tap it away, open another notebook, open the first again, and restart Grimoire: no bar in each;
+   tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock > Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also
    after a restart; off again: the bar is back.
 4. **Writing under the bar.** In a notebook write across the bar and just under it, then pause, with Ink edges at
    Solid and again at Smooth. While writing nothing appears on the band and it does not flicker or turn grainy; the

@@ -5525,6 +5525,15 @@ fn settings_upgrade(s: &mut Settings) {
         qlog!("settings: status bar size updated medium -> small");
         s.status_size = 0;
     }
+    // And a notebook's status bar is on the first time 2.3 starts (#337: its bar is drawn over the page on a band,
+    // and the owner asked for it "still on the first time"): such a file has status_on=1 once, whatever it held (0
+    // there was 2.2's clock and battery corner turned off). From then on the file is version 5, and keeps what a tap
+    // on the bar saves. status_in_notebooks (Hide status bar inside Notebooks) stays as it is, and so does a file
+    // without settings_version.
+    if s.version >= 1 && !s.status_on {
+        qlog!("settings: status bar shown in notebooks once after the update");
+        s.status_on = true;
+    }
     if s.version < 4 {
         for &(tool, lo, hi) in SIZES_V4.iter() {
             let p = &mut s.tools[tool.0 as usize];
@@ -5618,7 +5627,6 @@ pub fn settings_load(s: &mut Settings) -> i32 {
         // written back unchanged (an older version reading the file keeps its meaning), but this
         // version never sets it and never reads it here.
         s.whatsnew_due = s.version > 0 && s.whatsnew_seen.as_str() != GRIMOIRE_VERSION;
-        settings_upgrade(s);
     } else {
         s.version = SETTINGS_VERSION;
     }
@@ -5628,6 +5636,9 @@ pub fn settings_load(s: &mut Settings) -> i32 {
         _ => {}
     }
     s.status_mode = 1;
+    // The upgrades after the retired status_mode, so an old file's status_mode=2 does not hide the bar again after
+    // version 5 turned it on (#337). A file not read is at this version already: nothing to upgrade.
+    settings_upgrade(s);
     if !s.whatsnew_due {
         s.whatsnew_seen.set(GRIMOIRE_VERSION);
     }

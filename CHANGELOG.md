@@ -35,11 +35,11 @@
   selection's bar open below it. A tap on it hides it, showing that part of the page, and a tap on the top strip
   brings it back; neither flashes the screen, and the choice is kept for every notebook and after a restart. There
   its minute's refresh waits while the pen is writing or near the screen, and comes once the pen has left (#242).
-  Settings > Sleep & Clock > Status bar (was
-  Clock settings) has Hide status bar inside Notebooks (hidden in every notebook until it is turned off again),
-  Display time as 12 hour and its size: small (92% of medium, #319; the default, #329), medium or large; the corner
-  rows are gone. After the update from 2.2 or earlier a bar at medium (the
-  size 2.0 to 2.2 start with) becomes small; small and large stay as they were.
+  Settings > Sleep & Clock > Status bar (was Clock settings) has Hide status bar inside Notebooks (hidden in every
+  notebook until it is turned off again), Display time as 12 hour and its size: small (92% of medium, #319; the
+  default, #329), medium or large; the corner rows are gone. After the update from 2.2 or earlier the bar shows in
+  notebooks, even where the clock and battery corner was off, and a bar at medium (the size 2.0 to 2.2 start with)
+  becomes small; small and large stay as they were.
 - **Apps** (#225, nebuff; #238, #259). Full-screen programs packaged for Grimoire, installed from the Package
   Store. One opens from the home's app row or Apps, and two fingers swiped up from the bottom of the screen to
   the middle bring the home back in every app. Manage apps... at the foot of Apps has each app's settings page,
