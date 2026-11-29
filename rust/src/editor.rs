@@ -1657,7 +1657,7 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
             }
         } else {
             let Some(st) = stamp.as_deref() else { continue }; // no page file: a blank page, no ink
-            if let Some(ps) = state.page_stamps.iter().find(|ps| ps.page_id == pid && ps.stamp == st && ps.buckets.iter().all(|b| b.2 == pi) && ps.highlights.iter().all(|h| h.1 == pi)) {
+            if let Some(ps) = state.page_stamps.iter().find(|ps| ps.page_id == pid && ps.stamp == st && crate::zotero_ink::stamp_has_clusters(ps) && ps.buckets.iter().all(|b| b.2 == pi) && ps.highlights.iter().all(|h| h.1 == pi)) {
                 local.extend(crate::zotero_ink::local_buckets_from_stamp(ps));
                 local_hl.extend(crate::zotero_ink::local_highlights_from_stamp(ps));
                 continue;
@@ -1671,11 +1671,14 @@ fn zotero_ink_sync_job(a: &mut App) -> Result<crate::zotero_sync::InkSyncJob, St
                 None => continue,
             }
         };
+        // a freshly read page: its clusters continue the names (and so the Zotero annotations) of the last sync
+        let buckets = crate::zotero_ink::assign_cluster_names(&state, pid, buckets);
         if let Some(st) = stamp {
             fresh.push(crate::zotero_ink::PageStamp {
                 page_id: pid,
                 stamp: st,
                 buckets: buckets.iter().map(|b| (b.bucket.clone(), b.hash.clone(), b.page_index, b.width, b.color.clone())).collect(),
+                members: buckets.iter().map(|b| b.members.clone()).collect(),
                 highlights: hls.iter().map(|h| (h.hash.clone(), h.page_index)).collect(),
             });
         }
@@ -1785,14 +1788,15 @@ fn zotero_ink_merge_carry(a: &mut App, s: &mut crate::zotero_ink::InkSyncSummary
 }
 
 /// The targets of page `pid` applied to `p`: (strokes removed, targets that removed something).
-fn zotero_erase_page(p: &mut Page, pid: u32, targets: &[crate::zotero_ink::EraseTarget], src: &ZoteroNotebookSource, dpi: f32) -> (usize, u32) {
+fn zotero_erase_page(p: &mut Page, pid: u32, targets: &[crate::zotero_ink::EraseTarget], src: &ZoteroNotebookSource, dpi: f32, applied: &mut Vec<usize>) -> (usize, u32) {
     let (mut strokes, mut done) = (0usize, 0u32);
-    for t in targets.iter().filter(|t| t.page_id == pid) {
+    for (ti, t) in targets.iter().enumerate().filter(|(_, t)| t.page_id == pid) {
         if let Some(g) = src.pages.iter().find(|g| g.page_index == t.page_index) {
             let n = crate::zotero_ink::page_erase_matching(p, pid, t.page_index, g, dpi, &t.what);
             if n > 0 {
                 strokes += n;
                 done += 1;
+                applied.push(ti);
             }
         }
     }
@@ -1816,6 +1820,7 @@ fn zotero_ink_erase(a: &mut App, out: &mut crate::zotero_sync::InkSyncOutcome) {
     let nb_dir = crate::zotero_sync::notebook_dir_verified(ed_ref(a).nb.id.as_str()).unwrap_or_default();
     let mut touched: Vec<u32> = Vec::new();
     let mut done_targets = 0u32;
+    let mut applied: Vec<usize> = Vec::new();
     for pid in pids {
         let Some(idx) = ed_ref(a).nb.page_ids.iter().position(|&p| p == pid) else { continue };
         let is_open = idx as i32 == ed_ref(a).index && ed_ref(a).open_page().is_some();
@@ -1852,7 +1857,7 @@ fn zotero_ink_erase(a: &mut App, out: &mut crate::zotero_sync::InkSyncOutcome) {
                 in_mem = true;
                 if let Some(p) = s.hist[e].page.as_deref_mut() {
                     if !p.readonly {
-                        let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi);
+                        let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi, &mut applied);
                         removed += n;
                         done_targets += d;
                     }
@@ -1871,7 +1876,7 @@ fn zotero_ink_erase(a: &mut App, out: &mut crate::zotero_sync::InkSyncOutcome) {
                 if p.readonly {
                     continue;
                 }
-                let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi);
+                let (n, d) = zotero_erase_page(p, pid, &targets, &src, dpi, &mut applied);
                 removed += n;
                 done_targets += d;
             }
@@ -1903,7 +1908,20 @@ fn zotero_ink_erase(a: &mut App, out: &mut crate::zotero_sync::InkSyncOutcome) {
         touched.push(pid);
     }
     out.summary.erased = done_targets; // what was really erased (a page drawn on since, or unsaved, is skipped)
-    if touched.is_empty() {
+    // A Zotero-eraser trim that was not applied (page skipped, nothing to cut) must not leave its binding on
+    // Zotero's hash, or the next sync would upload the untrimmed strokes over Zotero's edit: restore the hash.
+    let mut reverted = false;
+    for (ti, t) in targets.iter().enumerate() {
+        if let crate::zotero_ink::EraseWhat::Parts { bucket, prev_hash, .. } = &t.what {
+            if !applied.contains(&ti) {
+                if let Some(b) = out.state.local.iter_mut().find(|b| b.page_id == t.page_id && &b.bucket == bucket) {
+                    b.hash = prev_hash.clone();
+                    reverted = true;
+                }
+            }
+        }
+    }
+    if touched.is_empty() && !reverted {
         return;
     }
     out.state.page_stamps.retain(|ps| !touched.contains(&ps.page_id));

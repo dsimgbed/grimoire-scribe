@@ -1229,7 +1229,7 @@ pub fn run_ink_sync(job: InkSyncJob) -> Result<InkSyncOutcome, ZkSyncError> {
     };
     let save_error = saved.err().map(|e| scrub_error_message(&e));
     let erase_pages: Vec<u32> = plan.erase.iter().map(|t| t.page_id).collect();
-    let rerun = plan.stale_pages.iter().any(|p| !erase_pages.contains(p));
+    let rerun = plan.rerun || plan.stale_pages.iter().any(|p| !erase_pages.contains(p));
     Ok(InkSyncOutcome { nb_id: job.nb_id, state: st, summary, save_error, erase: plan.erase.clone(), rerun })
 }
 

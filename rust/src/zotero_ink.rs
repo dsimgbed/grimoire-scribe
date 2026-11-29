@@ -7,7 +7,7 @@
 use crate::json_min::{JsonTok, JsonType};
 use crate::zotero_sync::{ZkPdfPageGeometry, ZoteroNotebookSource};
 use crate::lasso::{page_erasers, stroke_visible_runs, Erasers};
-use crate::page::{page_floors, FloorTable};
+use crate::page::{page_floors, stroke_append, stroke_new, FloorTable};
 use crate::prelude::{
     is_floor_marker, paper_is_document, paper_is_image, rect_intersect, rect_is_empty, stroke_is_erase, Canvas, Page,
     PaperKind, Rect, Stroke, ToolParams, TOOL_HIGHLIGHTER,
@@ -198,6 +198,11 @@ pub struct LocalBucket {
     /// None = page unchanged since the last sync (stamp cache), paths not loaded
     pub paths: Option<Vec<Vec<f64>>>,
     pub hash: String,
+    /// stroke keys (`stroke_key`) of the strokes this cluster exports, page order; empty = unknown (old stamp)
+    pub members: Vec<String>,
+    /// hash of the page's whole `<color>|<width>` pen as the pre-cluster export built it (one bucket, page stroke
+    /// order): lets a legacy binding be recognised as unchanged. None = not computed (stamp cache).
+    pub legacy_hash: Option<String>,
 }
 
 fn fnv1a(h: &mut u64, bytes: &[u8]) {
@@ -243,24 +248,210 @@ fn stroke_bucket(s: &Stroke, fit: &PageFit, dpi: f32) -> (f64, String, String) {
     (q, color, bucket)
 }
 
-/// Removes the strokes a confirmed remote deletion erases from `page`; returns how many were removed. A bucket is
-/// erased only while it still hashes to the expected hash (nothing drawn since the sync read the page); 0 otherwise.
+/// Gap between two strokes of one cluster, in mm: strokes whose bboxes, each inflated by this, overlap are one
+/// annotation.
+pub const CLUSTER_GAP_MM: f64 = 3.0;
+
+/// Identity of a stroke while the stroke itself is unchanged: 16 hex digits of FNV-1a over tool, seed and every
+/// point's x/y bits. A precise-erase over it adds erase strokes elsewhere and leaves its key alone.
+pub fn stroke_key(s: &Stroke) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a(&mut h, &s.tool.0.to_le_bytes());
+    fnv1a(&mut h, &s.seed.to_le_bytes());
+    for p in &s.pts {
+        fnv1a(&mut h, &p.x.to_bits().to_le_bytes());
+        fnv1a(&mut h, &p.y.to_bits().to_le_bytes());
+    }
+    format!("{h:016x}")
+}
+
+/// Is `b` a cluster bucket name (`<color>|<width>|c<id>`)?
+pub fn is_cluster_bucket(b: &str) -> bool {
+    bucket_split(b).1.is_some()
+}
+
+/// ("<color>|<width>", Some(id)) for a cluster bucket name, (b, None) for anything else.
+fn bucket_split(b: &str) -> (&str, Option<u32>) {
+    if let Some(i) = b.rfind("|c") {
+        let rest = &b[i + 2..];
+        if !rest.is_empty() && rest.len() <= 9 && rest.bytes().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<u32>() {
+                return (&b[..i], Some(n));
+            }
+        }
+    }
+    (b, None)
+}
+
+/// A page's stamp can stand in for reading it only when it carries cluster names and their members.
+pub fn stamp_has_clusters(st: &PageStamp) -> bool {
+    st.members.len() == st.buckets.len() && st.buckets.iter().all(|b| is_cluster_bucket(&b.0))
+}
+
+/// Union-find clusters of `boxes` (x0,y0,x1,y1 in page px): two join when their boxes, each inflated by `gap`,
+/// overlap. Clusters are ordered by their first index, members ascending.
+fn cluster_boxes(boxes: &[(f64, f64, f64, f64)], gap: f64) -> Vec<Vec<usize>> {
+    let n = boxes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (a, b) = (boxes[i], boxes[j]);
+            if a.0 - gap < b.2 + gap && b.0 - gap < a.2 + gap && a.1 - gap < b.3 + gap && b.1 - gap < a.3 + gap {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    let (lo, hi) = (ri.min(rj), ri.max(rj));
+                    parent[hi] = lo;
+                }
+            }
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut slot: HashMap<usize, usize> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        let at = *slot.entry(r).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[at].push(i);
+    }
+    out
+}
+
+fn stroke_pts_bbox(s: &Stroke) -> (f64, f64, f64, f64) {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for p in &s.pts {
+        let (x, y) = (p.x as f64, p.y as f64);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Does user-space point `p` lie within `tol` of some segment of `paths` (flat `[x,y,...]`)?
+fn near_paths(p: (f64, f64), paths: &[Vec<f64>], tol: f64) -> bool {
+    for path in paths {
+        if path.len() == 2 {
+            if point_seg_dist(p, (path[0], path[1]), (path[0], path[1])) <= tol {
+                return true;
+            }
+            continue;
+        }
+        for w in path.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            if point_seg_dist(p, (w[0][0], w[0][1]), (w[1][0], w[1][1])) <= tol {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn paths_len_pts(paths: &[Vec<f64>]) -> (f64, usize) {
+    let (mut len, mut n) = (0.0, 0);
+    for p in paths {
+        n += p.len() / 2;
+        for w in p.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            len += ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+        }
+    }
+    (len, n)
+}
+
+/// Did Zotero only take ink away? Every remote point lies within `tol_pt` of some local segment and the remote
+/// is strictly shorter (or has fewer points). Colour/width are not compared; an empty remote is not a removal.
+pub fn remote_is_removal(local_paths: &[Vec<f64>], remote_paths: &[Vec<f64>], tol_pt: f64) -> bool {
+    let (rl, rn) = paths_len_pts(remote_paths);
+    if rn == 0 || local_paths.is_empty() {
+        return false;
+    }
+    for path in remote_paths {
+        for c in path.chunks_exact(2) {
+            if !near_paths((c[0], c[1]), local_paths, tol_pt) {
+                return false;
+            }
+        }
+    }
+    let (ll, ln) = paths_len_pts(local_paths);
+    rl < ll - 1e-6 || rn < ln
+}
+
+/// Removes the strokes a confirmed remote edit erases from `page`; returns how many strokes were removed or changed.
+/// `Bucket` removes exactly the strokes whose `stroke_key` is a member (a stroke drawn since is never one, and one
+/// that joined the cluster blocks the erase); `Parts`
+/// trims member strokes to what still lies on the remote paths.
 pub fn page_erase_matching(page: &mut Page, page_id: u32, page_index: u32, geom: &ZkPdfPageGeometry, dpi: f32, what: &EraseWhat) -> usize {
     let fit = page_fit_for(geom, page.w, page.h);
     let doomed: Vec<usize> = match what {
-        EraseWhat::Bucket { bucket, hash } => {
-            let still = page_local_buckets(page, page_id, page_index, geom, dpi)
-                .into_iter()
-                .any(|b| &b.bucket == bucket && &b.hash == hash);
-            if !still {
+        EraseWhat::Bucket { members, .. } => {
+            let set: HashSet<&str> = members.iter().map(|m| m.as_str()).collect();
+            // A stroke drawn next to the cluster since the sync read the page has joined it: that is a local
+            // change the deletion knows nothing about, so nothing is erased (the cluster is uploaded again).
+            let joined = page_local_buckets(page, page_id, page_index, geom, dpi)
+                .iter()
+                .any(|c| c.members.iter().any(|m| set.contains(m.as_str())) && c.members.iter().any(|m| !set.contains(m.as_str())));
+            if joined {
                 return 0;
             }
             page.strokes
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| stroke_exportable(s) && !is_highlighter(s) && &stroke_bucket(s, &fit, dpi).2 == bucket)
+                .filter(|(_, s)| stroke_exportable(s) && !is_highlighter(s) && set.contains(stroke_key(s).as_str()))
                 .map(|(i, _)| i)
                 .collect()
+        }
+        EraseWhat::Parts { members, remote_paths, tol_pt, .. } => {
+            let set: HashSet<&str> = members.iter().map(|m| m.as_str()).collect();
+            let mut changed = 0usize;
+            for i in (0..page.strokes.len()).rev() {
+                let s = &page.strokes[i];
+                if !stroke_exportable(s) || is_highlighter(s) || !set.contains(stroke_key(s).as_str()) {
+                    continue;
+                }
+                let keep: Vec<bool> = s
+                    .pts
+                    .iter()
+                    .map(|p| match grimoire_to_user(geom, &fit, p.x as f64, p.y as f64) {
+                        Some(u) => near_paths(u, remote_paths, *tol_pt),
+                        None => true, // unmappable: never cut on a guess
+                    })
+                    .collect();
+                if keep.iter().all(|k| *k) {
+                    continue;
+                }
+                let mut runs: Vec<Vec<usize>> = Vec::new();
+                let mut cur: Vec<usize> = Vec::new();
+                for (k, kept) in keep.iter().enumerate() {
+                    if *kept {
+                        cur.push(k);
+                    } else if !cur.is_empty() {
+                        runs.push(std::mem::take(&mut cur));
+                    }
+                }
+                if !cur.is_empty() {
+                    runs.push(cur);
+                }
+                let mut pieces: Vec<Box<Stroke>> = Vec::new();
+                for r in runs.iter().filter(|r| r.len() >= 2) {
+                    let mut ns = stroke_new(s.tool, &s.params, s.seed);
+                    ns.ext = s.ext;
+                    for &k in r {
+                        stroke_append(&mut ns, &s.pts[k], dpi);
+                    }
+                    pieces.push(ns);
+                }
+                page.strokes.splice(i..=i, pieces);
+                changed += 1;
+            }
+            return changed;
         }
         EraseWhat::Highlight(hash) => (0..page.strokes.len())
             .filter(|&i| stroke_highlight_hash(page, i, page_index, geom, dpi).as_deref() == Some(hash.as_str()))
@@ -272,33 +463,135 @@ pub fn page_erase_matching(page: &mut Page, page_id: u32, page_index: u32, geom:
     doomed.len()
 }
 
-/// Visible, exportable, non-highlighter ink as Zotero ink buckets (highlighter strokes are highlights:
-/// see page_local_highlights).
+/// Visible, exportable, non-highlighter ink as Zotero ink buckets, one per cluster of nearby strokes of one pen
+/// (highlighter strokes are highlights: see page_local_highlights). Names are provisional (`...|c1`, `c2`, ... in
+/// page order); `assign_cluster_names` makes them stable across syncs.
 pub fn page_local_buckets(page: &Page, page_id: u32, page_index: u32, geom: &ZkPdfPageGeometry, dpi: f32) -> Vec<LocalBucket> {
     let fit = page_fit_for(geom, page.w, page.h);
     let floors = page_floors(page);
     let erasers = page_erasers(page);
-    let mut groups: BTreeMap<String, (f64, String, Vec<Vec<f64>>)> = BTreeMap::new();
+    struct Item {
+        bbox: (f64, f64, f64, f64),
+        key: String,
+        paths: Vec<Vec<f64>>,
+    }
+    let mut groups: BTreeMap<String, (f64, String, Vec<Item>)> = BTreeMap::new();
     for (i, s) in page.strokes.iter().enumerate() {
         if !stroke_exportable(s) || is_highlighter(s) {
             continue;
         }
-        let (q, color, bucket) = stroke_bucket(s, &fit, dpi);
+        let (q, color, prefix) = stroke_bucket(s, &fit, dpi);
+        let mut paths = Vec::new();
         for run in visible_runs_xy(page, floors.as_deref(), &erasers, s, i, dpi) {
-            let Some(path) = pts_user_path(&run, geom, &fit) else { continue };
-            groups.entry(bucket.clone()).or_insert_with(|| (q, color.clone(), Vec::new())).2.push(path);
+            if let Some(path) = pts_user_path(&run, geom, &fit) {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        groups
+            .entry(prefix)
+            .or_insert_with(|| (q, color, Vec::new()))
+            .2
+            .push(Item { bbox: stroke_pts_bbox(s), key: stroke_key(s), paths });
+    }
+    let gap = crate::util::mm_to_px(CLUSTER_GAP_MM as f32, dpi) as f64;
+    let mut out = Vec::new();
+    for (prefix, (width, color, items)) in groups {
+        let boxes: Vec<_> = items.iter().map(|it| it.bbox).collect();
+        let all_paths: Vec<Vec<f64>> = items.iter().flat_map(|it| it.paths.iter().cloned()).collect();
+        let legacy = canonical_hash(page_index, width, &color, &all_paths);
+        for (n, cl) in cluster_boxes(&boxes, gap).into_iter().enumerate() {
+            let mut paths = Vec::new();
+            let mut members = Vec::new();
+            for &k in &cl {
+                paths.extend(items[k].paths.iter().cloned());
+                members.push(items[k].key.clone());
+            }
+            let hash = canonical_hash(page_index, width, &color, &paths);
+            out.push(LocalBucket {
+                page_id,
+                page_index,
+                bucket: format!("{prefix}|c{}", n + 1),
+                width,
+                color: color.clone(),
+                paths: Some(paths),
+                hash,
+                members,
+                legacy_hash: Some(legacy.clone()),
+            });
         }
     }
-    groups
-        .into_iter()
-        .map(|(bucket, (width, color, paths))| {
-            let hash = canonical_hash(page_index, width, &color, &paths);
-            LocalBucket { page_id, page_index, bucket, width, color, paths: Some(paths), hash }
-        })
-        .collect()
+    out
 }
 
-/// One highlighter stroke's visible part as a Zotero highlight.
+/// Gives the clusters of `page_id` (freshly read, provisional names) the names of the bindings they continue: per
+/// cluster the binding of that page with the same `<color>|<width>` prefix sharing the most member keys (ties: larger
+/// overlap ratio, then smaller bucket string), each binding once; the rest get the smallest unused id. Old-style
+/// bindings (no `|c<id>`) never match.
+pub fn assign_cluster_names(state: &InkSyncState, page_id: u32, mut clusters: Vec<LocalBucket>) -> Vec<LocalBucket> {
+    let bindings: Vec<&InkBinding> = state.local.iter().filter(|b| b.page_id == page_id && is_cluster_bucket(&b.bucket)).collect();
+    let mut cands: Vec<(usize, usize, usize, f64)> = Vec::new(); // (shared, ratio-ish) see sort
+    for (ci, c) in clusters.iter().enumerate() {
+        if c.page_id != page_id {
+            continue;
+        }
+        let prefix = bucket_split(&c.bucket).0.to_string();
+        let cset: HashSet<&str> = c.members.iter().map(|m| m.as_str()).collect();
+        for (bi, b) in bindings.iter().enumerate() {
+            if bucket_split(&b.bucket).0 != prefix {
+                continue;
+            }
+            let shared = b.members.iter().filter(|m| cset.contains(m.as_str())).count();
+            if shared == 0 {
+                continue;
+            }
+            let union = cset.len() + b.members.len() - shared;
+            cands.push((ci, bi, shared, shared as f64 / union.max(1) as f64));
+        }
+    }
+    cands.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| bindings[a.1].bucket.cmp(&bindings[b.1].bucket))
+            .then(a.0.cmp(&b.0))
+    });
+    let mut named: HashMap<usize, String> = HashMap::new();
+    let mut used_binding: HashSet<usize> = HashSet::new();
+    for (ci, bi, _, _) in cands {
+        if named.contains_key(&ci) || used_binding.contains(&bi) {
+            continue;
+        }
+        named.insert(ci, bindings[bi].bucket.clone());
+        used_binding.insert(bi);
+    }
+    // ids already taken on this page: every binding / suppression of the page, every reused name
+    let mut taken: HashSet<String> = state.local.iter().filter(|b| b.page_id == page_id).map(|b| b.bucket.clone()).collect();
+    taken.extend(state.suppressed.iter().filter(|b| b.page_id == page_id).map(|b| b.bucket.clone()));
+    taken.extend(named.values().cloned());
+    for ci in 0..clusters.len() {
+        if clusters[ci].page_id != page_id {
+            continue;
+        }
+        let name = match named.remove(&ci) {
+            Some(n) => n,
+            None => {
+                let prefix = bucket_split(&clusters[ci].bucket).0.to_string();
+                let mut id = 1u32;
+                while taken.contains(&format!("{prefix}|c{id}")) {
+                    id += 1;
+                }
+                let n = format!("{prefix}|c{id}");
+                taken.insert(n.clone());
+                n
+            }
+        };
+        clusters[ci].bucket = name;
+    }
+    clusters
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalHighlight {
     pub page_id: u32,
@@ -941,6 +1234,8 @@ pub struct InkBinding {
     pub bucket: String,
     pub hash: String,
     pub version: u64,
+    /// stroke keys of the cluster as last synced (empty in an old sidecar: nothing is ever erased from it)
+    pub members: Vec<String>,
 }
 
 /// The remote deleted a Grimoire-owned key: do not resurrect it while the local hash is unchanged.
@@ -967,6 +1262,8 @@ pub struct PageStamp {
     pub stamp: String,
     /// (bucket, hash, page_index, width, color)
     pub buckets: Vec<(String, String, u32, f64, String)>,
+    /// stroke keys of each bucket, parallel to `buckets` (empty in an old sidecar: the stamp is not trusted)
+    pub members: Vec<Vec<String>>,
     /// (hash, page_index) of each highlight
     pub highlights: Vec<(String, u32)>,
 }
@@ -1022,13 +1319,14 @@ pub fn serialize_ink_sync_state(s: &InkSyncState) -> Result<String, String> {
         .iter()
         .map(|b| {
             format!(
-                "{{\"key\":{},\"page_id\":{},\"page_index\":{},\"bucket\":{},\"hash\":{},\"version\":{}}}",
+                "{{\"key\":{},\"page_id\":{},\"page_index\":{},\"bucket\":{},\"hash\":{},\"version\":{},\"members\":{}}}",
                 json_str(&b.key),
                 b.page_id,
                 b.page_index,
                 json_str(&b.bucket),
                 json_str(&b.hash),
-                b.version
+                b.version,
+                json_tags(&b.members)
             )
         })
         .collect();
@@ -1054,14 +1352,16 @@ pub fn serialize_ink_sync_state(s: &InkSyncState) -> Result<String, String> {
     let mut stamps = Vec::new();
     for p in &s.page_stamps {
         let mut bs = Vec::new();
-        for (bucket, hash, pi, w, c) in &p.buckets {
+        for (bi, (bucket, hash, pi, w, c)) in p.buckets.iter().enumerate() {
+            let none: Vec<String> = Vec::new();
             bs.push(format!(
-                "{{\"bucket\":{},\"hash\":{},\"page_index\":{},\"width\":{},\"color\":{}}}",
+                "{{\"bucket\":{},\"hash\":{},\"page_index\":{},\"width\":{},\"color\":{},\"members\":{}}}",
                 json_str(bucket),
                 json_str(hash),
                 pi,
                 json_num(*w)?,
-                json_str(c)
+                json_str(c),
+                json_tags(p.members.get(bi).unwrap_or(&none))
             ));
         }
         let hs: Vec<String> = p.highlights.iter().map(|(h, pi)| format!("{{\"hash\":{},\"page_index\":{}}}", json_str(h), pi)).collect();
@@ -1112,7 +1412,8 @@ pub fn parse_ink_sync_state(bytes: &[u8]) -> Option<InkSyncState> {
         if !valid_zkey(&key) {
             continue;
         }
-        local.push(InkBinding { key, page_id, page_index, bucket, hash, version: o_u64(bytes, &toks, o, "version").unwrap_or(0) });
+        let members = crate::zotero_bridge::jstrings(bytes, &toks, o, "members", 16, 100_000);
+        local.push(InkBinding { key, page_id, page_index, bucket, hash, version: o_u64(bytes, &toks, o, "version").unwrap_or(0), members });
     }
     let mut local_highlights = Vec::new();
     for o in objs("local_highlights") {
@@ -1145,6 +1446,7 @@ pub fn parse_ink_sync_state(bytes: &[u8]) -> Option<InkSyncState> {
             continue;
         };
         let mut buckets = Vec::new();
+        let mut stamp_members: Vec<Vec<String>> = Vec::new();
         if let Some(a) = val(&toks, o, "buckets", bytes) {
             for b in children(&toks, a) {
                 let (Some(bucket), Some(hash), Some(pi), Some(w), Some(c)) = (
@@ -1157,6 +1459,7 @@ pub fn parse_ink_sync_state(bytes: &[u8]) -> Option<InkSyncState> {
                     continue;
                 };
                 buckets.push((bucket, hash, pi, w, c));
+                stamp_members.push(crate::zotero_bridge::jstrings(bytes, &toks, b, "members", 16, 100_000));
             }
         }
         let mut highlights = Vec::new();
@@ -1167,7 +1470,7 @@ pub fn parse_ink_sync_state(bytes: &[u8]) -> Option<InkSyncState> {
                 }
             }
         }
-        page_stamps.push(PageStamp { page_id, stamp, buckets, highlights });
+        page_stamps.push(PageStamp { page_id, stamp, buckets, members: stamp_members, highlights });
     }
     Some(InkSyncState {
         schema_version: 1,
@@ -1223,7 +1526,8 @@ pub fn local_highlights_from_stamp(st: &PageStamp) -> Vec<LocalHighlight> {
 pub fn local_buckets_from_stamp(st: &PageStamp) -> Vec<LocalBucket> {
     st.buckets
         .iter()
-        .map(|(bucket, hash, pi, w, c)| LocalBucket {
+        .enumerate()
+        .map(|(bi, (bucket, hash, pi, w, c))| LocalBucket {
             page_id: st.page_id,
             page_index: *pi,
             bucket: bucket.clone(),
@@ -1231,6 +1535,8 @@ pub fn local_buckets_from_stamp(st: &PageStamp) -> Vec<LocalBucket> {
             color: c.clone(),
             paths: None,
             hash: hash.clone(),
+            members: st.members.get(bi).cloned().unwrap_or_default(),
+            legacy_hash: None,
         })
         .collect()
 }
@@ -1249,16 +1555,20 @@ pub struct SyncCaps {
 }
 
 /// Which local strokes a confirmed remote deletion erases.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EraseWhat {
-    /// the exportable non-highlighter ink strokes of this bucket string, provided the bucket still hashes to `hash`
-    /// (what the deleted annotation was last synced with)
-    Bucket { bucket: String, hash: String },
+    /// exactly the ink strokes whose `stroke_key` is in `members` (what the deleted annotation was last synced
+    /// with); `hash` is that sync's bucket hash
+    Bucket { bucket: String, hash: String, members: Vec<String> },
+    /// Zotero's eraser trimmed the annotation: cut the member strokes to what still lies within `tol_pt` of
+    /// `remote_paths`. `bucket`/`prev_hash` name the binding whose hash moved to Zotero's version, so the caller
+    /// can restore it when the trim could not be applied.
+    Parts { bucket: String, prev_hash: String, members: Vec<String>, remote_paths: Vec<Vec<f64>>, tol_pt: f64 },
     /// the highlighter stroke whose stroke_highlight_hash is this
     Highlight(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EraseTarget {
     pub page_id: u32,
     pub page_index: u32,
@@ -1274,6 +1584,7 @@ pub struct AnnTarget {
     pub hash: String,
     pub page_index: u32,
     pub kind: AnnKind,
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1292,10 +1603,21 @@ pub struct InkPlan {
     pub stale_pages: Vec<u32>,
     pub erase: Vec<EraseTarget>,
     pub erased: u32,
+    /// a follow-up pass is needed although the erased page is not stale (a legacy binding waits to be migrated)
+    pub rerun: bool,
 }
 
 fn remote_hash(r: &ZkInkAnnotation) -> String {
     canonical_hash(r.page_index, r.width, &r.color, &r.paths)
+}
+
+/// The cluster's members: the local read's when it has them, else the binding's.
+fn members_of(b: &InkBinding, l: &LocalBucket) -> Vec<String> {
+    if l.members.is_empty() {
+        b.members.clone()
+    } else {
+        l.members.clone()
+    }
 }
 
 fn push_stale(plan: &mut InkPlan, page_id: u32) {
@@ -1320,7 +1642,7 @@ fn plan_push(plan: &mut InkPlan, l: &LocalBucket, key: &str, comment: &str, tags
         paths: paths.clone(),
         ..Default::default()
     });
-    plan.ann_targets.push(AnnTarget { page_id: l.page_id, bucket: l.bucket.clone(), hash: l.hash.clone(), page_index: l.page_index, kind: AnnKind::Ink });
+    plan.ann_targets.push(AnnTarget { page_id: l.page_id, bucket: l.bucket.clone(), hash: l.hash.clone(), page_index: l.page_index, kind: AnnKind::Ink, members: l.members.clone() });
     true
 }
 
@@ -1336,7 +1658,7 @@ fn plan_push_highlight(plan: &mut InkPlan, l: &LocalHighlight) -> bool {
         rects: rects.clone(),
         ..Default::default()
     });
-    plan.ann_targets.push(AnnTarget { page_id: l.page_id, bucket: String::new(), hash: l.hash.clone(), page_index: l.page_index, kind: AnnKind::Highlight });
+    plan.ann_targets.push(AnnTarget { page_id: l.page_id, bucket: String::new(), hash: l.hash.clone(), page_index: l.page_index, kind: AnnKind::Highlight, members: Vec::new() });
     true
 }
 
@@ -1344,6 +1666,36 @@ fn plan_erase(plan: &mut InkPlan, page_id: u32, page_index: u32, what: EraseWhat
     plan.erase.push(EraseTarget { page_id, page_index, what });
     plan.erased += 1;
     push_stale(plan, page_id);
+}
+
+/// A legacy binding (pre-cluster bucket, no local match) whose annotation Zotero changed: while the page is still
+/// what the binding was made from and Zotero only removed ink, the removal goes to the member strokes first; the
+/// binding then sits on Zotero's version and the next pass migrates it (delete + clusters from the trimmed
+/// strokes). True when handled here (binding kept); false = the plain migration applies.
+fn plan_legacy_removal(plan: &mut InkPlan, b: &InkBinding, r: &ZkInkAnnotation, local: &[LocalBucket]) -> bool {
+    if is_cluster_bucket(&b.bucket) || remote_hash(r) == b.hash {
+        return false;
+    }
+    let cl: Vec<&LocalBucket> = local.iter().filter(|c| c.page_id == b.page_id && bucket_split(&c.bucket).0 == b.bucket).collect();
+    if cl.is_empty() {
+        return false;
+    }
+    if cl.iter().any(|c| c.legacy_hash.is_none() || c.paths.is_none()) {
+        push_stale(plan, b.page_id); // the follow-up pass reads the page
+        plan.keep.push(b.clone());
+        return true;
+    }
+    let unchanged = cl.iter().all(|c| c.legacy_hash.as_deref() == Some(b.hash.as_str()));
+    let paths: Vec<Vec<f64>> = cl.iter().flat_map(|c| c.paths.iter().flatten().cloned()).collect();
+    let members: Vec<String> = cl.iter().flat_map(|c| c.members.iter().cloned()).collect();
+    let tol = (0.6 * cl[0].width).max(1.0);
+    if !(unchanged && !members.is_empty() && remote_is_removal(&paths, &r.paths, tol)) {
+        return false;
+    }
+    plan_erase(plan, b.page_id, b.page_index, EraseWhat::Parts { bucket: b.bucket.clone(), prev_hash: b.hash.clone(), members, remote_paths: r.paths.clone(), tol_pt: tol });
+    plan.keep.push(InkBinding { version: r.version, hash: remote_hash(r), ..b.clone() });
+    plan.rerun = true;
+    true
 }
 
 pub fn plan_ink_sync(
@@ -1381,26 +1733,64 @@ pub fn plan_ink_sync(
     let remote_ink: Vec<&ZkInkAnnotation> = pulled.ink.iter().filter(|r| !orphan_set.contains(&r.key)).collect();
 
     let mut bound: HashSet<(u32, &str)> = HashSet::new();
+    // legacy pens waiting for their Zotero trim to reach the strokes: no clusters are created from them yet
+    let mut deferred: HashSet<(u32, String)> = HashSet::new();
     for b in &state.local {
         bound.insert((b.page_id, b.bucket.as_str()));
         let l = find_local(b.page_id, &b.bucket);
         let r = remote_ink.iter().copied().find(|r| r.key == b.key);
+        if l.is_none() {
+            if let Some(r) = r {
+                if plan_legacy_removal(&mut plan, b, r, local) {
+                    deferred.insert((b.page_id, b.bucket.clone()));
+                    continue;
+                }
+            }
+        }
         match (l, r) {
             (Some(l), Some(r)) => {
                 let changed = remote_hash(r) != b.hash;
                 if !changed {
                     if l.hash == b.hash {
-                        plan.keep.push(InkBinding { version: r.version, ..b.clone() });
+                        plan.keep.push(InkBinding { version: r.version, members: members_of(b, l), ..b.clone() });
                     } else if plan_push(&mut plan, l, &b.key, &r.comment, &r.tags) {
                         // rebound from the result row
                     } else {
                         plan.keep.push(InkBinding { version: r.version, ..b.clone() });
                     }
                 } else if l.hash == b.hash {
-                    // Remote edit wins silently: the binding stays exactly as it is (its hash is the
-                    // local content's), so the remote edit is never uploaded over and nothing is
-                    // re-pushed while local stays untouched.
-                    plan.keep.push(InkBinding { version: r.version, ..b.clone() });
+                    // Zotero's eraser took ink away and nothing else changed: apply that removal to the member
+                    // strokes (the caller backs the page up first) and make Zotero's version the baseline, so
+                    // the next sync re-exports the trimmed strokes onto the same key without a conflict.
+                    let parts = match &l.paths {
+                        Some(lp) => {
+                            let tol = (0.6 * l.width).max(1.0);
+                            let members = members_of(b, l);
+                            if !members.is_empty() && remote_is_removal(lp, &r.paths, tol) {
+                                Some((members, tol))
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            push_stale(&mut plan, l.page_id);
+                            None
+                        }
+                    };
+                    if let Some((members, tol)) = parts {
+                        plan_erase(
+                            &mut plan,
+                            b.page_id,
+                            b.page_index,
+                            EraseWhat::Parts { bucket: b.bucket.clone(), prev_hash: b.hash.clone(), members: members.clone(), remote_paths: r.paths.clone(), tol_pt: tol },
+                        );
+                        plan.keep.push(InkBinding { version: r.version, hash: remote_hash(r), members, ..b.clone() });
+                    } else {
+                        // moved / resized / added in Zotero (or not yet checkable): the binding stays as it is
+                        // (its hash is the local content's), so the remote edit is never uploaded over and
+                        // nothing is re-pushed while local stays untouched.
+                        plan.keep.push(InkBinding { version: r.version, members: members_of(b, l), ..b.clone() });
+                    }
                 } else {
                     // Changed in Zotero and here: Grimoire wins (the user's decision of 2026-11-29). The same key
                     // takes the Grimoire strokes, so Zotero never holds two versions of a page's ink.
@@ -1412,8 +1802,16 @@ pub fn plan_ink_sync(
             }
             (Some(l), None) => {
                 if deleted.contains(b.key.as_str()) {
-                    if l.hash == b.hash {
-                        plan_erase(&mut plan, b.page_id, b.page_index, EraseWhat::Bucket { bucket: b.bucket.clone(), hash: b.hash.clone() });
+                    if l.hash == b.hash && !b.members.is_empty() {
+                        plan_erase(
+                            &mut plan,
+                            b.page_id,
+                            b.page_index,
+                            EraseWhat::Bucket { bucket: b.bucket.clone(), hash: b.hash.clone(), members: b.members.clone() },
+                        );
+                    } else if l.hash == b.hash {
+                        // no recorded members: never erase on a guess, keep the ink and upload it again
+                        plan_push(&mut plan, l, "", "", &[]);
                     } else {
                         plan.conflicts += 1;
                         plan_push(&mut plan, l, "", "", &[]);
@@ -1439,7 +1837,7 @@ pub fn plan_ink_sync(
         }
     }
     for l in local {
-        if bound.contains(&(l.page_id, l.bucket.as_str())) {
+        if bound.contains(&(l.page_id, l.bucket.as_str())) || deferred.contains(&(l.page_id, bucket_split(&l.bucket).0.to_string())) {
             continue;
         }
         if let Some(s) = state.suppressed.iter().find(|s| s.page_id == l.page_id && s.bucket == l.bucket) {
@@ -1563,6 +1961,7 @@ pub fn apply_ink_sync(
                             bucket: t.bucket.clone(),
                             hash: t.hash.clone(),
                             version: row.version,
+                            members: t.members.clone(),
                         });
                     }
                     AnnKind::Highlight => {
@@ -1596,6 +1995,7 @@ pub fn apply_ink_sync(
     for e in &plan.erase {
         match &e.what {
             EraseWhat::Bucket { bucket: b, .. } => next.local.retain(|x| !(x.page_id == e.page_id && &x.bucket == b)),
+            EraseWhat::Parts { .. } => {} // the binding stays, on Zotero's version
             EraseWhat::Highlight(h) => next.local_highlights.retain(|x| !(x.page_id == e.page_id && &x.hash == h)),
         }
     }
@@ -1997,10 +2397,11 @@ mod tests {
         page.strokes.push(stroke(TOOL_ERASER, &[(-6000.0, -6000.0)]));
         page.strokes.push(stroke(TOOL_HIGHLIGHTER, &[(300.0, 700.0), (500.0, 700.0)]));
         let b = page_local_buckets(&page, 7, 3, &a4(), 300.0);
-        assert_eq!(b.len(), 1, "the highlighter is a highlight, never an ink bucket");
+        // two pencil lines 200 px apart are two clusters; the highlighter is a highlight, never an ink bucket
+        assert_eq!(b.len(), 2);
         assert!(b.windows(2).all(|w| w[0].bucket < w[1].bucket));
         let black = b.iter().find(|x| x.color == "#000000").unwrap();
-        assert!(black.paths.as_ref().unwrap().len() >= 2);
+        assert!(b.iter().map(|x| x.paths.as_ref().unwrap().len()).sum::<usize>() >= 2 && !black.paths.as_ref().unwrap().is_empty());
         assert_eq!(black.page_id, 7);
         assert_eq!(black.page_index, 3);
         assert_eq!(black.hash.len(), 16);
@@ -2101,7 +2502,7 @@ mod tests {
     }
 
     fn lb(pid: u32, bucket: &str, paths: Option<Vec<Vec<f64>>>, hash: &str) -> LocalBucket {
-        LocalBucket { page_id: pid, page_index: pid, bucket: bucket.into(), width: 1.25, color: "#000000".into(), paths, hash: hash.into() }
+        LocalBucket { page_id: pid, page_index: pid, bucket: bucket.into(), width: 1.25, color: "#000000".into(), paths, hash: hash.into(), members: vec![format!("s{pid}")], legacy_hash: None }
     }
 
     fn remote_for(key: &str, l: &LocalBucket, paths: Vec<Vec<f64>>, version: u64) -> ZkInkAnnotation {
@@ -2120,7 +2521,7 @@ mod tests {
     }
 
     fn bind_for(key: &str, l: &LocalBucket) -> InkBinding {
-        InkBinding { key: key.into(), page_id: l.page_id, page_index: l.page_index, bucket: l.bucket.clone(), hash: l.hash.clone(), version: 1 }
+        InkBinding { key: key.into(), page_id: l.page_id, page_index: l.page_index, bucket: l.bucket.clone(), hash: l.hash.clone(), version: 1, members: l.members.clone() }
     }
 
     fn st(bindings: Vec<InkBinding>) -> InkSyncState {
@@ -2150,7 +2551,7 @@ mod tests {
         assert_eq!(plan.payload.annotations[0].key, "KEYAAAAA");
         assert_eq!(plan.payload.annotations[0].comment, "keep me");
         assert_eq!(plan.payload.annotations[0].tags, vec!["x".to_string()]);
-        assert_eq!(plan.ann_targets[0], AnnTarget { page_id: 1, bucket: l2.bucket.clone(), hash: l2.hash.clone(), page_index: 1, kind: AnnKind::Ink });
+        assert_eq!(plan.ann_targets[0], AnnTarget { page_id: 1, bucket: l2.bucket.clone(), hash: l2.hash.clone(), page_index: 1, kind: AnnKind::Ink, members: l2.members.clone() });
         assert!(plan.keep.is_empty());
         // needs paths but cached -> stale
         let mut cached = l2.clone();
@@ -2247,7 +2648,7 @@ mod tests {
         assert_eq!(plan.payload.annotations.len(), 1);
         let (s1, sum) = apply_ink_sync(&s0, &p0, &plan, Some(&created_result("KEYAAAAA")), &[l.clone()], 1000);
         assert_eq!(sum.up, 1);
-        assert_eq!(s1.local, vec![InkBinding { key: "KEYAAAAA".into(), page_id: 1, page_index: 1, bucket: l.bucket.clone(), hash: l.hash.clone(), version: 0 }]);
+        assert_eq!(s1.local, vec![InkBinding { key: "KEYAAAAA".into(), page_id: 1, page_index: 1, bucket: l.bucket.clone(), hash: l.hash.clone(), version: 0, members: l.members.clone() }]);
         assert_eq!(s1.last_sync_ms, 1000);
         // rebind: the pull now returns our own annotation (same content, new version): nothing to push, not "down"
         let r = remote_for("KEYAAAAA", &l, l.paths.clone().unwrap(), 11);
@@ -2316,13 +2717,14 @@ mod tests {
             schema_version: 1,
             attachment_key: "EFGH5678".into(),
             last_sync_ms: 1_732_350_000_123,
-            local: vec![InkBinding { key: "KEYAAAAA".into(), page_id: 3, page_index: 2, bucket: "#000000|1.25".into(), hash: "00ff00ff00ff00ff".into(), version: 7 }],
+            local: vec![InkBinding { key: "KEYAAAAA".into(), page_id: 3, page_index: 2, bucket: "#000000|1.25".into(), hash: "00ff00ff00ff00ff".into(), version: 7, members: vec!["0123456789abcdef".into(), "fedcba9876543210".into()] }],
             local_highlights: vec![HlBinding { key: "HLKEY001".into(), page_id: 3, page_index: 2, hash: "1122334455667788".into(), version: 4 }],
             suppressed: vec![InkSuppressed { page_id: 4, bucket: "#ffd400|8.00".into(), hash: "abcdabcdabcdabcd".into() }],
             page_stamps: vec![PageStamp {
                 page_id: 3,
                 stamp: "12|34".into(),
-                buckets: vec![("#000000|1.25".into(), "00ff00ff00ff00ff".into(), 2, 1.25, "#000000".into())],
+                buckets: vec![("#000000|1.25|c1".into(), "00ff00ff00ff00ff".into(), 2, 1.25, "#000000".into())],
+                members: vec![vec!["0123456789abcdef".into()]],
                 highlights: vec![("1122334455667788".into(), 2)],
             }],
             remote_ink: vec![ZkInkAnnotation {
@@ -2596,7 +2998,7 @@ mod tests {
         let l = bucket_of(1, 100.0);
         let b = bind_for("KEYAAAAA", &l);
         let plan = plan_ink_sync(&st(vec![b.clone()]), &confirmed(&["KEYAAAAA"]), &[l.clone()], &[], HL_CAPS);
-        assert_eq!(plan.erase, vec![EraseTarget { page_id: 1, page_index: 1, what: EraseWhat::Bucket { bucket: l.bucket.clone(), hash: l.hash.clone() } }]);
+        assert_eq!(plan.erase, vec![EraseTarget { page_id: 1, page_index: 1, what: EraseWhat::Bucket { bucket: l.bucket.clone(), hash: l.hash.clone(), members: l.members.clone() } }]);
         assert_eq!(plan.erased, 1);
         assert!(plan.payload.is_empty() && plan.keep.is_empty() && plan.suppressed.is_empty());
         let (next, sum) = apply_ink_sync(&st(vec![b.clone()]), &confirmed(&["KEYAAAAA"]), &plan, None, &[l.clone()], 5);
@@ -2795,8 +3197,203 @@ mod tests {
         assert!(s.local_highlights.is_empty());
         assert!(s.page_stamps[0].highlights.is_empty());
         assert!(local_highlights_from_stamp(&s.page_stamps[0]).is_empty());
-        let st = PageStamp { page_id: 3, stamp: "a".into(), buckets: vec![], highlights: vec![("00".into(), 2)] };
+        let st = PageStamp { page_id: 3, stamp: "a".into(), buckets: vec![], members: vec![], highlights: vec![("00".into(), 2)] };
         let from = local_highlights_from_stamp(&st);
         assert_eq!((from.len(), from[0].rects.is_none(), from[0].page_index), (1, true, 2));
+    }
+
+    fn cluster_page(strokes: Vec<Box<Stroke>>) -> Box<Page> {
+        let mut p = blank();
+        for s in strokes {
+            crate::prelude::page_add(&mut p, s);
+        }
+        p
+    }
+
+    fn pencil(pts: &[(f32, f32)], seed: u32) -> Box<Stroke> {
+        poly(crate::prelude::TOOL_BALLPOINT, pts, 0.6, seed)
+    }
+
+    #[test]
+    fn clusters_group_nearby_strokes_deterministically() {
+        // two strokes of one word (a few px apart), one far stroke, one more in the word's reach (< 3 mm = 35 px gap)
+        let p = cluster_page(vec![
+            pencil(&[(300.0, 400.0), (500.0, 400.0)], 1),
+            pencil(&[(300.0, 1400.0), (500.0, 1400.0)], 2),
+            pencil(&[(510.0, 420.0), (700.0, 420.0)], 3),
+        ]);
+        let b = page_local_buckets(&p, 1, 0, &a4(), 300.0);
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().all(|x| x.bucket.ends_with("|c1") || x.bucket.ends_with("|c2")));
+        assert_eq!(b[0].members.len(), 2);
+        assert_eq!(b[1].members.len(), 1);
+        assert_eq!(b[0].members[0], stroke_key(&p.strokes[0]));
+        assert_eq!(b[0].members[1], stroke_key(&p.strokes[2]));
+        assert_eq!(b, page_local_buckets(&p, 1, 0, &a4(), 300.0));
+        // stroke order does not change the membership of a cluster
+        let q = cluster_page(vec![
+            pencil(&[(510.0, 420.0), (700.0, 420.0)], 3),
+            pencil(&[(300.0, 1400.0), (500.0, 1400.0)], 2),
+            pencil(&[(300.0, 400.0), (500.0, 400.0)], 1),
+        ]);
+        let c = page_local_buckets(&q, 1, 0, &a4(), 300.0);
+        let mut m1: Vec<String> = b[0].members.clone();
+        let mut m2: Vec<String> = c.iter().find(|x| x.members.len() == 2).unwrap().members.clone();
+        m1.sort();
+        m2.sort();
+        assert_eq!(m1, m2);
+        assert_eq!(b[0].hash.len(), 16);
+    }
+
+    #[test]
+    fn stroke_key_is_stable_under_precise_erase() {
+        let mut p = cluster_page(vec![pencil(&[(300.0, 400.0), (900.0, 400.0)], 1)]);
+        let k = stroke_key(&p.strokes[0]);
+        let before = page_local_buckets(&p, 1, 0, &a4(), 300.0);
+        crate::prelude::page_add(&mut p, eraser(&[(600.0, 300.0), (600.0, 500.0)], 3.0));
+        assert_eq!(stroke_key(&p.strokes[0]), k);
+        let after = page_local_buckets(&p, 1, 0, &a4(), 300.0);
+        assert_eq!(after[0].members, before[0].members);
+        assert_ne!(after[0].hash, before[0].hash);
+        let mut other = pencil(&[(300.0, 400.0), (900.0, 400.0)], 2);
+        assert_ne!(stroke_key(&other), k);
+        other.seed = 1;
+        assert_eq!(stroke_key(&other), k);
+    }
+
+    fn cl(bucket: &str, members: &[&str]) -> LocalBucket {
+        LocalBucket { members: members.iter().map(|m| m.to_string()).collect(), ..lb(1, bucket, Some(vec![]), "h") }
+    }
+
+    fn bind_m(key: &str, bucket: &str, members: &[&str]) -> InkBinding {
+        InkBinding { key: key.into(), page_id: 1, page_index: 1, bucket: bucket.into(), hash: "h".into(), version: 1, members: members.iter().map(|m| m.to_string()).collect() }
+    }
+
+    #[test]
+    fn cluster_names_follow_members_and_never_collide() {
+        let state = st(vec![bind_m("KEYAAAAA", "#000000|1.25|c1", &["a", "b"]), bind_m("KEYBBBBB", "#000000|1.25|c2", &["x"]), bind_m("KEYCCCCC", "#000000|1.25", &["a", "x"])]);
+        // provisional order is swapped relative to the bindings; names follow the shared members
+        let out = assign_cluster_names(&state, 1, vec![cl("#000000|1.25|c1", &["x", "y"]), cl("#000000|1.25|c2", &["a", "b", "z"]), cl("#000000|1.25|c3", &["n"])]);
+        assert_eq!(out[0].bucket, "#000000|1.25|c2");
+        assert_eq!(out[1].bucket, "#000000|1.25|c1");
+        assert_eq!(out[2].bucket, "#000000|1.25|c3"); // 1 and 2 are bound: smallest unused id
+        // a binding is used at most once: both clusters share "a", the larger overlap wins, the other is new
+        let out = assign_cluster_names(&state, 1, vec![cl("#000000|1.25|c1", &["a"]), cl("#000000|1.25|c2", &["a", "b"])]);
+        assert_eq!(out[1].bucket, "#000000|1.25|c1");
+        assert_eq!(out[0].bucket, "#000000|1.25|c3");
+        // an old-style binding never matches; other pages / other pens are untouched
+        let old = st(vec![bind_m("KEYCCCCC", "#000000|1.25", &["a"])]);
+        let out = assign_cluster_names(&old, 1, vec![cl("#000000|1.25|c4", &["a"])]);
+        assert_eq!(out[0].bucket, "#000000|1.25|c1");
+        let out = assign_cluster_names(&state, 1, vec![cl("#000000|2.00|c1", &["a"])]);
+        assert_eq!(out[0].bucket, "#000000|2.00|c1");
+        assert!(is_cluster_bucket("#000000|1.25|c12") && !is_cluster_bucket("#000000|1.25") && !is_cluster_bucket("#000000|1.25|c"));
+    }
+
+    #[test]
+    fn removal_detection() {
+        let local = vec![vec![0.0, 0.0, 100.0, 0.0], vec![0.0, 50.0, 100.0, 50.0]];
+        assert!(remote_is_removal(&local, &[vec![0.0, 0.0, 100.0, 0.0]], 1.0)); // a path gone
+        assert!(remote_is_removal(&local, &[vec![0.0, 0.0, 40.0, 0.0], vec![0.0, 50.0, 100.0, 50.0]], 1.0)); // cut short
+        assert!(remote_is_removal(&local, &[vec![0.0, 0.5, 100.0, 0.5], vec![0.0, 50.0, 60.0, 50.0]], 1.0)); // within tol
+        assert!(!remote_is_removal(&local, &local, 1.0)); // identical
+        assert!(!remote_is_removal(&local, &[vec![10.0, 0.0, 110.0, 0.0]], 1.0)); // moved
+        assert!(!remote_is_removal(&local, &[vec![0.0, 0.0, 100.0, 0.0], vec![0.0, 80.0, 10.0, 80.0]], 1.0)); // added
+        assert!(!remote_is_removal(&local, &[], 1.0)); // nothing left: not a removal we trust
+        assert!(!remote_is_removal(&[], &local, 1.0));
+    }
+
+    #[test]
+    fn parts_erase_cuts_and_removes_member_strokes_only() {
+        let g = a4();
+        let mut p = cluster_page(vec![
+            pencil(&[(300.0, 400.0), (900.0, 400.0)], 1),
+            pencil(&[(300.0, 440.0), (900.0, 440.0)], 2),
+            pencil(&[(300.0, 1600.0), (900.0, 1600.0)], 3),
+        ]);
+        let b = page_local_buckets(&p, 1, 0, &g, 300.0);
+        let (near, far) = (b.iter().find(|x| x.members.len() == 2).unwrap().clone(), b.iter().find(|x| x.members.len() == 1).unwrap().clone());
+        let fit = page_fit_for(&g, p.w, p.h);
+        // Zotero kept the first half of line 1 and nothing of line 2
+        let (ux0, uy0) = grimoire_to_user(&g, &fit, 300.0, 400.0).unwrap();
+        let (ux1, uy1) = grimoire_to_user(&g, &fit, 600.0, 400.0).unwrap();
+        let what = EraseWhat::Parts { bucket: near.bucket.clone(), prev_hash: near.hash.clone(), members: near.members.clone(), remote_paths: vec![vec![ux0, uy0, ux1, uy1]], tol_pt: 1.0 };
+        let n = page_erase_matching(&mut p, 1, 0, &g, 300.0, &what);
+        assert_eq!(n, 2);
+        assert_eq!(p.strokes.len(), 2); // line 1 cut (one piece), line 2 gone, the far stroke untouched
+        assert_eq!(stroke_key(&p.strokes[1]), far.members[0]);
+        let first = &p.strokes[0];
+        assert_eq!(first.seed, 1);
+        assert!(first.pts.len() >= 2 && first.pts.iter().all(|q| q.x <= 601.0));
+        assert!(first.pts.len() < 16 * 1 + 1 || first.pts[first.pts.len() - 1].x > 590.0);
+        // a trim whose paths cover every sample changes nothing
+        let (ex, ey) = grimoire_to_user(&g, &fit, 900.0, 400.0).unwrap();
+        let whole = EraseWhat::Parts { bucket: String::new(), prev_hash: String::new(), members: vec![stroke_key(&p.strokes[1])], remote_paths: vec![vec![ux0, uy0, ex, ey]], tol_pt: 1.0 };
+        let (fx, fy) = grimoire_to_user(&g, &fit, 300.0, 1600.0).unwrap();
+        let (gx, gy) = grimoire_to_user(&g, &fit, 900.0, 1600.0).unwrap();
+        let whole = match whole {
+            EraseWhat::Parts { bucket, prev_hash, members, tol_pt, .. } => EraseWhat::Parts { bucket, prev_hash, members, remote_paths: vec![vec![fx, fy, gx, gy]], tol_pt },
+            w => w,
+        };
+        assert_eq!(page_erase_matching(&mut p, 1, 0, &g, 300.0, &whole), 0);
+        assert_eq!(p.strokes.len(), 2);
+    }
+
+    #[test]
+    fn bucket_erase_takes_exact_members_only() {
+        let g = a4();
+        let mut p = cluster_page(vec![pencil(&[(300.0, 400.0), (500.0, 400.0)], 1), pencil(&[(300.0, 1400.0), (500.0, 1400.0)], 2), pencil(&[(300.0, 420.0), (500.0, 420.0)], 3)]);
+        let keys: Vec<String> = p.strokes.iter().map(|s| stroke_key(s)).collect();
+        let none = EraseWhat::Bucket { bucket: "x".into(), hash: "h".into(), members: vec![] };
+        assert_eq!(page_erase_matching(&mut p, 1, 0, &g, 300.0, &none), 0);
+        // stroke 3 joined the cluster of stroke 1 after the sync: nothing is erased
+        let one = EraseWhat::Bucket { bucket: "x".into(), hash: "h".into(), members: vec![keys[0].clone()] };
+        assert_eq!(page_erase_matching(&mut p, 1, 0, &g, 300.0, &one), 0);
+        assert_eq!(p.strokes.len(), 3);
+        // the cluster's own members go, a far stroke stays
+        let both = EraseWhat::Bucket { bucket: "x".into(), hash: "h".into(), members: vec![keys[0].clone(), keys[2].clone()] };
+        assert_eq!(page_erase_matching(&mut p, 1, 0, &g, 300.0, &both), 2);
+        assert_eq!(p.strokes.len(), 1);
+        assert_eq!(stroke_key(&p.strokes[0]), keys[1]);
+    }
+
+    #[test]
+    fn plan_zotero_eraser_applies_parts_and_rebases() {
+        let l = bucket_of(1, 100.0);
+        let b = bind_for("KEYAAAAA", &l);
+        // Zotero cut the path short: a removal
+        let r = remote_for("KEYAAAAA", &l, vec![vec![100.0, 100.0, 105.0, 105.0]], 9);
+        let plan = plan_ink_sync(&st(vec![b.clone()]), &pull(vec![r.clone()]), &[l.clone()], &[], HL_CAPS);
+        assert_eq!(plan.erase.len(), 1);
+        assert!(matches!(&plan.erase[0].what, EraseWhat::Parts { members, .. } if members == &l.members));
+        assert_eq!(plan.keep.len(), 1);
+        assert_eq!((plan.keep[0].version, plan.keep[0].hash.clone()), (9, remote_hash(&r)));
+        assert_eq!(plan.conflicts, 0);
+        assert!(plan.payload.is_empty() && plan.stale_pages == vec![1]);
+        // moved: untouched, nothing erased
+        let moved = remote_for("KEYAAAAA", &l, pthz(110.0), 9);
+        let plan = plan_ink_sync(&st(vec![b.clone()]), &pull(vec![moved]), &[l.clone()], &[], HL_CAPS);
+        assert!(plan.erase.is_empty() && plan.payload.is_empty());
+        assert_eq!(plan.keep[0].hash, l.hash);
+        // cached local paths: the page is read first
+        let mut cached = l.clone();
+        cached.paths = None;
+        let plan = plan_ink_sync(&st(vec![b.clone()]), &pull(vec![r]), &[cached], &[], HL_CAPS);
+        assert!(plan.erase.is_empty() && plan.stale_pages == vec![1]);
+    }
+
+    #[test]
+    fn plan_delete_without_members_never_erases() {
+        let l = bucket_of(1, 100.0);
+        let mut b = bind_for("KEYAAAAA", &l);
+        b.members.clear();
+        let plan = plan_ink_sync(&st(vec![b]), &confirmed(&["KEYAAAAA"]), &[l], &[], HL_CAPS);
+        assert!(plan.erase.is_empty() && plan.erased == 0);
+        assert_eq!(plan.payload.annotations.len(), 1); // re-uploaded
+        // an old-style binding with no local match (its bucket has no cluster) erases nothing either
+        let old = InkBinding { key: "KEYOLD11".into(), page_id: 1, page_index: 1, bucket: "#000000|1.25".into(), hash: "h".into(), version: 1, members: vec![] };
+        let c = LocalBucket { bucket: "#000000|1.25|c1".into(), ..bucket_of(1, 50.0) };
+        let plan = plan_ink_sync(&st(vec![old]), &confirmed(&["KEYOLD11"]), &[c], &[], HL_CAPS);
+        assert!(plan.erase.is_empty());
     }
 }
