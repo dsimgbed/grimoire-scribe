@@ -3738,12 +3738,12 @@ and the scenarios `z_home_ruled` (a populated home in Gothic and Classic, uprigh
 Apps page, at the small and the large status bar), `z_home_header` and `z_home_header_classic`. What only the panel
 shows:
 
-1. **The rules.** On the home in Gothic: under "Library" a black rule, thick over thin, from margin to margin, with as
-   much paper over it as under it; between the apps and the chips the lozenge divider, as much paper over it (to the
+1. **The rules.** On the home in Gothic: under "Library" a black rule, thick over thin, from the screen's left edge to
+   its right (#337), with as much paper over it as under it; between the apps and the chips the lozenge divider, as much paper over it (to the
    names) as under it (to the chips); under the chips a light gray rule that reads as one even gray line (not dotted,
-   not lost); over the page arrows and the + the title rule turned over, with clear paper between it and the +. In
-   Classic the same places with single black lines and, at the main split, a plain gray line with no dots, darker than
-   the light rule under the chips.
+   not lost); over the page arrows and the + the title rule turned over, edge to edge too, with clear paper between it
+   and the +. In Classic the same places with single black lines and, at the main split, a plain gray line with no
+   dots, darker than the light rule under the chips. The divider and the light rule end at the margins.
 2. **Presses leave the rules alone.** Press and hold an app's square, a chip, Sort and a card, then let go: the
    pressed part turns black and back, and no rule beside it flickers, turns grainy or keeps a ghost.
 3. **The squares.** The app row's squares are all one size with the same paper between every two, the first at the
@@ -3764,6 +3764,67 @@ shows:
    update What's new still opens by itself once.
 8. **Every status bar size.** Settings > Sleep & Clock > Status bar, small, medium and large: upright the cards are
    two rows at each, nothing overlaps a rule, and sideways one row.
+
+## 2.3, the status bar, the toolbar above it and the home's rules edge to edge (issue #337): device checks
+
+Not run on a Scribe. The bar is the plain one, white, and in a notebook drawn over the page with no background. The
+Mac's tests hold the drawing and the taps: globalui.rs's unit tests (the bar white across its top and bottom rows at
+every size, both themes, upright and sideways, its time, date and percent one size, the time's, standing on the same
+rows and centred in the bar, the time black, the date gray 90 and an off radio gray 170; the date's box holding the
+widest time and date of a year in English, Spanish, Japanese and Polish on the narrow side, the fit check hearing of no
+cut; the groups' widest widths holding every minute, day and percent, a battery's room there from its first read; the
+groups stepping aside from the toolbar in the bar's rows, whole, or left out where there is no room; the notebook's bar
+drawn whole beside the toolbar and nothing of it inside the toolbar or a popup), library.rs's (the title and foot rules
+from x 0 to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and
+the editor's Paper sheet starting under the bar, New notebook and Custom music leaving the bar's rows as they were),
+browser.rs's (the Files Delete question never moving up into the bar's rows), editor.rs's (ink written under the bar
+goes into the page and shows through it, its live frames reaching the bar's rows; a tap hides the bar and a tap brings
+it back, each saved for the next notebook, a reopen and a restart, the Status bar row on while a tap has the bar hidden
+and turning it off bringing the bar back; the toolbar standing above the bar with a pinned pen from row 41 and dragged
+to row 0, upright and sideways, drawn whole there, also mid drag over the time and the date, its press look whole, its
+collapse button taking a finger and the pen, the tool picker taking the pen in the bar's rows; the bar's groups standing
+whole clear of the toolbar put down in its rows, upright, across the screen and zoomed in sideways, refreshed with it,
+and the tool picker leaving a group out while it is up), test_store.rs (a settings.ini of 2.2 or earlier with
+`status_on=0` read as on once and saved so, its `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh
+start on), and the scenarios `y_status_bar_over_ink` (writing under the bar, which shows through it while writing and
+after; dismissed, back, dismissed and reopened still hidden, brought back; sideways; Settings and Files),
+`y_status_bar_toolbar` (a pinned pen's toolbar dragged to the top right, Wi-Fi beside it and home again, its buttons by
+finger and pen), `y_status_bar_display_sheet` (the editor's Display sheet over that notebook showing Wi-Fi once, also a
+minute on), `z_toolbar_edges` (the toolbar at row 0 dark on the panel, also at each step of a drag along the top, its
+buttons in the bar's rows by finger and pen, the bar left shown), `y_status_restart_1_upgrade_off` to
+`y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it) and `z_home_ruled` (the
+marks' ends, the panel dark at both ends of the outer rules). What only the panel shows:
+
+1. **The bar and its one size of text.** On the home, Settings, Files and in a notebook, in Gothic and Classic, at each
+   bar size and on the 12-hour clock: the bar is white as before; the time, the date and the battery's percent are one
+   height (the time bold, the date gray), on one line, centred in the bar with room above and below, nothing cut
+   short; the date ends well before the middle of the screen upright. In Spanish, Japanese and Polish the same.
+   Sideways the bar runs across the whole width.
+2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
+   upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
+   the chips end at the margins.
+3. **On by default, then as left.** On 2.2, turn the clock and battery corner off with a tap in it, then update: the
+   first notebook opened shows the bar. Tap it away, open another notebook, open the first again, and restart Grimoire:
+   no bar in each; tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock >
+   Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also after a restart; off again: the bar is
+   back.
+4. **Writing under the bar.** In a notebook write across the bar's rows and just under them, then pause, with Ink edges
+   at Solid and again at Smooth: the ink shows through the bar at once and stays, the time and the date standing as
+   they were, with no trace left round them. Tap the bar: it goes and the ink written under it is there alone; tap the
+   top strip: the bar comes back over it. Tap the bar away, close the notebook and open it again: the bar is still
+   hidden and the ink is there. Failure: a patch or a ghost of the bar's items where they were, text that turns bolder
+   after writing near it, ink missing after the reopen.
+5. **The toolbar above the bar.** Drag the toolbar to the top, upright: it shows whole over the bar's rows, nothing of
+   the bar on it; its collapse button there works by a finger and by the pen, the bar staying shown, and its press
+   shows. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to its left, nothing of them
+   under it or cut at its edge, and nothing left where they were; drag it away and they are back at the right end. With
+   the tool picker open over them they are gone while it is up, and back whole when it closes. Pin a pen and turn the
+   Scribe sideways: the taller toolbar's head in the bar's rows shows whole and its buttons work the same way. Dragged
+   through the bar's rows the toolbar is drawn over the time and the date; let go near them, they step aside whole.
+6. **Sheets below the bar.** Open Paper sideways, and New notebook and its Custom music on the home upright and
+   sideways: each sheet starts below the bar, its title whole, and the bar's items are whole above it.
+7. **The minute.** Watch the time change (home and notebook): only the digits change, nothing else on the screen
+   flashes. In a notebook it changes only once the pen has left, as before.
 
 ## 2.3, Ink edges (issue #320): device checks
 

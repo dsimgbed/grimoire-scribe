@@ -1106,6 +1106,48 @@ fn settings_from_2_2_are_solid_and_small() {
     unlink(&path);
 }
 
+// A notebook's status bar on the first time 2.3 starts (#337): a file a Grimoire saved before version 5 (a
+// settings_version of 1 to 4: 2.2 or earlier) that holds status_on=0, 2.2's clock and battery corner turned off, reads
+// as on once, and its first save says so; an older file's retired status_mode=2 does not hide it again. Hide status
+// bar inside Notebooks (status_in_notebooks) stays as the file has it. A file at version 5 keeps the off a tap on the
+// bar saved, a fresh start has the bar on, and a file without settings_version keeps what it names.
+fn status_bar_on_once_after_2_2() {
+    let path = format!("{}/settings.ini", store_root());
+    let file = include_str!("fixtures/settings_2_2_0.ini");
+    check!(file.contains("\nsettings_version=4\n") && file.contains("\nstatus_on=1\n"));
+    let load = |text: &str| {
+        let mut s = Settings::default();
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0);
+        s
+    };
+    let off = file.replace("\nstatus_on=1\n", "\nstatus_on=0\n");
+    let s = load(&off);
+    check!(s.status_on && s.status_in_notebooks && s.version == 5);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=1") && has_pins_line(&path, "settings_version=5"));
+    for v in 1..=4 {
+        check!(load(&format!("settings_version={v}\nstatus_on=0\n")).status_on);
+    }
+    check!(load("settings_version=3\nstatus_mode=2\nstatus_on=0\n").status_on);
+    let s = load(&format!("{off}status_in_notebooks=0\n"));
+    check!(s.status_on && !s.status_in_notebooks);
+    // after the update: a tap's off is kept, through a save and a load
+    let mut s = load(&off);
+    s.status_on = false;
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=0") && has_pins_line(&path, "settings_version=5"));
+    let mut t = Settings::default();
+    check!(settings_load(&mut t) == 0 && !t.status_on && t.version == 5);
+    check!(!load(&off.replace("\nsettings_version=4\n", "\nsettings_version=5\n")).status_on);
+    check!(!load("settings_version=5\nstatus_on=0\n").status_on);
+    // a fresh start: on
+    unlink(&path);
+    let mut f = Settings::default();
+    check!(settings_load(&mut f) != 0 && f.status_on && f.status_in_notebooks);
+    // no settings_version: kept as written
+    check!(!load("status_on=0\n").status_on);
+    unlink(&path);
+}
+
 // What's new after every update (the owner's rule of 2026-11-05): due when a file a Grimoire saved
 // names another version's notes as seen, whatever whatsnew_hide says (the 2.0.0 betas' box, read and
 // written back as it was); not due for this version's, nor for a file without settings_version.
@@ -1601,6 +1643,7 @@ fn test_store() {
     run!(fresh_settings_are_solid_and_small);
     run!(ink_edges_saved_only_at_smooth);
     run!(settings_from_2_2_are_solid_and_small);
+    run!(status_bar_on_once_after_2_2);
     run!(whatsnew_due_after_every_update);
     run!(gesture_keys);
     run!(rotation_lock_key);

@@ -1512,8 +1512,10 @@ moves everything under the header with it, and upright the cards stay two rows a
   lines take (never wider than the step), so a tap on any letter lands on it and a press covers the whole name. A name
   two lines cannot hold is broken or cut by font_draw_wrapped, which tells the fit check (make l10n-check runs every
   language and style).
-- **The rules** (`gui_title_rule`, `gui_section_break`, `gui_hair_rule`, `gui_foot_rule`), margin to margin, each in
-  the paper between two parts: under the header the title rule (Gothic: 4 px black, 5 px of paper, 2 px black;
+- **The rules** (`gui_title_rule`, `gui_section_break`, `gui_hair_rule`, `gui_foot_rule`), each in the paper between
+  two parts, the title rule and the foot rule from the screen's left edge to its right (#337, the owner: "The outer
+  ones at least need to go all the way across the screen") and the two between them from margin to margin, the
+  section break's lozenge on the screen's centre: under the header the title rule (Gothic: 4 px black, 5 px of paper, 2 px black;
   Classic: one 3 px line), as much paper over it as under it; between the app row and the sorting line the section
   break, centred in the paper between the foot of the row's lowest name (one line or two) and the chips, which do not
   move with it (Gothic: the divider under a Gothic sheet's title, a 2 px rule broken by a 16 px lozenge between two of
@@ -1528,6 +1530,61 @@ moves everything under the header with it, and upright the cards stay two rows a
 - **The cards**: a card's picture (a notebook's page, a folder's picture) is held to the frame's shape, Gothic's cut
   corners or Classic's round ones: `card_frame` paints the paper back outside the shape (`ui_frame_outside`) before
   the outline, so nothing of a picture shows past the frame.
+
+## A notebook's status bar, the toolbar above it, and one size of text (2.3, issue #337)
+
+`globalui.rs` `gui_status_bar_transparent`, `gui_status_groups_layout`, `status.rs`, `editor.rs` `compose`,
+`editor_bar_heal`. The bar is the plain one of #225: white on every screen, and in a notebook drawn over the page with
+no background. A gray band behind it and, sideways, its items on the desk beside the page ("side mode") were built
+and tried on the Scribe and dropped for 2.3 (the owner: "would it be easier to just drop the gray shade and split box
+entirely? if that's what we have to do we can try that look again", then "Yes, drop everywhere"): on the panel the
+band kept traces of what was drawn onto it or taken off it, which on white do not show.
+
+- **Over a notebook's page.** `compose` draws the bar last, over the page and whatever else reaches the strip, with
+  no background, so the page and its ink show through; `status_reserved` stays 0, so the page keeps the whole screen
+  beneath it, and ink written in the strip goes into the page and shows at once, its live frames reaching the strip as
+  anywhere on the page. A draw of part of the strip repeats the time the whole strip was drawn with
+  (`status_bar_time`). The bar is drawn only inside the rect being composed, where the page was just drawn again
+  under it: drawn over itself outside it, its text's edges would darken on the screen, and a later refresh of that
+  part would show them darker. A screen that covers the page draws a bar of its own (Settings, the Pages view, the
+  editor's Display sheet), and the notebook's is not drawn over it.
+- **One size of text.** The time, the date and the battery's percent are all at `status_text_px`, the time's size (the
+  owner: "make the time and date the same size as well as the batt percentage", "all text in status bar same size"):
+  38 px at the medium bar, scaled with the bar's size (35 px small, 45 px large); only the time is bold, the date is
+  gray 90 as before and the percent black. The bar's height does not change. The date's box runs from after the time
+  to the middle of the screen; on a Scribe upright (1860 px) the widest time of a day and the widest date of a leap
+  year leave it at least 485 px to spare in English, Spanish, Japanese and Polish at every size, both themes and both
+  clocks (globalui.rs's unit test, which also draws them with the fit check's hook), and the text stands centred in
+  the bar with room above and below at every size.
+- **The toolbar stands above the bar.** The owner: "the toolbar must be above" the bar. The toolbar (its grip and
+  collapse button included) and the popups it opens beside it (the tool picker, the Widgets popup, a pen's quick sizes
+  card) are `editor_bar_above`: the bar is drawn round them, never over them. No group of the bar's stands under the
+  toolbar, so none is ever cut: a group the toolbar comes within `gui_gap` of in the bar's rows steps aside along the
+  bar, `gui_gap` clear of it (`gui_status_groups_layout`: Wi-Fi, Bluetooth and the battery to the toolbar's left, past
+  the time and the date too, and the time and the date to its right), and is left out where there is no room for it;
+  a popup standing over a group's box leaves that group out while it is up (`editor_status_groups`). Each group's box
+  is the group at its widest (`gui_status_group_widths`: the time over every minute of a day, the date over every day
+  of a leap year, the right group with every item the device has at every percent; measured once per size, clock,
+  theme, font and language), so a group beside the toolbar never moves at a minute. The layout is decided with the
+  toolbar where it rests (where a drag of it started, while the drag goes on: the toolbar is drawn over the groups
+  then). Where the groups move (the toolbar put down near one, collapsed or grown by a pin, a popup opened over one or
+  closed), `editor_bar_heal`, at the next flush, composes the groups' old and new boxes and joins them to that flush's
+  refresh in grays; it waits while the pen is near or a stroke goes on (`status_busy`), as the minute does. Their
+  controls take a finger there as any notebook control in the top strip does (quick.rs asks `editor_control_at`) and
+  the pen as anywhere, and a press look on one is sent whole.
+- **Sheets start below the bar.** A sheet's card starts a gap under the bar (`gui_sheet_top`, 20 px: `sheet_rect`,
+  `paper_sheet_rect`, the Files Delete question's move), and Custom music, the tallest sheet, 8 px under it
+  (musicbuild.rs `sheet_top`), so sideways at the small bar it keeps the rows it had; no sheet stands over the bar's
+  items.
+- **Hiding it.** A tap on the bar hides it (`status_on` off) and a tap on the top strip brings it back (`status_on` and
+  `status_in_notebooks` on), each saved, so the next notebook opened, this one opened again and a restart keep the
+  choice; the owner: "make the status bar save the previous setting on/off when in notebooks but still on the first
+  time". The first time is a fresh start (`status_on` is on by default) and the first start after an update from 2.2
+  or earlier: the version 5 upgrade (store.rs `settings_upgrade`, run after the retired `status_mode` is read) sets
+  `status_on` once in a file with a `settings_version` of 1 to 4, whatever it held (0 there was 2.2's corner clock
+  turned off); a file at version 5 keeps what a tap saved (docs/FORMAT.md). Settings > Sleep & Clock > Status bar's
+  "Hide status bar inside Notebooks" (`status_in_notebooks`) hides it too; its row is on while either hides the bar,
+  and turning it off brings the bar back. A tap redraws the screen (`app_redraw`), as before #337.
 
 ## What's new, the About sheet (2.0.0; every version's notes, 2.1.0)
 

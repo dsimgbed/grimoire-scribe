@@ -2647,6 +2647,12 @@ fn app_flush_in(a: &mut App) {
     if a.asleep {
         return; // the sleep screen stays up until wake
     }
+    // A notebook bar's groups moved since the screen took them (the toolbar put down near one, a popup opened over
+    // one, #337): drawn again where they were and where they are, and refreshed in grays with this present.
+    let healed = crate::editor::editor_bar_heal(a);
+    if !rect_is_empty(healed) {
+        app_invalidate(a, healed, RefreshMode::Ui);
+    }
     live_chip_sync(a);
     if rect_is_empty(a.dirty) && rect_is_empty(with(|s| s.self_dirty)) {
         live_presented(a.live_processed, a.live_processed_ms);

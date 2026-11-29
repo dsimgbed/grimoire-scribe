@@ -312,6 +312,15 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
             csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h)
         }
         "front" => csnprintf!(out, cap, "%d", editor_page_in_front(a) as i32),
+        // where a notebook's bar draws its two groups (#337: one steps aside from the toolbar standing near it), "LX
+        // LY LW LH RX RY RW RH", "0 0 0 0" for a group not drawn; empty where no notebook's bar is drawn
+        "groups" => match crate::editor::editor_bar_groups(a) {
+            Some(g) => {
+                let [l, r] = g.boxes().map(|b| if rect_is_empty(b) { RECT_EMPTY } else { b });
+                csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
+            }
+            None => csnprintf!(out, cap, "%s", ""),
+        },
         _ => return -1,
     };
     0
