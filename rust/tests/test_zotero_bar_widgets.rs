@@ -81,6 +81,10 @@ fn the_zotero_bar_gives_way_to_widgets() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     assert_eq!(store_init(root.to_str().unwrap()), 0);
+    // The simulator build (--features sim) presents into the display's own buffer: it has to be open, headless.
+    std::env::set_var("GRIMOIRE_SCRIPT", "/dev/null");
+    let (mut dw, mut dh, mut ddpi) = (0, 0, 0.0);
+    let _ = display_open(&mut dw, &mut dh, &mut ddpi);
     ui_init(DPI);
     assert_eq!(font_init(), 0);
 
@@ -193,5 +197,7 @@ fn the_zotero_bar_gives_way_to_widgets() {
     drag(&mut a, (r.x + r.w / 3, r.y + ui_px(30.0)), middle);
     check_screen(&mut a, 1, "top middle");
 
+    display_close();
+    std::env::remove_var("GRIMOIRE_SCRIPT");
     let _ = std::fs::remove_dir_all(&root);
 }
