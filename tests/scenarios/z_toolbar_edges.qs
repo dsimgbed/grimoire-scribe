@@ -3,7 +3,7 @@
 # settings: status_mode=1
 # The toolbar goes wherever it is dragged, up to the screen's very edges: its top at y 0 (no 12 px
 # band above it) and its foot on the bottom edge, upright and sideways, where its buttons still take
-# their taps (at the top too: the toolbar stands above the status bar's band, #337). A drag the pen's
+# their taps (at the top too: the toolbar stands above the status bar, #337). A drag the pen's
 # coming near cancels leaves it where it was last drawn.
 wait 300
 tap library card.1
@@ -14,19 +14,19 @@ wait 300
 expect editor.panel_rect is 1704 0 128 1734
 expect editor.layers is ok
 expect editor.panel_at.1737.30 is grip
-# (its head in the bar's rows is the toolbar's, its grip and collapse button dark on the panel, not the band's gray)
+expect editor.panel_at.1768.138 is tool-picker
+# (its head in the bar's rows, the grip and the collapse button, dark on the panel: the bar is drawn round the
+# toolbar, never over it)
 waitfor display.stale.0.0.1860.2480 is 0
 expect display.dark.1704.0.128.72 not 0
-expect editor.panel_at.1768.138 is tool-picker
 action display
 wait 300
 expect editor.modal is display
 tap panel display.done
 wait 300
 expect editor.modal is none
-# The status bar is drawn over the page (#337), and the toolbar stands above it (the owner: "the toolbar must be
-# above the sideways statusbar"): at y 0 it is drawn whole over the bar's rows, and its buttons there take a finger
-# and the pen, the bar left shown; its grip there takes the drag.
+# The toolbar stands above the status bar (#337, the owner: "the toolbar must be above" it): at y 0 its buttons in
+# the bar's rows take a finger and the pen, the bar left shown (y_status_bar_toolbar: the bar's items beside it).
 expect status.visible is 1
 tap panel collapse
 wait 300
@@ -44,8 +44,8 @@ wait 300
 expect editor.panel is expanded
 expect status.visible is 1
 expect editor.panel_rect is 1704 0 128 1734
-# Dragged along the top, the toolbar's head shows on the panel at every step: what the band's cut leaves out of each
-# drag frame's fast refresh, the toolbar's head, goes out on its own (#337).
+# Dragged along the top through the bar's rows, the toolbar shows whole on the panel at every step: each drag frame's
+# refresh takes in its head there (#337).
 pen leave
 wait 1100
 waitfor display.stale.0.0.1860.2480 is 0

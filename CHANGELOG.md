@@ -28,24 +28,17 @@
   brightness. A notebook's toolbar has no Display button any more: brightness and warmth are here, and the rest
   of its sheet is Settings > Display > Display: brightness, warmth.
 - **A status bar** (#225, nebuff; #337). The clock and battery corner is replaced by a bar on every screen (an app may
-  hide it): the time and date at the left, Wi-Fi, Bluetooth and the battery's percent at the right, all dark on a band
-  of gray across the top (a radio that is off in a lighter gray). In a notebook the bar is drawn over the page, on by
-  default: what is under it stays hidden, and you can still write there (the pen there writes on the page). The toolbar
-  stays above the bar, even dragged up into it, the bar's items moving aside to stay whole beside it (or leaving the bar
-  while a menu the toolbar opens is over them), and its buttons there work by finger and pen. Sheets and the selection's
-  bar open below it. A tap on it hides it, showing that part of the page, and a tap on the top strip brings it back;
-  neither flashes the screen, and the choice is kept for every notebook and after a restart. There its minute's refresh
-  waits while the pen is writing or near the screen, and comes once the pen has left (#242).
-  Sideways with the whole page shown, the bar has no band over the page: the time and date stand at the top of the
-  desk left of the page, and Wi-Fi, Bluetooth and the battery at the top right (or under the other side's items
-  where the toolbar is in their corner), a tap on them hiding them and a tap where they were bringing them back, a
-  pull down from them opening Quick settings (the top of the page is the page's there), and zoomed in until they no
-  longer fit the band is back.
-  Settings > Sleep & Clock > Status bar (was Clock settings) has Hide status bar inside Notebooks (hidden in every
-  notebook until it is turned off again), Display time as 12 hour and its size: small (92% of medium, #319; the
-  default, #329), medium or large; the corner rows are gone. After the update from 2.2 or earlier the bar shows in
-  notebooks, even where the clock and battery corner was off, and a bar at medium (the size 2.0 to 2.2 start with)
-  becomes small; small and large stay as they were.
+  hide it): the time and date at the left, Wi-Fi, Bluetooth and the battery's percent at the right, all its text at one
+  size, the time's. In a notebook it lies over the page's top margin with the page showing through, on by default; a
+  tap on it hides it, and a tap on the top strip brings it back, and the choice is kept for every notebook and after a
+  restart. The toolbar stays above the bar, even dragged up into it: the bar's items move aside to stay whole beside
+  it (or leave the bar while a menu the toolbar opens is over them), and its buttons there work by finger and pen.
+  Sheets open below the bar. There its minute's refresh waits while the pen is writing or near the screen, and comes
+  once the pen has left (#242). Settings > Sleep & Clock > Status bar (was Clock settings) has Hide status bar inside
+  Notebooks, Display time as 12 hour and its size: small (92% of medium, #319; the default, #329), medium or large;
+  the corner rows are gone. After the update from 2.2 or earlier the bar shows in notebooks, even where the clock and
+  battery corner was off, and a bar at medium (the size 2.0 to 2.2 start with) becomes small; small and large stay as
+  they were.
 - **Apps** (#225, nebuff; #238, #259). Full-screen programs packaged for Grimoire, installed from the Package
   Store. One opens from the home's app row or Apps, and two fingers swiped up from the bottom of the screen to
   the middle bring the home back in every app. Manage apps... at the foot of Apps has each app's settings page,

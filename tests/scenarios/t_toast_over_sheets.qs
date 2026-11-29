@@ -13,7 +13,7 @@ tap library add
 tap library add.new-notebook
 wait 100
 expect library.sheet is new
-# above Cancel and Create (their tops at 2212: the sheet starts under the status bar's band, #337), in the space
+# above Cancel and Create (their tops at 2212: the sheet starts under the status bar, #337), in the space
 # under "In: Library"
 expect toast.rect is 476 2082 907 110
 shot 01-new-sheet-toast-above-its-buttons

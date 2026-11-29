@@ -4,11 +4,9 @@
 //! whole app draws (globalui.rs), showing the time, date, connections and battery at the top of the
 //! page. The settings.ini fields (status_on, status_size, status_corner) are still read and written so
 //! an owner's file keeps its meaning: `status_on` is whether a notebook's bar is shown (a tap there
-//! hides it, another brings it back, and the state is saved: the next notebook opened, the same one
-//! opened again and a restart keep it), `status_size` scales the bar, and the corner has no place on
-//! the page. A notebook draws its bar over the page on the bar's gray band (#337). The Display sheet's
-//! "Status bar" page changes the size, the 12-hour clock, and whether a notebook hides the bar
-//! (status_in_notebooks).
+//! hides it, another brings it back, and the state survives a restart), `status_size` scales the bar,
+//! and the corner has no place on the page. The Display sheet's "Status bar" page changes the size,
+//! the 12-hour clock, and whether a notebook hides the bar (its background there is transparent).
 //!
 //! The functions here that app.rs, editor.rs and the shortcuts still call are kept as no-ops
 //! (status_cover and friends) so the editor's event and flush paths do not need a second flag for a
@@ -125,15 +123,12 @@ pub fn status_cycle_mode(a: &mut App) {
     status_toggle(a);
 }
 
-/// Turns the shared status bar on or off inside a notebook's page. A shown bar hides (status_on off); a
-/// hidden one comes back, whether a tap hid it or the Status bar page's "Hide status bar inside
-/// Notebooks" row did (status_on and status_in_notebooks on, so that row is turned off). Either way the
-/// state is saved, so the next notebook opened, this one opened again and a restart keep it. Only the
-/// bar's strip is drawn again and refreshed, in grays, with no flash (#337, editor.rs editor_bar_toggled).
-/// Taps elsewhere leave it alone: only a notebook's page, with nothing that covers the screen in front of
-/// it (Settings, the Pages view, the Graph, a picker), can toggle the bar.
+/// Turns the shared status bar on or off inside a notebook. A shown bar hides; a hidden one comes
+/// back, whether a tap hid it or the Status bar page's "Hide status bar inside Notebooks" row did.
+/// `status_on` and `status_in_notebooks` are saved, so the state survives a restart. Taps elsewhere
+/// leave it alone: only a notebook can toggle the bar.
 pub fn status_toggle(a: &mut App) {
-    if a.scr != ScreenId::Editor || !crate::editor::editor_page_composed(a) {
+    if a.scr != ScreenId::Editor {
         return;
     }
     a.settings.status_mode = 1;
@@ -144,208 +139,20 @@ pub fn status_toggle(a: &mut App) {
         a.settings.status_in_notebooks = true;
     }
     settings_save(&a.settings);
-    crate::editor::editor_bar_toggled(a);
-    qlog!("status: the shared bar is %s", if status_bar_visible(a) { "shown" } else { "hidden" });
+    crate::globalui::gui_status_shown(a.settings.status_on);
+    app_redraw(a);
+    qlog!("status: the shared bar is %s", if a.settings.status_on { "shown" } else { "hidden" });
 }
 
-/// Whether a notebook's page has its bar drawn over it (#337): unless a tap on the bar hid it (status_on
-/// off, saved) or the Status bar page's "Hide status bar inside Notebooks" row is on (status_in_notebooks
-/// off).
-pub fn status_notebook_bar(a: &App) -> bool {
-    a.settings.status_on && a.settings.status_in_notebooks
-}
-
-/// What a notebook's page has at its top now (#337).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BarLook {
-    /// No notebook page is composed (another screen, or Settings, the Pages view, the Graph or a picker over the
-    /// notebook: each draws its own bar, or none).
-    #[default]
-    Off,
-    /// The bar is hidden (a tap, or the Status bar page's "Hide status bar inside Notebooks").
-    Hidden,
-    /// The band across the top of the screen, over the page, its groups where the toolbar leaves them room
-    /// (globalui.rs gui_status_band_layout, editor.rs editor_status_band).
-    Band(crate::globalui::StatusBand),
-    /// Side mode: sideways, the page leaving room on the desk at both sides, the time and the date at the top of
-    /// the left margin and Wi-Fi, Bluetooth and the battery at the top of the right one, with no band
-    /// (globalui.rs gui_status_side_layout, editor.rs editor_status_side).
-    Side(crate::globalui::StatusSide),
-}
-
-impl BarLook {
-    /// What the look draws on a screen aw wide: the band's strip, side mode's boxes and what lies between them, or
-    /// nothing.
-    pub fn zone(&self, aw: i32) -> Rect {
-        match self {
-            BarLook::Band(_) => Rect::new(0, 0, aw, crate::globalui::gui_status_h()),
-            BarLook::Side(s) => s.zone(),
-            BarLook::Off | BarLook::Hidden => RECT_EMPTY,
-        }
-    }
-}
-
-/// The look of a notebook's bar now. Side mode, and where the band's groups stand, are decided by the view at rest
-/// and the toolbar where it was put (editor_status_side, editor_status_band), so a pinch or a drag of the toolbar keeps
-/// the look it started with until it ends.
-pub fn status_look(a: &App) -> BarLook {
-    if a.scr != ScreenId::Editor || !crate::editor::editor_page_composed(a) {
-        return BarLook::Off;
-    }
-    if !status_notebook_bar(a) {
-        return BarLook::Hidden;
-    }
-    match crate::editor::editor_status_side(a) {
-        Some(s) => BarLook::Side(s),
-        None => BarLook::Band(crate::editor::editor_status_band(a)),
-    }
-}
-
-/// The rows at the top of the screen a notebook's band covers now: its height while the band is drawn over the
-/// page, 0 while the bar is hidden, in side mode (nothing covers the page then) or while a screen that covers the
-/// page is in front (Settings, the Pages view, the Graph, a picker: they draw their own bar, or none). Ink and the
-/// lasso there go under the band (editor.rs lasso_clip), and the Kindle's padded pen region keeps off them
-/// (display_keep_top).
-pub fn status_band_rows(a: &App) -> i32 {
-    if matches!(status_look(a), BarLook::Band(_)) {
-        crate::globalui::gui_status_h()
-    } else {
-        0
-    }
-}
-
-/// What no fast refresh may reach now (#337), as rects that do not overlap: the band's strip but what stands above
-/// it (the toolbar, a popup it opened: editor.rs editor_bar_above), or side mode's two boxes but what stands above
-/// them; none while the bar is hidden or another screen is in front. A fast refresh is black and white only, and
-/// would dither the bar's gray; the band's own refreshes leave the toolbar's rect to the toolbar.
-pub fn status_keep(a: &App) -> Vec<Rect> {
-    let look = status_look(a);
-    let zones: Vec<Rect> = match look {
-        BarLook::Band(_) => vec![look.zone(a.w)],
-        BarLook::Side(s) => s.boxes().into_iter().filter(|b| !rect_is_empty(*b)).collect(),
-        BarLook::Off | BarLook::Hidden => return Vec::new(),
-    };
-    let above = crate::editor::editor_bar_above(a);
-    zones.into_iter().flat_map(|z| rect_subtract(z, &above)).collect()
-}
-
-/// Whether (x, y) lies under the band where it is drawn (the strip but what stands above it, status_keep): a pen
-/// contact there is the page's, never a control's, and a finger's is the bar's (quick.rs, status_strip_at).
-pub fn status_band_at(a: &App, x: i32, y: i32) -> bool {
-    if y < 0 || y >= status_band_rows(a) {
-        return false;
-    }
-    !crate::editor::editor_bar_above(a).iter().any(|r| rect_contains(*r, x, y))
-}
-
-/// The part of screen rect r a fast refresh (black and white only) in a notebook may have: r where it meets
-/// nothing status_keep keeps, else the largest part of it that meets none, the part with the most of the page
-/// first (editor.rs editor_page_on_screen). With the band drawn across the top that is the part of r below it (or
-/// none, for an r within the band's rows); in side mode the part beside or below a box. A fast refresh keeps to it:
-/// the pen's live frames (editor.rs show), a press look (app.rs app_press_feedback, the selection bar's
-/// bar_press_show) and every other one at the flush (app.rs app_flush), so the bar's gray is never in one.
-pub fn status_below_band(a: &App, r: Rect) -> Rect {
-    if rect_is_empty(r) {
-        return r;
-    }
-    let keep = status_keep(a);
-    if keep.iter().all(|k| !rect_overlaps(*k, r)) {
-        return r;
-    }
-    fast_cut(r, &keep, crate::editor::editor_page_on_screen(a))
-}
-
-/// What a fast refresh of `before`, cut to `after` (status_below_band), left out of what stands above the bar (the
-/// toolbar, a popup it opened: editor.rs editor_bar_above), one rect for each: the part of its rect in `before` but not
-/// in `after`, as one rect round it. Each lies inside the toolbar's or the popup's rect, and so clear of status_keep:
-/// app.rs sends each as a fast refresh of its own, and a toolbar dragged through the bar's rows shows whole on the
-/// panel, its head too.
-pub fn status_cut_above(a: &App, before: Rect, after: Rect) -> Vec<Rect> {
-    if rect_contains_rect(after, before) {
-        return Vec::new();
-    }
-    crate::editor::editor_bar_above(a)
-        .into_iter()
-        .map(|t| rect_intersect(t, before))
-        .filter(|q| !rect_is_empty(*q) && !rect_contains_rect(after, *q))
-        .map(|q| rect_subtract(q, &[after]).into_iter().fold(RECT_EMPTY, rect_union))
-        .filter(|r| !rect_is_empty(*r))
-        .collect()
-}
-
-/// The largest part of r that meets none of `keep`, the most of `page` first, then the most pixels; at each rect of
-/// keep r meets, the parts of r below it, right of it, left of it and above it are weighed in that order (a tie
-/// keeps the earlier).
-fn fast_cut(mut r: Rect, keep: &[Rect], page: Rect) -> Rect {
-    let area = |r: Rect| if rect_is_empty(r) { 0i64 } else { r.w as i64 * r.h as i64 };
-    // (each cut leaves r clear of one more rect of keep, never back into one it left)
-    for _ in 0..=keep.len() {
-        let Some(&k) = keep.iter().find(|k| rect_overlaps(**k, r)) else {
-            return r;
-        };
-        let (x1, y1) = (r.x + r.w, r.y + r.h);
-        let parts = [
-            Rect::new(r.x, k.y + k.h, r.w, y1 - (k.y + k.h)),
-            Rect::new(k.x + k.w, r.y, x1 - (k.x + k.w), r.h),
-            Rect::new(r.x, r.y, k.x - r.x, r.h),
-            Rect::new(r.x, r.y, r.w, k.y - r.y),
-        ];
-        let mut best = RECT_EMPTY;
-        let mut score = (0i64, 0i64);
-        for p in parts.into_iter().filter(|p| !rect_is_empty(*p)) {
-            let s = (area(rect_intersect(p, page)), area(p));
-            if rect_is_empty(best) || s > score {
-                best = p;
-                score = s;
-            }
-        }
-        if rect_is_empty(best) {
-            return RECT_EMPTY;
-        }
-        r = best;
-    }
-    if keep.iter().any(|k| rect_overlaps(*k, r)) {
-        RECT_EMPTY
-    } else {
-        r
-    }
-}
-
-/// Whether a finger coming down at (x, y) is the top strip's (quick.rs: a tap there hides or shows a notebook's
-/// bar, a pull down opens Quick settings) rather than the screen's. Outside a notebook: the strip, the bar's rows
-/// across the screen. In a notebook with the band drawn: the strip but what stands above the band (the toolbar, a
-/// popup it opened: their controls take their own contacts there). In side mode, shown or hidden: each box where a
-/// group is or would be, out to the screen's edge beside it (StatusSide::hits), but where a control of the notebook
-/// is; the rest of the top is the page's (ink, a selection, a page turn) or the desk's. Otherwise (the bar hidden,
-/// or a screen over the page): the strip, but where a control of the notebook is.
-pub fn status_strip_at(a: &App, x: f32, y: f32) -> bool {
-    let h = crate::globalui::gui_status_h() as f32;
-    if a.scr != ScreenId::Editor {
-        return y < h;
-    }
-    let (xi, yi) = (x as i32, y as i32);
-    let look = status_look(a);
-    if look != BarLook::Off {
-        if let Some(s) = crate::editor::editor_status_side(a) {
-            return s.hits(a.w).iter().any(|r| rect_contains(*r, xi, yi)) && !crate::editor::editor_control_at(a, x, y);
-        }
-    }
-    if y < 0.0 || y >= h {
-        return false;
-    }
-    if matches!(look, BarLook::Band(_)) {
-        return !crate::editor::editor_bar_above(a).iter().any(|r| rect_contains(*r, xi, yi));
-    }
-    !crate::editor::editor_control_at(a, x, y)
-}
-
-/// Whether the shared bar is drawn on the screen in front. Only a notebook can hide it: a tap on it
-/// (status_on) and the Status bar page's "Hide status bar inside Notebooks" row (its inverse, stored as
-/// status_in_notebooks), both saved (status_notebook_bar). Every other screen keeps its bar, and so does
-/// Settings over a notebook. An app that asks for no bar gets none.
+/// Whether the shared bar is drawn on the screen in front. Only a notebook can hide it: `status_on`
+/// and the Status bar page's "Hide status bar inside Notebooks" row (its inverse, stored as
+/// status_in_notebooks). Every other screen keeps its bar. An app that asks for no bar gets none.
 pub fn status_bar_visible(a: &App) -> bool {
     match a.scr {
-        ScreenId::Editor => crate::library::library_settings_active(a) || status_notebook_bar(a),
+        ScreenId::Editor => {
+            a.settings.status_on
+                && (crate::library::library_settings_active(a) || a.settings.status_in_notebooks)
+        }
         ScreenId::Library if a.app_view.open => a.app_view.status_bar,
         _ => true,
     }
@@ -372,23 +179,18 @@ pub fn status_square(_a: &App) -> Rect {
 }
 
 /// The shared bar's room, where the old corner's zone used to be: top-docked cards and keyboards
-/// keep below it while it is shown. Hidden in a notebook, the page has the top to itself; in side mode the room is
-/// the two boxes and what lies between them (#337).
+/// keep below it while it is shown. Hidden in a notebook, the page has the top to itself.
 pub fn status_zone(a: &App) -> Rect {
     if !status_bar_visible(a) {
         return RECT_EMPTY;
     }
-    if let BarLook::Side(s) = status_look(a) {
-        return s.zone();
-    }
     Rect { x: 0, y: 0, w: a.w, h: crate::globalui::gui_status_h() }
 }
 
-/// The bar's room that Live view sends as a layer of its own: a notebook's band only. The other screens'
-/// bars are part of their chrome and stay in the page tiles, so the browser's switch cannot hide them; so do side
-/// mode's items (#337), which stand on the desk beside the page and cover none of it.
+/// The bar's room that Live view sends as a layer of its own: a notebook's only. The other screens'
+/// bars are part of their chrome and stay in the page tiles, so the browser's switch cannot hide them.
 pub(crate) fn status_live_zone(a: &App) -> Rect {
-    if a.scr != ScreenId::Editor || matches!(status_look(a), BarLook::Side(_)) {
+    if a.scr != ScreenId::Editor {
         return RECT_EMPTY;
     }
     status_zone(a)
@@ -528,33 +330,15 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
             csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h)
         }
         "front" => csnprintf!(out, cap, "%d", editor_page_in_front(a) as i32),
-        // the look of a notebook's bar (#337): off, hidden, band, or side with its two boxes
-        "look" => match status_look(a) {
-            BarLook::Off => csnprintf!(out, cap, "off"),
-            BarLook::Hidden => csnprintf!(out, cap, "hidden"),
-            BarLook::Band(_) => csnprintf!(out, cap, "band"),
-            BarLook::Side(s) => {
-                let (l, r) = (s.left, s.right);
-                csnprintf!(out, cap, "side %d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
+        // where a notebook's bar draws its two groups (#337: one steps aside from the toolbar standing near it), "LX
+        // LY LW LH RX RY RW RH", "0 0 0 0" for a group not drawn; empty where no notebook's bar is drawn
+        "groups" => match crate::editor::editor_bar_groups(a) {
+            Some(g) => {
+                let [l, r] = g.boxes().map(|b| if rect_is_empty(b) { RECT_EMPTY } else { b });
+                csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
             }
+            None => csnprintf!(out, cap, "%s", ""),
         },
-        "widths" => {
-            let (l, r) = crate::globalui::gui_status_side_widths();
-            csnprintf!(out, cap, "%d %d", l, r)
-        }
-        // where the groups are drawn (#337): the band's two boxes, or side mode's but a box a popup leaves its group
-        // out of, each "0 0 0 0" where its group is not drawn; empty for any other look
-        "groups" => {
-            let boxes = match status_look(a) {
-                BarLook::Band(b) => Some(b.boxes()),
-                BarLook::Side(s) => Some([0, 1].map(|k| if s.out[k] { RECT_EMPTY } else { s.boxes()[k] })),
-                BarLook::Off | BarLook::Hidden => None,
-            };
-            match boxes.map(|b| b.map(|r| if rect_is_empty(r) { RECT_EMPTY } else { r })) {
-                Some([l, r]) => csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h),
-                None => csnprintf!(out, cap, "%s", ""),
-            }
-        }
         _ => return -1,
     };
     0
@@ -734,37 +518,6 @@ mod tests {
         assert_eq!(out, "0");
         assert_eq!(status_probe(&a, "zone", &mut out, 32), 0);
         assert_eq!(out, format!("0 0 1860 {}", crate::globalui::gui_status_h()));
-    }
-
-    // A fast refresh keeps off what the bar keeps (#337): with the band across the top, the part of it below the band
-    // (none for one within the band's rows), as before side mode; with the toolbar standing in the band, its own rect
-    // is not cut, but the band beside it and above it is; in side mode, the part beside or below a box, the most of
-    // the page first: a whole screen of fast frames keeps the page whole and leaves the boxes' columns.
-    #[test]
-    fn a_fast_refresh_keeps_off_the_band_and_the_boxes_the_page_first() {
-        let page = Rect::new(0, 0, 1860, 2480);
-        let band = [Rect::new(0, 0, 1860, 72)];
-        assert_eq!(fast_cut(Rect::new(100, 10, 300, 100), &band, page), Rect::new(100, 72, 300, 38));
-        assert_eq!(fast_cut(Rect::new(0, 0, 1860, 2480), &band, page), Rect::new(0, 72, 1860, 2408));
-        assert_eq!(fast_cut(Rect::new(100, 0, 200, 72), &band, page), RECT_EMPTY);
-        assert_eq!(fast_cut(Rect::new(100, 72, 200, 72), &band, page), Rect::new(100, 72, 200, 72));
-        // the toolbar from row 41 on a sideways screen: the band left of it, above it, right of it
-        let page = Rect::new(0, 0, 2480, 1860);
-        let keep = rect_subtract(Rect::new(0, 0, 2480, 72), &[Rect::new(1962, 41, 128, 1819)]);
-        assert_eq!(fast_cut(Rect::new(1976, 53, 74, 76), &keep, page), Rect::new(1976, 53, 74, 76), "a press on its collapse button");
-        assert_eq!(fast_cut(Rect::new(1976, 20, 74, 76), &keep, page), Rect::new(1976, 41, 74, 55));
-        assert_eq!(fast_cut(Rect::new(1900, 20, 300, 300), &keep, page), Rect::new(1900, 72, 300, 248));
-        // and from row 0: none of its rect is cut
-        let keep = rect_subtract(Rect::new(0, 0, 2480, 72), &[Rect::new(1962, 0, 128, 1734)]);
-        assert_eq!(fast_cut(Rect::new(1962, 0, 128, 1734), &keep, page), Rect::new(1962, 0, 128, 1734));
-        // side mode's boxes beside a fitted page (542 to 1938)
-        let page = Rect::new(542, 0, 1396, 1860);
-        let boxes = [Rect::new(50, 0, 263, 72), Rect::new(2168, 0, 262, 72)];
-        assert_eq!(fast_cut(Rect::new(0, 0, 2480, 1860), &boxes, page), Rect::new(313, 0, 1855, 1860));
-        assert_eq!(fast_cut(Rect::new(560, 10, 40, 40), &boxes, page), Rect::new(560, 10, 40, 40));
-        assert_eq!(fast_cut(Rect::new(100, 50, 300, 100), &boxes, page), Rect::new(100, 72, 300, 78));
-        assert_eq!(fast_cut(Rect::new(250, 0, 400, 60), &boxes, page), Rect::new(313, 0, 337, 60));
-        assert_eq!(fast_cut(Rect::new(60, 10, 100, 40), &boxes, page), RECT_EMPTY);
     }
 
     #[test]

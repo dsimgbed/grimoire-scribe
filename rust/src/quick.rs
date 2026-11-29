@@ -364,13 +364,12 @@ pub fn quick_event(a: &mut App, ev: &InEvent) -> bool {
         }
         return matches!(ev.type_, InType::PinchBegin | InType::PinchMove | InType::PinchEnd);
     }
-    if ev.type_ == InType::TouchDown && crate::status::status_strip_at(a, ev.x, ev.y) {
-        // The top strip (status.rs status_strip_at). A notebook control that reaches into it (a link) keeps its
-        // contact while the bar is hidden; the bar itself has no controls, so a pull anywhere else in it is the
-        // system's. While the bar is drawn over the page it covers such a control (#337), and a contact there is
-        // the bar's: a tap hides it, and the control under it shows; but the toolbar and the popups it opens stand
-        // above the band and keep their contacts. In side mode the strip is the two boxes where the bar's groups
-        // are or would be: the rest of the top is the page's.
+    if ev.type_ == InType::TouchDown && ev.y < top_strip() as f32 {
+        // A notebook control that reaches into the top strip (its floating panel, a link) keeps its
+        // contact; the bar itself has no controls, so a pull anywhere else in it is the system's.
+        if a.scr == ScreenId::Editor && crate::editor::editor_control_at(a, ev.x, ev.y) {
+            return false;
+        }
         let q = &mut a.quick;
         if q.tracking {
             q.tracking = false;
@@ -406,8 +405,8 @@ pub fn quick_event(a: &mut App, ev: &InEvent) -> bool {
                     let q = &mut a.quick;
                     press_move(&mut q.press, ev.x, ev.y);
                     q.tracking = false;
-                    !q.press.moved
-                } && crate::status::status_strip_at(a, ev.x, ev.y);
+                    !q.press.moved && ev.y < top_strip() as f32
+                };
                 // In a notebook the top strip is the status bar's: a tap hides a shown bar, and
                 // brings a hidden one back. Everywhere else a tap here does nothing.
                 if tap && a.scr == ScreenId::Editor {

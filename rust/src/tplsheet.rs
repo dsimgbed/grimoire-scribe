@@ -103,8 +103,8 @@ pub fn paper_grid_cols(n: i32, avail_w: i32, avail_h: i32, gap: i32, label_h: i3
 pub fn paper_sheet_rect(a: &App, g: &mut PaperGrid) -> Rect {
     let m = ui_px(70.0);
     let gap = ui_px(30.0);
-    // Beside the tiles: the title (120), the sheet's insets (72), its buttons (190), the status bar's band and a
-    // margin above (#337: the band is drawn over everything on its rows), a margin below (40).
+    // Beside the tiles: the title (120), the sheet's insets (72), its buttons (190), the status bar and a margin
+    // above (#337: the sheet never stands over the bar's items), a margin below (40).
     let top = crate::globalui::gui_sheet_top();
     let avail_w = a.w - 2 * m - ui_px(72.0);
     let avail_h = a.h - ui_px(120.0) - ui_px(72.0) - ui_px(190.0) - top - ui_px(40.0);

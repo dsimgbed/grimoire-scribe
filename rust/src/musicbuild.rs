@@ -42,9 +42,9 @@ fn row_h(a: &App) -> i32 {
     clampi((a.h - sheet_top() - ui_px(8.0) - ui_px(FIXED_H as f32)) / ROWS, ui_px(80.0), ui_px(115.0))
 }
 
-/// The highest the sheet starts: 8 px under the status bar's band, which is drawn over everything on its rows
-/// (#337). The tallest sheet, it ends 8 px above the bottom edge at most, so sideways at the small bar it keeps the
-/// rows it had before the band (smaller rows would cut the parts' names short).
+/// The highest the sheet starts: 8 px under the status bar, never over its items (#337). The tallest sheet, it ends
+/// 8 px above the bottom edge at most, so sideways at the small bar it keeps the rows it had when it started higher
+/// (smaller rows would cut the parts' names short).
 fn sheet_top() -> i32 {
     crate::globalui::gui_status_h() + ui_px(8.0)
 }
