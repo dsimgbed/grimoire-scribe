@@ -3680,7 +3680,12 @@ since: the home's app row, the bat and the small status bar (#319), Ink edges (#
 #310 and the steadier scenarios of #323 (#302), then, after the owner's device test below, Solid and the small status bar
 as the defaults (#329), Empty trash (#330), the folder icons drawn filled (#331), the home without the bat, with
 Search before Settings, even app squares and ruled parts (#332), and no Quick settings panel on a device without a
-front light (#326, which a Scribe never is), which brought a page a little smaller than the screen at 100% (#303), even paper lines below 100%
+front light (#326, which a Scribe never is), then, after the owner's later tests below, the folder icons' joins made clean
+(#338) and the icons drawn in outline (#339), the home's outer rules edge to edge, the notebook's status bar
+remembered and on the first time after updating, the toolbar drawn above the bar, sheets below it and the bar's
+text at one size (#337; a gray band behind the bar and a sideways mode with the bar's items in the page's margins
+were built, tested and dropped), and the battery and radios from a platform's own system where the Kindle's
+helpers give nothing (#343, the Kindle unchanged); the earlier merges brought a page a little smaller than the screen at 100% (#303), even paper lines below 100%
 (#308) and six changes for platforms kept in other crates (#274, #275, #278, #280, #281, #282), of which a Kindle
 shows one toast (Warmth down or up on a light without warmth says "This Kindle has no warmth control."). It holds
 everything in CHANGELOG's 2.3.0-beta.1 section: the home redesign, Apps and the Package Store
@@ -3704,8 +3709,17 @@ and an older notebook, and ran the thirteen Ink edges device checks (docs/TESTIN
 all look good". The Scribe's log over the session had none of the checks' failure lines in dmesg, the settles
 "quiet 30, part 5, whole 0" with no failed refresh and no whole answer, and five single pen samples dropped by the
 kernel, each right after a long step (an undo's redraw, a pen lift, a rotation), none at a settle, with no stroke
-missing its start. The owner then asked for the changes above. The release commit's own build is not yet on a
-Kindle.
+missing its start. The owner then asked for the changes above. Each later build was a gated integration of
+release/2.3.0 with the pull requests then open, installed on the owner's Scribe after a backup with the notebooks
+unchanged and KOReader left alone: `bf257f5d` (build `6acf7c7fb37a`, 2026-11-27: the owner asked for the outer
+rules edge to edge, a gray band behind the status bar and the bar over a notebook's page; Empty trash emptied 298
+entries, 87 MB, in 0.7 s), `af285f2d` (build `2b34a8e3c44b`, 2026-11-28: the band one shade lighter, the bar
+remembered), `17d30d8d` (build `6b8efcdf82db`, 2026-11-28, with the sideways side mode: superseded when the owner
+dropped the band and side mode everywhere for the traces they left on another panel) and `dc2b9418` (build
+`39ea14770c78`, 2026-11-28, the tree of this release's code, 6ab96437): the owner looked at the plain bar, the
+toolbar above it, the one-size text, the remembered bar, the home's rules and the outline icons and said: "this is
+it". The tagged commit is that tree with this TESTING text added; its binary is byte for byte the one the owner
+tested (the release gate's cmp).
 
 ## 2.2.0
 
