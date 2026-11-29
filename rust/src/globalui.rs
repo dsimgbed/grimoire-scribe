@@ -939,7 +939,10 @@ fn battery_cached() -> Option<Battery> {
         if at != 0 && now.wrapping_sub(at) < REFRESH_MS {
             return (percent >= 0).then_some(Battery { percent, charging });
         }
-        let b = battery_from_sysfs("/sys/class/power_supply");
+        // The kernel's power supply class first, as always; where it cannot be read, what the
+        // platform's own system said (sys_status, which never waits; nothing on the built-in ones).
+        let b = battery_from_sysfs("/sys/class/power_supply")
+            .or_else(|| sys_status().battery.filter(|b| (0..=100).contains(&b.percent)));
         cell.set((now, b.map_or(-1, |b| b.percent), b.is_some_and(|b| b.charging)));
         if b.is_some() {
             BATTERY_SEEN.with(|s| s.set(true));
@@ -1064,9 +1067,9 @@ pub fn gui_status_under_put(c: &mut Canvas, r: Rect) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 struct StatusItems {
     battery: Option<Battery>,
-    /// Bluetooth's helper is there, and whether it runs
+    /// Bluetooth is on: Grimoire's own helper says whether it runs, else the platform's system (sys_status)
     bluetooth: Option<bool>,
-    /// Wi-Fi's helper is there, and whether the radio is on
+    /// Wi-Fi's radio is on: Grimoire's own helper says, else the platform's system (sys_status)
     wifi: Option<bool>,
 }
 
@@ -1088,15 +1091,31 @@ pub(crate) fn gui_status_items_for_test(items: Option<(i32, Option<bool>, Option
     TEST_ITEMS.with(|t| t.set(items));
 }
 
+/// What the bar's right end shows, for the probe `status.items`: the battery's percent (-1 not
+/// shown) and whether it charges, then Wi-Fi and Bluetooth (1 on, 0 off, -1 not shown).
+pub fn gui_status_items() -> (i32, i32, i32, i32) {
+    let items = status_items();
+    let radio = |r: Option<bool>| r.map_or(-1, i32::from);
+    (
+        items.battery.map_or(-1, |b| b.percent),
+        items.battery.is_some_and(|b| b.charging) as i32,
+        radio(items.wifi),
+        radio(items.bluetooth),
+    )
+}
+
 fn status_items() -> StatusItems {
     #[cfg(test)]
     if let Some(items) = TEST_ITEMS.with(|t| t.get()) {
         return items;
     }
+    // Grimoire's own helpers first; where there is none, what the platform's own system said of the radio
+    // (sys_status: nothing on the built-in platforms, so their bar is as it was).
+    let system = sys_status();
     StatusItems {
         battery: battery_cached(),
-        bluetooth: bt_present().then(|| bt_state() != BtState::Stopped),
-        wifi: wifi_available().then(|| wifi_status().is_some_and(|s| s.enabled)),
+        bluetooth: bt_present().then(|| bt_state() != BtState::Stopped).or(system.bluetooth),
+        wifi: wifi_available().then(|| wifi_status().is_some_and(|s| s.enabled)).or(system.wifi),
     }
 }
 
@@ -1320,7 +1339,8 @@ thread_local! {
 /// Which of the right group's items the device has: a battery once one was read and Wi-Fi's helper, both known in
 /// memory and taken as they are now, so the group's box makes room for a battery as soon as one has been read; and
 /// Bluetooth's helper, looked at again every half minute as the battery is (battery_cached), since a notebook's bar
-/// asks at every flush (editor.rs editor_bar_heal) and that is a look at a file.
+/// asks at every flush (editor.rs editor_bar_heal) and that is a look at a file. A radio the platform's own system
+/// speaks of counts as its helper would (sys_status, from memory: nothing on the built-in platforms).
 fn status_presence() -> (bool, bool, bool) {
     const REFRESH_MS: u32 = 30_000;
     let bluetooth = BT_PRESENCE.with(|cell| {
@@ -1333,7 +1353,8 @@ fn status_presence() -> (bool, bool, bool) {
         cell.set((now.max(1), present));
         present
     });
-    (BATTERY_SEEN.with(|s| s.get()), bluetooth, wifi_available())
+    let system = sys_status();
+    (BATTERY_SEEN.with(|s| s.get()), bluetooth || system.bluetooth.is_some(), wifi_available() || system.wifi.is_some())
 }
 
 fn status_group_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i32, i32) {

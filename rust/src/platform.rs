@@ -111,6 +111,13 @@ pub trait Platform: Sync {
     fn sys_wall_clock(&self) -> i64;
     fn sys_services(&self) -> Services;
     fn sys_device_name(&self) -> &'static str;
+    /// sys_status: what the platform's own system last said of the battery and the radios, for the
+    /// status bar where the core cannot read them itself (the kernel's power supply class, Grimoire's
+    /// own Wi-Fi and Bluetooth helpers). Answered from what is at hand, never waiting: the bar asks
+    /// while it draws. Nothing (each part None) where a platform leaves these to the core.
+    fn sys_status(&self) -> crate::status::SystemStatus {
+        crate::status::SystemStatus::default()
+    }
 }
 
 /// An in-tree platform: a unit type whose methods are its modules' functions. `$display`, `$input`
@@ -372,6 +379,10 @@ in_tree_platform!(
         #[inline]
         fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
             crate::sim_sdl::display_settle_area(screen, r)
+        }
+        #[inline]
+        fn sys_status(&self) -> crate::status::SystemStatus {
+            crate::sim_sdl::sys_status()
         }
     }
 );

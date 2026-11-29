@@ -386,6 +386,12 @@ its wide bezel): the Display page has its Auto brightness row, and `light.auto` 
 1 on). Ticking it also sets the simulated front light to 18, as the power service would from its
 sensor. Without the hook the simulator has no sensor, as a Kindle without one. The scenario harness
 clears it between runs.
+`GRIMOIRE_SIM_SYSTEM_STATUS=PART,...` makes it a platform whose own system tells the battery and the
+radios (`sys_status`, light.rs): `battery` (the script's `battery`, full until it sets one), `wifi=1` or
+`wifi=0`, and `bluetooth=1` or `bluetooth=0`. The status bar takes the battery where the power supply
+class gives none, and each radio where Grimoire has no helper of its own for it (`GRIMOIRE_WIFI_SCRIPT`,
+`GRIMOIRE_BT_SCRIPT`, which keep priority). Without it the simulator's system says nothing, as the
+Kindle's. The scenario harness clears it between runs.
 `GRIMOIRE_SIM_DEVICE_NAME=NAME` makes the simulator a platform whose device is called NAME: every
 text that is looked up says NAME where it says Kindle (i18n.rs, the device's name), and Settings >
 System > About shows NAME as its title, where it says This computer without the hook
@@ -763,6 +769,7 @@ shows what the app holds.
 | `status.icon`, `status.fill` | the battery's pixel art, `x y w h` (18 by 9 units, a unit about a tenth of the text's height: 54 by 27 px at the small size), and how many of its 12 columns of charge are lit (`10` at 87%, `1` for any charge, `0` at 0%); empty while it is not shown or has no battery |
 | `status.charging` | `1` while the corner shows its bolt, `0` while it does not; empty while it is not shown |
 | `status.front` | `1` while the notebook's page is in front, the only place the corner shows or takes a tap, else `0` |
+| `status.items` | what the status bar's right end shows, `percent charging wifi bluetooth`: the battery's percent (`-1` when none is shown) and `1` while it charges, then each radio `1` on, `0` off, `-1` not shown (no helper of Grimoire's, and nothing from the platform's system: `GRIMOIRE_SIM_SYSTEM_STATUS`) |
 | `library.update` | the Updates sheet's check: `idle`, `checking`, `newer VERSION`, `newest VERSION` or `failed WHY` (`network`, `no-kpm`, `feed`, `failed`) |
 | `update.requested` | what Update now asked the launcher for (`preview` or `stable`), empty for nothing |
 | `library.hint` | `1` while the empty Library's (or an empty folder's) two lines show ("No notebooks yet" or "This folder is empty", then "Tap New to start one."), `0` when there are cards, and under every sheet but the keyboard |

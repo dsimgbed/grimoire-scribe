@@ -1206,6 +1206,26 @@ pub fn sys_battery() -> Battery {
     with(|st| st.battery)
 }
 pub fn sys_battery_reap() {}
+/// Nothing, as on the Kindle, unless GRIMOIRE_SIM_SYSTEM_STATUS names what the platform's system tells
+/// (docs/SIM.md): `battery` (the script's `battery`), `wifi=1` or `wifi=0`, `bluetooth=1` or
+/// `bluetooth=0`, split by commas. A platform whose system owns the battery reading and the radios.
+pub fn sys_status() -> SystemStatus {
+    let Ok(said) = std::env::var("GRIMOIRE_SIM_SYSTEM_STATUS") else {
+        return SystemStatus::default();
+    };
+    let mut s = SystemStatus::default();
+    for part in said.split(',').map(str::trim) {
+        match part {
+            "battery" => s.battery = Some(with(|st| st.battery)),
+            "wifi=1" => s.wifi = Some(true),
+            "wifi=0" => s.wifi = Some(false),
+            "bluetooth=1" => s.bluetooth = Some(true),
+            "bluetooth=0" => s.bluetooth = Some(false),
+            _ => {}
+        }
+    }
+    s
+}
 pub fn sys_wall_clock() -> i64 {
     with(|st| st.clock).unwrap_or_else(wall_time)
 }
