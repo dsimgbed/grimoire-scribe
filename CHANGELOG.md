@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.0 (unreleased)
+
+<!-- RELEASE-PLACEHOLDER (2.3.0): what 2.3.0 brings after 2.3.0-beta.2 (nebuff's Polish and Japanese texts, fixes), one entry each in plain words, then delete this line. -->
+
 ## 2.3.0-beta.2 (2026-11-30)
 
 - **The Ink pen** (#350). A new pen of pressure-led ink: a hairline at the lightest touch, about a third of a
