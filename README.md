@@ -19,6 +19,9 @@ carved-stone frames and pointed arches (a plain **Classic** style is one tap awa
 
 Free software under the GPL-3.0. Not affiliated with or endorsed by Amazon.
 
+Grimoire also runs on the Supernote Manta, in beta, and Supernote Nomad support is coming soon
+(see [Supernote](#supernote)).
+
 <p>
 <img src="docs/screens/demo-vase.png" width="32%" alt="A vase shaded with the pencil and charcoal">
 <img src="docs/screens/demo-room.png" width="32%" alt="A room drawn on one page of over a thousand strokes">
@@ -83,6 +86,13 @@ no scriptlets, KOReader can open Grimoire instead (see the table).
 Firmware 5.20.1 is the newest as of October 2026. Check that your jailbreak survives it before
 updating; most people keep OTA updates blocked.
 
+## Supernote
+
+[Grimoire for Supernote](https://github.com/grimoire-notes/grimoire-supernote) is Grimoire on
+Supernote tablets, with its own releases and install steps. The **Supernote Manta** build is a beta,
+built on this repo's 2.3.0-beta.1. **Supernote Nomad support is coming soon.** Questions and
+problems with the Supernote build go to that repo's issues.
+
 ## License and credits
 
 Grimoire is free software: GPL-3.0-or-later (see `LICENSE`), the same license as
@@ -95,7 +105,9 @@ The fonts and other components it bundles are listed, with their licenses, in
 app too, in `grimoire/app/licenses` on the Kindle.
 
 Kindle and Kindle Scribe are trademarks of Amazon.com, Inc. or its affiliates. Grimoire is an
-independent project and is not affiliated with, endorsed by or supported by Amazon.
+independent project and is not affiliated with, endorsed by or supported by Amazon. Supernote, Manta
+and Nomad are trademarks of their owner, and Grimoire is not affiliated with or endorsed by Supernote's
+maker either.
 
 ## Name, logo and forks
 
@@ -107,7 +119,8 @@ that it is endorsed by this project.
 
 Official builds come only from the releases on github.com/ganten1998/grimoire-scribe and
 codeberg.org/ganten1998/grimoire-scribe, and from the project's KPM feeds. Grimoire's in-app
-updater follows those feeds.
+updater follows those feeds. Official builds for Supernote come only from the releases on
+github.com/grimoire-notes/grimoire-supernote.
 
 Contributions are welcome: see the [Contributing](https://github.com/ganten1998/grimoire-scribe/wiki/Contributing)
 page, and open an issue first for a larger change so we can agree on its shape.
