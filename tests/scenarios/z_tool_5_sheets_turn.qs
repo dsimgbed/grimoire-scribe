@@ -28,11 +28,11 @@ expect size is 2480x1860
 expect editor.modal is tools
 expect editor.pin_mode is 1
 shot 01-pin-mode-sideways
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
-expect editor.pins is fineliner
+expect editor.pins is inkpen
 expect editor.modal is tools
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
 expect editor.pins is
 rotate 0

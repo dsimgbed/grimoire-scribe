@@ -36,17 +36,19 @@ pub fn stroke_render_tool(s: &Stroke) -> ToolKind {
         return s.tool;
     }
     let t = (s.seed >> 24) as i32; // the texture: a drawing tool + 1, or 0 for the round tip
-    if t >= 1 && t <= TOOL_COUNT as i32 && t - 1 != TOOL_ERASER.0 {
+    if t >= 1 && t <= PAGE_TOOLS as i32 && t - 1 != TOOL_ERASER.0 {
         ToolKind(t - 1)
     } else {
         TOOL_ERASER
     }
 }
 /// The seed for a new erase stroke: the texture (a drawing tool, or TOOL_ERASER for the round tip;
-/// anything else is the round tip too) in the top byte, the low 24 bits of hash below it.
+/// anything else is the round tip too) in the top byte, the low 24 bits of hash below it. The Ink
+/// pen's texture is the fineliner's, the look it draws with (a page file has no texture past
+/// PAGE_TOOLS); the stroke's parameters keep its widths.
 pub fn erase_seed(texture: ToolKind, hash: u32) -> u32 {
-    let t = texture.0;
-    let top = if t >= 0 && t < TOOL_COUNT as i32 && t != TOOL_ERASER.0 { t as u32 + 1 } else { 0 };
+    let t = if texture == TOOL_INK_PEN { TOOL_FINELINER.0 } else { texture.0 };
+    let top = if t >= 0 && t < PAGE_TOOLS as i32 && t != TOOL_ERASER.0 { t as u32 + 1 } else { 0 };
     top << 24 | (hash & 0xFFFFFF)
 }
 /// The tip variant s was drawn with (brush.h): ext[2]'s low 4 bits.
@@ -793,7 +795,8 @@ pub fn page_ink_fingerprint() -> u64 {
 // The ink half's page drawn with the setting in force (None when there is no memory for it).
 fn ink_fingerprint_page() -> Option<Canvas> {
     let mut p = page_new(240, 160, PAPER_NARROW);
-    for t in 0..TOOL_COUNT as i32 {
+    // (the tools of page files: the Ink pen draws the fineliner's look, its strokes in every version alike)
+    for t in 0..PAGE_TOOLS as i32 {
         let mut prm = ToolParams::default();
         tool_params_default(ToolKind(t), &mut prm);
         let mut s = stroke_new(ToolKind(t), &prm, 0x5EED_0000 ^ (t as u32).wrapping_mul(2654435761));

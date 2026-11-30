@@ -231,7 +231,7 @@ U+F00E2  # md-broom: clearing a page
 U+F00DF  # md-brightness_6: the front light
 U+F0301  # md-invert_colors: inverting the screen
 U+F0D13  # md-fountain_pen_tip: the Fountain pen tool
-U+F0F49  # md-draw: the Fineliner tool
+U+F0F49  # md-draw: the Ink pen tool (the Fineliner through 2.2)
 U+F0648  # md-grease_pencil: the Marker tool
 U+F0143  # md-chevron_up: moving up
 U+F0140  # md-chevron_down: moving down

@@ -51,7 +51,7 @@ expect screen is editor
 expect library.sheet is none
 expect editor.page is 1
 expect editor.pages is 1
-expect editor.tool is pencil
+expect editor.tool is inkpen
 expect editor.zoom is 1.00
 expect editor.paper is 5
 expect editor.panel is expanded

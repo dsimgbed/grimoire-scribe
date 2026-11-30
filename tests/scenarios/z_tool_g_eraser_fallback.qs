@@ -4,6 +4,7 @@
 # settings: side_button=3
 # settings: panel_tools=
 # settings: current_tool=3
+# settings: draw_tool=0
 # settings: before_eraser=7
 # rust-only
 wait 100

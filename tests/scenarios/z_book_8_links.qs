@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: link_areas=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # env: GRIMOIRE_HOST=koreader
 # env: GRIMOIRE_BOOK=1
 # copy: tests/fixtures/book/links import/.book

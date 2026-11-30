@@ -991,8 +991,7 @@ fn penset_draws(p: &mut Probe) {
         p.screen(w, h);
         for th in 0..2 {
             look(th);
-            for ti in 0..TOOL_COUNT {
-                let tab = TOOL_ORDER[ti];
+            for &tab in TOOL_ORDER.iter() {
                 for mode in 0..3 {
                     p.app.settings.eraser_mode = if mode == 1 { 1 } else { 0 };
                     p.app.settings.white = mode == 2;
@@ -1036,8 +1035,7 @@ fn penset_events(p: &mut Probe) {
     // The pen on the pad, on each tool's tab: the stroke, the readout, the graph's live dot.
     p.screen(1860, 2480);
     look(0);
-    for ti in 0..TOOL_COUNT {
-        let tab = TOOL_ORDER[ti];
+    for &tab in TOOL_ORDER.iter() {
         pen_screen(p, tab);
         pad_stroke(p, false, 100000, 0);
         let label = cformat!("penset pad tool %d", tab.0);

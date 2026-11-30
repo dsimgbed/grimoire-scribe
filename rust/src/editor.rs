@@ -5906,7 +5906,8 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
         }
     }
     out.enabled = 1;
-    out.tool = ps.tool.0 as u8;
+    // (the look's tool: the Ink pen draws the fineliner's, and the browser knows the page files' tools)
+    out.tool = if ps.tool == TOOL_INK_PEN { TOOL_FINELINER.0 as u8 } else { ps.tool.0 as u8 };
     out.white = (ps.act != PenAct::Ink) as u8;
     out.whole = (ps.act == PenAct::Whole) as u8;
     out.width_min = prm.size_min_mm * a.dpi / 25.4 * s.zoom;

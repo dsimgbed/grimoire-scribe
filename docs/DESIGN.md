@@ -14,7 +14,8 @@ A desktop simulator (SDL3) and an SDL-free headless script runner exist for deve
 2. Library: see notebooks, create notebooks, come back to them later (reopens at the last page).
 3. Native pen: Scribe pen over the Wacom EMR digitizer (evdev), pressure + tilt, eraser end.
 4. Drawing tools (three at first, nine now: pencil, mechanical pencil, charcoal, ballpoint,
-   fineliner, marker, fountain pen, calligraphy pen, highlighter). Each tool has its OWN
+   Ink pen, marker, fountain pen, calligraphy pen, highlighter; the Ink pen took the fineliner's
+   place in 2.3.0-beta.2, and is the default tool). Each tool has its OWN
    tweakable pressure and tilt sensitivity (plus width/darkness ranges).
 5. A floating side panel: draggable, collapses into a small box on a click, expands on a
    click. Holds tools, undo/redo, pages, paper, pen settings, back to library.
@@ -291,7 +292,7 @@ A desktop simulator (SDL3) and an SDL-free headless script runner exist for deve
   more grain than the marker's own 0.15,
   `SOLID_GRAIN_MOST`, and no Tilt lightens), no colour of a palette (a stroke's ext[0] 0), and a darkest ink of
   black or a dark gray (`255 - (255 - ink) * max(opacity_min, opacity_max) <= 64`): at the defaults the
-  ballpoint, fineliner, fountain pen, marker and calligraphy pen, never the highlighter, the eraser or an erase
+  ballpoint, fineliner, Ink pen, fountain pen, marker and calligraphy pen, never the highlighter, the eraser or an erase
   stroke, nor a pen given grain or tilt shading in Pen feel (it draws as with Smooth). A solid stroke keeps its Smooth deposit in a shadow of the pixels it touches (`SolidShadow`, tiles of
   64 px copied from the canvas as the stroke first reaches them), by the deposit's very arithmetic, and a pixel
   of the canvas becomes 0 once that is 16 (`SOLID_STEP`) or more below what the pixel was before the stroke;
@@ -4177,8 +4178,8 @@ rounded to 0.01 and clamped to 0.10 .. the width (a constant-width tool stays mi
 finite falls back to the tool's default ratio), so a pressure range tuned in Pen feel is kept; the other eleven
 fields are untouched. The rounding and the 0.10 floor mean a run of different picks can drift the min a little.
 The lit chip is the one whose width is `size_max_mm` within 0.005, whatever the min. The chips, full-pressure
-widths in mm, smallest first (pens: the ISO sqrt(2) pen-width series, each step about 1.4x; the mechanical
-pencil: lead sizes; the eraser: doubling, screen mm, 12 the format's largest); a tool's default max is always
+widths in mm, smallest first (pens: the ISO sqrt(2) pen-width series, each step about 1.4x; the Ink pen: its
+own steps of about as much, with its default 0.55 in the middle; the mechanical pencil: lead sizes; the eraser: doubling, screen mm, 12 the format's largest); a tool's default max is always
 one of them (`tool_params_default`, brush.rs; `settings_version` 4 moves a pair still at its old default, FORMAT.md):
 
 | Tool | 1 | 2 | 3 | 4 | 5 |
@@ -4187,12 +4188,14 @@ one of them (`tool_params_default`, brush.rs; `settings_version` 4 moves a pair 
 | Mechanical pencil | 0.3 | 0.5 | 0.7 | 0.9 | 1.3 |
 | Charcoal | 0.5 | 0.7 | 1.0 | 1.4 | 2.0 |
 | Ballpoint | 0.25 | 0.35 | 0.5 | 0.7 | 1.0 |
-| Fineliner | 0.25 | 0.35 | 0.5 | 0.7 | 1.0 |
+| Ink pen | 0.28 | 0.4 | 0.55 | 0.8 | 1.1 |
 | Marker | 0.7 | 1.0 | 1.4 | 2.0 | 2.8 |
 | Fountain pen | 0.5 | 0.7 | 1.0 | 1.4 | 2.0 |
 | Calligraphy pen | 1.0 | 1.4 | 2.0 | 2.8 | 4.0 |
 | Highlighter | 2.0 | 2.8 | 4.0 | 5.6 | 8.0 |
 | Eraser | 1 | 2 | 4 | 8 | 12 |
+
+(The fineliner, offered nowhere since 2.3.0-beta.2, keeps its row in `PRESETS`: 0.25, 0.35, 0.5, 0.7, 1.0.)
 
  `settings_save`
 runs a pass of the loop after the card's close was presented (`qs_save`). White ink shares its pen's sizes (the

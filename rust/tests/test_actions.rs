@@ -49,9 +49,13 @@ fn registry_names_groups_and_labels() {
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     let mut all = Vec::new();
-    for id in SHORTCUT_TOOL_BASE..SHORTCUT_TOOL_BASE + TOOL_COUNT as i32 {
-        all.push(id);
+    // (the tools offered: the retired fineliner has no action, its name reads as the Ink pen's)
+    for t in TOOL_ORDER {
+        all.push(SHORTCUT_TOOL_BASE + t.0);
     }
+    check!(action_info(SHORTCUT_TOOL_BASE + TOOL_FINELINER.0).is_none());
+    check!(action_by_name("tool:fineliner") == SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0);
+    check!(shortcut_action_name(SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0) == Some("tool:inkpen"));
     for &(name, id) in K_ACTIONS.iter() {
         check!(action_by_name(name) == id);
         // (the loops over 1..=SHORTCUT_LAST reach every action)
@@ -133,7 +137,7 @@ fn registry_sources_and_pair_rows() {
     );
     check!(SHORTCUT_SHAPES == 78 && SHORTCUT_SHAPE_HOLD == 79 && SHORTCUT_SHAPE_LAST == 80 && SHORTCUT_INDEX_MAP == 81);
     check!(SHORTCUT_PEN_PAN == 82 && SHORTCUT_PEN_ZOOM == 83);
-    for id in (SHORTCUT_TOOL_BASE..SHORTCUT_TOOL_BASE + TOOL_COUNT as i32).chain(K_ACTIONS.iter().map(|(_, id)| *id)) {
+    for id in TOOL_ORDER.iter().map(|t| SHORTCUT_TOOL_BASE + t.0).chain(K_ACTIONS.iter().map(|(_, id)| *id)) {
         check!(action_sources(id) & SRC_PEN != 0);
     }
     for id in [SHORTCUT_PEN_PAN, SHORTCUT_PEN_ZOOM] {
