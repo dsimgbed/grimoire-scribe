@@ -101,6 +101,7 @@ pub mod zotero_sync; // headless zk-sync runner, background worker, and zotero_s
 pub mod zotero_ink; // two-way Zotero ink sync: coordinates, reconciliation, ink_sync sidecar, highlight overlays
 pub mod zotero_sheet; // the editor's Zotero inbox/library sheet and its cited-reference badges
 pub mod zotero_view; // the Library screen's built-in Zotero catalog browser modal
+pub mod send_config; // "Send to…": destinations.ini parsing, folder matching, upload path templates
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
