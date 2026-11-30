@@ -4443,10 +4443,14 @@ mod tests {
         the_folder_picture_line_in("en", "No pictures in grimoire/photos.", "No pictures in Books/Grimoire/photos.", "No pictures in Notes/photos.");
     }
 
-    // (po/es.po does not translate it: a Spanish Kindle reads the English, on main as here)
     #[test]
     fn the_folder_picture_line_names_its_folder_in_spanish() {
-        the_folder_picture_line_in("es", "No pictures in grimoire/photos.", "No pictures in Books/Grimoire/photos.", "No pictures in Notes/photos.");
+        the_folder_picture_line_in(
+            "es",
+            "No hay im\u{e1}genes en grimoire/photos.",
+            "No hay im\u{e1}genes en Books/Grimoire/photos.",
+            "No hay im\u{e1}genes en Notes/photos.",
+        );
     }
 
     #[test]

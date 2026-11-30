@@ -3169,7 +3169,7 @@ msgstr "Imagen de la carpeta"
 #. TRANSLATORS: the folder picture sheet, with no picture there: where its pictures are copied in.
 #: rust/src/library.rs
 msgid "No pictures in grimoire/photos."
-msgstr ""
+msgstr "No hay imágenes en grimoire/photos."
 
 #. TRANSLATORS: the Templates sheet's button back to the papers, under its icon (348 px at
 #. 34 px).
