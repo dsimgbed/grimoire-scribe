@@ -213,7 +213,7 @@ shot 05-gothic-apps
 tap library app.whats-new
 wait 300
 expect library.sheet is about
-expect library.about.note is 2.3.0-beta.1
+expect library.about.marked is 1
 tap library about.close
 wait 300
 expect library.sheet is none
