@@ -684,8 +684,55 @@ fn send_env_overrides() {
     std::env::set_var("GRIMOIRE_SEND_DIR", "");
     std::env::remove_var("GRIMOIRE_SEND_CURL");
     let e = send_env();
-    check!(e.send_dir == std::path::PathBuf::from(grimoire::prelude::store_root()).join("send") && e.curl == "curl");
+    // (outside Kindle builds no curl is assumed: a sim run never reaches api.github.com)
+    check!(e.send_dir == std::path::PathBuf::from(grimoire::prelude::store_root()).join("send") && e.curl.is_empty());
+    std::env::set_var("GRIMOIRE_SEND_CURL", "");
+    check!(send_env().curl.is_empty());
+    std::env::remove_var("GRIMOIRE_SEND_CURL");
     std::env::remove_var("GRIMOIRE_SEND_DIR");
+}
+
+fn send_run_without_curl_fails_closed() {
+    let mut j = job_env("nocurl", true);
+    j.env.curl = String::new();
+    check!(send_write_request(&j.env, &req(&j, "css-essay")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    check!(r.error == Some(SendError::Setup("GRIMOIRE_SEND_CURL not set".into())));
+    check!(job_calls(&j).is_empty());
+    check!(!tmp_pdf(&j).exists());
+    check!(result_text(&j).lines().any(|l| l == "status = setup"));
+}
+
+fn send_queue_clears_stale_result() {
+    use grimoire::prelude::{bg_busy, bg_poll_job, sleep_ms, FixedStr};
+    let j = job_env("stale", true);
+    std::env::set_var("GRIMOIRE_SEND_CURL", fake_curl());
+    let jobs = j.env.send_dir.join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(jobs.join(format!("{}.result", j.id)), "status = stale-marker\n").unwrap();
+    check!(!bg_busy());
+    send_queue(&j.env, &req(&j, "css-essay"));
+    // (gone before the job was queued: what is there now, if anything, is this send's own)
+    check!(!result_text(&j).contains("stale-marker"));
+    let (mut kind, mut id, mut ms) = (-1, FixedStr::new(), 0);
+    while bg_busy() && ms < 60000 {
+        bg_poll_job(Some(&mut kind), Some(&mut id));
+        if kind >= 0 {
+            break;
+        }
+        sleep_ms(5);
+        ms += 5;
+    }
+    check!(send_take_result(&j.env, &j.id).map(|t| t.error.is_none()) == Some(true));
+    std::env::remove_var("GRIMOIRE_SEND_CURL");
+}
+
+fn finished_message_without_result() {
+    let j = job_env("nores", true);
+    check!(send_finished_message(&j.env, &j.id) == "Send failed: see grimoire.log");
+    check!(send_write_request(&j.env, &req(&j, "nope")) == 0);
+    let _ = send_run(&j.env, &j.id, DAY1);
+    check!(send_finished_message(&j.env, &j.id) == "Send failed: GitHub rejected the token (expired?)");
 }
 
 fn result_messages() {
@@ -739,6 +786,9 @@ fn test_send() {
     run!(send_take_result_consumes);
     run!(send_queue_runs_in_background);
     run!(send_env_overrides);
+    run!(send_run_without_curl_fails_closed);
+    run!(send_queue_clears_stale_result);
+    run!(finished_message_without_result);
     run!(result_messages);
     done();
 }

@@ -39,11 +39,13 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+// Kindle builds default to the system curl; any other build has none unless GRIMOIRE_SEND_CURL names one,
+// so a sim test or scenario never reaches api.github.com (send_run fails closed on an empty curl).
 fn curl_from_env() -> String {
-    env_nonempty("GRIMOIRE_SEND_CURL").unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "curl" }.to_string())
+    env_nonempty("GRIMOIRE_SEND_CURL").unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "" }.to_string())
 }
 
-/// GRIMOIRE_SEND_DIR or `<store_root()>/send`; GRIMOIRE_SEND_CURL or the platform's curl.
+/// GRIMOIRE_SEND_DIR or `<store_root()>/send`; GRIMOIRE_SEND_CURL or the Kindle's curl (none elsewhere).
 pub fn send_env() -> SendEnv {
     let send_dir = env_nonempty("GRIMOIRE_SEND_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(store_root()).join("send"));
     SendEnv { send_dir, curl: curl_from_env() }
@@ -99,7 +101,11 @@ pub fn send_write_request(env: &SendEnv, r: &SendRequest) -> i32 {
 }
 
 /// Writes the request and queues the job (the user waits on it: its end is reported through poll_jobs).
+/// With no send of this notebook pending, a result left from an earlier one goes first.
 pub fn send_queue(env: &SendEnv, r: &SendRequest) {
+    if id_ok(&r.nb_id) && !bg_pending(BgKind::SendGithub, &r.nb_id) {
+        let _ = std::fs::remove_file(job_file(env, &r.nb_id, "result"));
+    }
     if send_write_request(env, r) != 0 {
         qlog!("send: cannot write the request for %s", r.nb_id.as_str());
         return;
@@ -135,6 +141,9 @@ impl Drop for TmpFile {
 fn run_steps(env: &SendEnv, nb_id: &str, now: i64, res: &mut SendResult, token: &mut String, size: &mut u64) -> Result<(), SendError> {
     if !id_ok(nb_id) {
         return Err(SendError::Setup("bad notebook id".into()));
+    }
+    if env.curl.is_empty() {
+        return Err(SendError::Setup("GRIMOIRE_SEND_CURL not set".into()));
     }
     let Some(req) = read_kv(&job_file(env, nb_id, "req")) else {
         return Err(SendError::Setup("no send request".into()));
@@ -307,15 +316,17 @@ pub fn send_result_message(r: &SendResult) -> String {
     msg
 }
 
+/// The toast for a finished send of `nb_id` (its result taken).
+pub fn send_finished_message(env: &SendEnv, nb_id: &str) -> String {
+    match send_take_result(env, nb_id) {
+        Some(r) => send_result_message(&r),
+        // TRANSLATORS: a toast: a send to GitHub ended without saying how; grimoire.log (a file name) has the reason.
+        None => tr("Send failed: see grimoire.log").to_string(),
+    }
+}
+
 /// poll_jobs's end of a send: its result as one toast.
 pub fn send_job_finished(a: &mut App, nb_id: &str) {
-    let r = send_take_result(&send_env(), nb_id).unwrap_or(SendResult {
-        error: Some(SendError::Other("see grimoire.log".into())),
-        dest_label: String::new(),
-        path: String::new(),
-        pages: 0,
-        repo: String::new(),
-    });
-    let msg = send_result_message(&r);
+    let msg = send_finished_message(&send_env(), nb_id);
     app_toast(a, &msg, 6000);
 }
