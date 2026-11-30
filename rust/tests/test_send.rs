@@ -7,6 +7,7 @@ use grimoire::send_config::*;
 use grimoire::send_github::*;
 use grimoire::send_record::*;
 use grimoire::send_job::*;
+use grimoire::send_sheet::*;
 use testlib::*;
 
 fn cfg_parses_spec_example() {
@@ -749,6 +750,94 @@ fn result_messages() {
     }
 }
 
+fn sheet_dest(key: &str, ocr: bool, prompts: &[&str]) -> Destination {
+    Destination {
+        key: key.into(),
+        label: key.into(),
+        repo: "o/r".into(),
+        branch: "main".into(),
+        path: "p/{notebook}".into(),
+        prompt: prompts.first().map(|p| p.to_string()).unwrap_or_default(),
+        prompts: prompts.iter().map(|p| p.to_string()).collect(),
+        ocr,
+        ..Destination::default()
+    }
+}
+
+fn sheet_nb(folder: &str) -> grimoire::prelude::NotebookInfo {
+    use grimoire::prelude::*;
+    let mut nb = NotebookInfo::default();
+    nb.id = FixedStr::from_str("20261130-120000-abcd");
+    nb.name = FixedStr::from_str("Notebook Nov 27");
+    nb.folder = FixedStr::from_str(folder);
+    nb.page_ids = vec![1, 2];
+    nb
+}
+
+fn sheet_ab() -> SendSheet {
+    let mut s = SendSheet::default();
+    send_sheet_open(&mut s, &sheet_nb("Essay/X"), vec![sheet_dest("A", true, &["strict", "clean"]), sheet_dest("B", false, &[])]);
+    s
+}
+
+fn probe(s: &SendSheet, k: &str) -> String {
+    send_sheet_probe(s, k).unwrap_or_else(|| "<none>".into())
+}
+
+fn sheet_defaults_and_cycling() {
+    let mut s = sheet_ab();
+    check!(s.open);
+    check!(probe(&s, "title") == "Send \u{201c}Notebook Nov 27\u{201d} (2 pages)");
+    check!(probe(&s, "dest") == "A" && probe(&s, "ocr") == "on" && probe(&s, "prompt") == "strict");
+    check!(send_sheet_tap(&mut s, "send.prompt") == SsResult::Changed);
+    check!(probe(&s, "prompt") == "clean");
+    check!(send_sheet_tap(&mut s, "send.prompt") == SsResult::Changed);
+    check!(probe(&s, "prompt") == "strict");
+    check!(send_sheet_tap(&mut s, "send.dest") == SsResult::Changed);
+    check!(probe(&s, "dest") == "B" && probe(&s, "ocr") == "off" && probe(&s, "prompt").is_empty());
+    // (back to A: its defaults again)
+    check!(send_sheet_tap(&mut s, "send.prompt") == SsResult::None);
+    check!(send_sheet_tap(&mut s, "send.dest") == SsResult::Changed);
+    check!(probe(&s, "dest") == "A" && probe(&s, "ocr") == "on" && probe(&s, "prompt") == "strict");
+    // one destination: tapping it does nothing
+    let mut one = SendSheet::default();
+    send_sheet_open(&mut one, &sheet_nb(""), vec![sheet_dest("A", true, &[])]);
+    check!(send_sheet_tap(&mut one, "send.dest") == SsResult::None && probe(&one, "dest") == "A");
+    check!(send_sheet_tap(&mut one, "send.bogus") == SsResult::None);
+    let mut nb1 = sheet_nb("");
+    nb1.page_ids = vec![1];
+    send_sheet_open(&mut one, &nb1, vec![sheet_dest("A", true, &[])]);
+    check!(probe(&one, "title") == "Send \u{201c}Notebook Nov 27\u{201d} (1 page)");
+}
+
+fn sheet_send_builds_request() {
+    let mut s = sheet_ab();
+    let want = SendRequest { nb_id: "20261130-120000-abcd".into(), dest_key: "A".into(), ocr: true, prompt: "strict".into() };
+    check!(send_sheet_tap(&mut s, "send.send") == SsResult::Send(want.clone()));
+    check!(!s.open);
+    let mut s = sheet_ab();
+    check!(send_sheet_tap(&mut s, "send.ocr") == SsResult::Changed);
+    check!(probe(&s, "ocr") == "off");
+    check!(send_sheet_tap(&mut s, "send.send") == SsResult::Send(SendRequest { ocr: false, ..want }));
+}
+
+fn sheet_cancel_closes() {
+    let mut s = sheet_ab();
+    check!(send_sheet_tap(&mut s, "send.cancel") == SsResult::Close);
+    check!(!s.open);
+    check!(send_sheet_probe(&s, "dest").is_none());
+}
+
+fn offered_only_when_matching() {
+    let base = tmp_dir("offered");
+    let env = SendEnv { send_dir: base.join("send"), curl: String::new() };
+    check!(!send_offered(&env, &sheet_nb("Essay/X")));
+    std::fs::create_dir_all(&env.send_dir).unwrap();
+    std::fs::write(env.send_dir.join("destinations.ini"), "[a]\nrepo = o/r\npath = p\nfolders = Essay/*\n").unwrap();
+    check!(send_offered(&env, &sheet_nb("Essay/X")));
+    check!(!send_offered(&env, &sheet_nb("")));
+}
+
 #[test]
 fn test_send() {
     run!(cfg_parses_spec_example);
@@ -790,5 +879,9 @@ fn test_send() {
     run!(send_queue_clears_stale_result);
     run!(finished_message_without_result);
     run!(result_messages);
+    run!(sheet_defaults_and_cycling);
+    run!(sheet_send_builds_request);
+    run!(sheet_cancel_closes);
+    run!(offered_only_when_matching);
     done();
 }

@@ -63,6 +63,7 @@ enum Modal {
     DarkerLines = 385,
     /// Built-in Zotero Library browser modal (Phase 2 unified reader; Rust only, 300..400 lane block)
     Zotero = 398,
+    Send = 399, // fork: Send to GitHub (send_sheet.rs)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,6 +243,7 @@ const H_DARKER_BACK: i32 = 252;
 const H_SET_PACKAGES: i32 = 260;
 // Top bar Zotero catalog browser button (Phase 2 unified reader).
 const H_ZOTERO: i32 = 270;
+const H_MORE_SEND: i32 = 271; // fork: Send to GitHub (a notebook's menu: Send to...)
 // Settings > Wi-Fi's top controls and lists: Nearby/Saved (arg: 0 or 1), Rescan, Other... (a hidden
 // network), a saved row's trash (arg: a row), and a network a scan found (arg: an index of
 // WifiSheet.near). The saved rows keep H_WIFI_NET.
@@ -510,6 +512,7 @@ pub struct LibraryState {
     home_held: bool,
     /// Built-in Zotero Library browser modal state (`Modal::Zotero`).
     pub zotero: ZoteroView,
+    pub send: SendSheet, // fork: Send to GitHub (Modal::Send)
 }
 
 /// The C's S (a->lib).
@@ -5984,6 +5987,8 @@ fn draw_modal(a: &mut App) {
                     ButtonStyle::Plain,
                 ),
                 menu_row(IconKind::Download, &pdf, H_MORE_PDF, 0, ButtonStyle::Plain),
+                // TRANSLATORS: a notebook's menu (1470 px at 44 px in bold): opens the sheet that uploads it to GitHub. // fork: Send to GitHub
+                menu_row(IconKind::Download, tr("Send to..."), H_MORE_SEND, 0, ButtonStyle::Plain), // fork: Send to GitHub
                 graph_omit_row(&lib(a).books[it.nb], H_MORE_GRAPH),
                 menu_row(
                     IconKind::Trash,
@@ -6000,6 +6005,8 @@ fn draw_modal(a: &mut App) {
                     ButtonStyle::Plain,
                 ),
             ];
+            let offer = send_offered(&crate::send_job::send_env(), &lib(a).books[it.nb]); // fork: Send to GitHub
+            let rows: Vec<MenuRow> = rows.into_iter().filter(|r| offer || r.id != H_MORE_SEND).collect(); // fork: Send to GitHub
             let title = name_label(lib(a).books[it.nb].name.as_str());
             draw_menu(a, &title, &rows);
         }
@@ -6245,6 +6252,7 @@ fn draw_modal(a: &mut App) {
             zotero_view_draw(&mut zv, a);
             lib(a).zotero = zv;
         }
+        Modal::Send => { let mut ss = std::mem::take(&mut lib(a).send); send_sheet_draw(&mut ss, a, Rect::new(0, 0, a.w, a.h)); lib(a).send = ss; } // fork: Send to GitHub
         Modal::None => {}
     }
 }
@@ -6565,6 +6573,7 @@ fn close_modal(a: &mut App) {
     if was == Modal::Zotero {
         zotero_view_close(&mut lib(a).zotero);
     }
+    if was == Modal::Send { lib(a).send.open = false; } // fork: Send to GitHub
     // (What's new was over the Library at a start whose home is inside Files, 2.2, issue #160: home now)
     if was == Modal::About && std::mem::take(&mut lib(a).home_deferred) {
         home_go(a);
@@ -7723,6 +7732,7 @@ fn act(a: &mut App, h: &Hit) {
                 app_toast_dismiss(a); // (no toast while it is made: the owner, 2026-11-04; "PDF saved" says when)
             }
         }
+        H_MORE_SEND => { if let Some(it) = it { let s = lib(a); send_sheet_open_for(&mut s.send, &s.books[it.nb]); if s.send.open { open_modal(a, Modal::Send); } } } // fork: Send to GitHub
         H_MORE_DELETE => {
             open_modal(a, Modal::Delete);
             app_ask(a); // (drawn, not shown yet: its Delete waits until it has been, library_event_in)
@@ -8655,6 +8665,7 @@ pub fn library_back(a: &mut App) -> bool {
             }
         }
         Modal::Zotero => close_modal(a),
+        Modal::Send => close_modal(a), // fork: Send to GitHub
         Modal::New | Modal::Settings | Modal::More | Modal::FolderMore | Modal::Move | Modal::Delete
         | Modal::About | Modal::Exit | Modal::Merge | Modal::FilesMore => close_modal(a),
     }
@@ -9101,6 +9112,14 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
                 }
             }
         }
+        return;
+    }
+    if modal == Modal::Send { // fork: Send to GitHub
+        let (mut d, mut ss) = (Rect::default(), std::mem::take(&mut lib(a).send));
+        let r = send_sheet_pointer(&mut ss, a, ev, &mut d);
+        let label = send_sheet_label(&ss);
+        lib(a).send = ss;
+        match r { SsResult::Close => close_modal(a), SsResult::Changed => redraw(a, RefreshMode::Ui), SsResult::Send(req) => { close_modal(a); send_sheet_submit(a, &req, &label); } SsResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
         return;
     }
     if modal == Modal::Kb {
@@ -9593,6 +9612,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "files-more");
     } else if key == "sheet" && s.modal == Modal::Zotero {
         csnprintf!(out, cap, "zotero");
+    } else if key == "sheet" && s.modal == Modal::Send { csnprintf!(out, cap, "send"); // fork: Send to GitHub
+    } else if let Some(k) = key.strip_prefix("send.") { csnprintf!(out, cap, "%s", &send_sheet_probe(&s.send, k).unwrap_or_default()); // fork: Send to GitHub
     } else if key == "sheet" {
         match SHEETS.get(s.modal as usize) {
             Some(m) => csnprintf!(out, cap, "%s", *m),
@@ -9715,6 +9736,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             csnprintf!(out, cap, "%s", &name);
             return 0;
         }
+        if s.modal == Modal::Send { csnprintf!(out, cap, "%s", &send_sheet_hit_name(&s.send, x, y)); return 0; } // fork: Send to GitHub
         let hit = hits_find(&s.hits, x as f32, y as f32);
         let mut name = String::new();
         if let Some(hit) = hit {
@@ -9722,6 +9744,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_NEW=>"new",H_NEWFOLDER=>"new-folder",H_SETTINGS=>"settings",H_SHARE=>"share",H_ZOTERO=>"zotero",H_EXIT=>"exit",
                 H_MORE_OPEN=>"more.open",H_MORE_RENAME=>"more.rename",H_MORE_PDF=>"more.pdf",H_MORE_DELETE=>"more.delete",
                 H_MORE_GRAPH=>"more.graph",H_FMORE_GRAPH=>"fmore.graph",H_DELETE_YES=>"delete.yes",
+                H_MORE_SEND=>"more.send", // fork: Send to GitHub
                 H_SET_THEME=>"theme",H_NEW_CREATE=>"create",H_MORE_MOVE=>"more.move",
                 H_FMORE_RENAME=>"fmore.rename",H_FMORE_MOVE=>"fmore.move",H_FMORE_REMOVE=>"fmore.remove",
                 H_FMORE_HOME => "fmore.home",
@@ -12457,6 +12480,7 @@ pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
         let s=a.lib.as_deref()?;
         return (s.modal==Modal::Zotero && !s.files.open).then(||zotero_view_control_point(&s.zotero,n)).flatten();
     }
+    if name.starts_with("send.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Send && !s.files.open).then(||send_sheet_control_point(&s.send,name)).flatten();} // fork: Send to GitHub
     // Its From a notebook... pick (issue #195), named as the editor's pick of a notebook's pages: elsewhere.book.ID,
     // elsewhere.page.N, elsewhere.back, ...
     {

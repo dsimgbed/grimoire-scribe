@@ -105,6 +105,7 @@ pub mod send_config; // "Send to…": destinations.ini parsing, folder matching,
 pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, the .grimoire.json info file
 pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git Data API, one commit per send)
 pub mod send_job; // "Send to…": the background send job (export, upload, remember, result toast)
+pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, transcribe, prompt)
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
@@ -233,6 +234,7 @@ pub mod prelude {
     pub use crate::zotero_ink::*;
     pub use crate::zotero_sheet::*;
     pub use crate::zotero_view::*;
+    pub use crate::send_sheet::*; // fork: Send to GitHub
     pub use crate::notebookpicker::*;
     pub use crate::mapview::*;
     pub use crate::page::*;
