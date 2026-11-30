@@ -3672,6 +3672,16 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.3.0-beta.2
+
+The second beta of 2.3, from `release/2.3.0` on top of 2.3.0-beta.1, after the owner chose (2026-11-30) a beta.2 with
+the Ink pen on both platforms before 2.3.0 ("i want the next release to be a beta.2 with the new tool on both
+platforms, ready for upgrade to stable when beta.2 is pushed"). It holds CHANGELOG's 2.3.0-beta.2 section: main
+brought in (#352: #345's merge back, the README's Supernote section #346, the status bar's follow-ups #348), Spanish
+for every text (#351, with Empty trash's texts, which the template on main had missed until the Ink pen's change made
+it from the sources again) and the Ink pen (#350). Automated: the full gate on the release commit with the pinned
+toolchain. Not yet on a Kindle.
+
 ## 2.3.0-beta.1
 
 The first beta of 2.3, from `release/2.3.0`: cut from `main` at `ef80193a` on 2026-11-26, after the owner chose a

@@ -1,8 +1,6 @@
 # Changelog
 
-## 2.3.0 (unreleased)
-
-<!-- RELEASE-PLACEHOLDER (2.3.0): what 2.3.0 brings after 2.3.0-beta.1 (nebuff's Polish and Japanese texts, Spanish, fixes), one entry each in plain words, then delete this line. -->
+## 2.3.0-beta.2 (2026-11-30)
 
 - **The Ink pen** (#350). A new pen of pressure-led ink: a hairline at the lightest touch, about a third of a
   millimetre in ordinary writing and its full 0.55 mm pressed hard, so a stroke tapers wherever the pressure eases, at
@@ -15,6 +13,9 @@
   earlier version opens such a page and draws its strokes as this one does.
 - **Pen icons** (#355). The Fountain pen's icon is the whole pen, body and nib, at the same lean as the pens beside it,
   and the Calligraphy pen's is the nib, since it is a broad-edge nib. The quill is gone from the Tools sheet.
+- **Spanish** (#351). Every text is in Spanish: 2.3's new screens (the home, the Package Store, Quick settings, the
+  status bar, folder icons, Empty trash) and the Ink pen, 1,276 of 1,276. Polish and Japanese still show 54 texts in
+  English each, Empty trash's and the Ink pen's name among them.
 - Housekeeping: where the device's own system tells the status bar whether Wi-Fi and Bluetooth are on, the bar keeps
   a radio's place once it has been told of it, so the items beside a notebook's toolbar never move when that word comes
   and goes; Grimoire's own Bluetooth helper keeps priority over the system's word, now tested as Wi-Fi's was (#348).
