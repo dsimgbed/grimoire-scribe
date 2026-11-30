@@ -213,7 +213,7 @@ fn ink_fingerprint_unchanged() {
     // (recorded from 2.0.0-beta.1's renderer on this processor family: the fingerprint is the hash of a
     // fixed page; floors never run on it, which the identity test above already proves)
     let mut p = page_new(240, 160, PAPER_NARROW);
-    for t in 0..TOOL_COUNT as i32 {
+    for t in 0..PAGE_TOOLS as i32 {
         let mut prm = ToolParams::default();
         tool_params_default(ToolKind(t), &mut prm);
         let mut s = stroke_new(ToolKind(t), &prm, 0x5EED_0000 ^ (t as u32).wrapping_mul(2654435761));

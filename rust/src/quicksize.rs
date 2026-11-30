@@ -26,9 +26,9 @@ const QS_MODE: i32 = 3;
 pub const QS_CHIPS: usize = 5;
 
 /// The full-pressure widths in millimetres of a tool's five chips, smallest first: the pens follow the ISO
-/// sqrt(2) pen-width series (each step about 1.4x), the mechanical pencil has lead sizes, the eraser doubles
-/// (screen millimetres, 12 the format's largest). The tool's default max is always one of them. One array: the
-/// owner's to change.
+/// sqrt(2) pen-width series (each step about 1.4x), the ink pen steps about as much around its own default, the
+/// mechanical pencil has lead sizes, the eraser doubles (screen millimetres, 12 the format's largest). The tool's
+/// default max is always one of them. One array: the owner's to change.
 const PRESETS: [(ToolKind, [f32; QS_CHIPS]); TOOL_COUNT] = [
     (TOOL_PENCIL, [0.25, 0.35, 0.5, 0.7, 1.0]),
     (TOOL_MECH_PENCIL, [0.3, 0.5, 0.7, 0.9, 1.3]),
@@ -40,6 +40,8 @@ const PRESETS: [(ToolKind, [f32; QS_CHIPS]); TOOL_COUNT] = [
     (TOOL_CALLIGRAPHY, [1.0, 1.4, 2.0, 2.8, 4.0]),
     (TOOL_HIGHLIGHTER, [2.0, 2.8, 4.0, 5.6, 8.0]),
     (TOOL_ERASER, [1.0, 2.0, 4.0, 8.0, 12.0]),
+    // Its own steps, about 1.4x each, with its default 0.55 in the middle and the step up 0.8.
+    (TOOL_INK_PEN, [0.28, 0.4, 0.55, 0.8, 1.1]),
 ];
 
 /// Tool `t`'s five chip widths (the max, at full pressure); the pencil's for a tool out of range.

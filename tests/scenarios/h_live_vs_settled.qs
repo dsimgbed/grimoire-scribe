@@ -1,4 +1,6 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 wait 200
 tap library add
 tap library add.new-notebook

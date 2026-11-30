@@ -3440,6 +3440,7 @@ pub fn app_probe_music(m: Option<&MusicLayout>, out: &mut String, cap: usize) {
 pub fn app_probe_tool(t: ToolKind) -> Option<&'static str> {
     const K: [&str; TOOL_COUNT] =
         ["pencil", "mech", "ballpoint", "eraser", "highlighter", "fountain", "fineliner", "marker", "charcoal", "calligraphy",
+         "inkpen",
     ];
     if t.0 >= 0 && (t.0 as usize) < TOOL_COUNT {
         Some(K[t.0 as usize])

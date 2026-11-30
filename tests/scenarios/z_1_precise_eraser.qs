@@ -10,6 +10,8 @@
 # settings: eraser_mode=1
 # settings: side_button=1
 # settings: mirror_pdf=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
 tap library add

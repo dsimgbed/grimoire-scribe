@@ -240,8 +240,8 @@ static K_TOOLS: [LearnRow; 12] = [
     ),
     lr(
         None,
-        [SHORTCUT_TOOL_BASE + TOOL_FINELINER.0, 0],
-        IconKind::Fineliner,
+        [SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0, 0],
+        IconKind::InkPen,
     ),
     lr(
         None,
@@ -515,17 +515,19 @@ pub static K_ACTIONS: [(&str, i32); 83] = [
     ("home", SHORTCUT_HOME),
 ];
 
-const TOOL_NAMES: [(&str, i32); TOOL_COUNT] = [
+/// The tools offered, by their action names (TOOL_PICKER: the retired fineliner's "tool:fineliner" is read as the
+/// Ink pen's, action_by_name).
+const TOOL_NAMES: [(&str, i32); TOOL_PICKER] = [
     ("tool:pencil", SHORTCUT_TOOL_BASE),
     ("tool:mech", SHORTCUT_TOOL_BASE + 1),
     ("tool:ballpoint", SHORTCUT_TOOL_BASE + 2),
     ("tool:eraser", SHORTCUT_TOOL_BASE + 3),
     ("tool:highlighter", SHORTCUT_TOOL_BASE + 4),
     ("tool:fountain", SHORTCUT_TOOL_BASE + 5),
-    ("tool:fineliner", SHORTCUT_TOOL_BASE + 6),
     ("tool:marker", SHORTCUT_TOOL_BASE + 7),
     ("tool:charcoal", SHORTCUT_TOOL_BASE + 8),
     ("tool:calligraphy", SHORTCUT_TOOL_BASE + 9),
+    ("tool:inkpen", SHORTCUT_TOOL_BASE + 10),
 ];
 
 static ACTIONS: [ActionInfo; 93] = [
@@ -596,12 +598,13 @@ static ACTIONS: [ActionInfo; 93] = [
         ActionKind::Cycle,
         SRC_ALL,
     ),
+    // (in the fineliner's place: the retired fineliner has no action of its own, action_by_name)
     ai(
-        SHORTCUT_TOOL_BASE + 6,
-        "tool:fineliner",
-        nc_("tool", "Fineliner"),
+        SHORTCUT_TOOL_BASE + 10,
+        "tool:inkpen",
+        nc_("tool", "Ink pen"),
         Some("tool"),
-        IconKind::Fineliner,
+        IconKind::InkPen,
         GROUP_TOOLS,
         0,
         ActionKind::Cycle,
@@ -1273,6 +1276,7 @@ pub fn action_info(id: i32) -> Option<&'static ActionInfo> {
 pub fn action_by_name(name: &str) -> i32 {
     if name == "status-mode" { return SHORTCUT_STATUS; } // retired display-mode binding
     if name == "index" { return SHORTCUT_INDEX_MAP; } // retired Index list binding: the Graph now
+    if name == "tool:fineliner" { return SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0; } // retired pen: the Ink pen took its place
     for &(n, id) in TOOL_NAMES.iter() {
         if n == name {
             return id;
@@ -1327,10 +1331,10 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_TOOL_BASE + 3, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_TOOL_BASE + 4, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_TOOL_BASE + 5, PL_PAGE | PL_PENFEEL),
-    (SHORTCUT_TOOL_BASE + 6, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_TOOL_BASE + 7, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_TOOL_BASE + 8, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_TOOL_BASE + 9, PL_PAGE | PL_PENFEEL),
+    (SHORTCUT_TOOL_BASE + 10, PL_PAGE | PL_PENFEEL),
     (SHORTCUT_UNDO, PL_PAGE | PL_PAGES),
     (SHORTCUT_REDO, PL_PAGE | PL_PAGES),
     (SHORTCUT_PREV_PAGE, PL_PAGE | PL_PAGES | PL_LIBRARY),

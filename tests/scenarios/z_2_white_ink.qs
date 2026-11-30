@@ -7,6 +7,8 @@
 # root: z_1_precise_eraser
 # settings: white=1
 # settings: side_button=2
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
 expect settings.white is 1

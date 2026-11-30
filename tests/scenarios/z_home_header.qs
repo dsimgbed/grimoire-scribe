@@ -48,7 +48,7 @@ tap library app.whats-new
 wait 100
 expect library.sheet is about
 expect library.about.view is browser
-expect library.about.note is 2.3.0-beta.1
+expect library.about.marked is 1
 tap library about.close
 wait 100
 expect library.sheet is none

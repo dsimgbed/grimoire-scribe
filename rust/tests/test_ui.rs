@@ -26,7 +26,7 @@ const ICONS: [IconKind; IconKind::COUNT - 1] = [
     IconKind::Share, IconKind::Trash, IconKind::Check, IconKind::Back, IconKind::Target,
     IconKind::Exit, IconKind::Tune, IconKind::Rename, IconKind::FolderMove, IconKind::FolderPlus,
     IconKind::Download, IconKind::Highlighter, IconKind::Broom, IconKind::Brightness,
-    IconKind::Invert, IconKind::Fountain, IconKind::Fineliner, IconKind::Marker, IconKind::Up,
+    IconKind::Invert, IconKind::Fountain, IconKind::InkPen, IconKind::Marker, IconKind::Up,
     IconKind::Down, IconKind::Music, IconKind::Castle, IconKind::Charcoal, IconKind::Calligraphy,
     IconKind::Language, IconKind::Pin, IconKind::Grid, IconKind::Copy, IconKind::Link,
     IconKind::Live, IconKind::Gamepad, IconKind::Update, IconKind::Clock, IconKind::Search, IconKind::Eye, IconKind::LinkPlus, IconKind::Bubbles, IconKind::Gestures, IconKind::Lasso,

@@ -1127,6 +1127,39 @@ fn quick_sizes_round_trip() {
     }
 }
 
+// An Ink pen stroke in a page file (2.3.0-beta.2) is the fineliner's, tool id 6, with tip variant 1 in ext[2]'s low
+// bits (FORMAT.md, Tip variants): no tool id past 9, which 1.0.0-beta sets aside as damage. It reads back as the Ink
+// pen, with ext[2]'s flag bits as they were, and the page is an ordinary one, written again byte for byte. A
+// fineliner stroke stays one, and a stroke of tool id 10 is still a newer version's (read-only). White ink with the
+// Ink pen has the fineliner's texture.
+fn ink_pen_strokes_are_the_fineliners_variant() {
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut pg, wave(TOOL_INK_PEN, 300.0, 1, Some(&[0, 0, 0x50])));
+    page_add(&mut pg, wave(TOOL_FINELINER, 600.0, 2, None));
+    let mut prm = ToolParams::default();
+    tool_params_default(TOOL_INK_PEN, &mut prm);
+    let white = stroke_new(TOOL_ERASER, &prm, erase_seed(TOOL_INK_PEN, 3));
+    check!(white.seed >> 24 == TOOL_FINELINER.0 as u32 + 1);
+    page_add(&mut pg, white);
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0 && d.len() > 20);
+    // (the first stroke's record right after the 20-byte header: its tool, then the three ext bytes)
+    check!(d[20] == TOOL_FINELINER.0 as u8 && d[21..24] == [0, 0, 0x50 | TIP_FINELINER_INK]);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(q) = q else { return };
+    check!(!q.readonly && q.strokes.len() == 3);
+    check!(q.strokes[0].tool == TOOL_INK_PEN && q.strokes[0].ext == [0, 0, 0x50] && q.strokes[0].params == pg.strokes[0].params);
+    check!(q.strokes[1].tool == TOOL_FINELINER && stroke_tip(&q.strokes[1]) == TIP_FIRST);
+    check!(stroke_is_erase(&q.strokes[2]) && stroke_render_tool(&q.strokes[2]) == TOOL_FINELINER);
+    let mut again = Vec::new();
+    check!(page_serialize(&q, &mut again) == 0 && again == d);
+    let mut newer = d.clone();
+    newer[20] = 10;
+    let mut r = None;
+    check!(page_deserialize(&newer, &mut r) == 0 && r.as_ref().is_some_and(|r| r.readonly && r.strokes.len() == 2));
+}
+
 #[test]
 fn test_format() {
     let r = format!("{}/format-{}", tl_tmp(), std::process::id());
@@ -1149,6 +1182,7 @@ fn test_format() {
     run!(lasting_states_logged_once);
     run!(params_past_their_ranges);
     run!(quick_sizes_round_trip);
+    run!(ink_pen_strokes_are_the_fineliners_variant);
     let _ = std::fs::remove_dir_all(&r);
     done();
 }

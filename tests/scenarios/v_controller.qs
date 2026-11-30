@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # Controllers as express keys: one another app holds, one coming and going (a toast each way, at
 # most one a direction in 30 s, so a link that keeps dropping does not flash the screen), the
 # Shortcuts sheet listing what is connected, and the Buttons sheet learning buttons into

@@ -58,7 +58,7 @@ pub enum IconKind {
     Brightness = 34,  // ICON_BRIGHTNESS
     Invert = 35,  // ICON_INVERT
     Fountain = 36,  // ICON_FOUNTAIN
-    Fineliner = 37,  // ICON_FINELINER
+    InkPen = 37,  // ICON_INK_PEN (ICON_FINELINER through 2.2)
     Marker = 38,  // ICON_MARKER
     Up = 39,  // ICON_UP
     Down = 40,  // ICON_DOWN
@@ -323,15 +323,15 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
     k[IconKind::Broom as usize] = 0xF00E2; // md-broom
     k[IconKind::Brightness as usize] = 0xF00DF; // md-brightness_6
     k[IconKind::Invert as usize] = 0xF0301; // md-invert_colors
-    k[IconKind::Fountain as usize] = 0xF0D13; // md-fountain_pen_tip
-    k[IconKind::Fineliner as usize] = 0xF0F49; // md-draw
+    k[IconKind::Fountain as usize] = 0xF0D12; // md-fountain_pen (the whole pen)
+    k[IconKind::InkPen as usize] = 0xF0F49; // md-draw
     k[IconKind::Marker as usize] = 0xF0648; // md-grease_pencil
     k[IconKind::Up as usize] = 0xF0143; // md-chevron_up
     k[IconKind::Down as usize] = 0xF0140; // md-chevron_down
     k[IconKind::Music as usize] = 0xF075A; // md-music
     k[IconKind::Castle as usize] = 0xF011A; // md-castle
     k[IconKind::Charcoal as usize] = 0xF00B5; // md-blur (grainy dots)
-    k[IconKind::Calligraphy as usize] = 0xF06D3; // md-feather (a quill)
+    k[IconKind::Calligraphy as usize] = 0xF0D13; // md-fountain_pen_tip (the nib: it is a broad-edge nib)
     k[IconKind::Language as usize] = 0xF05CA; // md-translate
     k[IconKind::Pin as usize] = 0xF0403; // md-pin
     k[IconKind::Grid as usize] = 0xF0570; // md-view_grid
@@ -372,17 +372,18 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
 
 /// The icon for a drawing tool (ToolKind value).
 pub fn ui_tool_icon(tool: i32) -> IconKind {
-    const K: [IconKind; 10] = [
+    const K: [IconKind; 11] = [
         IconKind::Pencil,
         IconKind::MechPencil,
         IconKind::Ballpoint,
         IconKind::Eraser,
         IconKind::Highlighter,
         IconKind::Fountain,
-        IconKind::Fineliner,
+        IconKind::InkPen, // (the retired fineliner, nowhere offered: the pen it was)
         IconKind::Marker,
         IconKind::Charcoal,
         IconKind::Calligraphy,
+        IconKind::InkPen,
     ];
     const _: () = assert!(K.len() == TOOL_COUNT, "an icon for every tool");
     if tool >= 0 && (tool as usize) < K.len() {
@@ -1328,7 +1329,8 @@ mod tests {
         assert_eq!(ui_tool_icon(0), IconKind::Pencil);
         assert_eq!(ui_tool_icon(3), IconKind::Eraser);
         assert_eq!(ui_tool_icon(9), IconKind::Calligraphy);
-        assert_eq!(ui_tool_icon(10), IconKind::Pencil);
+        assert_eq!(ui_tool_icon(10), IconKind::InkPen);
+        assert_eq!(ui_tool_icon(11), IconKind::Pencil);
         assert_eq!(ui_tool_icon(-1), IconKind::Pencil);
         assert_eq!(K_ICON_CP[IconKind::None as usize], 0);
         assert!(K_ICON_CP[1..].iter().all(|&cp| cp != 0));

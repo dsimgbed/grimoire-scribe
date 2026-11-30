@@ -45,9 +45,12 @@ fn tp(v: [f32; 13]) -> ToolParams {
     p
 }
 
+// The tools of the recorded renders: those of 1.1 to 2.2 (the Ink pen of 2.3 draws the fineliner's look).
+const LEGACY_TOOLS: usize = 10;
+
 // Profiles used to record the 1.1 erase renders. A stroke stores these values; current pen
 // defaults may change, but these profiles and the recorded CRCs must stay frozen.
-fn k_legacy_params() -> [ToolParams; TOOL_COUNT] {
+fn k_legacy_params() -> [ToolParams; LEGACY_TOOLS] {
     [
         tp([0.20, 0.45, 0.30, 0.95, 0.03, 0.85, 1.25, 15.0, 60.0, 1.6, 0.45, 0.65, 0.10]),
         tp([0.26, 0.36, 0.38, 0.85, 0.03, 0.80, 1.10, 25.0, 70.0, 0.35, 0.10, 0.50, 0.15]),
@@ -605,8 +608,10 @@ fn white_textures_are_deterministic() {
             stroke_free(draw_live(&mut live, Some(&paper), &pg.strokes[i], None));
         }
         let w = white(ToolKind(t), 100.0, 330.0, 800.0, 420.0, 60.0, 0.6, 1.0, 30.0, 25.0, 0x00C0FFEE + t as u32);
-        check!(stroke_render_tool(&w) == ToolKind(t));
-        check!(w.seed >> 24 == if ToolKind(t) == TOOL_ERASER { 0 } else { t as u32 + 1 });
+        // (white ink with the Ink pen has the fineliner's texture, the look it draws with)
+        let tex = if ToolKind(t) == TOOL_INK_PEN { TOOL_FINELINER } else { ToolKind(t) };
+        check!(stroke_render_tool(&w) == tex);
+        check!(w.seed >> 24 == if tex == TOOL_ERASER { 0 } else { tex.0 as u32 + 1 });
         let mut restored = false;
         stroke_free(draw_live(&mut live, Some(&paper), &w, Some(&mut restored)));
         check!(restored);
@@ -1419,6 +1424,7 @@ fn beta_opens_erase_strokes() {
     canvas_init(&mut back, W, H);
     for ki in 0..2 {
         let mut pg = page_new(W, H, kinds[ki]);
+        // (the Ink pen's strokes too: a page file holds them as the fineliner's, which the beta opens)
         for t in 0..TOOL_COUNT as i32 {
             if ToolKind(t) != TOOL_ERASER {
                 let ft = t as f32;
@@ -1438,7 +1444,8 @@ fn beta_opens_erase_strokes() {
         check!(beta_format::beta_page_deserialize(&d, &mut bp) == 0);
         check!(bp.strokes.len() == pg.strokes.len());
         for i in 0..bp.strokes.len().min(pg.strokes.len()) {
-            check!(bp.strokes[i].tool == pg.strokes[i].tool.0 as u8 && bp.strokes[i].seed == pg.strokes[i].seed);
+            let on_page = if pg.strokes[i].tool == TOOL_INK_PEN { TOOL_FINELINER } else { pg.strokes[i].tool };
+            check!(bp.strokes[i].tool == on_page.0 as u8 && bp.strokes[i].seed == pg.strokes[i].seed);
         }
         let mut d2: Vec<u8> = Vec::new();
         check!(beta_format::beta_resave(&d, &mut d2) == 0 && !d2.is_empty());
@@ -1451,9 +1458,12 @@ fn beta_opens_erase_strokes() {
             page_free(q0);
         }
         if let Some(q) = q {
+            // (its re-save writes 0 0 0 in the ext bytes: an Ink pen stroke comes back as a fineliner one with the
+            // same parameters, which draws the same, as the renders below show)
+            let look = |s: &Stroke| if stroke_render_tool(s) == TOOL_INK_PEN { TOOL_FINELINER } else { stroke_render_tool(s) };
             for i in 0..q.strokes.len().min(pg.strokes.len()) {
                 check!(q.strokes[i].seed == pg.strokes[i].seed);
-                check!(stroke_render_tool(&q.strokes[i]) == stroke_render_tool(&pg.strokes[i]));
+                check!(look(&q.strokes[i]) == look(&pg.strokes[i]));
             }
             page_render(&mut back, &q, FULL, DPI);
             check!(diff_px(&ours, &back, FULL) == 0);
@@ -1477,7 +1487,7 @@ fn beta_opens_erase_strokes() {
 // erase stroke by its texture's reach.
 fn reader_and_rescale_know_the_texture() {
     let mut pg = page_new(W, H, PAPER_MEDIUM);
-    for t in 0..TOOL_COUNT as i32 {
+    for t in 0..LEGACY_TOOLS as i32 {
         // Fixed historical widths establish that charcoal can reach beyond the round eraser.
         let mut s = stroke_new(TOOL_ERASER, &legacy(ToolKind(t)), erase_seed(ToolKind(t), 9 + t as u32));
         wave_points(&mut s, (150 + t * 170) as f32, 300.0, (200 + t * 170) as f32, 2000.0, 30.0, 0.5, 1.0, 80.0, 10.0);
@@ -1743,9 +1753,9 @@ fn wave(prm: &ToolParams, seed: u32, y0: f32) -> Box<Stroke> {
 
 // The erase strokes recorded: every texture (TOOL_ERASER: the round tip, with its default 2.5 to
 // 7 mm), the round tip at half strength (the per-pixel path) and at its smallest.
-const LOOK_SOFT: usize = TOOL_COUNT;
-const LOOK_FINE: usize = TOOL_COUNT + 1;
-const LOOK_COUNT: usize = TOOL_COUNT + 2;
+const LOOK_SOFT: usize = LEGACY_TOOLS;
+const LOOK_FINE: usize = LEGACY_TOOLS + 1;
+const LOOK_COUNT: usize = LEGACY_TOOLS + 2;
 const K_LOOK_KEY: [&str; LOOK_COUNT] = [
     "white pencil",
     "white mechanical pencil",
@@ -1787,7 +1797,7 @@ fn erase_look_is_recorded() {
             if v == 0 && !g_print() {
                 page_render(&mut inked, &pg, band, DPI); // the ink before any erasing
             }
-            let tex = if v < TOOL_COUNT { ToolKind(v as i32) } else { TOOL_ERASER };
+            let tex = if v < LEGACY_TOOLS { ToolKind(v as i32) } else { TOOL_ERASER };
             let mut prm = legacy(tex);
             if v == LOOK_SOFT {
                 prm.opacity_min = 0.5;

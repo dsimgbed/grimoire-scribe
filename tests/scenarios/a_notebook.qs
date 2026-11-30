@@ -1,4 +1,6 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # Library -> new medium-rule notebook -> write with all three tools -> erase/undo/redo -> pages -> panel
 # rust-only
 wait 300

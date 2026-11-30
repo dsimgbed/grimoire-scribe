@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # Settings > Shortcuts and Settings > Pair (2.0.0-beta.2): Settings' rows in their categories since the new Settings
 # menu (#115: Display under Display, Tool Settings and Calibrate under Pen, Shortcuts, Pair and Gestures under
 # Controls), upright and sideways. The Shortcuts sheet's devices and one device's own shortcuts: on from a copy of the default, a

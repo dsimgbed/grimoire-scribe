@@ -44,10 +44,14 @@ fn live_keys_text(defaults: &Shortcuts) -> String {
 }
 
 /// Whether text is live-keys.ini as an earlier Grimoire wrote it (from the Kindle's starter map of 2.0.0-beta.1,
-/// or of 2.0.0-beta.2 to 2.1, before the size keys; a CRLF copy counts), which nobody edited.
+/// of 2.0.0-beta.2 to 2.1, before the size keys, or of 2.2 to 2.3.0-beta.1, before the Ink pen; a CRLF copy counts),
+/// which nobody edited. Those name the retired fineliner, which reads as the Ink pen (action_by_name) and so is
+/// written back by the Ink pen's name: the file's is taken as that name to compare.
 fn live_keys_old_starter(text: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(text).replace("\r\n", "\n");
-    [OLD_KINDLE_STARTER_2_0, OLD_KINDLE_STARTER_2_1].iter().any(|old| text == live_keys_text(&shortcuts_parse_text(old)))
+    let text = String::from_utf8_lossy(text).replace("\r\n", "\n").replace("=tool:fineliner\n", "=tool:inkpen\n");
+    [OLD_KINDLE_STARTER_2_0, OLD_KINDLE_STARTER_2_1, OLD_KINDLE_STARTER_2_2]
+        .iter()
+        .any(|old| text == live_keys_text(&shortcuts_parse_text(old)))
 }
 
 /// Built-in keyboard defaults only, independent of the owner's physical keyboard/controller map.
@@ -64,7 +68,9 @@ pub fn live_keys_load(path: &str) -> Shortcuts {
             if f.write_all(text.as_bytes()).is_err() { qlog!("live: could not write keyboard defaults"); }
         }
     } else if let Ok(Some(old)) = crate::shortcuts::ini_read_bounded(path, 65536) {
-        if live_keys_old_starter(&old) && write_file_atomic(path, live_keys_text(&defaults).as_bytes()) == 0 {
+        // (this build's own starter reads as 2.2's too, its fineliner taken as the Ink pen: it stays as it is)
+        let now = live_keys_text(&defaults);
+        if old != now.as_bytes() && live_keys_old_starter(&old) && write_file_atomic(path, now.as_bytes()) == 0 {
             qlog!("live: live-keys.ini was an earlier starter; it is this build's now");
         }
     }
@@ -277,6 +283,29 @@ mod tests {
         let keys = live_keys_load(path);
         assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
         assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 109, 0, PL_PAGE), SHORTCUT_NEXT_TOOL);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The live-keys.ini 2.2 to 2.3.0-beta.1 wrote (that starter map's keys, the fineliner on key 5), unedited, becomes
+    /// this build's, the Ink pen's name on key 5; this build's own is one of them too (its key 5 read so) and stays.
+    #[test]
+    fn the_2_2_live_keys_starter_names_the_ink_pen() {
+        let dir = std::env::temp_dir().join(format!("grimoire-live-keys-22-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live-keys.ini");
+        let path = path.to_str().unwrap();
+        let now = live_keys_text(&shortcuts_parse_text(shortcuts_starter()));
+        let old = now.replace("key.5=tool:inkpen\n", "key.5=tool:fineliner\n");
+        assert!(old != now && live_keys_old_starter(old.as_bytes()) && live_keys_old_starter(now.as_bytes()));
+        std::fs::write(path, &old).unwrap();
+        let keys = live_keys_load(path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), now);
+        assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 6, 0, PL_PAGE), SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0);
+        let edited = format!("{old}key.q=undo\n");
+        std::fs::write(path, &edited).unwrap();
+        let keys = live_keys_load(path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+        assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 6, 0, PL_PAGE), SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0);
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// The live-keys.ini 2.0.0-beta.2 to 2.1 wrote (that starter map's keys), unedited, becomes this build's and so

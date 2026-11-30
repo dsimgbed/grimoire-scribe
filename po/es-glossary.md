@@ -29,6 +29,7 @@ build/shots/l10n/es-gothic/ and es-classic/ show every screen in Spanish.
 | Ballpoint | **Bolígrafo** | *Pluma* (Mexico), *birome* (Argentina, Uruguay), *lápiz pasta* (Chile), *lapicero* (Peru). |
 | Fountain pen | **Estilográfica** | *Pluma estilográfica* is 288 px, wider than the tool picker's 284; *pluma fuente* (Mexico, Chile). |
 | Fineliner | **Marcador fino** | *Rotulador fino* (Spain), *plumón fino* (Chile, Peru), *microfibra* (Argentina). |
+| Ink pen | **Pluma de tinta** | *Pluma* alone is the ballpoint in Mexico and the fountain pen in Spain, beside *Bolígrafo* and *Estilográfica*; *Tinta* alone does not name a pen. |
 | Marker | **Marcador** | *Rotulador* (Spain), *plumón* (Mexico, Chile, Peru). In Spain *marcador* is also a bookmark. |
 | Highlighter | **Resaltador** | *Subrayador* or *fluorescente* (Spain), *marcatextos* (Mexico). |
 | Eraser | **Borrador** | *Goma* (Spain). |
@@ -217,3 +218,23 @@ require abbreviating *Actualizaciones*. Record-card refusal lines are tested in 
 | a Wi-Fi network, saved, connected, nearby | **red** (feminine: **Conectada**, **Guardada**, **Desconocida**), **redes guardadas**, **redes cercanas** | A network's status and security agree with *red*. Enterprise: **Empresarial** (*Empresarial de 192 bits*, *WPA2/WPA3 Empresarial*); WEP, WPA, OWE as they are. |
 | Rescan, Other..., Other network, Open network, Hidden network name | **Volver a buscar**, **Otra...**, **Otra red**, **Red abierta**, **Nombre de la red oculta** | *Toca Volver a buscar para ver las redes cercanas.* Scanning is **buscar** (*Buscando redes…*, *No se pudo buscar redes.*), as *Buscar actualizaciones*. |
 | Password for %s, Username for %s; forget, disconnect | **Contraseña de %s**, **Nombre de usuario de %s**; **olvidar, desconectar** (*Olvidando la red…*, *No se pudo desconectar.*) | *Olvidar* as for a controller. |
+
+## The home, the Store and updates (2.3)
+
+| English | Spanish | Alternatives, notes |
+| --- | --- | --- |
+| Sort: Name (A-Z) / Newest first / Oldest first; Show All; No matches | **Ordenar: Nombre (A-Z) / Más recientes / Más antiguos**; **Ver todo**; **Sin resultados** | The select is 400 px: a caption and value too wide leave the caption out. *Mostrar todo*. |
+| Status bar; Size: small / medium / large | **Barra de estado**; **Tamaño: pequeño / mediano / grande** | |
+| Quick settings; Rotation lock; Auto brightness | **Ajustes rápidos**; **Bloqueo de rotación**; **Brillo automático** | The action stays *Bloquear la rotación*. |
+| Folder icon, Folder picture, Icon & picture... | **Icono de la carpeta**, **Imagen de la carpeta**, **Icono e imagen...** | *ícono* (Latin America). |
+| Package Store, the Store | **Tienda de paquetes**, **la Tienda** | Capitalized as a name, as the English. A package is a **paquete**; **app** and **widget** stay (*Gestionar apps...*). |
+| Install, Uninstall, Installed, Uninstalled; Remove (the package manager) | **Instalar, Desinstalar, Instalado, Desinstalado**; **Quitar** | *Installed* is a filter chip, a greyed button and a toast before a name (*Instalado Reloj*): one word for all three. |
+| Refresh (the Store's catalog) | **Recargar** (*Recargando la Tienda...*) | Not *Actualizar*, which is Update beside it. |
+| repository, manifest, listing, license | **repositorio**, **manifiesto**, **ficha** (*su ficha de la Tienda*), **licencia** (*Contrato de licencia*) | |
+| Screenshot, Featured, Homepage, Tags, By / by | **Captura**, **Destacado**, **Sitio web**, **Etiquetas**, **Por / por** | |
+| I trust the author, continue; I accept the license; I have read and agree | **Confío en el autor, continuar**; **Acepto la licencia**; **He leído y acepto** | First person kept: the reader declares it. |
+| Your layout (kept when a package goes) | **Tu disposición** | A paper's layout stays *diseño*. |
+| System Updates, Package Updates; Check (its button) | **Actualizaciones del sistema**, **Actualizaciones de paquetes**; **Buscar** | *Comprobar* is wider than the button's 128 px of label; *Buscar* as *Buscar actualizaciones*. |
+| Import Kindle notebooks; the Kindle app; the cloud | **Importar cuadernos del Kindle**; **la app del Kindle**; **la nube** | |
+| From a notebook... (Templates) | **Desde un cuaderno...** | As *Desde un archivo...*. |
+| Trash; Empty trash (chip, question); its entries; for good | **Papelera**; **Vaciar papelera**, *¿Vaciar la papelera?*; **elementos**; **para siempre** | The toast says *espacio liberado: %s*, so no verb has to agree with a size. |
