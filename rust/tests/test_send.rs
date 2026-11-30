@@ -386,6 +386,8 @@ fn gh_token_never_in_argv() {
     for call in &c {
         check!(!call.4.contains("ghp_TESTSECRET"));
         check!(call.3);
+        check!(call.4.contains("\"cfg_mode\": \"0o600\""));
+        check!(call.4.contains("\"argv\": [\"-q\"") && call.4.contains("\"-g\""));
     }
     check!(!e.work.join("curl.cfg").exists());
     check!(std::fs::read_dir(&e.work).map(|d| d.count()).unwrap_or(1) == 0);
@@ -397,7 +399,27 @@ fn gh_maps_errors() {
         let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, repo));
         check!(r == Err(want));
         check!(!e.work.join("curl.cfg").exists());
+        check!(std::fs::read_dir(&e.work).map(|d| d.count()).unwrap_or(1) == 0);
     }
+}
+
+fn gh_conflict_after_three_attempts() {
+    let e = gh_env("conflict");
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/alwaysracy"));
+    check!(r == Err(SendError::Conflict));
+    let c = gh_calls(&e);
+    check!(c.iter().filter(|x| x.0 == "PATCH").count() == 3);
+    check!(c.iter().filter(|x| x.0 == "POST" && x.1.ends_with("/blobs")).count() == 1);
+    check!(std::fs::read_dir(&e.work).map(|d| d.count()).unwrap_or(1) == 0);
+}
+
+fn gh_cfg_symlink_not_followed() {
+    let e = gh_env("symlink");
+    let victim = e.work.join("..").join("victim.txt");
+    std::fs::write(&victim, "keep").unwrap();
+    std::os::unix::fs::symlink(&victim, e.work.join("curl.cfg")).unwrap();
+    check!(gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/ok")).is_ok());
+    check!(std::fs::read_to_string(&victim).unwrap() == "keep");
 }
 
 fn gh_retries_non_fast_forward() {
@@ -424,6 +446,7 @@ fn gh_rejects_oversize() {
 fn gh_errors_never_contain_token() {
     let e = gh_env("leaky");
     let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/leaky"));
+    check!(std::fs::read_dir(&e.work).map(|d| d.count()).unwrap_or(1) == 0);
     match r {
         Err(SendError::Other(m)) => check!(!m.contains("ghp_TESTSECRET") && m.contains("***")),
         _ => check!(false),
@@ -482,6 +505,8 @@ fn test_send() {
     run!(gh_token_never_in_argv);
     run!(gh_maps_errors);
     run!(gh_retries_non_fast_forward);
+    run!(gh_conflict_after_three_attempts);
+    run!(gh_cfg_symlink_not_followed);
     run!(gh_rejects_oversize);
     run!(gh_errors_never_contain_token);
     run!(gh_rejects_bad_inputs);

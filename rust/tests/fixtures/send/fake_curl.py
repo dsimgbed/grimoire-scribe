@@ -35,6 +35,7 @@ def main():
             cfg_text = f.read()
     m = re.search(r'header\s*=\s*"Authorization:\s*([^"]*)"', cfg_text)
     auth_value = m.group(1) if m else None
+    cfg_mode = oct(os.stat(cfg).st_mode & 0o777) if cfg and os.path.exists(cfg) else None
     body = None
     if body_file:
         with open(body_file) as f:
@@ -50,7 +51,7 @@ def main():
     if log:
         with open(log, "a") as f:
             f.write(json.dumps({"argv": sys.argv[1:], "method": method, "url": url, "body": body,
-                                "cfg_has_auth": auth_value is not None}) + "\n")
+                                "cfg_has_auth": auth_value is not None, "cfg_mode": cfg_mode}) + "\n")
 
     def reply(code, obj):
         if out:
@@ -71,7 +72,7 @@ def main():
     if "leaky" in repo:
         reply(500, {"message": "boom: " + (auth_value or "")})
     if method == "PATCH":
-        if "racy" in repo and prior_patches == 0:
+        if "alwaysracy" in repo or ("racy" in repo and prior_patches == 0):
             reply(422, {"message": "Update is not a fast forward"})
         reply(200, {"object": {"sha": "c1"}})
     if method == "GET" and "/git/ref/heads/" in path:

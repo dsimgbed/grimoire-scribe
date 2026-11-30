@@ -96,6 +96,8 @@ struct Ctx<'a> {
     cfg: PathBuf,
     n: usize,
     files: Vec<PathBuf>,
+    /// Size of the largest `File` being sent (what a 413 is reported as).
+    largest: u64,
 }
 
 impl Drop for Ctx<'_> {
@@ -118,12 +120,24 @@ impl Ctx<'_> {
     }
 
     fn call(&mut self, method: &str, path: &str, body: Option<&Path>) -> Result<Reply, SendError> {
+        self.call_t(method, path, body, false)
+    }
+
+    /// `blob`: the big upload; its time limit grows with the body and a timeout is not "offline".
+    fn call_t(&mut self, method: &str, path: &str, body: Option<&Path>, blob: bool) -> Result<Reply, SendError> {
+        let mut max_time = 120u64;
+        if blob {
+            let bytes = body.and_then(|b| std::fs::metadata(b).ok()).map(|m| m.len()).unwrap_or(0);
+            max_time = (120 + bytes / 50_000).min(1800);
+        }
         self.n += 1;
         let resp = self.work.join(format!("resp-{}.json", self.n));
         self.files.push(resp.clone());
         let url = format!("{GH_API}{path}");
         let mut cmd = Command::new(self.curl);
-        cmd.args(["-sS", "--connect-timeout", "10", "--max-time", "120", "-K"])
+        cmd.args(["-q", "-sS", "-g", "--connect-timeout", "10", "--max-time"])
+            .arg(max_time.to_string())
+            .arg("-K")
             .arg(&self.cfg)
             .args(["-X", method, "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28"]);
         if let Some(b) = body {
@@ -134,6 +148,10 @@ impl Ctx<'_> {
         let out = cmd.output().map_err(|e| SendError::Other(self.scrub(&format!("cannot run curl: {e}"))))?;
         match out.status.code() {
             Some(0) => {}
+            Some(28) if blob => {
+                qlog!("send: %s %s -> timed out", method, path);
+                return Err(SendError::Other("upload timed out (slow Wi-Fi?)".into()));
+            }
             Some(6) | Some(7) | Some(28) | Some(35) => {
                 qlog!("send: %s %s -> offline", method, path);
                 return Err(SendError::Offline);
@@ -167,6 +185,7 @@ impl Ctx<'_> {
             401 => SendError::TokenRejected,
             403 => SendError::Forbidden,
             404 if lookup => SendError::NotFound,
+            413 => SendError::TooLarge(self.largest),
             _ => {
                 let msg = parse_json(r.body.as_bytes())
                     .and_then(|(t, _)| jstr(r.body.as_bytes(), &t, 0, "message", 400))
@@ -207,6 +226,7 @@ fn repo_ok(r: &str) -> bool {
 }
 
 /// Uploads `up.files` as one commit on `up.branch`; returns the new commit's sha.
+/// Callers must not run two uploads on the same `work_dir` at once (they share `curl.cfg`).
 pub fn gh_upload(curl: &str, token: &str, work_dir: &Path, up: &GhUpload) -> Result<String, SendError> {
     if !token_ok(token) {
         return Err(SendError::Setup("bad GitHub token".into()));
@@ -226,13 +246,20 @@ pub fn gh_upload(curl: &str, token: &str, work_dir: &Path, up: &GhUpload) -> Res
         }
     }
     let cfg = work_dir.join("curl.cfg");
-    let mut ctx = Ctx { curl, token, work: work_dir, cfg, n: 0, files: Vec::new() };
+    let mut largest = 0;
+    for (_, c) in &up.files {
+        if let GhContent::File(p) = c {
+            largest = largest.max(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    let mut ctx = Ctx { curl, token, work: work_dir, cfg, n: 0, files: Vec::new(), largest };
     {
-        // Created before the guard-less write below, so the Drop removes it on every path.
+        // A leftover file (or symlink) is removed, then the path is made fresh: never followed.
+        // Made before anything can fail, so the Drop removes it on every path.
+        let _ = std::fs::remove_file(&ctx.cfg);
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&ctx.cfg)
             .map_err(|e| SendError::Setup(format!("cannot write curl config: {e}")))?;
@@ -313,7 +340,7 @@ fn post_blob(ctx: &mut Ctx, repo: &str, file: &Path) -> Result<String, SendError
         w.write_all(b"\",\"encoding\":\"base64\"}").map_err(werr)?;
         w.flush().map_err(werr)?;
     }
-    let r = ctx.call("POST", &format!("/repos/{repo}/git/blobs"), Some(&req))?;
+    let r = ctx.call_t("POST", &format!("/repos/{repo}/git/blobs"), Some(&req), true)?;
     if !ok(&r) {
         if r.status == 413 || r.status == 422 {
             return Err(SendError::TooLarge(size));
