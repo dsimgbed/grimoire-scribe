@@ -91,6 +91,34 @@ pub fn rect_overlaps(a: Rect, b: Rect) -> bool {
     !rect_is_empty(rect_intersect(a, b))
 }
 
+/// What is left of r once every hole is taken out of it, as rects that do not overlap (none when the holes cover
+/// it). Each hole splits what meets it into the parts above it, below it, and beside it between those.
+pub fn rect_subtract(r: Rect, holes: &[Rect]) -> Vec<Rect> {
+    let mut left = if rect_is_empty(r) { Vec::new() } else { vec![r] };
+    for &h in holes {
+        if rect_is_empty(h) {
+            continue;
+        }
+        let mut next = Vec::with_capacity(left.len() + 3);
+        for p in left {
+            let q = rect_intersect(p, h);
+            if rect_is_empty(q) {
+                next.push(p);
+                continue;
+            }
+            let parts = [
+                Rect::new(p.x, p.y, p.w, q.y - p.y),
+                Rect::new(p.x, q.y + q.h, p.w, p.y + p.h - q.y - q.h),
+                Rect::new(p.x, q.y, q.x - p.x, q.h),
+                Rect::new(q.x + q.w, q.y, p.x + p.w - q.x - q.w, q.h),
+            ];
+            next.extend(parts.into_iter().filter(|r| !rect_is_empty(*r)));
+        }
+        left = next;
+    }
+    left
+}
+
 /// bbox, floor/ceil, padded
 pub fn rect_from_points(x0: f32, y0: f32, x1: f32, y1: f32, pad: f32) -> Rect {
     let lx = (if x0 < x1 { x0 } else { x1 }) - pad;
@@ -1088,6 +1116,39 @@ mod tests {
         assert_eq!(rect_inflate(a, -6), Rect::new(6, 6, 0, 0));
         assert!(rect_contains_rect(a, RECT_EMPTY));
         assert_eq!(rect_from_points(1.5, 2.5, 0.2, 0.7, 1.0), Rect::new(-1, -1, 5, 6));
+    }
+
+    // A strip with a toolbar standing in it (from its top, or from a row inside it) and a popup beside that: what is
+    // left covers every pixel of the strip outside the holes once, and none inside them.
+    #[test]
+    fn a_rect_less_its_holes_is_every_pixel_outside_them_once() {
+        let strip = Rect::new(0, 0, 2480, 72);
+        let cases: [&[Rect]; 6] = [
+            &[],
+            &[Rect::new(1962, 41, 128, 1819)],
+            &[Rect::new(1962, 0, 128, 1734)],
+            &[Rect::new(1962, 41, 128, 1819), Rect::new(700, 10, 1200, 900)],
+            &[Rect::new(-10, -10, 3000, 100)],
+            &[RECT_EMPTY, Rect::new(100, 20, 10, 10), Rect::new(105, 25, 10, 10)],
+        ];
+        for holes in cases {
+            let parts = rect_subtract(strip, holes);
+            assert!(parts.iter().all(|p| !rect_is_empty(*p) && rect_contains_rect(strip, *p)), "{holes:?}: {parts:?}");
+            for y in 0..strip.h {
+                for x in (0..strip.w).step_by(3) {
+                    let n = parts.iter().filter(|p| rect_contains(**p, x, y)).count();
+                    let holed = holes.iter().any(|h| rect_contains(*h, x, y));
+                    assert_eq!(n, usize::from(!holed), "{holes:?}: ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(rect_subtract(strip, &[]), vec![strip]);
+        assert_eq!(rect_subtract(RECT_EMPTY, &[Rect::new(0, 0, 5, 5)]), Vec::<Rect>::new());
+        // a toolbar from row 41: the strip left of it, above it, and right of it
+        assert_eq!(
+            rect_subtract(strip, &[Rect::new(1962, 41, 128, 1819)]),
+            vec![Rect::new(0, 0, 2480, 41), Rect::new(0, 41, 1962, 31), Rect::new(2090, 41, 390, 31)]
+        );
     }
 
     #[test]

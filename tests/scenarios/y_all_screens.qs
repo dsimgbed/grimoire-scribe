@@ -409,6 +409,27 @@ tap library pen-button
 wait 50
 tap library pen-button.2
 wait 50
+# Ink edges (2.3, #320): its list, upright and sideways, so its two lines are measured in every language; left with
+# Back, the setting as it was.
+tap library ink-edges
+wait 50
+expect library.sheet is ink-edges
+shot 05-settings-ink-edges-list
+tap library ink-edges.back
+wait 50
+expect library.sheet is settings
+rotate 1
+wait 100
+tap library ink-edges
+wait 50
+expect library.sheet is ink-edges
+shot 05-settings-ink-edges-list-sideways
+tap library ink-edges.back
+wait 50
+rotate 0
+wait 100
+expect library.sheet is settings
+expect settings.ink_edges is solid
 tap library settings.cat.1
 wait 50
 tap library rotate
@@ -1909,13 +1930,24 @@ tap library folder.A
 wait 100
 # The Apps page's foot buttons, then What's new: the full-screen browser with every version down
 # the left and the selected notes in the reader, upright and sideways; a version tapped in the
-# sidebar, and its X.
+# sidebar, and its X. The home's app row and the Apps page are seen sideways too, where a square's
+# step is narrower: a name that one line does not hold takes two (#332), and one cut short fails.
 tap library back
 wait 100
 shot 77b-library-app-row
+rotate 1
+wait 100
+shot 77c-library-app-row-sideways
+rotate 0
+wait 100
 tap library apps
 wait 100
 shot 78-apps
+rotate 1
+wait 100
+shot 78b-apps-sideways
+rotate 0
+wait 100
 tap library app.whats-new
 wait 100
 expect library.sheet is about
