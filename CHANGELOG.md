@@ -10,7 +10,7 @@
   takes the fineliner's place in the middle of the tool picker, on key 5 and in the Buttons and Gestures lists, has its
   own tab in Pen feel, and is the default tool: a fresh start draws with it. Its quick sizes are 0.28, 0.4, 0.55, 0.8
   and 1.1 mm. The fineliner is offered no more: a fineliner in use, on the tool button or pinned, and a key, button or
-  gesture set to it, move to the Ink pen at the first start, and everything written with the fineliner looks exactly
+  gesture set to it, move to the Ink pen when Grimoire starts, and everything written with the fineliner looks exactly
   as it did. A page file holds an Ink pen stroke as the fineliner's with a tip variant (docs/FORMAT.md), so every
   earlier version opens such a page and draws its strokes as this one does.
 - Housekeeping: where the device's own system tells the status bar whether Wi-Fi and Bluetooth are on, the bar keeps

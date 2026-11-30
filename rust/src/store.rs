@@ -5492,6 +5492,32 @@ fn settings_cb(s: &mut Settings, k: &[u8], v: &[u8]) -> bool {
     true
 }
 
+/// The Ink pen took the fineliner's place (2.3, #350), and the fineliner is offered nowhere since. A fineliner in use,
+/// on the tool button, before the eraser or pinned moves to the Ink pen (a pin in its place, or gone where the Ink pen
+/// is pinned already), so no pen is left that cannot be picked again. This runs at every load, not once: a file at
+/// version 6 can name the fineliner too, saved by a 2.3.0-beta.1 or older build after this one wrote it, or written by
+/// hand. Its pen feel stays in the file, and its strokes draw as they always did. (Buttons and gestures set to it move
+/// by name: action_by_name.)
+fn settings_no_fineliner(s: &mut Settings) {
+    let moved = |t: ToolKind| if t == TOOL_FINELINER { TOOL_INK_PEN } else { t };
+    if s.current_tool == TOOL_FINELINER || s.draw_tool == TOOL_FINELINER || s.before_eraser == TOOL_FINELINER.0 {
+        qlog!("settings: the fineliner in use moved to the Ink pen");
+    }
+    s.current_tool = moved(s.current_tool);
+    s.draw_tool = moved(s.draw_tool);
+    s.before_eraser = moved(ToolKind(s.before_eraser)).0;
+    let n = (s.npins.max(0) as usize).min(PANEL_PINS_MAX);
+    if let Some(i) = s.pins[..n].iter().position(|&t| t == TOOL_FINELINER) {
+        qlog!("settings: the pinned fineliner moved to the Ink pen");
+        if s.pins[..n].contains(&TOOL_INK_PEN) {
+            s.pins.copy_within(i + 1..n, i);
+            s.npins = n as i32 - 1;
+        } else {
+            s.pins[i] = TOOL_INK_PEN;
+        }
+    }
+}
+
 /// Defaults that changed between versions. A saved value still equal to the old default was never
 /// tuned by the owner, so it moves to the new default; anything they changed stays as it is. Each
 /// change applies once, to files from before the version that brought it.
@@ -5541,30 +5567,6 @@ fn settings_upgrade(s: &mut Settings) {
     if (1..5).contains(&s.version) && !s.status_on {
         qlog!("settings: status bar shown in notebooks once after the update");
         s.status_on = true;
-    }
-    // Version 6 (2.3, #350): the Ink pen took the fineliner's place, and the fineliner is offered nowhere since. A
-    // fineliner in use, on the tool button, before the eraser or pinned moves to the Ink pen (a pin in its place, or
-    // gone where the Ink pen is pinned already), so no pen is left that cannot be picked again. Any file, one written
-    // by hand too. Its pen feel stays in the file, and its strokes draw as they always did. (Buttons and gestures
-    // set to it move by name: action_by_name.)
-    if s.version < 6 {
-        let moved = |t: ToolKind| if t == TOOL_FINELINER { TOOL_INK_PEN } else { t };
-        if s.current_tool == TOOL_FINELINER || s.draw_tool == TOOL_FINELINER || s.before_eraser == TOOL_FINELINER.0 {
-            qlog!("settings: the fineliner in use moved to the Ink pen");
-        }
-        s.current_tool = moved(s.current_tool);
-        s.draw_tool = moved(s.draw_tool);
-        s.before_eraser = moved(ToolKind(s.before_eraser)).0;
-        let n = (s.npins.max(0) as usize).min(PANEL_PINS_MAX);
-        if let Some(i) = s.pins[..n].iter().position(|&t| t == TOOL_FINELINER) {
-            qlog!("settings: the pinned fineliner moved to the Ink pen");
-            if s.pins[..n].contains(&TOOL_INK_PEN) {
-                s.pins.copy_within(i + 1..n, i);
-                s.npins = n as i32 - 1;
-            } else {
-                s.pins[i] = TOOL_INK_PEN;
-            }
-        }
     }
     if s.version < 4 {
         for &(tool, lo, hi) in SIZES_V4.iter() {
@@ -5671,6 +5673,7 @@ pub fn settings_load(s: &mut Settings) -> i32 {
     // The upgrades after the retired status_mode, so an old file's status_mode=2 does not hide the bar again after
     // version 5 turned it on (#337). A file not read is at this version already: nothing to upgrade.
     settings_upgrade(s);
+    settings_no_fineliner(s);
     if !s.whatsnew_due {
         s.whatsnew_seen.set(GRIMOIRE_VERSION);
     }

@@ -6,19 +6,19 @@
 # Scribes, sideways: z_tool_2_pins; every count of pins on both: rust/tests/test_panel.rs.)
 # root: b_library
 # env: GRIMOIRE_SIM_SIZE=1986x2648
-# settings: panel_tools=highlighter,fineliner,marker
+# settings: panel_tools=highlighter,inkpen,marker
 # settings: mirror_pdf=0
 # rust-only
 wait 300
 expect size is 1986x2648
-expect settings.panel_tools is highlighter,fineliner,marker
+expect settings.panel_tools is highlighter,inkpen,marker
 pentap library card.1
 wait 300
 expect library.folder is School
 tap library card.1
 wait 500
 expect screen is editor
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.panel_rect is 1830 220 128 2058
 expect editor.panel_button is 100
 shot 01-upright-three-pins

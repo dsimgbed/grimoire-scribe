@@ -712,21 +712,21 @@ fn panel_tools() {
     check!(s.npins == 0 && !settings_pinned(&s, TOOL_PENCIL));
     check!(
         settings_toggle_pin(&mut s, TOOL_HIGHLIGHTER)
-            && settings_toggle_pin(&mut s, TOOL_FINELINER)
+            && settings_toggle_pin(&mut s, TOOL_INK_PEN)
     );
     check!(
         !settings_toggle_pin(&mut s, TOOL_ERASER)
             && !settings_toggle_pin(&mut s, ToolKind(TOOL_COUNT as i32))
     );
     check!(
-        s.npins == 2 && settings_pinned(&s, TOOL_FINELINER) && !settings_pinned(&s, TOOL_ERASER)
+        s.npins == 2 && settings_pinned(&s, TOOL_INK_PEN) && !settings_pinned(&s, TOOL_ERASER)
     );
-    check!(settings_save(&s) == 0 && has_pins_line(&path, "panel_tools=highlighter,fineliner"));
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "panel_tools=highlighter,inkpen"));
     check!(
         settings_load(&mut t) == 0
             && t.npins == 2
             && t.pins[0] == TOOL_HIGHLIGHTER
-            && t.pins[1] == TOOL_FINELINER
+            && t.pins[1] == TOOL_INK_PEN
     );
     // None pinned: an empty line.
     settings_default(&mut s);
@@ -1110,8 +1110,8 @@ fn settings_from_2_2_are_solid_and_small() {
 // The Ink pen took the fineliner's place (#350), and the fineliner is offered nowhere since: a file from before version 6
 // whose pen in use, tool button's pen, pen before the eraser or a pin is the fineliner has the Ink pen there instead (a
 // pin in its place, or gone where the Ink pen is pinned already: a file written by hand), and its first save says so;
-// the fineliner's pen feel stays in the file, other pens stay, and a file at version 6 keeps what it names. A fresh
-// start draws with the Ink pen.
+// the fineliner's pen feel stays in the file, other pens stay, and a file at version 6 has it moved too (the move runs
+// at every load). A fresh start draws with the Ink pen.
 fn the_fineliner_moves_to_the_ink_pen() {
     let path = format!("{}/settings.ini", store_root());
     let load = |text: &str| {
@@ -1135,7 +1135,7 @@ fn the_fineliner_moves_to_the_ink_pen() {
     check!(s.current_tool == TOOL_BALLPOINT && s.draw_tool == TOOL_FOUNTAIN && s.before_eraser == TOOL_PENCIL.0);
     check!(s.npins == 1 && s.pins[0] == TOOL_HIGHLIGHTER);
     let s = load("settings_version=6\ncurrent_tool=6\npanel_tools=fineliner\n");
-    check!(s.current_tool == TOOL_FINELINER && s.npins == 1 && s.pins[0] == TOOL_FINELINER);
+    check!(s.current_tool == TOOL_INK_PEN && s.npins == 1 && s.pins[0] == TOOL_INK_PEN);
     unlink(&path);
     let mut f = Settings::default();
     check!(settings_load(&mut f) != 0 && f.current_tool == TOOL_INK_PEN && f.draw_tool == TOOL_INK_PEN);
@@ -1162,6 +1162,29 @@ fn version_5_moves_run_once() {
     // a file at version 4 still has them moved, and its fineliner too
     let s = load("settings_version=4\nstatus_on=0\nstatus_size=1\ncurrent_tool=6\n");
     check!(s.status_on && s.status_size == 0 && s.current_tool == TOOL_INK_PEN);
+    unlink(&path);
+}
+
+// The fineliner moves at every load, not once (#350): a file at version 6 that names it as the pen in use, the tool
+// button's pen, the pen before the eraser and a pin (2.3.0-beta.1 saves such a file over one 2.3.0-beta.2 wrote, keeping
+// its settings_version) loads with the Ink pen in each, and its save says so; a second load of that save changes
+// nothing, and saving it again writes the same file.
+fn the_fineliner_moves_at_every_load() {
+    let path = format!("{}/settings.ini", store_root());
+    let text = "settings_version=6\ncurrent_tool=6\ndraw_tool=6\nbefore_eraser=6\npanel_tools=marker,fineliner\n";
+    check!(write_file_atomic(&path, text.as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.version == SETTINGS_VERSION);
+    check!(s.current_tool == TOOL_INK_PEN && s.draw_tool == TOOL_INK_PEN && s.before_eraser == TOOL_INK_PEN.0);
+    check!(s.npins == 2 && s.pins[0] == TOOL_MARKER && s.pins[1] == TOOL_INK_PEN);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "current_tool=10") && has_pins_line(&path, "draw_tool=10"));
+    check!(has_pins_line(&path, "before_eraser=10") && has_pins_line(&path, "panel_tools=marker,inkpen"));
+    let first = read_file(&path);
+    check!(first.is_some());
+    let mut t = Settings::default();
+    check!(settings_load(&mut t) == 0 && t.current_tool == s.current_tool && t.draw_tool == s.draw_tool);
+    check!(t.before_eraser == s.before_eraser && t.npins == s.npins && t.pins[..2] == s.pins[..2]);
+    check!(settings_save(&t) == 0 && read_file(&path) == first);
     unlink(&path);
 }
 
@@ -1706,6 +1729,7 @@ fn test_store() {
     run!(status_bar_on_once_after_2_2);
     run!(the_fineliner_moves_to_the_ink_pen);
     run!(version_5_moves_run_once);
+    run!(the_fineliner_moves_at_every_load);
     run!(whatsnew_due_after_every_update);
     run!(gesture_keys);
     run!(rotation_lock_key);

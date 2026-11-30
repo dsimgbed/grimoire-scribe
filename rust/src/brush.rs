@@ -18,7 +18,7 @@ pub const TOOL_HIGHLIGHTER: ToolKind = ToolKind(4);
 pub const TOOL_FOUNTAIN: ToolKind = ToolKind(5);
 /// constant thin crisp line. Since 2.3 it is no longer offered (the picker, Pen feel, the
 /// buttons and gestures, next and previous tool have the Ink pen in its place): its strokes draw as
-/// they always did, and settings_upgrade moves a selected or pinned fineliner to the Ink pen.
+/// they always did, and every settings load moves a selected or pinned fineliner to the Ink pen.
 pub const TOOL_FINELINER: ToolKind = ToolKind(6);
 /// broad felt tip
 pub const TOOL_MARKER: ToolKind = ToolKind(7);
