@@ -50,8 +50,9 @@ Templates and photos can become a page's paper; see [Importing](Importing).
 
 ## Pens
 
-Pencil, mechanical pencil, charcoal, ballpoint, fineliner, marker, fountain pen, calligraphy pen
-and highlighter. Hold a pen on the toolbar for its sizes: a card of four widths in millimetres
+Pencil, mechanical pencil, charcoal, ballpoint, Ink pen, marker, fountain pen, calligraphy pen
+and highlighter. The Ink pen, the default, is pressure-led: a hairline at a light touch, a full line
+pressed hard. Hold a pen on the toolbar for its sizes: a card of four widths in millimetres
 (the eraser's also has Whole strokes / Precise). Every pen's pressure and tilt response can be
 tuned in **Settings > Pen sensitivity**. The eraser takes away whole strokes, or set to
 **Precise** only what it touches; the eraser end of the Premium Pen works too.

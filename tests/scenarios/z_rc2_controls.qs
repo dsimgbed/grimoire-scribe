@@ -51,11 +51,11 @@ tap panel tool-picker
 expect editor.shapes_menu is 0
 tap panel picker.pin-mode
 tap panel picker.tool:highlighter
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 tap panel picker.tool:marker
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 tap panel picker.tool:calligraphy
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect toast is Toolbar full (3 pens). Unpin one first.
 shot 02-three-pins-tool-picker
 tap panel picker.pin-mode
@@ -80,7 +80,7 @@ expect editor.modal is settings
 tap library done
 expect screen is editor
 expect editor.modal is none
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.panel_button is 93
 action display
 expect editor.modal is display

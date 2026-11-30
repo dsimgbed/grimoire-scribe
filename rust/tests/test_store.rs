@@ -776,12 +776,12 @@ fn panel_tools() {
     );
     check!(settings_load(&mut s) == 0 && s.npins == 3 && s.pins[2] == TOOL_CALLIGRAPHY);
     // Written by hand with spaces, and with nothing between commas.
-    let spaced = "panel_tools= fineliner ,, marker,\n";
+    let spaced = "panel_tools= fountain ,, marker,\n";
     check!(write_file_atomic(&path, spaced.as_bytes()) == 0);
     check!(
         settings_load(&mut t) == 0
             && t.npins == 2
-            && t.pins[0] == TOOL_FINELINER
+            && t.pins[0] == TOOL_FOUNTAIN
             && t.pins[1] == TOOL_MARKER
     );
     unlink(&path);
@@ -1036,8 +1036,8 @@ fn fresh_settings_are_solid_and_small() {
     let mut t = Settings::default();
     check!(settings_load(&mut t) != 0 && !exists(&path));
     check!(t.ink_edges == 1 && t.status_size == 0 && t.status_on && t.status_in_notebooks);
-    check!(t.version == SETTINGS_VERSION && SETTINGS_VERSION == 5);
-    check!(settings_save(&t) == 0 && has_pins_line(&path, "status_size=0") && has_pins_line(&path, "settings_version=5"));
+    check!(t.version == SETTINGS_VERSION && SETTINGS_VERSION == 6);
+    check!(settings_save(&t) == 0 && has_pins_line(&path, "status_size=0") && has_pins_line(&path, "settings_version=6"));
     check!(read_file(&path).is_some_and(|f| find(&f, "ink_edges").is_none()));
     let mut u = Settings::default();
     check!(settings_load(&mut u) == 0 && u.ink_edges == 1 && u.status_size == 0);
@@ -1082,9 +1082,9 @@ fn settings_from_2_2_are_solid_and_small() {
         s
     };
     let s = load(file);
-    check!(s.ink_edges == 1 && s.status_size == 0 && s.status_on && s.status_in_notebooks && s.version == 5);
+    check!(s.ink_edges == 1 && s.status_size == 0 && s.status_on && s.status_in_notebooks && s.version == SETTINGS_VERSION);
     check!(s.whatsnew_due);
-    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_size=0") && has_pins_line(&path, "settings_version=5"));
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_size=0") && has_pins_line(&path, "settings_version=6"));
     check!(read_file(&path).is_some_and(|f| find(&f, "ink_edges").is_none()));
     for (size, want) in [("2", 2), ("0", 0)] {
         let s = load(&file.replace("\nstatus_size=1\n", &format!("\nstatus_size={size}\n")));
@@ -1093,16 +1093,75 @@ fn settings_from_2_2_are_solid_and_small() {
     let s = load(&format!("{file}ink_edges=smooth\n"));
     check!(s.ink_edges == 0 && s.status_size == 0);
     check!(settings_save(&s) == 0 && has_pins_line(&path, "ink_edges=smooth"));
-    // medium chosen after the update: saved at version 5, never moved again
+    // medium chosen after the update: saved at version 5 (6 since the Ink pen), never moved again
     let mut s = load(file);
     s.status_size = 1;
     check!(settings_save(&s) == 0 && has_pins_line(&path, "status_size=1"));
     let mut t = Settings::default();
     check!(settings_load(&mut t) == 0 && t.status_size == 1);
     check!(load(&file.replace("\nsettings_version=4\n", "\nsettings_version=5\n")).status_size == 1);
+    check!(load(&file.replace("\nsettings_version=4\n", "\nsettings_version=6\n")).status_size == 1);
     // no settings_version: kept as written
     check!(load(&file.replace("\nsettings_version=4\n", "\n")).status_size == 1);
     check!(load("status_size=1\n").status_size == 1);
+    unlink(&path);
+}
+
+// The Ink pen took the fineliner's place (#350), and the fineliner is offered nowhere since: a file from before version 6
+// whose pen in use, tool button's pen, pen before the eraser or a pin is the fineliner has the Ink pen there instead (a
+// pin in its place, or gone where the Ink pen is pinned already: a file written by hand), and its first save says so;
+// the fineliner's pen feel stays in the file, other pens stay, and a file at version 6 keeps what it names. A fresh
+// start draws with the Ink pen.
+fn the_fineliner_moves_to_the_ink_pen() {
+    let path = format!("{}/settings.ini", store_root());
+    let load = |text: &str| {
+        let mut s = Settings::default();
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0);
+        s
+    };
+    let s = load("settings_version=5\ncurrent_tool=6\ndraw_tool=6\nbefore_eraser=6\npanel_tools=fineliner,marker\nfineliner.size_max_mm=0.3500\n");
+    check!(s.current_tool == TOOL_INK_PEN && s.draw_tool == TOOL_INK_PEN && s.before_eraser == TOOL_INK_PEN.0);
+    check!(s.npins == 2 && s.pins[0] == TOOL_INK_PEN && s.pins[1] == TOOL_MARKER && s.version == SETTINGS_VERSION);
+    check!((s.tools[TOOL_FINELINER.0 as usize].size_max_mm - 0.35).abs() < 1e-6);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "current_tool=10") && has_pins_line(&path, "draw_tool=10"));
+    check!(has_pins_line(&path, "before_eraser=10") && has_pins_line(&path, "panel_tools=inkpen,marker"));
+    check!(has_pins_line(&path, "fineliner.size_max_mm=0.3500") && has_pins_line(&path, "settings_version=6"));
+    for (pins, want) in [("marker,inkpen,fineliner", [TOOL_MARKER, TOOL_INK_PEN]), ("fineliner,inkpen,marker", [TOOL_INK_PEN, TOOL_MARKER])] {
+        let s = load(&format!("panel_tools={pins}\n"));
+        check!(s.npins == 2 && s.pins[..2] == want);
+    }
+    let s = load("settings_version=4\ncurrent_tool=2\ndraw_tool=5\nbefore_eraser=0\npanel_tools=highlighter\n");
+    check!(s.current_tool == TOOL_BALLPOINT && s.draw_tool == TOOL_FOUNTAIN && s.before_eraser == TOOL_PENCIL.0);
+    check!(s.npins == 1 && s.pins[0] == TOOL_HIGHLIGHTER);
+    let s = load("settings_version=6\ncurrent_tool=6\npanel_tools=fineliner\n");
+    check!(s.current_tool == TOOL_FINELINER && s.npins == 1 && s.pins[0] == TOOL_FINELINER);
+    unlink(&path);
+    let mut f = Settings::default();
+    check!(settings_load(&mut f) != 0 && f.current_tool == TOOL_INK_PEN && f.draw_tool == TOOL_INK_PEN);
+}
+
+// Version 5's status bar moves run once, in a file before version 5: a file a 2.3 build saved at version 5 keeps the
+// status bar off and medium through the version 6 upgrade (which then moves only its fineliner), and its first save is
+// version 6 with them as they were. (Before #350 they were held back only by the upgrade's early return, so version 6
+// would have run them again.)
+fn version_5_moves_run_once() {
+    let path = format!("{}/settings.ini", store_root());
+    let load = |text: &str| {
+        let mut s = Settings::default();
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0);
+        s
+    };
+    let s = load("settings_version=5\nstatus_on=0\nstatus_size=1\ncurrent_tool=6\n");
+    check!(!s.status_on && s.status_size == 1 && s.current_tool == TOOL_INK_PEN && s.version == SETTINGS_VERSION);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=0") && has_pins_line(&path, "status_size=1"));
+    check!(has_pins_line(&path, "settings_version=6") && has_pins_line(&path, "current_tool=10"));
+    let mut t = Settings::default();
+    check!(settings_load(&mut t) == 0 && !t.status_on && t.status_size == 1 && t.current_tool == TOOL_INK_PEN);
+    // a file at version 4 still has them moved, and its fineliner too
+    let s = load("settings_version=4\nstatus_on=0\nstatus_size=1\ncurrent_tool=6\n");
+    check!(s.status_on && s.status_size == 0 && s.current_tool == TOOL_INK_PEN);
     unlink(&path);
 }
 
@@ -1123,8 +1182,8 @@ fn status_bar_on_once_after_2_2() {
     };
     let off = file.replace("\nstatus_on=1\n", "\nstatus_on=0\n");
     let s = load(&off);
-    check!(s.status_on && s.status_in_notebooks && s.version == 5);
-    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=1") && has_pins_line(&path, "settings_version=5"));
+    check!(s.status_on && s.status_in_notebooks && s.version == SETTINGS_VERSION);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=1") && has_pins_line(&path, "settings_version=6"));
     for v in 1..=4 {
         check!(load(&format!("settings_version={v}\nstatus_on=0\n")).status_on);
     }
@@ -1134,11 +1193,12 @@ fn status_bar_on_once_after_2_2() {
     // after the update: a tap's off is kept, through a save and a load
     let mut s = load(&off);
     s.status_on = false;
-    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=0") && has_pins_line(&path, "settings_version=5"));
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "status_on=0") && has_pins_line(&path, "settings_version=6"));
     let mut t = Settings::default();
-    check!(settings_load(&mut t) == 0 && !t.status_on && t.version == 5);
+    check!(settings_load(&mut t) == 0 && !t.status_on && t.version == SETTINGS_VERSION);
     check!(!load(&off.replace("\nsettings_version=4\n", "\nsettings_version=5\n")).status_on);
     check!(!load("settings_version=5\nstatus_on=0\n").status_on);
+    check!(!load("settings_version=6\nstatus_on=0\n").status_on);
     // a fresh start: on
     unlink(&path);
     let mut f = Settings::default();
@@ -1644,6 +1704,8 @@ fn test_store() {
     run!(ink_edges_saved_only_at_smooth);
     run!(settings_from_2_2_are_solid_and_small);
     run!(status_bar_on_once_after_2_2);
+    run!(the_fineliner_moves_to_the_ink_pen);
+    run!(version_5_moves_run_once);
     run!(whatsnew_due_after_every_update);
     run!(gesture_keys);
     run!(rotation_lock_key);

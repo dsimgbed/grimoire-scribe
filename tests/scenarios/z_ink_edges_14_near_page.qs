@@ -23,7 +23,7 @@ expect editor.view is 1.00 -30 -40
 expect editor.zoomed is 0
 expect ink_edges is solid
 action next-tool
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pen leave
 wait 2000
 expect display.dark.0.200.30.2200 is 0

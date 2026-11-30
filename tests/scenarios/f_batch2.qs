@@ -3,6 +3,8 @@
 # A fixed broad band puts its lower edge within this eraser gesture; defaults have their own fixture.
 # settings: highlighter.size_min_mm=5.5000
 # settings: highlighter.size_max_mm=5.5000
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
 tap library add

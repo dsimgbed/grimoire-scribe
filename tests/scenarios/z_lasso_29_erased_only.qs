@@ -3,6 +3,8 @@
 # settings: eraser_mode=1
 # settings: ballpoint.size_min_mm=8
 # settings: ballpoint.size_max_mm=8
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # Issue #205: a lasso round ink the page shows nothing of (erased wholly by the precise eraser, or whited out)
 # selects nothing and says "Nothing to select.", as a lasso round empty paper does, in whole strokes and in exact

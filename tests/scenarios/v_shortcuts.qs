@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # env: GRIMOIRE_PASSCODE=enabled
 # Raw evdev button injection tests app gating, not Bluetooth or evdev hardware discovery.
 # rust-only
@@ -41,7 +43,7 @@ expect editor.tool is eraser
 # From the eraser, previous and next tool step from the pen it goes back to (the marker).
 key 310 0 1
 wait 60
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 305 0 1
 key 311 0 1
 wait 60

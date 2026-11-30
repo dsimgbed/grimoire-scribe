@@ -35,21 +35,21 @@ fn three_pins_roundtrip_and_a_fourth_is_refused() {
     check!(store_init(root.to_str().unwrap()) == 0);
     let mut s = Settings::default();
     settings_default(&mut s);
-    for t in [TOOL_HIGHLIGHTER, TOOL_FINELINER, TOOL_MARKER] {
+    for t in [TOOL_HIGHLIGHTER, TOOL_INK_PEN, TOOL_MARKER] {
         check!(settings_toggle_pin(&mut s, t));
     }
     check!(!settings_toggle_pin(&mut s, TOOL_CALLIGRAPHY));
     let mut text = String::new();
     settings_pins_text(&s, &mut text, 128);
-    check!(text == "highlighter,fineliner,marker" && s.npins == 3);
+    check!(text == "highlighter,inkpen,marker" && s.npins == 3);
     check!(settings_save(&s) == 0);
     let mut restored = Settings::default();
     check!(settings_load(&mut restored) == 0);
     settings_pins_text(&restored, &mut text, 128);
-    check!(text == "highlighter,fineliner,marker" && restored.npins == 3);
+    check!(text == "highlighter,inkpen,marker" && restored.npins == 3);
     check!(!settings_pinned(&restored, TOOL_CALLIGRAPHY));
     // A replacement keeps the remaining pins' order and survives another restart.
-    check!(settings_toggle_pin(&mut restored, TOOL_FINELINER));
+    check!(settings_toggle_pin(&mut restored, TOOL_INK_PEN));
     check!(settings_toggle_pin(&mut restored, TOOL_CALLIGRAPHY));
     check!(settings_save(&restored) == 0 && settings_load(&mut s) == 0);
     settings_pins_text(&s, &mut text, 128);
@@ -95,45 +95,45 @@ fn next_tool_walks_the_panels_pens() {
     settings_default(&mut s);
     s.draw_tool = TOOL_FOUNTAIN;
     s.pins[0] = TOOL_HIGHLIGHTER;
-    s.pins[1] = TOOL_FINELINER;
+    s.pins[1] = TOOL_INK_PEN;
     s.npins = 2;
     s.current_tool = TOOL_FOUNTAIN;
     s.before_eraser = -1;
     let mut pens = [ToolKind::default(); PANEL_PINS_MAX + 1];
     let mut got = [ToolKind::default(); 6];
-    check!(panel_pens(&s, &mut pens) == 3 && pens[0] == TOOL_FOUNTAIN && pens[1] == TOOL_HIGHLIGHTER && pens[2] == TOOL_FINELINER);
+    check!(panel_pens(&s, &mut pens) == 3 && pens[0] == TOOL_FOUNTAIN && pens[1] == TOOL_HIGHLIGHTER && pens[2] == TOOL_INK_PEN);
     walk(s, panel_step, true, &mut got, 6);
-    check!(got[0] == TOOL_HIGHLIGHTER && got[1] == TOOL_FINELINER && got[2] == TOOL_FOUNTAIN);
-    check!(got[3] == TOOL_HIGHLIGHTER && got[4] == TOOL_FINELINER && got[5] == TOOL_FOUNTAIN);
+    check!(got[0] == TOOL_HIGHLIGHTER && got[1] == TOOL_INK_PEN && got[2] == TOOL_FOUNTAIN);
+    check!(got[3] == TOOL_HIGHLIGHTER && got[4] == TOOL_INK_PEN && got[5] == TOOL_FOUNTAIN);
     walk(s, panel_step, false, &mut got, 3);
-    check!(got[0] == TOOL_FINELINER && got[1] == TOOL_HIGHLIGHTER && got[2] == TOOL_FOUNTAIN);
+    check!(got[0] == TOOL_INK_PEN && got[1] == TOOL_HIGHLIGHTER && got[2] == TOOL_FOUNTAIN);
     // From the eraser: the pen it goes back to (a pin), or the tool button's once that is off the panel.
     s.current_tool = TOOL_ERASER;
     s.before_eraser = TOOL_HIGHLIGHTER.0;
-    check!(panel_step(&s, true) == TOOL_FINELINER && panel_step(&s, false) == TOOL_FOUNTAIN);
+    check!(panel_step(&s, true) == TOOL_INK_PEN && panel_step(&s, false) == TOOL_FOUNTAIN);
     s.before_eraser = TOOL_MARKER.0;
-    check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_FINELINER);
+    check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_INK_PEN);
     // The tool button's pen pinned (the button shows a grid): the pins alone, its pin in its place.
-    s.draw_tool = TOOL_FINELINER;
-    s.current_tool = TOOL_FINELINER;
-    check!(panel_pens(&s, &mut pens) == 2 && pens[0] == TOOL_HIGHLIGHTER && pens[1] == TOOL_FINELINER);
+    s.draw_tool = TOOL_INK_PEN;
+    s.current_tool = TOOL_INK_PEN;
+    check!(panel_pens(&s, &mut pens) == 2 && pens[0] == TOOL_HIGHLIGHTER && pens[1] == TOOL_INK_PEN);
     check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_HIGHLIGHTER);
     // A pen in use that is not on the panel (settings.ini changed by hand): the first, or the last.
     s.current_tool = TOOL_CHARCOAL;
-    check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_FINELINER);
+    check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_INK_PEN);
     // One pen on the panel, the tool button's own pinned (the button a grid): the first press takes
-    // the picker's next pen (pencil, mechanical, charcoal, ballpoint, fineliner, marker, fountain,
+    // the picker's next pen (pencil, mechanical, charcoal, ballpoint, ink pen, marker, fountain,
     // calligraphy, highlighter) to the tool button, and then the panel holds two, gone between.
-    s.npins = 1; // (the highlighter unpinned: the fineliner's pin alone)
-    s.pins[0] = TOOL_FINELINER;
-    s.current_tool = TOOL_FINELINER;
-    check!(panel_pens(&s, &mut pens) == 1 && pens[0] == TOOL_FINELINER);
+    s.npins = 1; // (the highlighter unpinned: the ink pen's pin alone)
+    s.pins[0] = TOOL_INK_PEN;
+    s.current_tool = TOOL_INK_PEN;
+    check!(panel_pens(&s, &mut pens) == 1 && pens[0] == TOOL_INK_PEN);
     walk(s, panel_step, true, &mut got, 3);
-    check!(got[0] == TOOL_MARKER && got[1] == TOOL_FINELINER && got[2] == TOOL_MARKER);
+    check!(got[0] == TOOL_MARKER && got[1] == TOOL_INK_PEN && got[2] == TOOL_MARKER);
     // None pinned: the picker's nine, each on the tool button, round from the highlighter to the
     // pencil and back.
     s.npins = 0;
-    check!(panel_pens(&s, &mut pens) == 1 && pens[0] == TOOL_FINELINER);
+    check!(panel_pens(&s, &mut pens) == 1 && pens[0] == TOOL_INK_PEN);
     let mut nine = [ToolKind::default(); TOOL_PENS];
     walk(s, panel_step, true, &mut nine, TOOL_PENS);
     for i in 0..TOOL_PENS {
@@ -146,7 +146,7 @@ fn next_tool_walks_the_panels_pens() {
     s.current_tool = TOOL_PENCIL;
     check!(panel_step(&s, false) == TOOL_HIGHLIGHTER && panel_step(&s, true) == TOOL_MECH_PENCIL);
     s.current_tool = TOOL_ERASER;
-    s.before_eraser = TOOL_MARKER.0; // (off the panel: from the tool button's fineliner)
+    s.before_eraser = TOOL_MARKER.0; // (off the panel: from the tool button's ink pen)
     check!(panel_step(&s, true) == TOOL_MARKER && panel_step(&s, false) == TOOL_BALLPOINT);
 }
 
@@ -157,7 +157,7 @@ fn picker_step_walks_the_nine() {
     settings_default(&mut s);
     s.draw_tool = TOOL_FOUNTAIN;
     s.pins[0] = TOOL_HIGHLIGHTER;
-    s.pins[1] = TOOL_FINELINER;
+    s.pins[1] = TOOL_INK_PEN;
     s.npins = 2;
     s.current_tool = TOOL_FOUNTAIN;
     s.before_eraser = -1;
@@ -171,7 +171,7 @@ fn picker_step_walks_the_nine() {
         check!(nine[i] == TOOL_ORDER[(5 + TOOL_PENS - i) % TOOL_PENS]);
     }
     s.current_tool = TOOL_ERASER;
-    s.before_eraser = TOOL_FINELINER.0;
+    s.before_eraser = TOOL_INK_PEN.0;
     check!(picker_step(&s, true) == TOOL_MARKER && picker_step(&s, false) == TOOL_BALLPOINT);
 }
 

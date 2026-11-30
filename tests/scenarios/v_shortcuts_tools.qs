@@ -1,12 +1,12 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
-# settings: panel_tools=highlighter,fineliner
+# settings: panel_tools=highlighter,inkpen
 # settings: current_tool=3
 # settings: before_eraser=7
 # settings: draw_tool=5
 # copy: tests/fixtures/tool-steps .
 # Next and previous tool (R1 311, L1 310; ] and [, which took PageDown's and PageUp's place in 2.0.0-beta.2) go through the pens on the panel
-# alone: the tool button's (the fountain pen) and the pinned ones (highlighter, fineliner), top to
+# alone: the tool button's (the fountain pen) and the pinned ones (highlighter, Ink pen), top to
 # bottom and round again, so pressed again and again the highlight never leaves the panel. The
 # eraser is not one of them: from it they step from the pen it goes back to, its pen from before (a
 # pin or the tool button's) or, once that is off the panel, the tool button's. The tool picker's
@@ -23,7 +23,7 @@ wait 100
 tap 510 460
 tap 1564 2254
 wait 300
-expect editor.pins is highlighter,fineliner
+expect editor.pins is highlighter,inkpen
 expect pads.next-tool is R1
 expect pads.picker-next is R2
 expect pads.picker-previous is L2
@@ -37,7 +37,7 @@ expect editor.tool is highlighter
 expect editor.tool_button is fountain
 key 311 0 1
 wait 60
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 311 0 1
 wait 60
 expect editor.tool is fountain
@@ -51,17 +51,17 @@ wait 60
 expect editor.tool is fountain
 key 310 0 1
 wait 60
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 310 0 1
 wait 60
 expect editor.tool is highlighter
 key 27 0
 wait 60
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 26 0
 wait 60
 expect editor.tool is highlighter
-# The highlighter's pin, the eraser (East), next: the fineliner; the fineliner, the eraser, previous:
+# The highlighter's pin, the eraser (East), next: the Ink pen; the Ink pen, the eraser, previous:
 # the highlighter
 key 305 0 1
 wait 60
@@ -69,7 +69,7 @@ expect editor.tool is eraser
 expect editor.before_eraser is highlighter
 key 311 0 1
 wait 60
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 305 0 1
 key 310 0 1
 wait 60

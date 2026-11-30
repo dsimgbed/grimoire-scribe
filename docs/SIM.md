@@ -321,7 +321,7 @@ and its X at 1735 95; a submenu's Back is at 125 95 and its X at 1735 95. Tap Se
 Display, Sleep settings and Clock settings pages' rows (`display.NAME`) and the choice lists' rows
 by name (`library.ui_at.X.Y` lists the names), never by place. Pen feel's tabs are one strip, its
 segments' centres at x = 138 + 176 n, y 301, in the order pencil, mechanical pencil, charcoal,
-ballpoint, fineliner, marker, fountain pen, calligraphy pen, highlighter, eraser; its Reset tool is
+ballpoint, Ink pen, marker, fountain pen, calligraphy pen, highlighter, eraser; its Reset tool is
 at the page's foot, left (150 2390 is on it). Sideways (2480x1860): the top bar has New at 1585 95,
 Share 1965 95 and Settings 2155 95; Settings' categories are at x 330, y 286 + 136 n, its rows at x
 1544, y 371 + 134 n, and its X at 2355 95. The first card's menu button is 431 896 (a notebook's or a folder's menu rows are tapped
@@ -585,7 +585,7 @@ shows what the app holds.
 | `light.auto` | the Kindle's own auto brightness (`com.lab126.powerd flAuto`): 1 on, 0 off, -1 without an ambient-light sensor (`GRIMOIRE_SIM_LIGHT_SENSOR=1` gives it one) |
 | `editor.page`, `editor.pages` | the open page (from 1) and the page count, 0 with no notebook open |
 | `editor.page_chip` | the panel's page chip as it draws it now: the page and the count (`12 / 40`), or the page alone (`1995`) on every page of a notebook where the page and the count would not fit it on some page (#119); empty with no notebook open |
-| `editor.tool` | the pen's tool by its settings.ini name: `pencil`, `mech`, `ballpoint`, `eraser`, `highlighter`, `fountain`, `fineliner`, `marker`, `charcoal` or `calligraphy` |
+| `editor.tool` | the pen's tool by its settings.ini name: `pencil`, `mech`, `ballpoint`, `eraser`, `highlighter`, `fountain`, `fineliner`, `marker`, `charcoal`, `calligraphy` or `inkpen` |
 | `editor.view` | the view: the zoom as `editor.zoom`, then the page point at the screen's top left, `2.25 517 667` (2.0.0-beta.2) |
 | `editor.notebook_back` | how many notebooks Back returns through (links followed into another notebook) and the newest one's id, `1 A`; `0` for none (2.0.0-beta.2) |
 | `editor.zoom` | the zoom with two decimals: `1.00` is the usual view (the page's width fitting the screen's: 100% upright for a notebook of this screen's size; sideways the whole page while `landscape_fit` is on, its default; 100%, centred, for a page a little smaller than the screen) |

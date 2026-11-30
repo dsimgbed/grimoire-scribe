@@ -412,7 +412,7 @@ fn draw_all(a: &mut App) {
         // use is the strip's dark segment, and one rule separates each two.
         let strip = Rect { x: m, y: ty, w: aw - 2 * m, h: tabh };
         let sel = TOOL_ORDER.iter().position(|&t| t == s.tab).map(|i| i as i32).unwrap_or(-1);
-        let segs = crate::library::settings_strip(c, strip, TOOL_COUNT as i32, sel);
+        let segs = crate::library::settings_strip(c, strip, TOOL_ORDER.len() as i32, sel);
         for (i, &t) in TOOL_ORDER.iter().enumerate() {
             let r = segs[i];
             // With this many tools the tabs are icons only; the title names the selected one.

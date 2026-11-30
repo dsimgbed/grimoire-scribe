@@ -602,3 +602,72 @@ fn an_undone_move_redoes_to_the_exact_order() {
     assert_eq!(nb.page_ids, u.after);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+// The Ink pen and the fineliner stay themselves through everything that carries strokes (#350): a page file holds an
+// Ink pen stroke as the fineliner's with tip variant 1, and every way back reads it as the Ink pen again, a fineliner
+// stroke as a fineliner one with its first tip: the page saved and opened, a lasso copy through the clipboard and its
+// paste, undo and redo of the paste and of an erase, and Copy to notebook. White ink with the Ink pen keeps the
+// fineliner's texture throughout.
+#[test]
+fn ink_pen_and_fineliner_strokes_stay_themselves() {
+    let root = fresh_root("ink-pen");
+    let src = notebook("Pens", 1);
+    let mut dst = notebook("Other", 1);
+    let (mut w, mut h) = (0, 0);
+    store_notebook_page_size(&src, &mut w, &mut h);
+    let mut p = page_new(w, h, PAPER_MEDIUM);
+    page_add(&mut p, squiggle(TOOL_FINELINER, 100.0, 1));
+    page_add(&mut p, squiggle(TOOL_INK_PEN, 200.0, 2));
+    let mut prm = ToolParams::default();
+    tool_params_default(TOOL_INK_PEN, &mut prm);
+    let mut white = squiggle(TOOL_ERASER, 300.0, 3);
+    white.params = prm;
+    white.seed = erase_seed(TOOL_INK_PEN, 3);
+    page_add(&mut p, white);
+    let want = |q: &Page| {
+        q.strokes.len() == 3
+            && q.strokes[0].tool == TOOL_FINELINER && stroke_tip(&q.strokes[0]) == TIP_FIRST
+            && q.strokes[1].tool == TOOL_INK_PEN && stroke_tip(&q.strokes[1]) == TIP_FIRST && q.strokes[1].params == prm
+            && stroke_is_erase(&q.strokes[2]) && stroke_render_tool(&q.strokes[2]) == TOOL_FINELINER && q.strokes[2].params == prm
+    };
+    assert!(want(&p));
+    // Saved and opened again.
+    assert_eq!(store_save_page(&src, 0, &p), 0);
+    let mut back = None;
+    assert_eq!(store_load_page(&src, 0, w, h, &mut back), 0);
+    let back = back.unwrap();
+    assert!(!back.readonly && want(&back));
+    // A lasso copy of all three through the clipboard, pasted onto an empty page, the paste undone and redone.
+    let g = lasso_lift(&back, &[0, 1, 2], vec![], 300.0);
+    let clip = clipboard_parse(&clipboard_bytes(&g).unwrap()).unwrap();
+    let mut pasted = page_new(w, h, PAPER_MEDIUM);
+    let mut hist = History::default();
+    history_init(&mut hist);
+    for s in clip.strokes {
+        history_push_add(&mut hist, pasted.strokes.len() as i32, &s);
+        page_add(&mut pasted, s);
+    }
+    assert!(want(&pasted));
+    let mut d = RECT_EMPTY;
+    for _ in 0..3 {
+        assert!(history_undo(&mut hist, &mut pasted, &mut d));
+    }
+    assert!(pasted.strokes.is_empty());
+    for _ in 0..3 {
+        assert!(history_redo(&mut hist, &mut pasted, &mut d));
+    }
+    assert!(want(&pasted));
+    // An erase of the two pens, undone: back as themselves, in their places.
+    let rm_ink = page_remove(&mut pasted, 1);
+    let rm_fine = page_remove(&mut pasted, 0);
+    history_push_erase(&mut hist, &[0, 1], vec![rm_fine, rm_ink]);
+    assert!(history_undo(&mut hist, &mut pasted, &mut d) && want(&pasted));
+    // Copy to notebook: the page's bytes as they are, read there as the same three.
+    let mut out = Vec::new();
+    assert_eq!(store_copy_pages_to(&src, &[src.page_ids[0]], &mut dst, 1, &mut out), 0);
+    let mut there = None;
+    assert_eq!(store_load_page(&dst, 1, w, h, &mut there), 0);
+    let there = there.unwrap();
+    assert!(!there.readonly && want(&there));
+    std::fs::remove_dir_all(root).unwrap();
+}

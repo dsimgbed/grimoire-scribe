@@ -5,6 +5,8 @@
 # ink strokes away and leaves the white ones, which would bring back what they cover.
 # settings: side_button=3
 # settings: mirror_pdf=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
 tap library add

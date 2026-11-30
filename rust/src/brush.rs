@@ -16,7 +16,9 @@ pub const TOOL_ERASER: ToolKind = ToolKind(3);
 pub const TOOL_HIGHLIGHTER: ToolKind = ToolKind(4);
 /// italic nib: thick/thin by stroke direction
 pub const TOOL_FOUNTAIN: ToolKind = ToolKind(5);
-/// constant thin crisp line
+/// constant thin crisp line. Since 2.3 it is no longer offered (the picker, Pen feel, the
+/// buttons and gestures, next and previous tool have the Ink pen in its place): its strokes draw as
+/// they always did, and settings_upgrade moves a selected or pinned fineliner to the Ink pen.
 pub const TOOL_FINELINER: ToolKind = ToolKind(6);
 /// broad felt tip
 pub const TOOL_MARKER: ToolKind = ToolKind(7);
@@ -24,7 +26,21 @@ pub const TOOL_MARKER: ToolKind = ToolKind(7);
 pub const TOOL_CHARCOAL: ToolKind = ToolKind(8);
 /// broad-edge nib held at 90 degrees to the pen's lean
 pub const TOOL_CALLIGRAPHY: ToolKind = ToolKind(9);
-pub const TOOL_COUNT: usize = 10;
+/// pressure-led ink: a hairline at a light touch, a full line pressed, so a stroke tapers wherever
+/// the pressure eases (its start, its end, a lift); the default tool since 2.3. Past PAGE_TOOLS: a
+/// page file holds its strokes as the fineliner's with tip variant TIP_FINELINER_INK (store.rs),
+/// which every version draws as this one does (the fineliner's look, the widths the stroke's own
+/// parameters give), and white ink in its texture as white fineliner (erase_seed).
+pub const TOOL_INK_PEN: ToolKind = ToolKind(10);
+/// The tools this build knows: settings.ini's per-tool lines, the picker's pens, a stroke's tool in
+/// memory.
+pub const TOOL_COUNT: usize = 11;
+/// The tool ids a page file holds, 0 to 9 for good (docs/FORMAT.md, Version policy): 1.0.0-beta sets
+/// a page with any other aside as damaged, and every later version opens it read-only without
+/// those strokes. A tool past them goes into a page file as one of them with a tip variant.
+pub const PAGE_TOOLS: usize = 10;
+/// The tools it offers: TOOL_ORDER's, every known tool but the retired fineliner.
+pub const TOOL_PICKER: usize = TOOL_COUNT - 1;
 
 /// "Pencil", "Mechanical pencil", "Ballpoint", "Eraser", "Highlighter"...
 /// The English names go to grimoire.log too; tool_label is what the screens show.
@@ -43,6 +59,7 @@ pub fn tool_name(t: ToolKind) -> &'static str {
         TOOL_MARKER => nc_("tool", "Marker"),
         TOOL_CHARCOAL => nc_("tool", "Charcoal"),
         TOOL_CALLIGRAPHY => nc_("tool", "Calligraphy pen"),
+        TOOL_INK_PEN => nc_("tool", "Ink pen"),
         _ => nc_("tool", "Tool"),
     }
 }
@@ -54,14 +71,15 @@ pub fn tool_label(t: ToolKind) -> &'static str {
 /// The tool picker's pens in its order, three to a row (dry media, then pens, then the nibs and the
 /// highlighter), then the eraser: the order of next and previous in the picker (the first
 /// TOOL_PENS; next and previous tool too, with fewer than two pens on the panel), Pen feel's tabs and
-/// the controller's Buttons sheet.
-pub const TOOL_PENS: usize = TOOL_COUNT - 1;
-pub static TOOL_ORDER: [ToolKind; TOOL_COUNT] = [
+/// the controller's Buttons sheet. The Ink pen is the middle of the picker (the fineliner's place
+/// through 2.2).
+pub const TOOL_PENS: usize = TOOL_PICKER - 1;
+pub static TOOL_ORDER: [ToolKind; TOOL_PICKER] = [
     TOOL_PENCIL,
     TOOL_MECH_PENCIL,
     TOOL_CHARCOAL,
     TOOL_BALLPOINT,
-    TOOL_FINELINER,
+    TOOL_INK_PEN,
     TOOL_MARKER,
     TOOL_FOUNTAIN,
     TOOL_CALLIGRAPHY,
@@ -226,6 +244,12 @@ pub fn tool_params_default(t: ToolKind, out: &mut ToolParams) {
         TOOL_CALLIGRAPHY => tp([2.0000, 2.0000, 0.7500, 1.0000, 0.0000, 1.0000, 1.0000, 0.0000, 90.0000, 0.0000, 0.0000, 0.0000, 0.5000]),
         // Broad and flat; darken-only blending keeps the writing underneath fully black.
         TOOL_HIGHLIGHTER => tp([5.6000, 5.6000, 0.2500, 0.7500, 0.0000, 1.0000, 1.0000, 0.0000, 90.0000, 0.0000, 0.0000, 0.0000, 0.0000]),
+        // 0.15..0.55 mm on a pressure curve of 1.3, opaque black, no tilt: a hairline at a light touch, about
+        // 0.33 mm at the median pressure of the owner's writing (0.55 on the Kindle's scale), the full 0.55 pressed
+        // hard; light smoothing, as the ballpoint's. Fitted to a reference sample of pressure-led ink (300 dpi):
+        // the core's brush drawing that sample's own points and pressures matches its stroke widths within 0.14 px
+        // rms at every pressure, at this size and a size up (0.8).
+        TOOL_INK_PEN => tp([0.1500, 0.5500, 1.0000, 1.0000, 0.0000, 1.0000, 1.3000, 0.0000, 90.0000, 0.0000, 0.0000, 0.0000, 0.5000]),
         // TOOL_PENCIL and any other: 0.13..0.35 mm: a sharp pencil; tilt still shades wider.
         _ => tp([0.1300, 0.3500, 0.8500, 0.9500, 0.0000, 1.0000, 1.0000, 25.0000, 55.0000, 4.0000, 0.7500, 0.7500, 0.0000]),
     };
@@ -446,8 +470,8 @@ pub const SOLID_GRAIN_MOST: f32 = 0.15;
 /// The rule, written once: whether a stroke of tool t, tip variant `tip`, settings p and colour byte (a stroke's
 /// ext[0]) is drawn Solid when Ink edges is Solid. Ink of an opaque, untextured pen (not the pencils' or
 /// charcoal's graphite, no more grain than SOLID_GRAIN_MOST, no shading by tilt), no colour of a palette, and a
-/// darkest ink of black or a dark gray: at the defaults the ballpoint, fineliner, fountain pen, marker and
-/// calligraphy pen, never the pencils, charcoal, the highlighter or the eraser, nor a pen whose darkness was turned
+/// darkest ink of black or a dark gray: at the defaults the ballpoint, fineliner, ink pen, fountain pen, marker
+/// and calligraphy pen, never the pencils, charcoal, the highlighter or the eraser, nor a pen whose darkness was turned
 /// down to a light gray or that was given grain or Tilt lightens.
 pub fn brush_ink_solid(t: ToolKind, tip: u8, p: &ToolParams, colour: u8) -> bool {
     if t == TOOL_ERASER || (t.0 as u32) >= TOOL_COUNT as u32 || colour != 0 {
@@ -570,6 +594,11 @@ pub struct BrushState {
 pub const TIP_FIRST: u8 = 0;
 /// the highlighter's fixed vertical edge (1.2.0; its first tip is round)
 pub const TIP_HIGHLIGHTER_VERTICAL: u8 = 1;
+/// the fineliner's variant 1 (2.3.0-beta.2): an Ink pen stroke, as page files hold it. Its tip is
+/// the fineliner's first, round, so a version that does not know it draws it the same. It lives in
+/// page files only: the reader makes such a stroke the Ink pen's (tool TOOL_INK_PEN, tip 0) and the
+/// writer gives it back, so no stroke in memory has it (brush_tip_known leaves it out).
+pub const TIP_FINELINER_INK: u8 = 1;
 /// The tip this version gives new strokes of tool t.
 pub fn brush_tip_current(t: ToolKind) -> u8 {
     if t == TOOL_HIGHLIGHTER {
@@ -644,7 +673,8 @@ fn look_of(t: ToolKind, tip: u8) -> ToolLook {
         },
         TOOL_FOUNTAIN => ToolLook { ink: 8, rim: 0.10, core: 0.0, jitter: 0.0, graphite: false, nib: NibKind::Italic, ..z },
         TOOL_CALLIGRAPHY => ToolLook { ink: 6, rim: 0.08, core: 0.0, jitter: 0.0, graphite: false, nib: NibKind::BroadEdge, ..z },
-        TOOL_FINELINER => ToolLook { ink: 5, rim: 0.08, core: 0.0, jitter: 0.0, graphite: false, ..z },
+        // (the ink pen draws the fineliner's crisp black; its widths come from the pressure)
+        TOOL_FINELINER | TOOL_INK_PEN => ToolLook { ink: 5, rim: 0.08, core: 0.0, jitter: 0.0, graphite: false, ..z },
         TOOL_MARKER => ToolLook { ink: 22, rim: 0.14, core: 0.0, jitter: 0.0, graphite: false, ..z },
         TOOL_CHARCOAL => ToolLook {
             ink: 14,

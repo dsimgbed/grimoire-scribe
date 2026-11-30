@@ -53,7 +53,7 @@ impl NotebookInfo {
     }
 }
 
-pub const SETTINGS_VERSION: i32 = 5;
+pub const SETTINGS_VERSION: i32 = 6;
 /// pens pinned to the editor's panel, at most
 pub const PANEL_PINS_MAX: usize = 3;
 
@@ -3942,8 +3942,13 @@ pub fn page_serialize(p: &Page, out: &mut Vec<u8>) -> i32 {
     }
     w_u32(&mut w, p.strokes.len() as u32);
     for s in p.strokes.iter() {
-        w_u8(&mut w, s.tool.0 as u8);
-        w.extend_from_slice(&s.ext); // as read (0 for strokes drawn here)
+        // (an Ink pen stroke as page files hold it: the fineliner's, tip variant TIP_FINELINER_INK; brush.rs)
+        let mut ext = s.ext; // as read (0 for strokes drawn here)
+        if s.tool == TOOL_INK_PEN {
+            ext[2] = (ext[2] & 0xF0) | TIP_FINELINER_INK;
+        }
+        w_u8(&mut w, if s.tool == TOOL_INK_PEN { TOOL_FINELINER.0 as u8 } else { s.tool.0 as u8 });
+        w.extend_from_slice(&ext);
         w_u32(&mut w, s.seed);
         // (each width within the range every reader clamps it to, FORMAT.md: a resized stroke's may be past it
         // in memory, lasso_scale_widths, and is drawn at the range's end)
@@ -4149,7 +4154,7 @@ fn page_parse(buf: &[u8], out: &mut Option<Box<Page>>, quiet: bool, pump: bool) 
             r.err = true;
             break;
         }
-        if tool as usize >= TOOL_COUNT {
+        if tool as usize >= PAGE_TOOLS {
             // A newer version's tool: the record is laid out the same, so the page reads on.
             // The stroke is left out (never drawn) and the page becomes read-only, so no save
             // here can drop it.
@@ -4165,6 +4170,11 @@ fn page_parse(buf: &[u8], out: &mut Option<Box<Page>>, quiet: bool, pump: bool) 
         let mut s = stroke_new(ToolKind(tool as i32), &prm, seed);
         if let Some(e) = ext {
             s.ext.copy_from_slice(e);
+        }
+        // The fineliner's tip variant TIP_FINELINER_INK is an Ink pen stroke (page_serialize writes it back so).
+        if s.tool == TOOL_FINELINER && stroke_tip(&s) == TIP_FINELINER_INK {
+            s.tool = TOOL_INK_PEN;
+            s.ext[2] &= 0xF0;
         }
         for _ in 0..np {
             // (the fields in the file's order: a struct expression reads them in the order written)
@@ -4988,6 +4998,7 @@ static K_TOOL_KEYS: [&str; TOOL_COUNT] = [
     "marker",
     "charcoal",
     "calligraphy",
+    "inkpen",
 ];
 
 /// Sleep after's minutes in a new settings.ini (and where "Keep the screen on" is turned off again).
@@ -4998,8 +5009,8 @@ pub fn settings_default(s: &mut Settings) {
     for t in 0..TOOL_COUNT {
         tool_params_default(ToolKind(t as i32), &mut s.tools[t]);
     }
-    s.current_tool = TOOL_PENCIL;
-    s.draw_tool = TOOL_PENCIL;
+    s.current_tool = TOOL_INK_PEN;
+    s.draw_tool = TOOL_INK_PEN;
     s.music_layout = music_default();
     s.panel_x = -1;
     s.panel_y = -1;
@@ -5519,7 +5530,7 @@ fn settings_upgrade(s: &mut Settings) {
     // settings_version) that holds medium, the default from 2.0.0-rc.12 to 2.2, moves to small; small and
     // large stay. A file without settings_version keeps the size it names: every version that wrote status_size
     // wrote settings_version too, so such a file was written by hand.
-    if s.version >= 1 && s.status_size == 1 {
+    if (1..5).contains(&s.version) && s.status_size == 1 {
         qlog!("settings: status bar size updated medium -> small");
         s.status_size = 0;
     }
@@ -5527,9 +5538,33 @@ fn settings_upgrade(s: &mut Settings) {
     // time"): such a file has status_on=1 once, whatever it held (0 there was 2.2's clock and battery corner turned
     // off). From then on the file is version 5, and keeps what a tap on the bar saves. status_in_notebooks (Hide
     // status bar inside Notebooks) stays as it is, and so does a file without settings_version.
-    if s.version >= 1 && !s.status_on {
+    if (1..5).contains(&s.version) && !s.status_on {
         qlog!("settings: status bar shown in notebooks once after the update");
         s.status_on = true;
+    }
+    // Version 6 (2.3, #350): the Ink pen took the fineliner's place, and the fineliner is offered nowhere since. A
+    // fineliner in use, on the tool button, before the eraser or pinned moves to the Ink pen (a pin in its place, or
+    // gone where the Ink pen is pinned already), so no pen is left that cannot be picked again. Any file, one written
+    // by hand too. Its pen feel stays in the file, and its strokes draw as they always did. (Buttons and gestures
+    // set to it move by name: action_by_name.)
+    if s.version < 6 {
+        let moved = |t: ToolKind| if t == TOOL_FINELINER { TOOL_INK_PEN } else { t };
+        if s.current_tool == TOOL_FINELINER || s.draw_tool == TOOL_FINELINER || s.before_eraser == TOOL_FINELINER.0 {
+            qlog!("settings: the fineliner in use moved to the Ink pen");
+        }
+        s.current_tool = moved(s.current_tool);
+        s.draw_tool = moved(s.draw_tool);
+        s.before_eraser = moved(ToolKind(s.before_eraser)).0;
+        let n = (s.npins.max(0) as usize).min(PANEL_PINS_MAX);
+        if let Some(i) = s.pins[..n].iter().position(|&t| t == TOOL_FINELINER) {
+            qlog!("settings: the pinned fineliner moved to the Ink pen");
+            if s.pins[..n].contains(&TOOL_INK_PEN) {
+                s.pins.copy_within(i + 1..n, i);
+                s.npins = n as i32 - 1;
+            } else {
+                s.pins[i] = TOOL_INK_PEN;
+            }
+        }
     }
     if s.version < 4 {
         for &(tool, lo, hi) in SIZES_V4.iter() {

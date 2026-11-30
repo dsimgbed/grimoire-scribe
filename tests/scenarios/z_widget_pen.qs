@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: status_size=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # env: GRIMOIRE_SIM_CLOCK=script
 # copy: tests/fixtures/widgetruns .
