@@ -141,6 +141,29 @@ fn state_ignores_bad_lines() {
     check!(send_state_lookup(&d, "garbage", "").is_none());
     check!(send_state_remember(&d, "n2", "d2", "y") == 0);
     check!(send_state_lookup(&d, "nbx", "dx").as_deref() == Some("path/x"));
+    let txt = std::fs::read_to_string(d.join(SEND_STATE_FILE)).unwrap_or_default();
+    check!(txt == "garbage\n\t\t\nnbx\tdx\tpath/x\nn2\td2\ty\n");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn state_unreadable_is_untouched() {
+    let d = tmp_dir("unread");
+    let _ = std::fs::create_dir_all(&d);
+    let real = d.join("real.tsv");
+    let _ = std::fs::write(&real, "a\tb\tc\n");
+    let _ = std::os::unix::fs::symlink(&real, d.join(SEND_STATE_FILE));
+    check!(send_state_remember(&d, "n", "k", "p") != 0);
+    check!(std::fs::read_to_string(&real).unwrap_or_default() == "a\tb\tc\n");
+    check!(std::fs::symlink_metadata(d.join(SEND_STATE_FILE)).map(|m| m.file_type().is_symlink()).unwrap_or(false));
+    let _ = std::fs::remove_dir_all(&d);
+
+    let d = tmp_dir("big");
+    let _ = std::fs::create_dir_all(&d);
+    let mut big = String::from("a\tb\tc\n");
+    big.push_str(&"x".repeat(5 << 20));
+    let _ = std::fs::write(d.join(SEND_STATE_FILE), &big);
+    check!(send_state_remember(&d, "n", "k", "p") != 0);
+    check!(std::fs::read_to_string(d.join(SEND_STATE_FILE)).map(|t| t == big).unwrap_or(false));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -191,21 +214,26 @@ fn info_json_shape() {
     check!(json_string(s.as_bytes(), &toks[g("prompt") as usize], &mut out, 256) && out == b"strict");
     check!(json_string(s.as_bytes(), &toks[g("grimoire_version") as usize], &mut out, 256));
     check!(out == grimoire::util::GRIMOIRE_VERSION.as_bytes());
+    for (k, v) in [("notebook_id", "id-1"), ("notebook", "N"), ("folder", "F"), ("destination", "css-essay")] {
+        check!(json_string(s.as_bytes(), &toks[g(k) as usize], &mut out, 256) && out == v.as_bytes());
+    }
     check!(json_string(s.as_bytes(), &toks[g("sent_at") as usize], &mut out, 256) && out == b"2025-11-30T08:30:00Z");
 }
 
 fn info_json_escapes() {
-    let mut i = sample_info();
-    i.notebook = "Quote \" and \\ back\nslash".into();
-    i.folder = "Précis/اردو".into();
-    let s = send_info_json(&i);
-    let mut toks = [JsonTok::default(); 64];
-    check!(parse(s.as_bytes(), &mut toks));
-    let mut out = Vec::new();
-    check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "notebook") as usize], &mut out, 256));
-    check!(out == i.notebook.as_bytes());
-    check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "folder") as usize], &mut out, 256));
-    check!(out == i.folder.as_bytes());
+    for nb in ["Quote \" and \\ back\nslash", "a\":\"b", "x: y", "ctl\u{1}char"] {
+        let mut i = sample_info();
+        i.notebook = nb.into();
+        i.folder = "Précis/اردو".into();
+        let s = send_info_json(&i);
+        let mut toks = [JsonTok::default(); 64];
+        check!(parse(s.as_bytes(), &mut toks));
+        let mut out = Vec::new();
+        check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "notebook") as usize], &mut out, 256));
+        check!(out == i.notebook.as_bytes());
+        check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "folder") as usize], &mut out, 256));
+        check!(out == i.folder.as_bytes());
+    }
 }
 
 #[test]
@@ -223,6 +251,7 @@ fn test_send() {
     run!(load_missing_file);
     run!(state_roundtrip);
     run!(state_ignores_bad_lines);
+    run!(state_unreadable_is_untouched);
     run!(utc_iso_known_values);
     run!(local_date_shape);
     run!(info_json_shape);

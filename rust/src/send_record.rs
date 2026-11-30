@@ -12,11 +12,14 @@ fn state_path(send_dir: &Path) -> String {
     send_dir.join(SEND_STATE_FILE).to_string_lossy().into_owned()
 }
 
-fn read_state(send_dir: &Path) -> String {
-    match read_file_max(&state_path(send_dir), 1 << 22) {
-        Some(b) => String::from_utf8_lossy(&b).into_owned(),
-        None => String::new(),
+/// The state file's text: empty when there is no file, None when there is one that cannot be read
+/// (over the cap, a symlink, unreadable), which must never be saved back over.
+fn read_state(send_dir: &Path) -> Option<String> {
+    let p = state_path(send_dir);
+    if std::fs::symlink_metadata(&p).is_err() {
+        return Some(String::new());
     }
+    read_file_max(&p, 1 << 22).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// One parsed state line, or None for a line that is not `id \t key \t path` with all three set.
@@ -31,7 +34,7 @@ fn parse_line(line: &str) -> Option<(&str, &str, &str)> {
 
 /// The repo path this notebook was last sent to for this destination.
 pub fn send_state_lookup(send_dir: &Path, nb_id: &str, dest_key: &str) -> Option<String> {
-    let txt = read_state(send_dir);
+    let txt = read_state(send_dir)?;
     let mut found = None;
     for line in txt.lines() {
         if let Some((a, b, c)) = parse_line(line) {
@@ -54,12 +57,19 @@ pub fn send_state_remember(send_dir: &Path, nb_id: &str, dest_key: &str, path: &
     if mkdir_p(&dir) != 0 {
         return -1;
     }
-    let old = read_state(send_dir);
+    let Some(old) = read_state(send_dir) else {
+        return -1;
+    };
     let mut out = String::with_capacity(old.len() + 64);
     for line in old.lines() {
         match parse_line(line) {
             Some((a, b, _)) if a == nb_id && b == dest_key => {}
             Some(_) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            // (A line this version cannot parse is kept as it is.)
+            None if !line.is_empty() => {
                 out.push_str(line);
                 out.push('\n');
             }
