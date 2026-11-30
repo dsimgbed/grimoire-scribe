@@ -6,9 +6,9 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: Grimoire 2.2.0\n"
+"Project-Id-Version: Grimoire 2.3.0-beta.1\n"
 "Report-Msgid-Bugs-To: https://github.com/ganten1998/grimoire-scribe/issues\n"
-"POT-Creation-Date: 2026-11-26 15:53-0600\n"
+"POT-Creation-Date: 2026-11-27 18:21-0600\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -836,6 +836,19 @@ msgstr ""
 msgid "Couldn't save shortcuts.ini"
 msgstr ""
 
+#. TRANSLATORS: also a toast, when a light or warmth action bound by hand is used on a
+#. device without a front light; 1700 px at 44 px.
+#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "Front light controls are not available here."
+msgstr ""
+
+#. TRANSLATORS: also a toast, when Warmth down or up (a key or gesture) is used on a front
+#. light without warmth; 1700 px at 44 px.
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "This Kindle has no warmth control."
+msgstr ""
+
 #. TRANSLATORS: light action before its cached level is known; toast, 1700 px at 44 px.
 #: rust/src/app.rs
 msgid "Light not ready."
@@ -1016,6 +1029,23 @@ msgstr ""
 msgid "Couldn't copy file. Is the storage full?"
 msgstr ""
 
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) when Empty trash deleted nothing because it
+#. could not work on the trash (it could not be written, or another Empty trash was at work on it). One line
+#. of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+msgid "Couldn't empty the trash."
+msgstr ""
+
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) once Empty trash has ended: %d is how many
+#. entries of the trash were deleted for good, %s the space that freed ("Deleted 12 entries, freed 3.4 MB."). One
+#. line of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+#, c-format
+msgid "Deleted %d entry, freed %s."
+msgid_plural "Deleted %d entries, freed %s."
+msgstr[0] ""
+msgstr[1] ""
+
 #: rust/src/bgwork_template.rs
 msgid "Templates for Grimoire"
 msgstr ""
@@ -1189,6 +1219,7 @@ msgid "Couldn't restore."
 msgstr ""
 
 #. TRANSLATORS: a file's size in kilobytes, in the file picker's rows and cards (small text).
+#. TRANSLATORS: (also) Empty trash's question and its toast, for a size of nothing: "0 KB".
 #: rust/src/browser.rs
 #, c-format
 msgid "%d KB"
@@ -1326,6 +1357,12 @@ msgstr ""
 msgid "Go to"
 msgstr ""
 
+#. TRANSLATORS: the title of the question Files' Trash asks before Empty trash deletes its entries for good
+#. (the sheet's title, at most about 1400 px at 56 px in bold).
+#: rust/src/browser.rs
+msgid "Empty the trash?"
+msgstr ""
+
 #. TRANSLATORS: in Files too, the answers to the question before a file or folder of Grimoire's own folders
 #. is deleted: into the trash folder on the Kindle's storage (%s), from where Files' Trash can put it back,
 #. or keep it (1470 px at 44 px in bold).
@@ -1448,6 +1485,23 @@ msgstr ""
 msgid "Restored to %s."
 msgstr ""
 
+#. TRANSLATORS: Files' Trash: the chip on its path bar (one or two words of at most about 400 px at 34 px in
+#. bold), and the first answer of the question it opens (1470 px at 44 px in bold): every entry the Trash
+#. lists is deleted for good, it cannot be restored.
+#: rust/src/browser.rs
+msgid "Empty trash"
+msgstr ""
+
+#. TRANSLATORS: Files' Trash: the line under the title of the question Empty trash asks (on two lines at most
+#. of about 1400 px at 44 px): %d is how many entries it lists, %s their size ("12 entries (3.4 MB) will be
+#. deleted for good."); they cannot be restored after.
+#: rust/src/browser.rs
+#, c-format
+msgid "%d entry (%s) will be deleted for good."
+msgid_plural "%d entries (%s) will be deleted for good."
+msgstr[0] ""
+msgstr[1] ""
+
 #. TRANSLATORS: the file picker's top line when the Kindle has under 200 MB free (one line, about 800 px at 44 px).
 #: rust/src/browser.rs
 msgid "Kindle storage nearly full."
@@ -1459,17 +1513,24 @@ msgstr ""
 msgid "Showing the first %d."
 msgstr ""
 
-#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px, centred).
-#: rust/src/browser.rs
-msgid "Nothing here to use."
-msgstr ""
-
 #. TRANSLATORS: between the Library's page buttons (1320 px at 44 px).
 #. TRANSLATORS: between the home's page buttons, as before (1320 px at 44 px).
 #. TRANSLATORS: (also) between the Templates sheet's page buttons, in bold: 440 px at 44 px.
 #: rust/src/browser.rs rust/src/library.rs rust/src/tplsheet.rs
 #, c-format
 msgid "Page %d of %d"
+msgstr ""
+
+#. TRANSLATORS: Files' Trash with no entry in it (after Empty trash, or before anything was deleted): one
+#. line, 44 px in bold, centred, at most about 1400 px.
+#: rust/src/browser.rs
+msgid "The trash is empty."
+msgstr ""
+
+#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px,
+#. centred).
+#: rust/src/browser.rs
+msgid "Nothing here to use."
 msgstr ""
 
 #. TRANSLATORS: Files' Sort chip on its path bar while the newest files come first (one word of about
@@ -1535,6 +1596,12 @@ msgstr ""
 #. TRANSLATORS: the staying notice while the file picker reads a big folder (one line, about 600 px at 44 px).
 #: rust/src/browser.rs
 msgid "Loading..."
+msgstr ""
+
+#. TRANSLATORS: the staying notice while Empty trash deletes the entries of Files' Trash for good (one line,
+#. about 700 px at 44 px).
+#: rust/src/browser.rs
+msgid "Emptying the trash..."
 msgstr ""
 
 #. TRANSLATORS: the staying notice while Files makes the previews of the files on screen in its Covers view
@@ -1725,21 +1792,19 @@ msgstr ""
 msgid "Status bar"
 msgstr ""
 
-#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
-#: rust/src/dispmenu.rs
-msgid "Front light controls are not available here."
-msgstr ""
-
 #: rust/src/dispmenu.rs
 msgid "Auto brightness (follow the room's light)"
 msgstr ""
 
 #: rust/src/dispmenu.rs
-msgid "This Kindle has no warmth control."
+msgid "Sideways, show the whole page"
 msgstr ""
 
+#. TRANSLATORS: the Sleep settings page's one row on a device whose system owns sleep (its
+#. own timer and sleep picture): on keeps the screen from sleeping while Grimoire is open
+#. (Sleep after: never), off leaves it to the device. About 1500 px at 44 px, beside its switch.
 #: rust/src/dispmenu.rs
-msgid "Sideways, show the whole page"
+msgid "Keep the screen on while Grimoire is open"
 msgstr ""
 
 #: rust/src/dispmenu.rs
@@ -4010,6 +4075,13 @@ msgstr ""
 msgid "Darker lines in imported PDFs: %s"
 msgstr ""
 
+#. TRANSLATORS: Settings' Pen category row that opens the Ink edges choices, with the one in use
+#. ("Ink edges: Solid"): how the pens' strokes are drawn on the screen.
+#: rust/src/library.rs
+#, c-format
+msgid "Ink edges: %s"
+msgstr ""
+
 #: rust/src/library.rs
 #, c-format
 msgid "Mirror PDFs to %s (USB)"
@@ -4363,6 +4435,11 @@ msgstr ""
 #. (Settings > System): Off, Medium, Strong.
 #: rust/src/library.rs
 msgid "Darker lines in imported PDFs"
+msgstr ""
+
+#. TRANSLATORS: the title of the list of how the pens' strokes are drawn (Settings > Pen): Smooth or Solid.
+#: rust/src/library.rs
+msgid "Ink edges"
 msgstr ""
 
 #: rust/src/library.rs
@@ -5772,6 +5849,29 @@ msgstr ""
 #: rust/src/settingsmenu.rs
 msgctxt "darker lines"
 msgid "Strong"
+msgstr ""
+
+#. TRANSLATORS: Settings' Pen category, the row that opens the Ink edges choices, with the one in use ("Ink edges:
+#. Smooth"): how the pens' strokes are drawn, with soft gray edges or in hard black.
+#: rust/src/settingsmenu.rs
+msgctxt "ink edges"
+msgid "Smooth"
+msgstr ""
+
+#: rust/src/settingsmenu.rs
+msgctxt "ink edges"
+msgid "Solid"
+msgstr ""
+
+#. TRANSLATORS: the Ink edges list's two choices (Settings > Pen), each one line: the strokes drawn with soft gray
+#. edges, which the screen draws again in grays once you stop writing; or the ballpoint, fineliner, fountain pen,
+#. marker and calligraphy pen in pure black with hard edges, which need no second drawing.
+#: rust/src/settingsmenu.rs
+msgid "Smooth: soft gray edges, redrawn after writing"
+msgstr ""
+
+#: rust/src/settingsmenu.rs
+msgid "Solid: pens in hard black, no second redraw"
 msgstr ""
 
 #: rust/src/settingsmenu.rs

@@ -206,6 +206,12 @@ pub fn sys_battery() -> Battery {
 pub fn sys_battery_reap() {
     active().sys_battery_reap()
 }
+/// What the platform's own system last said of the battery and the radios (Platform::sys_status), for
+/// the status bar where the core cannot read them itself. Never waits.
+#[inline]
+pub fn sys_status() -> crate::status::SystemStatus {
+    active().sys_status()
+}
 /// The wall clock, unix seconds: what the corner shows (the simulator's script can set it).
 #[inline]
 pub fn sys_wall_clock() -> i64 {

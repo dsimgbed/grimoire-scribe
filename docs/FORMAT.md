@@ -66,11 +66,13 @@ root/fonts/                             font files the owner copies in, for Clas
 root/.font-inuse                        the crash guard of a font of the owner's own (2.1.0-beta.2; Your own fonts)
 root/import/<Name>/                     page pictures to become a notebook at the next start (Imports)
 root/import/.annotate/                  a page KOReader sends to annotate, and its request (Annotated pages)
-root/trash/                             deleted notebooks and pages, moved here, never unlinked; from 2.2 also files and folders of import/, templates/, photos/ and fonts/, each with its record (The trash)
+root/trash/                             deleted notebooks and pages, moved here, unlinked only by Files' Empty trash (2.3); from 2.2 also files and folders of import/, templates/, photos/ and fonts/, each with its record (The trash)
+root/trash/.grimoire-emptying/          what Empty trash is removing, out of every listing; gone when it ends (2.3; The trash)
 root/PDFs/                              the PDF mirror (an export, not data)
 root/.cache/pdf/<id>/                   the notebook PDF's page streams, disposable (2.1.0-beta.2)
 root/.cache/files/                      Files' previews of the files its Covers view shows, disposable (2.2; Files' previews)
 root/.cache/packages/                   the worker's pictures of installed apps' icons and of the Package Store's icons and screenshots, disposable (2.3; Packages' pictures)
+root/.cache/trash-emptied               Empty trash's count while it runs, under its request's tag (2.3; The trash)
 ```
 
 `root` is `/mnt/us/grimoire` on the Kindle. A notebook id is the folder's name: letters, digits,
@@ -1801,8 +1803,8 @@ owner's to copy back or delete. Older versions ignore it.
 | `music_layout` | the last custom music layout built: a paper value (decimal) |
 | `theme` | `gothic` or `classic` |
 | `language` | the language of the screens (since 1.1): `auto` (the default, also when the key is missing: the Kindle's own language if Grimoire speaks it, else English), `en` or `es`. A code this version does not speak (a later one's) acts as `auto` and is written back as it was (below). 1.0.0-beta drops it on its next save, so a language picked in Settings goes back to Automatic |
-| `status_on` | 0 or 1: the small clock and battery in a corner of the notebook page (`status_corner`; a tap there turns it on and off, and it shows on the page only, never on the Library or a sheet; docs/KINDLE.md, The clock and battery corner), on by default, small and top left. Since 2.0.0-beta.5; older versions keep the line as one they do not know |
-| `status_size` | its size, 0 small, 1 medium, 2 large (the Display sheet's row), 1 (medium) by default since 2.0.0-rc.12 (0 before), and clamped to 0..2. Since 2.0.0-beta.5, as `status_on` |
+| `status_on` | 0 or 1, on by default. Until 2.2 the small clock and battery in a corner of the notebook page (`status_corner`; a tap there turned it on and off, and it showed on the page only, never on the Library or a sheet; docs/KINDLE.md, The clock and battery corner). The corner is retired: since 2.3 it is whether a notebook shows the status bar over its page. A tap on the bar writes 0 and a tap on the top strip writes 1 (with `status_in_notebooks` 1), so every notebook and the next start keep the choice; a notebook shows the bar only while both this and `status_in_notebooks` are 1 (Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on while either is 0). A file saved with a `settings_version` of 1 to 4 that holds 0 reads as 1 once (`settings_version`). Since 2.0.0-beta.5; older versions keep the line as one they do not know |
+| `status_size` | its size, 0 small, 1 medium, 2 large (the Display sheet's row), 0 (small) by default since 2.3 (#329; 1, medium, from 2.0.0-rc.12 to 2.2, 0 before), and clamped to 0..2. A file saved with a `settings_version` of 1 to 4 that holds 1 reads as 0 once (`settings_version`). Since 2.0.0-beta.5, as `status_on` |
 | `gestures` | 0 or 1: touch patterns and one-finger gestures, on by default; off, the touch recognizer does not dispatch these actions. Pinch and pan remain available when pinch zoom is enabled. Since 2.0.0-beta.5; older versions keep the line as one they do not know |
 | `landscape_fit` | 0 or 1: sideways, the editor shows the whole page (the page is as wide as the screen is tall, so it rests at the height of the screen), on by default; off, the page's width fills the screen as it does upright. Since 2.0.0-beta.5, as `gestures` |
 | `hints` | 0 to 2147483647: a bitmask of the one-time tips already shown (bit 0 the first-open tip, 1 the first-link tip (from 2.0.0-beta.6), 3 and 4 a counter 0 to 3 of the Links bar's header hints, 7 the finger-shape reject tip, 9 (from 2.1) the quick sizes tip, set when Pen feel first opens from the toolbar or the sizes card is first used; bits 2 (the link areas tip), 5 (the first smart shape), 6 (the pan hint) and 8 (the sideways hint) were tips 2.0.0-beta.2 left out: no longer written, a file may still have them set; the other bits are for later versions). The quick sizes card writes no other key: a chosen size is the tool's own `size_min_mm` and `size_max_mm`), 0 by default. Since 2.0.0-beta.5, as `gestures` |
@@ -1824,12 +1826,13 @@ owner's to copy back or delete. Older versions ignore it.
 | `home_sort` | the Library's home sort (2.3, issue #209): `1` Name Z-A, `2` Newest first, `3` Oldest first; absent, or `0`, Name A-Z (the default, not written). Clamped to 0..3, and a value this build does not have is written back as it was, as `home_filter`'s is. Written after `home_filter`. Since 2.3; older versions keep the line as one they do not know |
 | `home` | the home folder, where the main menu opens at each start (2.2, issue #160): `notebooks/<folder>`, a Library folder by its path (`notebooks/School/2026`), or `files/<path>`, a folder of the Kindle's storage by its path from the storage root (`files/documents/Planners`); absent, empty or `notebooks`, the Library's top (the default, not written). Read strictly: UTF-8, under 608 bytes, no control character, no absolute path, no empty, `.` or `..` part, never the storage root; a Library folder is looked up by name in the Library's list, a storage folder reached only by Files' walk (no link followed, no refused place, not the trash). A value that is not one of these, or names a folder that is gone or refused, is not used: the Library's top with the toast "Home folder not found.", and the line is taken out at once (unlike `files_sort`'s, it is not written back; a folder that could not be read for another reason keeps it). Written after `home_sort`. Since 2.2, as `files_card` |
 | `pdf_gamma` | darker lines in imported PDFs (2.2, issue #173; Settings > System's Darker lines in imported PDFs row): `1.5` (Medium) or `2.0` (Strong), the gamma a PDF queued from then on draws its gray pages at (Imports: PDFs); absent, or `1.0`, Off (the default, not written). Read exactly as written: any other value is Off and is written back as it was until the setting changes. Written after `home`. Since 2.2; older versions keep the line as one they do not know |
-| `recent_apps` | the Library's app row and the Apps page, most recently used first (2.3): `files`, `share` and `settings`, comma-separated. Opening an app from its tile or another of its entrances moves it to the front; the file is saved only when that order changes. A name this build does not have, or a repeat, is left out, and an app the line does not name follows in the default order (`files,share,settings`). Written after `pdf_gamma`. Since 2.3; older versions keep the line as one they do not know |
-| `status_mode` | Retired status-strip preference. New saves write 1 (corner). Legacy 0 becomes the small enabled top-left corner, 2 becomes an off corner. There is no reserved strip or mode selector. `status-mode` is a compatibility alias for the corner toggle. |
+| `recent_apps` | the apps in the order they were used, most recently used first (2.3): the built-ins `files`, `share`, `settings` and `store` and each installed app package as `pkg:<id>`, comma-separated (`files,share,settings,store` by default). Opening an app from its tile or another of its entrances (Settings from the home's gear) moves it to the front; the file is saved only when that order changes. A word this build does not have, or a repeat, is left out, and a built-in the line does not name follows in the default order. The home's app row and the Apps page take only the `pkg:` tokens from it: Files, the Package Store and Share stand first, always, then the installed apps in the line's order, then the ones it does not name, by name (#319); the built-in names are still written as before, so a build that ordered them reads the line as it did. Written after `pdf_gamma`. Since 2.3; older versions keep the line as one they do not know |
+| `ink_edges` | Ink edges (2.3, #320; Settings > Pen's Ink edges row): `solid`, the solid pens (the ballpoint, fineliner, fountain pen, marker and calligraphy pen in a black or dark gray ink) drawn on the screen in pure black with hard edges (DESIGN.md, Brush model), the default since #329, also when the line is absent (not written); `smooth`, Smooth, soft gray edges as every version before 2.3 draws. Exports draw with Smooth whatever it says. Read exactly as written: any other value is Smooth and is written back as it was until the setting changes. Written after `recent_apps`. Since 2.3; older versions keep the line as one they do not know and draw every stroke as Smooth does |
+| `status_mode` | Retired status-strip preference. New saves write 1 (corner). Legacy 0 becomes the small enabled top-left corner, 2 becomes an off corner (`status_on` 0, which in a file with a `settings_version` of 1 to 4 then reads as 1 once, as `settings_version` says). There is no reserved strip or mode selector. `status-mode` is a compatibility alias for the corner toggle. |
 | `shortcuts_enabled` | 0 or 1: keyboard and controller shortcuts, off by default (`shortcuts.ini`, below). Since 2.0.0-beta.1; 1.1.0-beta.1 and 1.1.0-beta.2 keep the line and have no shortcuts, 1.0.0-beta drops it on its next save |
 | `controller` | 0 or 1: start the Bluetooth helper with Grimoire (Settings > Pair > Bluetooth controller, Settings > Controller before 2.0.0-beta.2; docs/SHORTCUTS.md), off by default; it only starts while shortcuts are on too. Since 2.0.0-beta.5; versions before keep the line (from 1.0.0-beta.2 on) or drop it (1.0.0-beta), and start nothing |
 | `updates` | `stable` (releases only) or `preview` (betas too): which of Grimoire's feeds Settings > Updates checks (docs/KPM.md, Updating). Absent: by the running version (a beta or RC: preview). Since 2.0.0-beta.5; versions before keep or drop it as above |
-| `settings_version` | 4: which default-changing upgrades have run (2: the pencil and mechanical pencil defaults; 3: the ballpoint's smoothing, since 2.0.0-beta.4; 4: the pens' widths moved onto the pen-width series, since 2.1.0). Each moves a value still at its old default, in files from before its version. Version 4 goes by the pair: a tool's `size_min_mm` and `size_max_mm` move to the new default only when BOTH still equal the old default pair (pencil 0.12 and 0.32, charcoal 0.30 and 0.55, ballpoint 0.30 and 0.48, fineliner 0.28, calligraphy pen 1.75, highlighter 5.0, eraser 2.5 and 7.0, each within 0.005); a pair changed in either field stays as it is |
+| `settings_version` | 5: which default-changing upgrades have run (2: the pencil and mechanical pencil defaults; 3: the ballpoint's smoothing, since 2.0.0-beta.4; 4: the pens' widths moved onto the pen-width series, since 2.1.0; 5: the status bar small, and shown in notebooks once, since 2.3). Each moves a value still at its old default, in files from before its version. Version 5 moves `status_size` 1 (medium, the default from 2.0.0-rc.12 to 2.2) to 0 only in a file that has a `settings_version` (1 to 4): every version that wrote `status_size` wrote it too, so a file without one was written by hand and keeps the size it names. In the same files version 5 sets `status_on` to 1 once, whatever it held (#337: 0 there was 2.2's clock and battery corner turned off), after the retired `status_mode` is read, so a notebook shows the status bar on the first start after the update; `status_in_notebooks` stays as it is, a file without a `settings_version` keeps the `status_on` it names, and a file at version 5 keeps what a tap on the bar saves. Version 4 goes by the pair: a tool's `size_min_mm` and `size_max_mm` move to the new default only when BOTH still equal the old default pair (pencil 0.12 and 0.32, charcoal 0.30 and 0.55, ballpoint 0.30 and 0.48, fineliner 0.28, calligraphy pen 1.75, highlighter 5.0, eraser 2.5 and 7.0, each within 0.005); a pair changed in either field stays as it is |
 | `pen.valid`, `pen.swap`, `pen.ax`, `pen.bx`, `pen.ay`, `pen.by` | pen calibration (0/1, 0/1, then floats) |
 | `pen.panel` | `WxH`: the panel the pen calibration was made on, upright (since 1.1; below) |
 | `touch.valid`, `touch.swap`, `touch.ax`, `touch.bx`, `touch.ay`, `touch.by` | touch calibration |
@@ -2193,9 +2196,9 @@ older Grimoire keeps this file as it is.
 
 ## The trash: `root/trash/`
 
-Nothing put here is ever unlinked by Grimoire: there is no Empty (the owner cleans it over USB). Each entry is
-one rename on the same storage, so it is instant at any size. Three kinds of entry, told apart by the name
-alone:
+Grimoire unlinks nothing put here but what Files' Trash place empties (Empty trash, 2.3, below): the entries it
+listed when the user confirmed. Each entry is one rename on the same storage, so it is instant at any size. Three
+kinds of entry, told apart by the name alone:
 
 | entry | what it is | written by |
 |---|---|---|
@@ -2228,15 +2231,31 @@ restorable from Grimoire. A path with a line break in it cannot be recorded, so 
 Restore puts a file or folder back in the folder `from=` names, when that folder is still there, no import
 holds it, and it is inside Grimoire's `import/`, `templates/`, `photos/` or `fonts/` (never the folder itself,
 never `import/done` itself); a name taken there gets " 2", " 3" and so on up to " 99" (before a file's
-extension: `Holiday 2.png`). Then the record and the emptied `files-...` folder are removed: the only removal
-the trash ever sees. Anything put into that folder by hand stays there, in a folder with no record. A record
-whose `from=` is `grimoire/notebooks/<id>` over a folder named `<id>` restores that notebook, as `<id>-<time>`
-does (2.2 writes notebooks in the old form; the record form is read so a later version may write it).
+extension: `Holiday 2.png`). Then the record and the emptied `files-...` folder are removed: the only removal the
+trash sees but Empty trash's. Anything put into that folder by hand stays there, in a folder with no record. A record
+whose `from=` is `grimoire/notebooks/<id>` over a folder named `<id>` restores that notebook, as `<id>-<time>` does
+(2.2 writes notebooks in the old form; the record form is read so a later version may write it).
 
 A trash cut off by a crash before its rename leaves a `files-...` folder holding only its record, or nothing,
 while the item is still where it was. Such a folder is listed like any other; Restore removes it (the record,
 then the folder) and puts nothing back. A folder holding anything else and no record that reads is left as it
 is (not restorable from Grimoire).
+
+Empty trash (2.3) deletes the entries the Trash place listed, by name, and nothing else: an entry that comes in
+while it runs stays, and so does every dot-name. A page's file, or an entry that is a link, is one unlink of the
+name itself (a link is never followed). A folder entry is first moved, in one rename, into
+`trash/.grimoire-emptying/` under a number, and only there emptied and removed, its links removed as links; so a
+run cut short (the power, a killed process) leaves the trash with fewer entries, each listed whole, and what was
+half removed in that folder, which no listing shows and nothing restores from; the next Empty trash removes it
+first. While a restore, a delete writing a `files-...` folder or Empty trash works on a folder entry it holds an
+advisory lock on that folder (`flock`), and the others leave an entry whose lock is held; on a storage with no such
+locks nothing is held. Its count while it runs is `root/.cache/trash-emptied`, plain lines `job=`, `entries=`,
+`bytes=`, `left=` and `next=` (the request's tag, the entries removed, the bytes of their files, the names left, the
+next name to look at). A run reads a count only under its own request's tag (a count another request's runs wrote,
+such as the detached child of a session before, is not its own: it starts from the first name and writes over it),
+and Grimoire reads and removes its own when the job ends. A job the detached child finishes after Grimoire exits
+leaves the file, which the next Empty trash asked removes first. An older version lists no dot-name, so it never
+shows the folder or the file.
 
 What older versions do with the trash as 2.2 leaves it: none of them reads `trash/` at all (they only rename
 into it), so a `files-...` folder is never looked at, moved or changed by them, and their own deletes go on

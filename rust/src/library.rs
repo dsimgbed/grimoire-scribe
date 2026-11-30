@@ -3,7 +3,7 @@
 
 use crate::prelude::*;
 use crate::appicon::AppIcon;
-use crate::globalui::{gui_app_tile, gui_button, gui_chip, gui_chip_h, gui_fab, gui_gap, gui_head_h, gui_header, gui_icon_button, gui_margin, gui_popup, gui_radius, gui_row_h, gui_row_min_h, gui_select, gui_select_h, gui_status_bar, gui_status_h, gui_top_button_h, GuiPopupItem};
+use crate::globalui::{gui_app_h, gui_app_show_all, gui_app_square, gui_app_square_side, gui_button, gui_chip, gui_chip_h, gui_fab, gui_foot_rule, gui_gap, gui_hair_rule, gui_hair_rule_h, gui_head_h, gui_header, gui_icon_button, gui_margin, gui_popup, gui_radius, gui_row_h, gui_row_min_h, gui_section_break, gui_section_break_half, gui_select, gui_select_h, gui_sheet_top, gui_status_bar, gui_status_h, gui_title_rule, gui_title_rule_h, gui_top_button_h, GuiFabShape, GuiPopupItem};
 use crate::settingsmenu;
 use crate::ui::{ui_row, ui_row_page, ui_row_pager, Row as UiRow};
 use crate::browser::{BrowseMode, Browser, BrowserResult, FilesPrefs, PickSpec};
@@ -63,6 +63,9 @@ enum Modal {
     /// Settings > System > Darker lines in imported PDFs (2.2, issue #173, Rust only; a number of its own, beside the
     /// eraser's): Off, Medium, Strong, as the eraser's list
     DarkerLines = 385,
+    /// Settings > Pen > Ink edges (2.3, #320, Rust only; a number of its own, beside Darker lines'): Smooth or Solid, as
+    /// the eraser's list
+    InkEdges = 386,
     /// The home's All apps page (2.3, issue #209, Rust only; numbered past the C's sheets as Exit's)
     Apps = 301,
     /// The home's + slide-up (2.3, issue #209): New notebook, New folder, Import over Wi-Fi
@@ -190,7 +193,7 @@ const H_RECORD_CANCEL: i32 = 66;
 const H_RECORD_DISABLE: i32 = 98;
 const H_GESTURES_RESET_CONFIRM: i32 = 67;
 const H_GESTURES_RESET_CANCEL: i32 = 68;
-const H_ABOUT: i32 = 71;
+// (71 opened What's new from the bat and the title at the home's top level, #319: gone with the bat, #332)
 const H_ABOUT_CLOSE: i32 = 72;
 // (73 was Don't show this again, gone in 2.0.0: the owner's rule of 2026-11-05)
 const H_ABOUT_PREV: i32 = 74;
@@ -268,6 +271,11 @@ const H_LOOK_ICON_PAGE: i32 = 300;
 const H_SET_DARKER: i32 = 250;
 const H_DARKER_PICK: i32 = 251;
 const H_DARKER_BACK: i32 = 252;
+// Settings > Pen's Ink edges row (2.3, #320), its list's choices (arg: InkEdges' index, 0 Smooth, 1 Solid) and its
+// Back. (Numbered at the issue's number, apart from other work's ids.)
+const H_SET_INK: i32 = 320;
+const H_INK_PICK: i32 = 321;
+const H_INK_BACK: i32 = 322;
 // Settings > General's Import Kindle notebooks (2.3, issue #196): copies the Kindle's own notebooks from
 // .notebooks/ into import/ and queues them (bgwork_template.rs).
 const H_SET_KINDLE: i32 = 283;
@@ -588,6 +596,23 @@ pub struct LibraryState {
     /// packagestore.rs; 2.3, issue #236) and the screen that shows it has not been drawn again yet (a press was
     /// held: its lift comes first).
     pictures_due: bool,
+    /// What the home's last draw put where (#332): the library.home.* keys read it.
+    home: HomeDrawn,
+}
+
+/// What draw_base drew where, for the scenarios' library.home.* keys (docs/SIM.md, #332): the header's parts left
+/// to right by name (`back`, `title`, `search`, `settings`), the app row's squares left to right (Show All the last)
+/// and the lines each one's name took, each mark's name with its top row, its height and its ends, the first column
+/// and the one past its last (`title`, `break`, `light`, `foot`), the + button and the corners gui_fab drew it with, and the page arrows with the page line between them.
+#[derive(Default, Clone, Debug)]
+struct HomeDrawn {
+    header: Vec<(&'static str, Rect)>,
+    squares: Vec<Rect>,
+    label_lines: Vec<i32>,
+    marks: Vec<(&'static str, i32, i32, i32, i32)>,
+    fab: Rect,
+    fab_shape: GuiFabShape,
+    pager: [Rect; 3],
 }
 
 /// The C's S (a->lib).
@@ -614,18 +639,80 @@ pub(crate) fn bottom_h() -> i32 {
 fn margin() -> i32 {
     gui_margin()
 }
-/// The app row's height, and the width of one small app launcher in it.
+/// The app row's height: a launcher's square and the two lines its name may take (globalui.rs gui_app_h, #332).
 fn apps_h() -> i32 {
-    ui_px(200.0)
+    gui_app_h()
 }
-fn app_tile_w() -> i32 {
-    ui_px(240.0)
+/// The app row's places across a screen `aw` wide (#332): how many squares fit between the margins with at least
+/// 40 px of paper between two, the step from one square's left edge to the next, and the first one's left edge. The
+/// paper between every two squares is the same whole number of pixels, and the row is centred: its first square
+/// starts at the left margin and its last ends at the right one, give or take the few pixels whole steps leave over
+/// (fewer than the squares). Show All is the home row's last slot; the Apps page's columns are these slots.
+fn app_row_slots(aw: i32) -> (i32, i32, i32) {
+    let side = gui_app_square_side();
+    let room = aw - 2 * margin();
+    let min_gap = ui_px(40.0);
+    let n = ((room + min_gap) / (side + min_gap)).max(2);
+    let step = side + ((room - n * side) / (n - 1)).max(0);
+    (n, step, margin() + (room - (n - 1) * step - side) / 2)
+}
+/// The width an app's name may take under its square `sq` on a screen `aw` wide (#332): the row's `step`, centred on
+/// the square, held inside the margins in the first and last columns, so a long name there takes a smaller size or a
+/// second line instead of running into the margin past the rules' ends.
+fn launcher_label_w(aw: i32, sq: Rect, step: i32) -> i32 {
+    let cx = sq.x + sq.w / 2;
+    step.min(2 * (cx - margin()).min(aw - margin() - cx)).max(sq.w)
+}
+/// The home row's squares for `apps` launchers on a screen `aw` wide, left to right: as many of the apps as fit
+/// before Show All, then Show All's in the last slot, at the right margin, however few apps there are.
+fn home_row_squares(aw: i32, apps: usize) -> Vec<Rect> {
+    let (slots, step, x0) = app_row_slots(aw);
+    let side = gui_app_square_side();
+    let at = |i: i32| Rect::new(x0 + i * step, apps_top(), side, side);
+    let shown = apps.min((slots - 1).max(0) as usize) as i32;
+    (0..shown).map(at).chain(std::iter::once(at(slots - 1))).collect()
 }
 fn filters_h() -> i32 {
     gui_chip_h()
 }
+// The home's bands under the header (#332), each from the one above it, so the drawing, the hits and the marks
+// between them come from one place: the title rule, the app row, the section break, the sorting line (the chips and
+// Sort), the light rule and the cards; at the foot the foot rule, placed from the + button. The layout is the same in
+// both themes and in a folder; the status bar's size moves everything under the header with it.
+/// The app row's top: the header, the gap and the title rule's room (24 px) under it.
+fn apps_top() -> i32 {
+    top_h() + gui_gap() + ui_px(24.0)
+}
+/// The title rule's top: halfway between the foot of the header's round buttons and the app row, as much paper over
+/// it as under it (32 px of each in Gothic at 300 dpi; 36 in Classic, whose rule is thinner).
+fn title_rule_y() -> i32 {
+    let buttons_end = gui_status_h() + (head_h() + gui_top_button_h()) / 2;
+    (buttons_end + apps_top() - gui_title_rule_h()) / 2
+}
+/// The chips' and the Sort select's top: under the app row's names (their two lines' room) the section break's band,
+/// 8 px of paper, the break's tallest mark (Gothic's 32 px lozenge) and 30 px of paper.
+fn filters_top() -> i32 {
+    apps_top() + apps_h() + ui_px(8.0) + ui_px(16.0) + ui_px(16.0) + ui_px(30.0)
+}
+/// The section break's centre line: the middle of the paper between the foot of the row's lowest name (`lines`, one
+/// or two: the most any of its names took) and the chips, so it has as much paper over it as under it whatever the
+/// names take (37 px each side of Gothic's lozenge under names of one line at 300 dpi, 19 under a name of two). The
+/// chips stay where they are; Classic's line takes the same centre.
+fn section_break_cy(lines: i32) -> i32 {
+    let name_foot = apps_top() + gui_app_square_side() + crate::globalui::gui_app_label_gap() + lines.clamp(1, 2) * crate::globalui::gui_app_label_line_h();
+    (name_foot + filters_top()) / 2
+}
 fn grid_top() -> i32 {
-    top_h() + 3 * gui_gap() + apps_h() + filters_h()
+    filters_top() + filters_h() + gui_gap() + ui_px(16.0)
+}
+/// The light rule's top: halfway between the sorting line's foot and the cards.
+fn hair_rule_y() -> i32 {
+    let chips_end = filters_top() + filters_h();
+    chips_end + (grid_top() - chips_end - gui_hair_rule_h()) / 2
+}
+/// The foot rule's top: placed from the + button, so 40 px of paper stay between the rule and the button.
+fn foot_rule_y(aw: i32, ah: i32) -> i32 {
+    fab_rect(aw, ah).y - ui_px(40.0) - gui_title_rule_h()
 }
 fn card_label_h() -> i32 {
     ui_px(150.0)
@@ -636,45 +723,45 @@ fn card_label_h() -> i32 {
 struct HomeApp {
     icon: AppIcon,
     label: String,
-    /// 0 Files, 1 Share, 2 Settings, 3 Package Store, or H_APP_PKG_BASE + an index into
-    /// app_package_list().
+    /// 0 Files, 1 Share, 3 Package Store, or H_APP_PKG_BASE + an index into app_package_list(). (2 was
+    /// Settings, which the header's gear and Quick settings open: it has no launcher.)
     arg: i32,
 }
 
-/// The installed apps, most recently used first: the four built-ins and every installed app
-/// package, interleaved by settings.ini recent_apps. Packages the index no longer has are dropped;
-/// installed packages the line has not seen follow in name order. Exit is in Settings' sidebar and
-/// What's new/About are utility links on the All apps page.
+/// The home app row's and the Apps page's launchers, in order (#319): Files, Package Store and Share
+/// first, always, whatever was used last; then the installed app packages, most recently used first
+/// by settings.ini recent_apps' `pkg:` tokens, then the installed packages not used yet, in name
+/// order. recent_apps' built-in tokens are still written (store.rs settings_app_used) but order
+/// nothing; packages the index no longer has are dropped. Settings is the header's gear, Exit is in
+/// Settings' sidebar, and What's new and About are the Apps page's foot buttons.
 fn home_apps(s: &Settings) -> Vec<HomeApp> {
-    let installed = crate::apppkg::app_package_list();
-    let core = [
+    home_apps_of(s, &crate::apppkg::app_package_list())
+}
+
+/// `home_apps` over the installed packages given (app_package_list(): in name order, and the index a
+/// package launcher's arg names).
+fn home_apps_of(s: &Settings, installed: &[crate::widgetpkg::WidgetInstall]) -> Vec<HomeApp> {
+    let mut out = vec![
         HomeApp { icon: AppIcon::glyph(IconKind::Browser), label: tr("Files").to_string(), arg: 0 },
-        HomeApp { icon: AppIcon::glyph(IconKind::Share), label: tr("Share").to_string(), arg: 1 },
-        HomeApp { icon: AppIcon::glyph(IconKind::Gear), label: tr("Settings").to_string(), arg: 2 },
         HomeApp { icon: AppIcon::glyph(IconKind::Package), label: tr("Package Store").to_string(), arg: 3 },
+        HomeApp { icon: AppIcon::glyph(IconKind::Share), label: tr("Share").to_string(), arg: 1 },
     ];
-    let mut out: Vec<HomeApp> = Vec::new();
     let mut seen_pkg: Vec<usize> = Vec::new();
-    for item in settings_recent_apps(s) {
-        match item {
-            RecentApp::Core(id) => out.push(core[id as usize].clone()),
-            RecentApp::Package(id) => {
-                if let Some(i) = installed.iter().position(|p| p.id == id) {
-                    if !seen_pkg.contains(&i) {
-                        seen_pkg.push(i);
-                        let it = &installed[i];
-                        let icon = AppIcon::for_install(it);
-                        out.push(HomeApp { icon, label: it.name.clone(), arg: H_APP_PKG_BASE + i as i32 });
-                    }
-                }
+    for id in settings_package_order(s) {
+        if let Some(i) = installed.iter().position(|p| p.id == id) {
+            if !seen_pkg.contains(&i) {
+                seen_pkg.push(i);
             }
         }
     }
-    for (i, it) in installed.iter().enumerate() {
+    for i in 0..installed.len() {
         if !seen_pkg.contains(&i) {
-            let icon = AppIcon::for_install(it);
-            out.push(HomeApp { icon, label: it.name.clone(), arg: H_APP_PKG_BASE + i as i32 });
+            seen_pkg.push(i);
         }
+    }
+    for i in seen_pkg {
+        let it = &installed[i];
+        out.push(HomeApp { icon: AppIcon::for_install(it), label: it.name.clone(), arg: H_APP_PKG_BASE + i as i32 });
     }
     out
 }
@@ -700,27 +787,56 @@ fn fab_rect(aw: i32, ah: i32) -> Rect {
     Rect::new(aw - margin() - fs, ah - margin() - fs, fs, fs)
 }
 
+/// The page arrows and the "Page N of M" line between them and the + button, on the + button's centre line
+/// (#332; they were 27 px under it at 300 dpi), upright and sideways at every status bar size.
+fn pager_rects(aw: i32, ah: i32) -> (Rect, Rect, Rect) {
+    let fab = fab_rect(aw, ah);
+    let bw = ui_px(104.0);
+    let y = fab.y + (fab.h - bw) / 2;
+    let prev = Rect::new(margin(), y, bw, bw);
+    let next = Rect::new(prev.x + bw + ui_px(10.0), y, bw, bw);
+    let line = Rect::new(next.x + next.w, y, (fab.x - gui_gap() - next.x - next.w).max(0), bw);
+    (prev, next, line)
+}
+
 fn sort_rect(aw: i32) -> Rect {
     let sort_w = ui_px(400.0).min(aw / 3);
-    let fy = top_h() + 2 * gui_gap() + apps_h();
-    Rect::new(aw - margin() - sort_w, fy, sort_w, gui_select_h())
+    Rect::new(aw - margin() - sort_w, filters_top(), sort_w, gui_select_h())
+}
+
+/// The All, Notebooks and Folders chips, from the left margin, each as wide as its label and 76 px, all made as
+/// wide as one another when together they would reach the Sort select.
+fn filter_chip_rects(aw: i32) -> [Rect; 3] {
+    let labels = [tr("All"), tr("Notebooks"), tr("Folders")];
+    let gap_c = ui_px(14.0);
+    let mut w = labels.map(|label| font_measure(FontFace::Bold, ui_text_size(), label) + ui_px(76.0));
+    let total: i32 = w.iter().sum::<i32>() + gap_c * 2;
+    let available = (sort_rect(aw).x - gui_gap() - margin()).max(ui_px(240.0));
+    if total > available {
+        w = [((available - gap_c * 2) / 3).max(ui_px(80.0)); 3];
+    }
+    let mut x = margin();
+    w.map(|w| {
+        let r = Rect::new(x, filters_top(), w, filters_h());
+        x += w + gap_c;
+        r
+    })
+}
+
+/// The card in place `local` of a page (from 0, across then down).
+fn card_rect(aw: i32, ah: i32, local: i32) -> Rect {
+    let (cols, _, cw, ch) = grid_geom(aw, ah);
+    let (col, row) = (local % cols, local / cols);
+    Rect::new(margin() + col * (cw + margin()), grid_top() + row * (ch + margin()), cw, ch)
 }
 
 /// The `...` of the card at `target` on `page`: the popup menus hang from the control that opened them.
 fn card_more_rect(aw: i32, ah: i32, target: i32, page: i32) -> Rect {
-    let (cols, _, cw, ch) = grid_geom(aw, ah);
-    let pp = cols * grid_geom(aw, ah).1;
-    let local = (target - page * pp).max(0);
-    let col = local % cols;
-    let row = local / cols;
+    let (cols, rows, _, ch) = grid_geom(aw, ah);
+    let r = card_rect(aw, ah, (target - page * cols * rows).max(0));
     let th = (ch - card_label_h()).max(ui_px(120.0));
     let more = ui_px(110.0);
-    Rect::new(
-        margin() + col * (cw + margin()) + cw - more,
-        grid_top() + row * (ch + margin()) + th + ui_px(20.0),
-        more,
-        more,
-    )
+    Rect::new(r.x + r.w - more, r.y + th + ui_px(20.0), more, more)
 }
 
 fn per_page(a: &App) -> i32 {
@@ -1111,437 +1227,1003 @@ fn folder_icon_def(name: &str) -> &'static FolderIcon {
     FOLDER_ICONS.iter().find(|d| d.name == name).unwrap_or(&FOLDER_ICONS[0])
 }
 
-/// A folder's face: its icon's line art, in a 24 by 24 box scaled to r. Round joins and no grays, so the cards read
-/// at a glance under e-ink.
+/// A folder's face: its icon, in a 24 by 24 box scaled to r. Each icon is drawn in outline (#339): a line round its
+/// shape and its windows, its details drawn inside in lines as wide, by the rules below. The plain folder is filled,
+/// as the folder glyph of Files and the menus is.
 fn draw_folder_art(c: &mut Canvas, name: &str, r: Rect) {
     (folder_icon_def(name).art)(c, r);
 }
 
+// The folder icons' rules (#331, #339), in units of the 24-unit box. A silhouette is centered in the box and spans 18
+// to 20 units of its live area, 2 to 22, on its longer side, a round one 20 across. Each icon is an outline: a line
+// LINE (2 units) wide inside its edge, drawn by cutting the shape's inset (sh_inset) out of it, so the line keeps its
+// width round corners and curves; a detail inside it (a text line, a fold, a slot, a dot) is drawn in black, its
+// strokes as wide as the line. A part too narrow to hold a hollow of 1.5 inside its line (a stem, a bar, a lid, a
+// note's head, a plate, a pencil) stays solid, as does a part whose fill is what it shows (the flask's liquid). A
+// stroke or a wall of ink is never narrower than 2 units (a point of a silhouette aside), and a cut-out, a hollow or a
+// gap (the white between a detail and the line round it too) never narrower than 1.5: 12 px where an icon is drawn
+// smallest, the folder icon sheet's tiles (a box of about 193 px at 300 dpi, 8 px a unit), and 15 px on a folder's card
+// (10 px a unit or more). Outer corners are rounded by 2 units on a body and by 1 on a part 5 units across or less (a
+// lid, a tab, a spine, a band), and a point (a corner sharper than square) or an inside corner by 0.5 to 1; a cut-out
+// and the details inside it are square unless what they show is round, and a folded corner is sharp. Where two parts
+// join, one ends inside the other, or meets it on a shared edge or where both run the same way (a stem on the side of a
+// note's head where the head's outline runs straight up): nothing runs past the part it joins, a corner at a join is
+// square where its rounding would show as a notch, and no part stops short of the one it joins.
+
+/// A closed outline in units of the 24-unit box; the icons are painted from these.
+type ArtShape = Vec<(f32, f32)>;
+
+/// The icon's box in r: its left, top and the size of a unit, in px.
 fn art_box(r: Rect) -> (f32, f32, f32) {
     let s = r.w.min(r.h) as f32 / 24.0;
     (r.x as f32 + (r.w as f32 - 24.0 * s) * 0.5, r.y as f32 + (r.h as f32 - 24.0 * s) * 0.5, s)
 }
-fn art_pt(r: Rect, x: f32, y: f32) -> (f32, f32) {
+/// Fills the union of the shapes with black.
+fn art_fill(c: &mut Canvas, r: Rect, shapes: &[ArtShape]) {
+    art_paint(c, r, shapes, 0);
+}
+/// Cuts the union of the shapes out of what is drawn: paints it in the paper's white.
+fn art_cut(c: &mut Canvas, r: Rect, shapes: &[ArtShape]) {
+    art_paint(c, r, shapes, 255);
+}
+/// How many lines each pixel row of an icon is sampled on.
+const ART_ROWS: i32 = 5;
+/// Paints the union of the shapes in gray, antialiased: each pixel row is sampled on ART_ROWS lines, the shapes'
+/// spans on a line are merged, and each span covers a pixel by the part of it the span crosses, so the edges are
+/// smooth and parts that touch leave no seam.
+fn art_paint(c: &mut Canvas, r: Rect, shapes: &[ArtShape], gray: u8) {
     let (ox, oy, s) = art_box(r);
-    (ox + x * s, oy + y * s)
-}
-fn art_w(r: Rect) -> f32 {
-    (art_box(r).2 * 1.7).max(2.0)
-}
-fn art_line(c: &mut Canvas, r: Rect, x1: f32, y1: f32, x2: f32, y2: f32) {
-    art_line_w(c, r, x1, y1, x2, y2, art_w(r));
-}
-fn art_line_w(c: &mut Canvas, r: Rect, x1: f32, y1: f32, x2: f32, y2: f32, w: f32) {
-    let a = art_pt(r, x1, y1);
-    let b = art_pt(r, x2, y2);
-    canvas_line_aa(c, a.0, a.1, b.0, b.1, w, 0);
-}
-fn art_poly(c: &mut Canvas, r: Rect, pts: &[(f32, f32)], close: bool) {
-    for p in pts.windows(2) {
-        art_line(c, r, p[0].0, p[0].1, p[1].0, p[1].1);
+    let polys: Vec<ArtShape> =
+        shapes.iter().filter(|p| p.len() >= 3).map(|p| p.iter().map(|&(x, y)| (ox + x * s, oy + y * s)).collect()).collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in polys.iter().flatten() {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
     }
-    if close {
-        if let (Some(a), Some(b)) = (pts.first(), pts.last()) {
-            art_line(c, r, b.0, b.1, a.0, a.1);
-        }
+    if !(x0 <= x1 && y0 <= y1) {
+        return;
     }
-}
-fn art_rect(c: &mut Canvas, r: Rect, x: f32, y: f32, w: f32, h: f32) {
-    art_poly(c, r, &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true);
-}
-fn art_fill_rect(c: &mut Canvas, r: Rect, x: f32, y: f32, w: f32, h: f32) {
-    let (x0, y0) = art_pt(r, x, y);
-    let (x1, y1) = art_pt(r, x + w, y + h);
-    canvas_fill(c, Rect::new(x0.round() as i32, y0.round() as i32, (x1 - x0).round() as i32, (y1 - y0).round() as i32), 0);
-}
-fn art_arc(c: &mut Canvas, r: Rect, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32) {
-    let n = 32;
-    let pts: Vec<(f32, f32)> = (0..=n)
-        .map(|i| {
-            let a = a0 + (a1 - a0) * i as f32 / n as f32;
-            (cx + rx * a.cos(), cy + ry * a.sin())
-        })
-        .collect();
-    art_poly(c, r, &pts, false);
-}
-fn art_circle(c: &mut Canvas, r: Rect, cx: f32, cy: f32, rad: f32) {
-    art_arc(c, r, cx, cy, rad, rad, 0.0, std::f32::consts::TAU);
-}
-fn art_ellipse(c: &mut Canvas, r: Rect, cx: f32, cy: f32, rx: f32, ry: f32) {
-    art_arc(c, r, cx, cy, rx, ry, 0.0, std::f32::consts::TAU);
-}
-fn art_fill_poly(c: &mut Canvas, r: Rect, pts: &[(f32, f32)]) {
-    let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| art_pt(r, x, y)).collect();
-    let y0 = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor() as i32;
-    let y1 = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
-    for y in y0..=y1 {
-        let yc = y as f32 + 0.5;
-        let mut xs: Vec<f32> = Vec::new();
-        for i in 0..pts.len() {
-            let (ax, ay) = pts[i];
-            let (bx, by) = pts[(i + 1) % pts.len()];
-            if (ay <= yc && by > yc) || (by <= yc && ay > yc) {
-                xs.push(ax + (yc - ay) * (bx - ax) / (by - ay));
+    let (bx, by) = (x0.floor() as i32, y0.floor() as i32);
+    let b = rect_intersect(Rect::new(bx, by, x1.ceil() as i32 - bx + 1, y1.ceil() as i32 - by + 1), c.clip);
+    if b.w <= 0 || b.h <= 0 {
+        return;
+    }
+    let (left, right) = (b.x as f32, (b.x + b.w) as f32);
+    let weight = 1.0 / ART_ROWS as f32;
+    let mut cover = vec![0f32; b.w as usize];
+    let mut xs: Vec<f32> = Vec::new();
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    for y in b.y..b.y + b.h {
+        cover.fill(0.0);
+        for k in 0..ART_ROWS {
+            let sy = y as f32 + (k as f32 + 0.5) * weight;
+            spans.clear();
+            for p in &polys {
+                xs.clear();
+                for (i, &(ax, ay)) in p.iter().enumerate() {
+                    let (qx, qy) = p[(i + 1) % p.len()];
+                    if (ay <= sy) != (qy <= sy) {
+                        xs.push(ax + (sy - ay) * (qx - ax) / (qy - ay));
+                    }
+                }
+                xs.sort_by(f32::total_cmp);
+                spans.extend(xs.chunks_exact(2).map(|w| (w[0], w[1])));
+            }
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut run: Option<(f32, f32)> = None;
+            for &(a, e) in &spans {
+                run = match run {
+                    Some((ra, re)) if a <= re => Some((ra, re.max(e))),
+                    _ => {
+                        if let Some(done) = run {
+                            art_cover(&mut cover, left, right, done, weight);
+                        }
+                        Some((a, e))
+                    }
+                };
+            }
+            if let Some(done) = run {
+                art_cover(&mut cover, left, right, done, weight);
             }
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for pair in xs.chunks_exact(2) {
-            let xa = pair[0].round() as i32;
-            let xb = pair[1].round() as i32;
-            if xb > xa {
-                canvas_fill(c, Rect::new(xa, y, xb - xa, 1), 0);
+        let row = (y * c.stride + b.x) as usize;
+        for (p, &a) in c.px[row..row + b.w as usize].iter_mut().zip(&cover) {
+            if a > 0.0 {
+                let a = a.min(1.0);
+                *p = (*p as f32 + (gray as f32 - *p as f32) * a + 0.5) as u8;
             }
         }
     }
 }
-fn art_fill_circle(c: &mut Canvas, r: Rect, cx: f32, cy: f32, rad: f32) {
-    art_fill_ellipse(c, r, cx, cy, rad, rad);
-}
-fn art_fill_ellipse(c: &mut Canvas, r: Rect, cx: f32, cy: f32, rx: f32, ry: f32) {
-    let n = 28;
-    let pts: Vec<(f32, f32)> = (0..n)
-        .map(|i| {
-            let a = std::f32::consts::TAU * i as f32 / n as f32;
-            (cx + rx * a.cos(), cy + ry * a.sin())
-        })
-        .collect();
-    art_fill_poly(c, r, &pts);
-}
-fn art_round_rect(c: &mut Canvas, r: Rect, x: f32, y: f32, w: f32, h: f32, rad: f32) {
-    use std::f32::consts::{FRAC_PI_2, PI, TAU};
-    art_line(c, r, x + rad, y, x + w - rad, y);
-    art_line(c, r, x + w, y + rad, x + w, y + h - rad);
-    art_line(c, r, x + w - rad, y + h, x + rad, y + h);
-    art_line(c, r, x, y + h - rad, x, y + rad);
-    art_arc(c, r, x + rad, y + rad, rad, rad, PI, PI + FRAC_PI_2);
-    art_arc(c, r, x + w - rad, y + rad, rad, rad, PI + FRAC_PI_2, TAU);
-    art_arc(c, r, x + w - rad, y + h - rad, rad, rad, 0.0, FRAC_PI_2);
-    art_arc(c, r, x + rad, y + h - rad, rad, rad, FRAC_PI_2, PI);
-}
-fn art_star_shape(c: &mut Canvas, r: Rect, cx: f32, cy: f32, outer: f32, inner: f32) {
-    use std::f32::consts::PI;
-    let mut pts = Vec::new();
-    for i in 0..10 {
-        let rad = if i % 2 == 0 { outer } else { inner };
-        let a = -PI / 2.0 + i as f32 * PI / 5.0;
-        pts.push((cx + rad * a.cos(), cy + rad * a.sin()));
+/// Adds a span from a to e, at the weight given, to the cover of a row of pixels that starts at left.
+fn art_cover(cover: &mut [f32], left: f32, right: f32, (a, e): (f32, f32), weight: f32) {
+    let (a, e) = (a.max(left), e.min(right));
+    if e <= a {
+        return;
     }
-    art_poly(c, r, &pts, true);
-}
-fn art_heart_shape(c: &mut Canvas, r: Rect) {
-    use std::f32::consts::TAU;
-    let mut pts = Vec::new();
-    for i in 0..=64 {
-        let t = TAU * i as f32 / 64.0;
-        let x = 16.0 * t.sin().powi(3);
-        let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
-        pts.push((12.0 + x * 0.5, 8.0 - y * 0.65));
+    let first = (a - left).floor() as usize;
+    let end = ((e - left).ceil() as usize).min(cover.len());
+    for (i, v) in cover.iter_mut().enumerate().take(end).skip(first) {
+        let px = left + i as f32;
+        *v += (e.min(px + 1.0) - a.max(px)).max(0.0) * weight;
     }
-    art_poly(c, r, &pts, true);
 }
 
-fn art_folder(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(2.5, 20.5), (2.5, 7.0), (8.5, 7.0), (10.5, 9.5), (21.5, 9.5), (21.5, 20.5)], true);
-}
-fn art_notebook(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 5.0, 2.5, 14.0, 19.0);
-    art_line(c, r, 8.5, 2.5, 8.5, 21.5);
-    for y in [6.5, 11.5, 16.5] {
-        art_fill_circle(c, r, 5.0, y, 0.9);
-    }
-    art_line(c, r, 11.0, 7.5, 16.0, 7.5);
-    art_line(c, r, 11.0, 12.0, 16.0, 12.0);
-}
-fn art_book(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(12.0, 6.5), (4.0, 4.5), (4.0, 17.5), (12.0, 19.5)], true);
-    art_poly(c, r, &[(12.0, 6.5), (20.0, 4.5), (20.0, 17.5), (12.0, 19.5)], true);
-    art_line(c, r, 12.0, 6.5, 12.0, 19.5);
-    art_line(c, r, 6.5, 8.5, 10.0, 9.5);
-    art_line(c, r, 6.5, 11.5, 10.0, 12.5);
-    art_line(c, r, 14.0, 9.5, 17.5, 8.5);
-    art_line(c, r, 14.0, 12.5, 17.5, 11.5);
-}
-fn art_library(c: &mut Canvas, r: Rect) {
-    art_line(c, r, 2.5, 20.5, 21.5, 20.5);
-    art_rect(c, r, 4.0, 6.0, 4.0, 14.0);
-    art_rect(c, r, 9.0, 9.0, 4.0, 11.0);
-    art_rect(c, r, 14.0, 4.0, 4.0, 16.0);
-    art_line(c, r, 4.0, 9.0, 8.0, 9.0);
-    art_line(c, r, 9.0, 12.0, 13.0, 12.0);
-    art_line(c, r, 14.0, 7.0, 18.0, 7.0);
-}
-fn art_documents(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 7.5, 2.5, 10.0, 15.0);
-    art_poly(c, r, &[(4.5, 6.5), (14.5, 6.5), (14.5, 12.0), (12.0, 12.0), (12.0, 21.5), (4.5, 21.5)], true);
-    art_line(c, r, 7.5, 10.5, 11.5, 10.5);
-    art_line(c, r, 7.5, 13.5, 11.5, 13.5);
-    art_line(c, r, 7.5, 16.5, 11.5, 16.5);
-}
-fn art_notes(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 4.0, 2.5, 16.0, 19.0);
-    art_line(c, r, 8.0, 8.0, 16.0, 8.0);
-    art_line(c, r, 8.0, 12.0, 16.0, 12.0);
-    art_line(c, r, 8.0, 16.0, 13.0, 16.0);
-}
-fn art_journal(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 5.0, 2.5, 14.0, 19.0);
-    art_line(c, r, 8.5, 2.5, 8.5, 21.5);
-    art_poly(c, r, &[(13.5, 2.5), (18.0, 2.5), (18.0, 9.5), (15.75, 7.75), (13.5, 9.5)], true);
-}
-fn art_calendar(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 5.0, 18.0, 16.5);
-    art_line(c, r, 3.0, 9.0, 21.0, 9.0);
-    art_line(c, r, 8.0, 2.5, 8.0, 7.0);
-    art_line(c, r, 16.0, 2.5, 16.0, 7.0);
-    for (x, y) in [(7.0, 12.0), (12.0, 12.0), (17.0, 12.0), (7.0, 16.0), (12.0, 16.0)] {
-        art_fill_circle(c, r, x, y, 1.0);
+fn art_unit(dx: f32, dy: f32) -> (f32, f32, f32) {
+    let len = (dx * dx + dy * dy).sqrt();
+    if len > 0.0 {
+        (dx / len, dy / len, len)
+    } else {
+        (0.0, 0.0, 0.0)
     }
 }
-fn art_home(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(2.0, 11.5), (12.0, 3.0), (22.0, 11.5)], false);
-    art_poly(c, r, &[(5.0, 10.0), (5.0, 21.0), (19.0, 21.0), (19.0, 10.0)], false);
-    art_rect(c, r, 10.0, 15.0, 4.0, 6.0);
-}
-fn art_school(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(12.0, 2.5), (22.0, 8.0), (12.0, 13.5), (2.0, 8.0)], true);
-    art_line(c, r, 6.0, 10.5, 6.0, 16.0);
-    art_line(c, r, 18.0, 10.5, 18.0, 16.0);
-    art_line(c, r, 6.0, 16.0, 18.0, 16.0);
-    art_line(c, r, 21.0, 9.0, 21.0, 16.0);
-    art_fill_circle(c, r, 21.0, 17.0, 1.0);
-}
-fn art_work(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 8.0, 18.0, 12.0);
-    art_poly(c, r, &[(9.0, 8.0), (9.0, 5.0), (15.0, 5.0), (15.0, 8.0)], false);
-    art_line(c, r, 3.0, 13.0, 21.0, 13.0);
-    art_rect(c, r, 10.0, 12.0, 4.0, 3.5);
-}
-fn art_archive(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 5.0, 18.0, 4.5);
-    art_rect(c, r, 4.5, 9.5, 15.0, 11.0);
-    art_line(c, r, 9.0, 14.0, 15.0, 14.0);
-    art_line(c, r, 12.0, 9.5, 12.0, 14.0);
-}
-fn art_photos(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 4.0, 18.0, 16.0);
-    art_poly(c, r, &[(5.0, 17.5), (9.0, 11.0), (12.0, 15.0), (15.0, 10.0), (19.0, 17.5)], false);
-    art_fill_circle(c, r, 8.0, 8.0, 1.4);
-}
-fn art_camera(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 8.0, 18.0, 11.5);
-    art_poly(c, r, &[(8.0, 8.0), (9.5, 5.5), (14.5, 5.5), (16.0, 8.0)], false);
-    art_circle(c, r, 12.0, 13.75, 3.4);
-    art_fill_circle(c, r, 17.5, 10.5, 1.2);
-}
-fn art_music(c: &mut Canvas, r: Rect) {
-    art_fill_ellipse(c, r, 7.5, 18.0, 2.6, 1.9);
-    art_fill_ellipse(c, r, 18.5, 16.0, 2.6, 1.9);
-    art_line(c, r, 10.0, 18.0, 10.0, 6.0);
-    art_line(c, r, 21.0, 16.0, 21.0, 4.0);
-    art_line(c, r, 10.0, 9.0, 21.0, 7.0);
-    art_line(c, r, 10.0, 6.0, 21.0, 4.0);
-    art_line(c, r, 21.0, 4.0, 21.0, 7.0);
-}
-fn art_headphones(c: &mut Canvas, r: Rect) {
-    art_arc(c, r, 12.0, 13.0, 9.0, 9.0, std::f32::consts::PI, std::f32::consts::TAU);
-    art_rect(c, r, 2.5, 13.0, 4.5, 7.0);
-    art_rect(c, r, 17.0, 13.0, 4.5, 7.0);
-}
-fn art_video(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 2.0, 5.0, 20.0, 14.0);
-    art_fill_poly(c, r, &[(9.5, 8.5), (9.5, 15.5), (16.0, 12.0)]);
-}
-fn art_art(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 12.0, 12.0, 8.5);
-    for (x, y) in [(7.5, 8.0), (12.0, 6.5), (16.5, 8.5), (7.0, 14.0)] {
-        art_fill_circle(c, r, x, y, 1.2);
-    }
-    art_circle(c, r, 16.5, 16.5, 2.0);
-}
-fn art_writing(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(4.0, 17.0), (14.5, 6.5), (17.5, 9.5), (7.0, 20.0)], true);
-    art_poly(c, r, &[(4.0, 17.0), (7.0, 20.0), (2.5, 21.5)], true);
-    art_line(c, r, 13.5, 10.5, 16.5, 7.5);
-}
-fn art_code(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(8.0, 5.0), (2.0, 12.0), (8.0, 19.0)], false);
-    art_poly(c, r, &[(16.0, 5.0), (22.0, 12.0), (16.0, 19.0)], false);
-    art_line(c, r, 14.0, 4.5, 10.0, 19.5);
-}
-fn art_science(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(9.0, 3.0), (9.0, 8.5), (4.0, 19.5), (20.0, 19.5), (15.0, 8.5), (15.0, 3.0)], false);
-    art_line(c, r, 7.0, 14.0, 17.0, 14.0);
-    art_circle(c, r, 10.0, 17.0, 1.0);
-    art_circle(c, r, 14.0, 16.5, 1.3);
-}
-fn art_math(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 5.0, 2.0, 14.0, 20.0);
-    art_rect(c, r, 7.5, 4.5, 9.0, 3.5);
-    for row in 0..4 {
-        for col in 0..3 {
-            art_fill_rect(c, r, 7.5 + col as f32 * 3.4, 10.5 + row as f32 * 2.8, 2.0, 2.0);
+/// A polygon with its corners rounded, each by its own radius: (x, y, radius).
+fn sh_round(pts: &[(f32, f32, f32)]) -> ArtShape {
+    use std::f32::consts::{PI, TAU};
+    let n = pts.len();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (px, py, rad) = pts[i];
+        let (ax, ay, _) = pts[(i + n - 1) % n];
+        let (bx, by, _) = pts[(i + 1) % n];
+        let (ux, uy, la) = art_unit(ax - px, ay - py);
+        let (vx, vy, lb) = art_unit(bx - px, by - py);
+        let half = (ux * vx + uy * vy).clamp(-1.0, 1.0).acos() * 0.5;
+        if rad <= 0.0 || la == 0.0 || lb == 0.0 || half.sin() < 1e-3 || half > PI / 2.0 - 1e-3 {
+            out.push((px, py));
+            continue;
+        }
+        // the arc's ends on the two sides, no further along either than half of it
+        let d = (rad / half.tan()).min(la * 0.5).min(lb * 0.5);
+        let rr = d * half.tan();
+        let (wx, wy, _) = art_unit(ux + vx, uy + vy);
+        let (cx, cy) = (px + wx * rr / half.sin(), py + wy * rr / half.sin());
+        let a0 = (py + uy * d - cy).atan2(px + ux * d - cx);
+        let mut da = (py + vy * d - cy).atan2(px + vx * d - cx) - a0;
+        if da > PI {
+            da -= TAU;
+        } else if da < -PI {
+            da += TAU;
+        }
+        let steps = ((da.abs() / (PI / 16.0)).ceil() as usize).max(2);
+        for k in 0..=steps {
+            let a = a0 + da * k as f32 / steps as f32;
+            out.push((cx + rr * a.cos(), cy + rr * a.sin()));
         }
     }
+    out
 }
-fn art_language(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 12.0, 12.0, 9.0);
-    art_ellipse(c, r, 12.0, 12.0, 4.0, 9.0);
-    art_line(c, r, 3.0, 12.0, 21.0, 12.0);
-    art_line(c, r, 4.2, 7.5, 19.8, 7.5);
-    art_line(c, r, 4.2, 16.5, 19.8, 16.5);
+/// A plain polygon.
+fn sh_poly(pts: &[(f32, f32)]) -> ArtShape {
+    pts.to_vec()
 }
-fn art_star(c: &mut Canvas, r: Rect) {
-    art_star_shape(c, r, 12.0, 12.0, 9.5, 4.0);
+/// A rectangle with its corners rounded by rad.
+fn sh_rect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> ArtShape {
+    sh_round(&[(x, y, rad), (x + w, y, rad), (x + w, y + h, rad), (x, y + h, rad)])
 }
-fn art_heart(c: &mut Canvas, r: Rect) {
-    art_heart_shape(c, r);
+/// An ellipse.
+fn sh_oval(cx: f32, cy: f32, rx: f32, ry: f32) -> ArtShape {
+    (0..64)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 64.0;
+            (cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect()
 }
-fn art_recipes(c: &mut Canvas, r: Rect) {
-    art_arc(c, r, 12.0, 15.0, 7.0, 8.5, std::f32::consts::PI, std::f32::consts::TAU);
-    art_line(c, r, 5.0, 15.0, 5.0, 19.0);
-    art_line(c, r, 19.0, 15.0, 19.0, 19.0);
-    art_line(c, r, 5.0, 19.0, 19.0, 19.0);
-    art_line(c, r, 9.0, 15.0, 9.0, 19.0);
-    art_line(c, r, 12.0, 15.0, 12.0, 19.0);
-    art_line(c, r, 15.0, 15.0, 15.0, 19.0);
+fn sh_disc(cx: f32, cy: f32, rad: f32) -> ArtShape {
+    sh_oval(cx, cy, rad, rad)
 }
-fn art_health(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 12.0, 12.0, 8.5);
-    let w = art_w(r) * 1.8;
-    art_line_w(c, r, 12.0, 6.5, 12.0, 17.5, w);
-    art_line_w(c, r, 6.5, 12.0, 17.5, 12.0, w);
+/// The band between the circles of radius r_in and r_out about (cx, cy), from angle a0 to a1 in degrees (clockwise
+/// from three o'clock, as y grows down); its ends are square. A full ring (a1 - a0 of 360) ends on exactly the
+/// points it starts from, so the seam where its outline turns back is two edges that always cancel.
+fn sh_band(cx: f32, cy: f32, r_out: f32, r_in: f32, a0: f32, a1: f32) -> ArtShape {
+    let n = (((a1 - a0).abs() / 5.0).ceil() as usize).max(2);
+    let full = (a1 - a0).abs() >= 360.0;
+    let at = |rad: f32, k: usize| {
+        let k = if full && k == n { 0 } else { k };
+        let a = (a0 + (a1 - a0) * k as f32 / n as f32).to_radians();
+        (cx + rad * a.cos(), cy + rad * a.sin())
+    };
+    let mut out: ArtShape = (0..=n).map(|k| at(r_out, k)).collect();
+    out.extend((0..=n).rev().map(|k| at(r_in, k)));
+    out
 }
-fn art_fitness(c: &mut Canvas, r: Rect) {
-    art_line(c, r, 8.0, 12.0, 16.0, 12.0);
-    art_rect(c, r, 4.5, 7.0, 3.0, 10.0);
-    art_rect(c, r, 16.5, 7.0, 3.0, 10.0);
-    art_rect(c, r, 7.5, 9.0, 1.8, 6.0);
-    art_rect(c, r, 14.7, 9.0, 1.8, 6.0);
-}
-fn art_finance(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 12.0, 12.0, 9.0);
-    art_line(c, r, 12.0, 7.0, 12.0, 17.0);
-    art_poly(c, r, &[(15.0, 9.0), (10.0, 9.0), (10.0, 12.0), (14.0, 12.0), (14.0, 15.0), (9.0, 15.0)], false);
-}
-fn art_travel(c: &mut Canvas, r: Rect) {
-    art_poly(
-        c,
-        r,
-        &[(2.0, 12.0), (6.0, 12.0), (11.0, 4.0), (13.0, 4.0), (12.0, 12.0), (19.0, 12.0), (21.0, 14.5), (13.0, 14.5), (11.0, 20.0), (9.0, 20.0), (9.0, 14.5), (3.0, 14.5)],
-        true,
-    );
-}
-fn art_map(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(2.0, 5.0), (8.0, 3.0), (16.0, 5.0), (22.0, 3.0), (22.0, 19.0), (16.0, 21.0), (8.0, 19.0), (2.0, 21.0)], true);
-    art_line(c, r, 8.0, 3.0, 8.0, 19.0);
-    art_line(c, r, 16.0, 5.0, 16.0, 21.0);
-}
-fn art_mail(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 6.0, 18.0, 12.0);
-    art_poly(c, r, &[(3.0, 6.0), (12.0, 13.0), (21.0, 6.0)], false);
-}
-fn art_gift(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 3.0, 9.0, 18.0, 11.0);
-    art_rect(c, r, 2.0, 6.0, 20.0, 3.5);
-    art_line(c, r, 12.0, 6.0, 12.0, 20.0);
-    art_circle(c, r, 8.5, 4.5, 2.2);
-    art_circle(c, r, 15.5, 4.5, 2.2);
-}
-fn art_games(c: &mut Canvas, r: Rect) {
-    art_poly(
-        c,
-        r,
-        &[(6.0, 8.0), (18.0, 8.0), (21.0, 11.0), (21.0, 16.0), (18.0, 19.0), (16.0, 19.0), (14.0, 16.0), (10.0, 16.0), (8.0, 19.0), (6.0, 19.0), (3.0, 16.0), (3.0, 11.0)],
-        true,
-    );
-    art_line(c, r, 6.0, 13.5, 10.0, 13.5);
-    art_line(c, r, 8.0, 11.5, 8.0, 15.5);
-    art_fill_circle(c, r, 16.0, 12.5, 1.1);
-    art_fill_circle(c, r, 18.0, 15.0, 1.1);
-}
-fn art_film(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 5.0, 2.0, 14.0, 20.0);
-    art_line(c, r, 9.0, 2.0, 9.0, 22.0);
-    art_line(c, r, 15.0, 2.0, 15.0, 22.0);
-    for y in [4.2, 8.2, 12.2, 16.2, 20.0] {
-        art_fill_rect(c, r, 6.0, y, 1.8, 1.8);
-        art_fill_rect(c, r, 16.2, y, 1.8, 1.8);
+/// A stroke w wide from (x1, y1) to (x2, y2), its ends round.
+fn sh_bar(x1: f32, y1: f32, x2: f32, y2: f32, w: f32) -> ArtShape {
+    let a = (y2 - y1).atan2(x2 - x1);
+    let half = w * 0.5;
+    let mut out = Vec::new();
+    for (x, y, from) in [(x1, y1, a + std::f32::consts::FRAC_PI_2), (x2, y2, a - std::f32::consts::FRAC_PI_2)] {
+        for k in 0..=16 {
+            let t = from + std::f32::consts::PI * k as f32 / 16.0;
+            out.push((x + half * t.cos(), y + half * t.sin()));
+        }
     }
+    out
 }
-fn art_garden(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(4.0, 20.0), (4.5, 12.0), (9.0, 6.0), (16.0, 4.0), (20.0, 4.0), (19.5, 12.0), (15.0, 18.0), (9.5, 20.0)], true);
-    art_line(c, r, 4.0, 20.0, 12.0, 12.0);
-    art_line(c, r, 8.0, 16.0, 7.0, 11.0);
-    art_line(c, r, 12.0, 12.0, 16.5, 8.0);
+/// A stroke w wide from (x1, y1) to (x2, y2), its ends square.
+fn sh_strip(x1: f32, y1: f32, x2: f32, y2: f32, w: f32) -> ArtShape {
+    let (ux, uy, _) = art_unit(x2 - x1, y2 - y1);
+    let (nx, ny) = (-uy * w * 0.5, ux * w * 0.5);
+    vec![(x1 + nx, y1 + ny), (x2 + nx, y2 + ny), (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)]
 }
-fn art_pets(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 6.0, 9.0, 2.2);
-    art_circle(c, r, 10.0, 5.8, 2.2);
-    art_circle(c, r, 14.0, 5.8, 2.2);
-    art_circle(c, r, 18.0, 9.0, 2.2);
-    art_ellipse(c, r, 12.0, 16.0, 5.2, 3.6);
+/// A stroke w wide through the points (two or more), its ends square and its turns mitered.
+fn sh_path(pts: &[(f32, f32)], w: f32) -> ArtShape {
+    let n = pts.len();
+    let normal = |i: usize, j: usize| {
+        let (ux, uy, _) = art_unit(pts[j].0 - pts[i].0, pts[j].1 - pts[i].1);
+        (-uy, ux)
+    };
+    // each point's offset to the stroke's one side: along the mean of its segments' normals, out to w / 2 from each
+    let offs: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let (ax, ay) = if i > 0 { normal(i - 1, i) } else { normal(0, 1) };
+            let (bx, by) = if i + 1 < n { normal(i, i + 1) } else { (ax, ay) };
+            let (mx, my, _) = art_unit(ax + bx, ay + by);
+            let k = w * 0.5 / (mx * ax + my * ay).max(0.25);
+            (mx * k, my * k)
+        })
+        .collect();
+    let mut out: ArtShape = pts.iter().zip(&offs).map(|(&(x, y), &(dx, dy))| (x + dx, y + dy)).collect();
+    out.extend(pts.iter().zip(&offs).rev().map(|(&(x, y), &(dx, dy))| (x - dx, y - dy)));
+    out
 }
-fn art_baby(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 12.0, 16.0, 4.2);
-    art_ellipse(c, r, 12.0, 10.5, 6.2, 2.6);
-    art_circle(c, r, 12.0, 6.5, 2.2);
+/// A leaf from (x1, y1) to (x2, y2), w wide at its middle: two arcs that meet in points.
+fn sh_leaf(x1: f32, y1: f32, x2: f32, y2: f32, w: f32) -> ArtShape {
+    let (ux, uy, len) = art_unit(x2 - x1, y2 - y1);
+    let n = 24;
+    let at = |k: usize, side: f32| {
+        let t = k as f32 / n as f32;
+        let off = (std::f32::consts::PI * t).sin() * w * 0.5 * side;
+        (x1 + ux * len * t - uy * off, y1 + uy * len * t + ux * off)
+    };
+    let mut out: ArtShape = (0..=n).map(|k| at(k, 1.0)).collect();
+    out.extend((1..n).rev().map(|k| at(k, -1.0)));
+    out
 }
-fn art_tools(c: &mut Canvas, r: Rect) {
-    art_poly(c, r, &[(3.0, 8.5), (3.0, 5.0), (11.0, 5.0), (11.0, 8.5)], true);
-    art_poly(c, r, &[(6.5, 8.5), (8.5, 8.5), (18.5, 20.5), (16.5, 21.5)], true);
+/// The shape turned by deg degrees (clockwise on the screen) about (cx, cy).
+fn sh_turn(s: ArtShape, cx: f32, cy: f32, deg: f32) -> ArtShape {
+    let (sin, cos) = deg.to_radians().sin_cos();
+    s.into_iter()
+        .map(|(x, y)| {
+            let (dx, dy) = (x - cx, y - cy);
+            (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        })
+        .collect()
 }
-fn art_lock(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 5.0, 10.0, 14.0, 11.5);
-    art_arc(c, r, 12.0, 10.0, 4.5, 4.5, std::f32::consts::PI, std::f32::consts::TAU);
-    art_fill_circle(c, r, 12.0, 15.0, 1.3);
-    art_line(c, r, 12.0, 16.0, 12.0, 18.5);
+/// The shape moved by (dx, dy).
+fn sh_move(s: ArtShape, dx: f32, dy: f32) -> ArtShape {
+    s.into_iter().map(|(x, y)| (x + dx, y + dy)).collect()
 }
-fn art_key(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 7.0, 8.0, 3.5);
-    art_line(c, r, 9.5, 10.5, 20.5, 21.5);
-    art_line(c, r, 16.5, 17.5, 19.5, 14.5);
-    art_line(c, r, 18.5, 19.5, 21.5, 16.5);
+
+/// The width of an outline icon's line, in units: every line, and every stroke of a detail drawn inside one.
+const LINE: f32 = 2.0;
+
+/// The signed area of a closed outline: positive when it runs clockwise on the screen.
+fn sh_area(p: &[(f32, f32)]) -> f32 {
+    let n = p.len();
+    (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f32>() * 0.5
 }
-fn art_cloud(c: &mut Canvas, r: Rect) {
-    art_poly(
+/// Where the segments a-b and c-e cross inside both (not at an end): how far along a-b, and the point.
+fn sh_cross(a: (f32, f32), b: (f32, f32), c: (f32, f32), e: (f32, f32)) -> Option<(f32, (f32, f32))> {
+    let (rx, ry, sx, sy) = (b.0 - a.0, b.1 - a.1, e.0 - c.0, e.1 - c.1);
+    let den = rx * sy - ry * sx;
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let (qx, qy) = (c.0 - a.0, c.1 - a.1);
+    let (t, u) = ((qx * sy - qy * sx) / den, (qx * ry - qy * rx) / den);
+    let inside = |v: f32| v > 1e-5 && v < 1.0 - 1e-5;
+    (inside(t) && inside(u)).then_some((t, (a.0 + rx * t, a.1 + ry * t)))
+}
+/// The first place a closed outline crosses itself: the starts of the two segments (i before j), and the crossing
+/// nearest the start of segment i.
+fn sh_first_cross(q: &[(f32, f32)]) -> Option<(usize, usize, (f32, f32))> {
+    let m = q.len();
+    for i in 0..m.saturating_sub(1) {
+        let mut best: Option<(f32, usize, (f32, f32))> = None;
+        for j in i + 2..m {
+            if i == 0 && j == m - 1 {
+                continue;
+            }
+            if let Some((t, x)) = sh_cross(q[i], q[i + 1], q[j], q[(j + 1) % m]) {
+                if best.is_none_or(|b| t < b.0) {
+                    best = Some((t, j, x));
+                }
+            }
+        }
+        if let Some((_, j, x)) = best {
+            return Some((i, j, x));
+        }
+    }
+    None
+}
+/// The part of a shape more than d inside its edge, as the closed outlines that bound it: each edge moved in by d,
+/// parallel to itself (so an arc keeps its centre and a corner rounded by more than d stays round), a corner that
+/// turns inward rounded by d about its point, and the loops where the moved edges cross (at a point, or along a part
+/// thinner than 2 d) left out. An outline icon cuts its hollow with it, so its line is d wide all round, the same at
+/// every size.
+fn sh_inset(s: &ArtShape, d: f32) -> Vec<ArtShape> {
+    use std::f32::consts::PI;
+    let mut p: Vec<(f32, f32)> = Vec::with_capacity(s.len());
+    for &q in s {
+        if p.last().is_none_or(|l| (l.0 - q.0).abs() + (l.1 - q.1).abs() > 1e-4) {
+            p.push(q);
+        }
+    }
+    while p.len() > 2 && (p[0].0 - p[p.len() - 1].0).abs() + (p[0].1 - p[p.len() - 1].1).abs() <= 1e-4 {
+        p.pop();
+    }
+    let n = p.len();
+    let area = sh_area(&p);
+    if n < 3 || area.abs() < 1e-6 {
+        return Vec::new();
+    }
+    let sg = area.signum();
+    // each edge's normal, pointing into the shape
+    let nrm: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let (ux, uy, _) = art_unit(p[(i + 1) % n].0 - p[i].0, p[(i + 1) % n].1 - p[i].1);
+            (-uy * sg, ux * sg)
+        })
+        .collect();
+    let mut q: ArtShape = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let ((ax, ay), (bx, by), (px, py)) = (nrm[(i + n - 1) % n], nrm[i], p[i]);
+        let (cross, dot) = (ax * by - ay * bx, ax * bx + ay * by);
+        let turn = cross.atan2(dot);
+        if turn * sg < -0.05 {
+            // a corner turning inward: the hollow keeps d from its point, so it turns on a round about it
+            let a0 = ay.atan2(ax);
+            let steps = ((turn.abs() / (PI / 16.0)).ceil() as usize).max(1);
+            for k in 0..=steps {
+                let a = a0 + turn * k as f32 / steps as f32;
+                q.push((px + d * a.cos(), py + d * a.sin()));
+            }
+        } else if dot > -0.5 {
+            // where the two moved edges meet
+            let k = d / (1.0 + dot);
+            q.push((px + (ax + bx) * k, py + (ay + by) * k));
+        } else {
+            // a sharp point: both moved edges' ends; where they cross is found below
+            q.push((px + ax * d, py + ay * d));
+            q.push((px + bx * d, py + by * d));
+        }
+    }
+    // the moved edges cross where the shape is thinner than 2 d or turns sharper than they can follow: each crossing
+    // closes a loop, left out when it runs the wrong way round (a part that is gone), kept as a piece of its own
+    // otherwise (the hollow parted in two)
+    let eps = 1e-4;
+    let mut done = Vec::new();
+    let mut work = vec![q];
+    while let Some(mut q) = work.pop() {
+        while let Some((i, j, x)) = sh_first_cross(&q) {
+            let inner: ArtShape = std::iter::once(x).chain(q[i + 1..=j].iter().copied()).collect();
+            let outer: ArtShape = q[..=i].iter().copied().chain(std::iter::once(x)).chain(q[j + 1..].iter().copied()).collect();
+            let (ai, ao) = (sh_area(&inner) * sg, sh_area(&outer) * sg);
+            if ai <= eps {
+                q = outer;
+            } else if ao <= eps {
+                q = inner;
+            } else {
+                work.push(inner);
+                q = outer;
+            }
+        }
+        if sh_area(&q) * sg > eps {
+            done.push(q);
+        }
+    }
+    done
+}
+/// The part of a shape where a x + b y + c is not negative: the shape cut by a straight line.
+fn sh_clip(s: &ArtShape, a: f32, b: f32, c: f32) -> ArtShape {
+    let n = s.len();
+    let side = |p: (f32, f32)| a * p.0 + b * p.1 + c;
+    let mut out = Vec::with_capacity(n + 2);
+    for i in 0..n {
+        let (p, q) = (s[i], s[(i + 1) % n]);
+        let (fp, fq) = (side(p), side(q));
+        if fp >= 0.0 {
+            out.push(p);
+        }
+        if (fp >= 0.0) != (fq >= 0.0) {
+            let t = fp / (fp - fq);
+            out.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t));
+        }
+    }
+    out
+}
+/// The part of a shape inside a convex one.
+fn sh_within(s: &ArtShape, convex: &ArtShape) -> ArtShape {
+    let sg = sh_area(convex).signum();
+    let n = convex.len();
+    let mut out = s.clone();
+    for i in 0..n {
+        let (p, q) = (convex[i], convex[(i + 1) % n]);
+        let (nx, ny) = (-(q.1 - p.1) * sg, (q.0 - p.0) * sg);
+        out = sh_clip(&out, nx, ny, -(nx * p.0 + ny * p.1));
+        if out.len() < 3 {
+            return Vec::new();
+        }
+    }
+    out
+}
+/// The points of the arc of radius rad about (cx, cy) from angle a0 to a1 (degrees, clockwise from three o'clock as
+/// y grows down; a1 past a0).
+fn sh_arc(cx: f32, cy: f32, rad: f32, a0: f32, a1: f32) -> ArtShape {
+    let steps = (((a1 - a0).abs() / 5.0).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|k| {
+            let a = (a0 + (a1 - a0) * k as f32 / steps as f32).to_radians();
+            (cx + rad * a.cos(), cy + rad * a.sin())
+        })
+        .collect()
+}
+/// The outer edge of overlapping discs (cx, cy, radius) taken clockwise one after another: the first from the angle
+/// `from` (degrees, as sh_arc's), each on to where its circle crosses the next one's (of their two crossings, the one
+/// farther from the discs' middle), the last to the angle `to`. An open path: the caller closes it.
+fn sh_puffs(discs: &[(f32, f32, f32)], from: f32, to: f32) -> ArtShape {
+    let k = discs.len() as f32;
+    let (mx, my) = (discs.iter().map(|d| d.0).sum::<f32>() / k, discs.iter().map(|d| d.1).sum::<f32>() / k);
+    let mut out = Vec::new();
+    let mut a0 = from;
+    for (i, &(cx, cy, rad)) in discs.iter().enumerate() {
+        let mut a1 = to;
+        let mut meet = None;
+        if let Some(&(ex, ey, er)) = discs.get(i + 1) {
+            let (ux, uy, dist) = art_unit(ex - cx, ey - cy);
+            let along = (rad * rad - er * er + dist * dist) / (2.0 * dist);
+            let off = (rad * rad - along * along).max(0.0).sqrt();
+            let (bx, by) = (cx + ux * along, cy + uy * along);
+            let far = |p: (f32, f32)| (p.0 - mx).powi(2) + (p.1 - my).powi(2);
+            let (x0, x1) = ((bx - uy * off, by + ux * off), (bx + uy * off, by - ux * off));
+            let x = if far(x0) > far(x1) { x0 } else { x1 };
+            a1 = (x.1 - cy).atan2(x.0 - cx).to_degrees();
+            meet = Some((x, (x.1 - ey).atan2(x.0 - ex).to_degrees()));
+        }
+        while a1 < a0 {
+            a1 += 360.0;
+        }
+        out.extend(sh_arc(cx, cy, rad, a0, a1));
+        if let Some((_, next)) = meet {
+            a0 = next;
+        }
+    }
+    out
+}
+/// Draws each shape as an outline: the shape in black with the part of it more than LINE inside its edge cut out.
+fn art_line(c: &mut Canvas, r: Rect, shapes: &[ArtShape]) {
+    art_fill(c, r, shapes);
+    let holes: Vec<ArtShape> = shapes.iter().flat_map(|s| sh_inset(s, LINE)).collect();
+    art_cut(c, r, &holes);
+}
+
+/// The plain folder, filled: the folder glyph Files and the menus draw (IconKind::Folder) is solid, and so is the card
+/// of every folder without a look.
+fn art_folder(c: &mut Canvas, r: Rect) {
+    art_fill(c, r, &[sh_round(&[(2.0, 4.0, 2.0), (9.5, 4.0, 1.0), (11.5, 6.0, 1.0), (22.0, 6.0, 2.0), (22.0, 20.0, 2.0), (2.0, 20.0, 2.0)])]);
+}
+fn art_notebook(c: &mut Canvas, r: Rect) {
+    // the cover a line; its four rings, ending inside the cover's left line, and its label solid
+    art_line(c, r, &[sh_rect(6.5, 2.0, 14.0, 20.0, 2.0)]);
+    let mut ink = vec![sh_rect(10.5, 6.0, 6.0, 3.25, 0.0)];
+    for y in [5.0, 9.67, 14.33, 19.0] {
+        ink.push(sh_bar(4.0, y, 7.0, y, 2.0));
+    }
+    art_fill(c, r, &ink);
+}
+fn art_book(c: &mut Canvas, r: Rect) {
+    // the two pages one outline, the spine a line down the middle, and two text lines on each page, parallel to its
+    // top edge
+    art_line(c, r, &[sh_round(&[(2.0, 3.75, 2.0), (12.0, 6.0, 0.0), (22.0, 3.75, 2.0), (22.0, 17.75, 2.0), (12.0, 20.0, 0.0), (2.0, 17.75, 2.0)])]);
+    let drop = 0.225 * 3.5; // how far a text line falls toward the spine, as the page's top edge does
+    let mut ink = vec![sh_rect(11.0, 6.5, LINE, 13.0, 0.0)];
+    for y in [9.22, 12.82] {
+        ink.push(sh_strip(5.75, y, 9.25, y + drop, LINE));
+        ink.push(sh_strip(14.75, y + drop, 18.25, y, LINE));
+    }
+    art_fill(c, r, &ink);
+}
+fn art_library(c: &mut Canvas, r: Rect) {
+    // the tallest book in the middle, so the heights do not step down like a chart; each book's foot stands in the
+    // shelf, square, so no rounded corner shows a notch where book and shelf meet, and the first book is flush with
+    // the shelf's end (its bands are cut from past its edge, so no gray is left along it). The books are too narrow
+    // to hold a hollow, so they stay solid
+    let book = |x: f32, y: f32, w: f32, h: f32| sh_round(&[(x, y, 1.0), (x + w, y, 1.0), (x + w, y + h, 0.0), (x, y + h, 0.0)]);
+    let lean = sh_turn(book(14.75, 6.75, 3.5, 12.0), 14.75, 18.75, 18.0);
+    art_fill(c, r, &[sh_rect(2.0, 18.25, 20.0, 2.5, 1.0), book(2.0, 6.25, 5.25, 13.5), book(8.75, 2.75, 4.5, 16.0), lean]);
+    art_cut(
+        c,
+        r,
+        &[sh_rect(1.0, 8.75, 7.0, 1.5, 0.0), sh_rect(1.0, 12.25, 7.0, 1.5, 0.0), sh_rect(8.0, 5.25, 6.0, 1.5, 0.0), sh_rect(8.0, 8.75, 6.0, 1.5, 0.0)],
+    );
+}
+fn art_documents(c: &mut Canvas, r: Rect) {
+    // the back page a line showing as an L behind the front, past a gap of 2; the front a line with its corner folded
+    // over as a solid flap (the hollow stops at the flap's two edges), and two text lines below the flap
+    let back = sh_rect(8.5, 2.0, 11.5, 16.0, 2.0);
+    art_line(c, r, &[back]);
+    art_cut(c, r, &[sh_rect(2.0, 4.0, 16.0, 20.0, 4.0)]);
+    art_fill(c, r, &[sh_round(&[(4.0, 6.0, 2.0), (11.5, 6.0, 0.0), (16.0, 10.5, 0.0), (16.0, 22.0, 2.0), (4.0, 22.0, 2.0)])]);
+    art_cut(c, r, &[sh_poly(&[(6.0, 8.0), (11.5, 8.0), (11.5, 10.5), (14.0, 10.5), (14.0, 20.0), (6.0, 20.0)])]);
+    art_fill(c, r, &[sh_rect(7.5, 12.5, 5.0, LINE, 0.0), sh_rect(7.5, 16.0, 5.0, LINE, 0.0)]);
+}
+fn art_notes(c: &mut Canvas, r: Rect) {
+    // a square note, a line with its lower right corner folded over as a solid flap, and three text lines, the last
+    // short of the flap
+    art_fill(c, r, &[sh_round(&[(3.0, 3.0, 2.0), (21.0, 3.0, 2.0), (21.0, 15.0, 0.0), (15.0, 21.0, 0.0), (3.0, 21.0, 2.0)])]);
+    art_cut(c, r, &[sh_poly(&[(5.0, 5.0), (19.0, 5.0), (19.0, 15.0), (15.0, 15.0), (15.0, 19.0), (5.0, 19.0)])]);
+    art_fill(c, r, &[sh_rect(7.0, 7.0, 10.0, LINE, 0.0), sh_rect(7.0, 11.0, 10.0, LINE, 0.0), sh_rect(7.0, 15.0, 5.5, LINE, 0.0)]);
+}
+fn art_journal(c: &mut Canvas, r: Rect) {
+    // a hardcover: a line, its spine a line 2 inside its left side, and a solid bookmark ribbon hanging out of its
+    // foot (from inside the bottom line), so its outline is not the notebook's
+    art_line(c, r, &[sh_round(&[(5.0, 2.0, 1.0), (19.5, 2.0, 2.0), (19.5, 19.5, 2.0), (5.0, 19.5, 1.0)])]);
+    art_fill(c, r, &[sh_rect(9.0, 3.0, LINE, 15.5, 0.0), sh_poly(&[(13.0, 18.5), (16.0, 18.5), (16.0, 22.5), (14.5, 21.0), (13.0, 22.5)])]);
+}
+fn art_calendar(c: &mut Canvas, r: Rect) {
+    // a line with a header line across it, two binding rings on top (square where they end on the top line's
+    // inner edge) and six solid days
+    art_line(c, r, &[sh_rect(3.0, 4.0, 18.0, 18.0, 2.0)]);
+    let ring = |x: f32| sh_round(&[(x, 2.0, 1.0), (x + 2.5, 2.0, 1.0), (x + 2.5, 6.0, 0.0), (x, 6.0, 0.0)]);
+    let mut ink = vec![ring(6.5), ring(15.0), sh_rect(4.0, 8.0, 16.0, LINE, 0.0)];
+    for y in [11.5, 16.0] {
+        for x in [6.5, 10.75, 15.0] {
+            ink.push(sh_rect(x, y, 2.5, 2.5, 0.0));
+        }
+    }
+    art_fill(c, r, &ink);
+}
+fn art_home(c: &mut Canvas, r: Rect) {
+    // a house: roof, eaves and walls one line, the door a notch in it whose frame is a line too
+    art_line(c, r, &[sh_round(&[(2.0, 12.0, 1.0), (12.0, 3.0, 1.0), (22.0, 12.0, 1.0), (20.0, 12.0, 0.0), (20.0, 20.5, 2.0), (4.0, 20.5, 2.0), (4.0, 12.0, 0.0)])]);
+    art_fill(c, r, &[sh_rect(8.0, 12.5, 8.0, 7.0, 0.0)]);
+    art_cut(c, r, &[sh_round(&[(10.0, 14.5, 0.5), (14.0, 14.5, 0.5), (14.0, 21.0, 0.0), (10.0, 21.0, 0.0)])]);
+}
+fn art_school(c: &mut Canvas, r: Rect) {
+    // the board a line, its tassel's cord one outline with it hanging from its right corner; the cap's band, too
+    // thin to hold a hollow, solid
+    art_fill(
         c,
         r,
         &[
-            (4.0, 17.0), (4.0, 13.0), (4.5, 11.0), (6.0, 10.0), (7.5, 10.0), (8.0, 10.5), (9.0, 8.5), (11.0, 7.0), (13.0, 7.5), (14.5, 9.0), (16.0, 9.5), (17.5, 9.5), (19.0, 10.5), (20.0, 12.0), (20.0, 13.5), (20.0, 17.0),
+            sh_round(&[(12.0, 3.5, 0.75), (22.0, 9.0, 0.75), (22.0, 19.0, 1.0), (20.0, 19.0, 1.0), (20.0, 10.1, 0.0), (12.0, 14.5, 0.75), (2.0, 9.0, 0.75)]),
+            sh_round(&[(5.5, 13.0, 0.5), (12.0, 16.6, 0.5), (18.5, 13.0, 0.5), (18.5, 17.5, 1.0), (12.0, 21.0, 1.0), (5.5, 17.5, 1.0)]),
         ],
-        true,
+    );
+    art_cut(c, r, &sh_inset(&sh_round(&[(12.0, 3.5, 0.75), (22.0, 9.0, 0.75), (12.0, 14.5, 0.75), (2.0, 9.0, 0.75)]), LINE));
+}
+fn art_work(c: &mut Canvas, r: Rect) {
+    // a briefcase: the case a line, its handle an arch of line standing on it, a belt line across and a small solid
+    // clasp on the belt
+    art_line(c, r, &[sh_rect(2.0, 7.0, 20.0, 13.5, 2.0)]);
+    art_fill(c, r, &[sh_rect(8.0, 3.0, 8.0, 5.0, 1.0), sh_rect(3.0, 12.0, 18.0, LINE, 0.0), sh_rect(10.0, 10.5, 4.0, 5.0, 1.0)]);
+    art_cut(c, r, &[sh_rect(10.0, 5.0, 4.0, 2.0, 0.0)]);
+}
+fn art_archive(c: &mut Canvas, r: Rect) {
+    // a lid drawn as a line (5.5 tall, just enough for a hollow of 1.5) over a box drawn as a line, with a solid
+    // handle slot
+    art_line(c, r, &[sh_rect(2.0, 3.0, 20.0, 5.5, 1.0)]);
+    art_line(c, r, &[sh_rect(3.5, 10.0, 17.0, 10.5, 2.0)]);
+    art_fill(c, r, &[sh_rect(9.0, 14.0, 6.0, LINE, 1.0)]);
+}
+fn art_photos(c: &mut Canvas, r: Rect) {
+    // a frame drawn as a line, with solid mountains standing on its bottom line (their feet in its inner corners)
+    // and a solid sun
+    art_line(c, r, &[sh_rect(2.0, 4.0, 20.0, 16.0, 2.0)]);
+    art_fill(
+        c,
+        r,
+        &[
+            sh_round(&[(4.0, 19.0, 0.0), (4.0, 18.0, 0.0), (9.5, 11.5, 0.75), (13.0, 15.5, 0.5), (15.75, 13.0, 0.75), (20.0, 18.0, 0.0), (20.0, 19.0, 0.0)]),
+            sh_disc(7.0, 9.0, 1.5),
+        ],
     );
 }
+fn art_camera(c: &mut Canvas, r: Rect) {
+    // the body and its viewfinder hump one line, the lens a ring, the flash a dot
+    art_line(
+        c,
+        r,
+        &[sh_round(&[(2.0, 6.5, 2.0), (6.714, 6.5, 0.0), (8.0, 3.5, 1.0), (16.0, 3.5, 1.0), (17.286, 6.5, 0.0), (22.0, 6.5, 2.0), (22.0, 21.0, 2.0), (2.0, 21.0, 2.0)])],
+    );
+    art_fill(c, r, &[sh_disc(12.0, 13.75, 3.75), sh_disc(17.6, 10.9, 0.9)]);
+    art_cut(c, r, &[sh_disc(12.0, 13.75, 3.75 - LINE)]);
+}
+fn art_music(c: &mut Canvas, r: Rect) {
+    // two beamed eighth notes, solid (a note's head and stem are too narrow to hold a hollow). Each stem's right edge
+    // is the vertical tangent of its head (the oval's rightmost point) and the stem ends there, inside the head, so
+    // stem and head meet flush with no step; the beam is as thick all along, its ends are the stems' outer edges and
+    // the stems' tops are inside it, below its round corners.
+    let (rx, ry, tilt, stem) = (3.4f32, 2.5f32, -20.0f32, 2.2f32);
+    let (sin, cos) = tilt.to_radians().sin_cos();
+    // the head's rightmost point, right of its centre by reach and below it by lift (above, when lift is negative)
+    let reach = (rx * rx * cos * cos + ry * ry * sin * sin).sqrt();
+    let lift = (rx * rx - ry * ry) * sin * cos / reach;
+    let heads = [(5.95f32, 18.6f32), (18.05f32, 16.4f32)];
+    let (left, right) = (heads[0].0 + reach - stem, heads[1].0 + reach);
+    let (top, thick) = (3.2f32, 3.55f32);
+    let top_left = top - (heads[1].1 - heads[0].1) / (heads[1].0 - heads[0].0) * (right - left);
+    let mut ink = vec![sh_round(&[(left, top_left, 1.0), (right, top, 1.0), (right, top + thick, 0.0), (left, top_left + thick, 0.0)])];
+    for (&(cx, cy), (x, y)) in heads.iter().zip([(left, top_left), (right - stem, top)]) {
+        ink.push(sh_turn(sh_oval(cx, cy, rx, ry), cx, cy, tilt));
+        ink.push(sh_rect(x, y + thick * 0.5, stem, cy + lift - y - thick * 0.5, 0.0));
+    }
+    art_fill(c, r, &ink);
+}
+fn art_headphones(c: &mut Canvas, r: Rect) {
+    // the band a line already; each cup a line (5.5 wide, just enough for a hollow of 1.5)
+    art_line(c, r, &[sh_rect(2.5, 12.0, 5.5, 9.0, 2.0), sh_rect(16.0, 12.0, 5.5, 9.0, 2.0)]);
+    art_fill(
+        c,
+        r,
+        &[
+            // the band's ends run straight down into the cups' outer lines from where the band ends (above that its
+            // outer edge curves in, and a straight piece would stand past it)
+            sh_band(12.0, 13.0, 9.5, 7.5, 180.0, 360.0),
+            sh_rect(2.5, 13.0, 2.0, 2.5, 0.0),
+            sh_rect(19.5, 13.0, 2.0, 2.5, 0.0),
+        ],
+    );
+}
+fn art_video(c: &mut Canvas, r: Rect) {
+    // a camcorder: the body a line, the lens wedge, too narrow to hold a hollow, solid past a gap of 1.5
+    art_line(c, r, &[sh_rect(2.0, 6.0, 14.0, 12.0, 2.0)]);
+    art_fill(c, r, &[sh_round(&[(17.5, 10.5, 1.0), (22.0, 7.0, 1.0), (22.0, 17.0, 1.0), (17.5, 13.5, 1.0)])]);
+}
+fn art_art(c: &mut Canvas, r: Rect) {
+    // a palette: the oval and its thumb notch one line (the hollow keeps LINE from the notch as from the rim: the
+    // band round the notch is drawn back inside the oval), four solid paint wells on an arc
+    let oval = sh_oval(12.0, 12.0, 10.0, 9.5);
+    art_line(c, r, &[oval.clone()]);
+    art_fill(c, r, &[sh_within(&sh_bar(16.5, 16.5, 23.0, 23.0, 4.0 + 2.0 * LINE), &oval)]);
+    art_cut(c, r, &[sh_bar(16.5, 16.5, 23.0, 23.0, 4.0)]);
+    let wells: Vec<ArtShape> = [140.0f32, 190.0, 240.0, 290.0]
+        .iter()
+        .map(|&a| {
+            let a = a.to_radians();
+            sh_disc(12.0 + 4.75 * a.cos(), 12.0 + 4.75 * a.sin(), 1.2)
+        })
+        .collect();
+    art_fill(c, r, &wells);
+}
+fn art_writing(c: &mut Canvas, r: Rect) {
+    // a pencil, solid: its parts are too narrow to hold a hollow
+    let parts = [
+        sh_round(&[(9.0, 1.77, 1.0), (15.0, 1.77, 1.0), (15.0, 5.77, 0.0), (9.0, 5.77, 0.0)]),
+        sh_rect(9.0, 7.27, 6.0, 10.5, 0.0),
+        sh_round(&[(9.0, 19.27, 0.0), (15.0, 19.27, 0.0), (12.0, 24.77, 0.75)]),
+    ];
+    let ink: Vec<ArtShape> = parts.into_iter().map(|p| sh_turn(p, 12.0, 12.0, 45.0)).collect();
+    art_fill(c, r, &ink);
+}
+fn art_code(c: &mut Canvas, r: Rect) {
+    // a window drawn as a line, with </> inside in lines as wide: the slash steep, so the brackets can be 6.5 tall and
+    // still keep 1.5 from it and from the window. The slash stays: two brackets alone would read as the page arrows
+    art_line(c, r, &[sh_rect(2.0, 3.5, 20.0, 17.0, 2.0)]);
+    art_fill(
+        c,
+        r,
+        &[
+            sh_path(&[(8.2, 8.75), (6.7, 12.0), (8.2, 15.25)], LINE),
+            sh_path(&[(15.8, 8.75), (17.3, 12.0), (15.8, 15.25)], LINE),
+            sh_strip(12.5, 7.25, 11.5, 16.75, LINE),
+        ],
+    );
+}
+fn art_science(c: &mut Canvas, r: Rect) {
+    // a flask: rim, neck and glass one line, the liquid below its level solid (its fill is what it shows), with two
+    // bubbles
+    let flask = sh_round(&[
+        (7.5, 2.0, 1.0),
+        (16.5, 2.0, 1.0),
+        (16.5, 4.5, 0.5),
+        (15.0, 4.5, 0.0),
+        (15.0, 9.5, 1.0),
+        (21.0, 19.5, 1.0),
+        (21.0, 21.5, 1.0),
+        (3.0, 21.5, 1.0),
+        (3.0, 19.5, 1.0),
+        (9.0, 9.5, 1.0),
+        (9.0, 4.5, 0.0),
+        (7.5, 4.5, 0.5),
+    ]);
+    // the liquid's edge runs in the middle of the line, so no seam is left where it meets the line
+    let liquid: Vec<ArtShape> = sh_inset(&flask, LINE * 0.5).iter().map(|g| sh_clip(g, 0.0, 1.0, -14.0)).collect();
+    art_line(c, r, &[flask]);
+    art_fill(c, r, &liquid);
+    art_cut(c, r, &[sh_disc(10.0, 17.25, 1.0), sh_disc(14.0, 17.75, 0.9)]);
+}
+fn art_math(c: &mut Canvas, r: Rect) {
+    // plus, minus, times and equals, two by two, in black on the paper: strokes as wide as the other icons' lines
+    let times = |deg: f32| sh_turn(sh_rect(2.75, 16.0, 8.5, LINE, 0.5), 7.0, 17.0, deg);
+    art_fill(
+        c,
+        r,
+        &[
+            sh_rect(3.0, 6.0, 8.0, LINE, 0.5),
+            sh_rect(6.0, 3.0, LINE, 8.0, 0.5),
+            sh_rect(13.0, 6.0, 8.0, LINE, 0.5),
+            times(45.0),
+            times(-45.0),
+            sh_rect(13.0, 13.75, 8.0, LINE, 0.5),
+            sh_rect(13.0, 18.25, 8.0, LINE, 0.5),
+        ],
+    );
+}
+fn art_language(c: &mut Canvas, r: Rect) {
+    // a globe, all lines: the rim, a meridian ring meeting it at the poles, and the equator. No centre meridian: it
+    // would part the ring's hollow into two slivers that taper to points at the poles, and the lines would merge into
+    // black wedges there
+    let ring = sh_oval(12.0, 12.0, 5.5, 10.0);
+    art_line(c, r, &[ring]);
+    art_fill(c, r, &[sh_band(12.0, 12.0, 10.0, 10.0 - LINE, 0.0, 360.0), sh_rect(3.0, 11.0, 18.0, LINE, 0.0)]);
+}
+fn art_star(c: &mut Canvas, r: Rect) {
+    // a five-pointed star drawn as a line, its arms wide enough (inner radius 5.75) for the hollow to reach into them
+    use std::f32::consts::PI;
+    let pts: Vec<(f32, f32, f32)> = (0..10)
+        .map(|i| {
+            let (rad, round) = if i % 2 == 0 { (11.0, 1.25) } else { (5.75, 1.0) };
+            let a = -PI / 2.0 + i as f32 * PI / 5.0;
+            (12.0 + rad * a.cos(), 13.0 + rad * a.sin(), round)
+        })
+        .collect();
+    art_line(c, r, &[sh_round(&pts)]);
+}
+fn art_heart(c: &mut Canvas, r: Rect) {
+    // a heart drawn as a line (the hollow rounds about the dip at its top)
+    use std::f32::consts::TAU;
+    let pts: ArtShape = (0..96)
+        .map(|i| {
+            let t = TAU * i as f32 / 96.0;
+            let x = 16.0 * t.sin().powi(3);
+            let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+            (12.0 + x * 0.6, 10.4 - y * 0.62)
+        })
+        .collect();
+    art_line(c, r, &[pts]);
+}
+fn art_recipes(c: &mut Canvas, r: Rect) {
+    // a chef's toque: three puffs and a crown with straight sides, one line, and a line across the crown's foot for
+    // its band
+    let (left, mid, right) = ((7.25f32, 9.25f32, 3.75f32), (12.0f32, 7.25f32, 4.75f32), (16.75f32, 9.25f32, 3.75f32));
+    // the side puffs meet the crown's sides, x 5.5 and 18.5
+    let from = ((5.5 - left.0) / left.2).acos().to_degrees();
+    let to = ((18.5 - right.0) / right.2).acos().to_degrees();
+    let mut hat = sh_puffs(&[left, mid, right], from, to);
+    hat.extend(sh_arc(17.5, 20.5, 1.0, 0.0, 90.0));
+    hat.extend(sh_arc(6.5, 20.5, 1.0, 90.0, 180.0));
+    art_line(c, r, &[hat]);
+    art_fill(c, r, &[sh_rect(6.0, 15.5, 12.0, LINE, 0.0)]);
+}
+fn art_health(c: &mut Canvas, r: Rect) {
+    // a medical cross drawn as a line
+    art_line(
+        c,
+        r,
+        &[sh_round(&[
+            (8.5, 3.0, 2.0),
+            (15.5, 3.0, 2.0),
+            (15.5, 8.5, 0.5),
+            (21.0, 8.5, 2.0),
+            (21.0, 15.5, 2.0),
+            (15.5, 15.5, 0.5),
+            (15.5, 21.0, 2.0),
+            (8.5, 21.0, 2.0),
+            (8.5, 15.5, 0.5),
+            (3.0, 15.5, 2.0),
+            (3.0, 8.5, 2.0),
+            (8.5, 8.5, 0.5),
+        ])],
+    );
+}
+fn art_fitness(c: &mut Canvas, r: Rect) {
+    // a dumbbell: each large plate a line; the small plates outside them and the bar, too narrow to hold a hollow,
+    // solid. Each small plate's inner corners are square, inside the large plate's line, so the step between them
+    // is clean, and the bar ends inside the large plates' lines
+    let plate = |x: f32| sh_rect(x, 4.5, 5.75, 15.0, 1.5);
+    art_line(c, r, &[plate(4.0), plate(14.25)]);
+    art_fill(
+        c,
+        r,
+        &[
+            sh_round(&[(2.0, 8.5, 1.0), (4.5, 8.5, 0.0), (4.5, 15.5, 0.0), (2.0, 15.5, 1.0)]),
+            sh_round(&[(19.5, 8.5, 0.0), (22.0, 8.5, 1.0), (22.0, 15.5, 1.0), (19.5, 15.5, 0.0)]),
+            sh_rect(9.0, 11.0, 6.0, LINE, 0.0),
+        ],
+    );
+}
+fn art_finance(c: &mut Canvas, r: Rect) {
+    // a coin: its rim a line, and a dollar sign in lines inside it (an S of two arc bands, with stubs above and
+    // below)
+    art_fill(
+        c,
+        r,
+        &[
+            sh_band(12.0, 12.0, 10.0, 10.0 - LINE, 0.0, 360.0),
+            sh_band(12.0, 10.0, 3.0, 1.0, 90.0, 330.0),
+            sh_band(12.0, 14.0, 3.0, 1.0, -90.0, 150.0),
+            sh_rect(11.0, 5.6, LINE, 2.0, 0.0),
+            sh_rect(11.0, 16.4, LINE, 2.0, 0.0),
+        ],
+    );
+}
+fn art_travel(c: &mut Canvas, r: Rect) {
+    // an airplane, solid: its fuselage, wings and fins are too narrow to hold a hollow
+    let parts = [
+        sh_bar(12.0, 2.75, 12.0, 20.0, 3.25),
+        sh_round(&[(12.0, 8.0, 0.0), (21.0, 13.75, 0.75), (21.0, 16.0, 0.75), (12.0, 13.5, 0.0), (3.0, 16.0, 0.75), (3.0, 13.75, 0.75)]),
+        sh_round(&[(12.0, 17.0, 0.0), (16.0, 19.25, 0.5), (16.0, 21.25, 0.5), (12.0, 20.0, 0.0), (8.0, 21.25, 0.5), (8.0, 19.25, 0.5)]),
+    ];
+    let ink: Vec<ArtShape> = parts.into_iter().map(|p| sh_move(sh_turn(p, 12.0, 12.0, 45.0), 0.4, -0.75)).collect();
+    art_fill(c, r, &ink);
+}
+fn art_map(c: &mut Canvas, r: Rect) {
+    // a folded map: its zigzag outline a line, and its two folds lines across it
+    art_line(c, r, &[sh_round(&[(2.0, 5.0, 2.0), (8.0, 3.0, 0.5), (16.0, 5.0, 0.5), (22.0, 3.0, 2.0), (22.0, 19.0, 2.0), (16.0, 21.0, 0.5), (8.0, 19.0, 0.5), (2.0, 21.0, 2.0)])]);
+    // each fold from the top line to the bottom one, its ends inside them
+    art_fill(c, r, &[sh_rect(7.0, 4.5, LINE, 14.0, 0.0), sh_rect(15.0, 6.0, LINE, 13.75, 0.0)]);
+}
+fn art_mail(c: &mut Canvas, r: Rect) {
+    // an envelope drawn as a line, its flap a V of line running from the top corners
+    art_line(c, r, &[sh_rect(2.0, 4.5, 20.0, 15.0, 2.0)]);
+    art_fill(c, r, &[sh_path(&[(2.8, 5.6), (12.0, 12.5), (21.2, 5.6)], LINE)]);
+}
+fn art_gift(c: &mut Canvas, r: Rect) {
+    // a lid over a box, each a line (the box's top is the lid's bottom line, its corners inside the lid), the ribbon
+    // a line down the middle; the bow, too thin to hold a hollow, solid on the lid
+    art_line(c, r, &[sh_rect(2.0, 7.0, 20.0, 6.0, 1.0)]);
+    art_line(c, r, &[sh_rect(3.5, 11.0, 17.0, 10.5, 2.0)]);
+    art_fill(
+        c,
+        r,
+        &[
+            sh_rect(11.0, 8.0, LINE, 13.0, 0.0),
+            // the loops sit low enough on the lid to meet its top line in a short, wide join, with no thin wedge of
+            // white between loop and lid
+            sh_turn(sh_oval(9.0, 5.6, 3.5, 1.9), 9.0, 5.6, 30.0),
+            sh_turn(sh_oval(15.0, 5.6, 3.5, 1.9), 15.0, 5.6, -30.0),
+            sh_disc(12.0, 6.25, 1.5),
+        ],
+    );
+}
+fn art_games(c: &mut Canvas, r: Rect) {
+    // a controller drawn as a line, its grips in the same line, the pad a solid plus and two solid buttons
+    art_line(
+        c,
+        r,
+        &[sh_round(&[(4.0, 5.0, 3.0), (20.0, 5.0, 3.0), (21.75, 16.0, 2.0), (19.5, 20.0, 1.75), (15.75, 16.75, 1.0), (8.25, 16.75, 1.0), (4.5, 20.0, 1.75), (2.25, 16.0, 2.0)])],
+    );
+    art_fill(c, r, &[sh_rect(6.875, 9.875, 4.75, LINE, 0.0), sh_rect(8.25, 8.5, LINE, 4.75, 0.0), sh_disc(14.25, 9.5, 1.0), sh_disc(16.5, 12.25, 1.0)]);
+}
+fn art_film(c: &mut Canvas, r: Rect) {
+    // a film strip: its edge a line, two lines down it, the sprocket holes and the two frames parted by lines across
+    art_line(c, r, &[sh_rect(4.0, 2.0, 16.0, 20.0, 2.0)]);
+    let mut ink = vec![sh_rect(8.0, 3.0, LINE, 18.0, 0.0), sh_rect(14.0, 3.0, LINE, 18.0, 0.0), sh_rect(5.0, 11.0, 14.0, LINE, 0.0)];
+    for y in [6.5, 15.5] {
+        ink.push(sh_rect(5.0, y, 4.0, LINE, 0.0));
+        ink.push(sh_rect(15.0, y, 4.0, LINE, 0.0));
+    }
+    art_fill(c, r, &ink);
+}
+fn art_garden(c: &mut Canvas, r: Rect) {
+    // a sprout, solid: its stem and leaves are too narrow to hold a hollow
+    art_fill(
+        c,
+        r,
+        &[
+            // the right leaf starts at the stem's left edge, and the stem's square top runs inside both leaves (its
+            // left corner in the left leaf, its top edge in the right one), so both leaves spring from the stem with
+            // no gap, no bud and no speck between them, and the right leaf's underside meets the stem's straight side
+            sh_poly(&[(11.0, 11.5), (13.0, 11.0), (13.0, 19.5), (11.0, 19.5)]),
+            sh_leaf(11.5, 12.5, 3.0, 7.5, 4.5),
+            sh_leaf(11.0, 11.5, 21.0, 3.0, 5.5),
+            sh_rect(4.0, 18.5, 16.0, 2.5, 1.25),
+        ],
+    );
+}
+fn art_pets(c: &mut Canvas, r: Rect) {
+    // a paw print, solid: the toes are too small to hold a hollow, and a hollow pad under solid toes reads as a face.
+    // Pad and toes are kept small, so the paw is no heavier than the line icons round it
+    art_fill(
+        c,
+        r,
+        &[
+            sh_turn(sh_oval(5.25, 10.75, 1.75, 2.25), 5.25, 10.75, -30.0),
+            sh_turn(sh_oval(9.25, 6.25, 1.75, 2.25), 9.25, 6.25, -10.0),
+            sh_turn(sh_oval(14.75, 6.25, 1.75, 2.25), 14.75, 6.25, 10.0),
+            sh_turn(sh_oval(18.75, 10.75, 1.75, 2.25), 18.75, 10.75, 30.0),
+            sh_oval(12.0, 16.0, 4.5, 3.5),
+        ],
+    );
+}
+fn art_baby(c: &mut Canvas, r: Rect) {
+    // a pacifier: the shield a line (round-ended, so its hollow is as wide all along), the ring a line already
+    // hanging from the shield's bottom line, and the nipple, too small to hold a hollow, solid, its foot inside the
+    // shield's top line
+    art_line(c, r, &[sh_rect(4.5, 7.5, 15.0, 5.5, 2.75)]);
+    art_fill(c, r, &[sh_disc(12.0, 6.0, 2.25), sh_band(12.0, 16.75, 4.5, 2.5, 0.0, 360.0)]);
+}
+fn art_tools(c: &mut Canvas, r: Rect) {
+    // a wrench, solid: its handle is a stroke. Nearer upright than the pencil's and the key's 45 degrees, so the
+    // three do not share a diagonal
+    let turn = |s: ArtShape| sh_move(sh_turn(s, 12.0, 12.0, 30.0), -0.6, 0.0);
+    art_fill(c, r, &[turn(sh_disc(12.0, 6.0, 4.75)), turn(sh_bar(12.0, 9.0, 12.0, 21.0, 4.0))]);
+    art_cut(c, r, &[turn(sh_rect(10.25, 0.0, 3.5, 6.0, 0.0))]);
+}
+fn art_lock(c: &mut Canvas, r: Rect) {
+    // a padlock: the shackle a line already, the body a line, the keyhole solid
+    art_fill(
+        c,
+        r,
+        &[
+            // the shackle's legs start where its arc ends, so they run on from it without a corner past its curve,
+            // and end inside the body's top line
+            sh_band(12.0, 8.5, 5.5, 3.5, 180.0, 360.0),
+            sh_rect(6.5, 8.5, 2.0, 2.0, 0.0),
+            sh_rect(15.5, 8.5, 2.0, 2.0, 0.0),
+        ],
+    );
+    art_line(c, r, &[sh_rect(4.5, 9.5, 15.0, 11.5, 2.0)]);
+    art_fill(c, r, &[sh_disc(12.0, 14.5, 1.5), sh_strip(12.0, 14.5, 12.0, 17.5, LINE)]);
+}
+fn art_key(c: &mut Canvas, r: Rect) {
+    // a key, solid: its shaft and bits are strokes; its bow keeps its hole
+    let place = |s: ArtShape| sh_move(sh_turn(s, 12.0, 12.0, 45.0), 0.6, -0.4);
+    art_fill(
+        c,
+        r,
+        &[
+            place(sh_disc(5.0, 12.0, 4.5)),
+            place(sh_rect(8.0, 10.5, 13.5, 3.0, 0.0)),
+            place(sh_rect(14.5, 13.0, 2.0, 3.0, 0.0)),
+            place(sh_rect(19.0, 13.0, 2.5, 4.0, 0.0)),
+        ],
+    );
+    art_cut(c, r, &[place(sh_disc(5.0, 12.0, 1.75))]);
+}
+fn art_cloud(c: &mut Canvas, r: Rect) {
+    // three puffs over a round-ended base, one line. The two side puffs are the cloud's ends, one the mirror of the
+    // other: each holds the base's round end on its side inside it and touches the base's foot, so the outline runs
+    // from the foot under the left puff round the three puffs to the foot under the right one, each side one curve,
+    // then back along the foot
+    art_line(c, r, &[sh_puffs(&[(6.25, 15.25, 4.25), (13.0, 10.25, 5.25), (17.75, 15.25, 4.25)], 90.0, 90.0)]);
+}
 fn art_computer(c: &mut Canvas, r: Rect) {
-    art_rect(c, r, 2.0, 3.0, 20.0, 14.0);
-    art_line(c, r, 12.0, 17.0, 12.0, 20.0);
-    art_line(c, r, 7.5, 21.0, 16.5, 21.0);
+    // a monitor drawn as a line, on a solid neck and base
+    art_line(c, r, &[sh_rect(2.0, 3.0, 20.0, 14.0, 2.0)]);
+    art_fill(c, r, &[sh_rect(10.5, 16.0, 3.0, 4.0, 0.0), sh_rect(7.0, 19.5, 10.0, 2.0, 1.0)]);
 }
 fn art_phone(c: &mut Canvas, r: Rect) {
-    art_round_rect(c, r, 7.0, 2.0, 10.0, 20.0, 2.5);
-    art_line(c, r, 10.0, 4.5, 14.0, 4.5);
-    art_fill_circle(c, r, 12.0, 19.0, 0.9);
+    // a phone drawn as a line, with a solid speaker slot and home button
+    art_line(c, r, &[sh_rect(6.0, 2.0, 12.0, 20.0, 2.0)]);
+    art_fill(c, r, &[sh_rect(10.0, 5.5, 4.0, LINE, 1.0), sh_disc(12.0, 17.5, 1.0)]);
 }
 fn art_microphone(c: &mut Canvas, r: Rect) {
-    art_round_rect(c, r, 9.0, 2.0, 6.0, 12.0, 3.0);
-    art_arc(c, r, 12.0, 12.0, 6.0, 5.0, 0.0, std::f32::consts::PI);
-    art_line(c, r, 12.0, 17.0, 12.0, 21.0);
-    art_line(c, r, 8.0, 21.0, 16.0, 21.0);
+    // the capsule a line; the holder arc a line already, the stem and the base solid
+    art_line(c, r, &[sh_rect(8.5, 2.0, 7.0, 12.0, 3.5)]);
+    art_fill(c, r, &[sh_band(12.0, 11.0, 7.0, 5.0, 0.0, 180.0), sh_rect(11.0, 17.5, 2.0, 3.0, 0.0), sh_rect(7.5, 20.0, 9.0, 2.0, 1.0)]);
 }
 fn art_search(c: &mut Canvas, r: Rect) {
-    art_circle(c, r, 10.0, 10.0, 6.0);
-    art_line_w(c, r, 14.2, 14.2, 20.5, 20.5, art_w(r) * 1.2);
+    // a magnifier: its ring a line as wide as the others', its handle a stroke a little heavier
+    art_fill(c, r, &[sh_disc(9.5, 9.5, 7.0), sh_bar(14.0, 14.0, 19.75, 19.75, 3.0)]);
+    art_cut(c, r, &[sh_disc(9.5, 9.5, 7.0 - LINE)]);
 }
 fn art_flag(c: &mut Canvas, r: Rect) {
-    art_line(c, r, 5.0, 2.5, 5.0, 21.5);
-    art_poly(c, r, &[(5.0, 4.0), (19.0, 4.0), (16.0, 9.0), (19.0, 14.0), (5.0, 14.0)], true);
+    // a swallowtail flag drawn as a line whose left side is the pole
+    art_line(c, r, &[sh_round(&[(4.0, 3.0, 0.0), (20.5, 3.0, 1.0), (17.0, 8.75, 0.5), (20.5, 14.5, 1.0), (4.0, 14.5, 0.0)])]);
+    art_fill(c, r, &[sh_rect(4.0, 2.0, LINE, 20.0, 1.0)]);
 }
 fn art_trash(c: &mut Canvas, r: Rect) {
-    art_line(c, r, 3.0, 6.0, 21.0, 6.0);
-    art_poly(c, r, &[(9.0, 6.0), (9.0, 3.0), (15.0, 3.0), (15.0, 6.0)], false);
-    art_poly(c, r, &[(5.0, 6.0), (6.5, 21.5), (17.5, 21.5), (19.0, 6.0)], false);
-    art_line(c, r, 9.5, 9.5, 10.0, 18.0);
-    art_line(c, r, 14.5, 9.5, 14.0, 18.0);
+    // a bin: the handle tab and the lid bar, too thin to hold a hollow, solid (the handle's lower corners square,
+    // inside the lid); the tapered body a line past a gap of 1.5, with two slots in lines
+    art_fill(c, r, &[sh_round(&[(9.0, 2.0, 1.0), (15.0, 2.0, 1.0), (15.0, 5.0, 0.0), (9.0, 5.0, 0.0)]), sh_rect(3.0, 4.5, 18.0, 2.5, 1.0)]);
+    art_line(c, r, &[sh_round(&[(4.5, 8.5, 0.0), (19.5, 8.5, 0.0), (18.25, 22.0, 2.0), (5.75, 22.0, 2.0)])]);
+    art_fill(c, r, &[sh_strip(10.25, 12.25, 10.25, 18.25, LINE), sh_strip(13.75, 12.25, 13.75, 18.25, LINE)]);
 }
 
 /// A photo's file name, as folder-looks.ini keeps it (the last part of its path in grimoire/photos/).
@@ -1569,6 +2251,14 @@ fn draw_folder_face(c: &mut Canvas, s: &mut LibraryState, tb: Rect, path: &str, 
     }
 }
 
+/// A card's frame over its cover `tb` (a notebook's page, a folder's picture or icon): the paper painted back outside
+/// the frame's shape, Gothic's cut corners or Classic's round ones, so nothing of a picture shows past the frame
+/// (#332; the picture was held to the rectangle), then the 4 px outline.
+fn card_frame(c: &mut Canvas, tb: Rect) {
+    ui_frame_outside(c, tb, gui_radius(), 255);
+    ui_frame(c, tb, gui_radius(), 0, false, ui_px(4.0));
+}
+
 fn draw_card(c: &mut Canvas, s: &mut LibraryState, dpi: f32, r: Rect, idx: usize) {
     let it = s.items[idx];
     if it.is_files {
@@ -1589,7 +2279,7 @@ fn draw_card(c: &mut Canvas, s: &mut LibraryState, dpi: f32, r: Rect, idx: usize
         }
         c.clip = saved;
     }
-    ui_frame(c, tb, gui_radius(), 0, false, ui_px(4.0));
+    card_frame(c, tb);
     let mut line2 = String::new();
     let mut label = String::new();
     let title: &str;
@@ -1948,78 +2638,83 @@ fn draw_base(a: &mut App) {
     s.status_min = now / 60;
 
     let m = margin();
-    let gap = gui_gap();
     let mut title_buf = String::new();
     let title = if !s.cur_folder.is_empty() {
         ui_name_label(s.cur_folder.as_str(), &mut title_buf, LABEL_CAP)
     } else {
         tr("Library")
     };
-    // The one header: title at the left, its round actions right to left. Search opens the keyboard
-    // over the Library, and the filtered grid follows each key typed.
-    let (head, actions) = gui_header(
-        c,
-        aw,
-        title,
-        !s.cur_folder.is_empty(),
-        &[(IconKind::Gear, H_SETTINGS), (IconKind::Search, H_SEARCH)],
-    );
+    // The one header: title at the left, its round actions right to left: Search, then Settings at the far right
+    // (#332). Search opens the keyboard over the Library, and the filtered grid follows each key typed. In a folder
+    // Back and the folder's name are at the left. What's new opens from the Apps page (Show All), and by itself
+    // once after an update; nothing on the home opens it (#332: Grimoire's bat stood left of the title from #319).
+    let top_level = s.cur_folder.is_empty();
+    let (head, actions) = gui_header(c, aw, title, !top_level, &[(IconKind::Search, H_SEARCH), (IconKind::Gear, H_SETTINGS)]);
+    let mut drawn = HomeDrawn::default();
     if !rect_is_empty(head.back) {
         hits_add(&mut s.hits, head.back, H_BACK, 0);
+        drawn.header.push(("back", head.back));
     }
+    drawn.header.push(("title", head.title));
     for (r, id) in actions {
         hits_add(&mut s.hits, r, id, 0);
+        drawn.header.push((if id == H_SEARCH { "search" } else { "settings" }, r));
     }
 
-    // The app row: small launchers with the icon in a rectangle and its name below, as a phone
-    // lays them out, most recently used first. Show All is a plain text link at the row's right
-    // margin, opening the Apps page.
-    let ay = top_h() + gap;
-    let (ts, tw) = (apps_h(), app_tile_w());
-    let show = tr("Show All");
-    let show_w = font_measure(FontFace::Bold, ui_text_size(), show);
-    let show_r = Rect::new(aw - m - show_w, ay, show_w, ts);
-    // The row shows as many recent apps as fit before the right-aligned Show All link; the All
-    // apps page has every one of them.
-    let room = (show_r.x - gap - m).max(tw);
-    let visible = apps.len().min(((room + gap) / (tw + gap)).max(1) as usize);
-    for (i, app) in apps.iter().take(visible).enumerate() {
-        let r = Rect::new(m + i as i32 * (tw + gap), ay, tw, ts);
-        gui_app_tile(c, r, &app.icon, &app.label, false);
-        hits_add(&mut s.hits, r, H_APP, app.arg);
+    // The home is ruled as a printed page is (#332): the title rule under the header, the section break between the
+    // app row and the sorting line, the light rule between the sorting line and the cards, and the foot rule over the
+    // pager and the + button, each in the paper between two parts (the bands above draw_base). The title and foot
+    // rules run from the screen's left edge to its right (#337, the owner: "The outer ones at least need to go all
+    // the way across the screen"), closing the page across its whole width; the two inner marks run from margin to
+    // margin, the section break's lozenge on the screen's centre.
+    let (ex0, ex1) = (0, aw);
+    let (rx0, rx1) = (m, aw - m);
+    // (the section break is drawn after the row, centred under its lowest name: section_break_cy)
+    gui_title_rule(c, ex0, ex1, title_rule_y());
+    drawn.marks.push(("title", title_rule_y(), gui_title_rule_h(), ex0, ex1));
+
+    // The app row (#332): even squares, every one the same size with the same paper between every two
+    // (app_row_slots), the icon in the middle of each and its name under it: Files, Package Store and Share, then
+    // the apps, most recently used first (home_apps). Show All is the row's last square, at the right margin,
+    // opening the Apps page; the row shows as many apps as fit before it. Each hit is the launcher as drawn, its
+    // square and the box its name's lines take (gui_app_square), so a tap on any letter of the name lands on it and
+    // a press covers the whole name.
+    let step = app_row_slots(aw).1;
+    let mut squares = home_row_squares(aw, apps.len());
+    let all = squares.pop().unwrap_or_default();
+    for (app, &sq) in apps.iter().zip(squares.iter()) {
+        let (hit, lines) = gui_app_square(c, sq, launcher_label_w(aw, sq, step), &app.icon, &app.label, false);
+        hits_add(&mut s.hits, hit, H_APP, app.arg);
+        drawn.squares.push(sq);
+        drawn.label_lines.push(lines);
     }
-    ui_text(c, FontFace::Bold, ui_text_size(), ui_small_size(), show_r, show, 1, false, 0);
-    hits_add(&mut s.hits, Rect::new(show_r.x - ui_px(20.0), show_r.y, show_r.w + ui_px(20.0), show_r.h), H_APPS, 0);
+    let (hit, lines) = gui_app_show_all(c, all, launcher_label_w(aw, all, step), tr("Show All"));
+    hits_add(&mut s.hits, hit, H_APPS, 0);
+    drawn.squares.push(all);
+    drawn.label_lines.push(lines);
+
+    // The section break in the paper between the row's lowest name and the chips, then the light rule and the foot
+    // rule (their order in the record is top to bottom).
+    let cy = section_break_cy(drawn.label_lines.iter().copied().max().unwrap_or(1));
+    gui_section_break(c, rx0, rx1, cy);
+    let half = gui_section_break_half();
+    drawn.marks.push(("break", cy - half, 2 * half, rx0, rx1));
+    gui_hair_rule(c, rx0, rx1, hair_rule_y());
+    drawn.marks.push(("light", hair_rule_y(), gui_hair_rule_h(), rx0, rx1));
+    gui_foot_rule(c, ex0, ex1, foot_rule_y(aw, ah));
+    drawn.marks.push(("foot", foot_rule_y(aw, ah), gui_title_rule_h(), ex0, ex1));
 
     // The filter chips and the Sort select: the global elements' chip and select.
-    let fy = ay + apps_h() + gap;
-    let chip_h = filters_h();
     let sort_r = sort_rect(aw);
     let labels = [tr("All"), tr("Notebooks"), tr("Folders")];
-    let gap_c = ui_px(14.0);
-    let mut chip_w: Vec<i32> = labels
-        .iter()
-        .map(|label| font_measure(FontFace::Bold, ui_text_size(), label) + ui_px(76.0))
-        .collect();
-    let total: i32 = chip_w.iter().sum::<i32>() + gap_c * (labels.len() as i32 - 1);
-    let available = (sort_r.x - gap - m).max(ui_px(240.0));
-    if total > available {
-        let each = ((available - gap_c * (labels.len() as i32 - 1)) / labels.len() as i32).max(ui_px(80.0));
-        for w in chip_w.iter_mut() {
-            *w = each;
-        }
-    }
-    let mut cx = m;
-    for (i, label) in labels.iter().enumerate() {
-        let r = Rect::new(cx, fy, chip_w[i], chip_h);
+    for (i, (label, r)) in labels.iter().zip(filter_chip_rects(aw)).enumerate() {
         gui_chip(c, r, label, s.filter == i as i32);
         hits_add(&mut s.hits, r, H_FILTER, i as i32);
-        cx += chip_w[i] + gap_c;
     }
     gui_select(c, sort_r, tr("Sort"), sort_name(s.sort));
     hits_add(&mut s.hits, sort_r, H_SORT, 0);
 
-    let (cols, rows, cw, ch) = grid_geom(aw, ah);
+    let (cols, rows, _, _) = grid_geom(aw, ah);
     let pp = cols * rows;
     if empty_hint_shown(s) {
         let mut er = Rect::new(m, grid_top() + ui_px(150.0), aw - 2 * m, ui_px(100.0));
@@ -2048,30 +2743,19 @@ fn draw_base(a: &mut App) {
         if idx >= s.items.len() as i32 {
             break;
         }
-        let col = i % cols;
-        let row = i / cols;
-        draw_card(
-            c,
-            s,
-            dpi,
-            Rect::new(m + col * (cw + m), grid_top() + row * (ch + m), cw, ch),
-            idx as usize,
-        );
+        draw_card(c, s, dpi, card_rect(aw, ah, i), idx as usize);
     }
 
-    // The pager and the + button (the issue's small add button at the bottom right).
+    // The pager and the + button (the issue's small add button at the bottom right), the page arrows and their
+    // line on the + button's centre line (pager_rects).
     let mut pages = (s.items.len() as i32 + pp - 1) / pp;
     if pages < 1 {
         pages = 1;
     }
-    let y = ah - bottom_h();
     let fab = fab_rect(aw, ah);
-    gui_fab(c, fab, IconKind::Plus);
+    drawn.fab_shape = gui_fab(c, fab, IconKind::Plus);
     hits_add(&mut s.hits, fab, H_ADD, 0);
-    let nav_y = y + (bottom_h() - ui_px(104.0)) / 2;
-    let bw = ui_px(104.0);
-    let pr = Rect::new(m, nav_y, bw, bw);
-    let nr = Rect::new(pr.x + bw + ui_px(10.0), nav_y, bw, bw);
+    let (pr, nr, line) = pager_rects(aw, ah);
     gui_icon_button(c, pr, IconKind::Prev, if s.page > 0 { ButtonStyle::Plain } else { ButtonStyle::Disabled });
     gui_icon_button(c, nr, IconKind::Next, if s.page < pages - 1 { ButtonStyle::Plain } else { ButtonStyle::Disabled });
     if s.page > 0 {
@@ -2083,27 +2767,31 @@ fn draw_base(a: &mut App) {
     let mut pl = String::new();
     // TRANSLATORS: between the home's page buttons, as before (1320 px at 44 px).
     csnprintf!(&mut pl, 96, tr("Page %d of %d"), s.page + 1, pages);
-    font_draw_centered(
-        c,
-        FontFace::Bold,
-        ui_text_size(),
-        Rect::new(nr.x + nr.w, nav_y, (fab.x - gap - nr.x - nr.w).max(0), bw),
-        &pl,
-        0,
-    );
+    font_draw_centered(c, FontFace::Bold, ui_text_size(), line, &pl, 0);
+    drawn.fab = fab;
+    drawn.pager = [pr, nr, line];
+    s.home = drawn;
 }
 
 /// Where a sheet `h` px tall goes on a screen (Files' Delete question is drawn in the same place: browser.rs).
 pub(crate) fn sheet_rect(aw: i32, ah: i32, mut h: i32) -> Rect {
     let m = ui_px(70.0);
-    if h > ah - 2 * ui_px(40.0) {
-        h = ah - 2 * ui_px(40.0); // landscape: keep it on screen
+    // (its top under the status bar, never over its items: #337)
+    let top = gui_sheet_top();
+    if h > sheet_room(ah) {
+        h = sheet_room(ah); // landscape: keep it on screen
     }
     let mut w = aw - 2 * m;
     if w > ui_px(1800.0) {
         w = ui_px(1800.0);
     }
-    Rect::new((aw - w) / 2, (ah - h) / 3, w, h)
+    Rect::new((aw - w) / 2, ((ah - h) / 3).max(top), w, h)
+}
+
+/// The tallest card sheet_rect gives on a screen ah tall: from under the status bar (gui_sheet_top) to a
+/// margin above the bottom edge.
+pub(crate) fn sheet_room(ah: i32) -> i32 {
+    ah - gui_sheet_top() - ui_px(40.0)
 }
 
 /// New notebook's card, and the place its paper tiles start (draw_new's): the Templates sheet over it takes the
@@ -4186,7 +4874,7 @@ fn draw_menu(a: &mut App, title: &str, rows: &[MenuRow]) -> Vec<Rect> {
     let mut gap = ui_px(20.0);
     // A list longer than the screen has room for gets shorter rows, never below a 10 mm touch target,
     // then narrower gaps between them (sideways the Buttons sheet's Tools: 12 rows).
-    let room = a.h - 2 * ui_px(40.0) - ui_px(120.0) - ui_px(72.0);
+    let room = sheet_room(a.h) - ui_px(120.0) - ui_px(72.0);
     if n * (rh + gap) > room {
         rh = clampi(room / n - gap, ui_px(118.0), rh);
     }
@@ -5984,6 +6672,7 @@ fn setting_hit(id: settingsmenu::SettingId) -> i32 {
         Updates => H_UPDATES,
         AboutDevice => H_SET_DEVICE,
         DarkerLines => H_SET_DARKER,
+        InkEdges => H_SET_INK,
     }
 }
 
@@ -6150,6 +6839,18 @@ fn draw_settings(a: &mut App) {
                     // on are drawn. A PDF already imported stays as it is.
                     tr("Darker lines in imported PDFs: %s"),
                     c_(settingsmenu::DARKER_CTX, settingsmenu::DARKER_NAMES[clampi(settings.pdf_gamma, 0, 2) as usize])
+                );
+                &label_buf
+            }
+            settingsmenu::Label::InkEdges => {
+                label_buf.clear();
+                csnprintf!(
+                    &mut label_buf,
+                    160,
+                    // TRANSLATORS: Settings' Pen category row that opens the Ink edges choices, with the one in use
+                    // ("Ink edges: Solid"): how the pens' strokes are drawn on the screen.
+                    tr("Ink edges: %s"),
+                    c_(settingsmenu::INK_EDGES_CTX, settingsmenu::INK_EDGES_NAMES[clampi(settings.ink_edges, 0, 1) as usize])
                 );
                 &label_buf
             }
@@ -6656,8 +7357,9 @@ pub(crate) fn library_app_used(a: &mut App, app: i32) {
     }
 }
 
-/// What the home's app tiles do: Files, Share, Settings and Package Store are the four installed
-/// apps. What's new and About are the All apps page's links at the foot, not app tiles.
+/// What the home's app tiles do: Files, Share and Package Store are the three built-in apps, the
+/// rest installed app packages. What's new and About are the All apps page's links at the foot, not
+/// app tiles.
 fn home_app(a: &mut App, app: i32) {
     if app >= H_APP_PKG_BASE {
         let i = (app - H_APP_PKG_BASE) as usize;
@@ -6677,10 +7379,6 @@ fn home_app(a: &mut App, app: i32) {
         1 => {
             lib(a).modal = Modal::None;
             share_open(a);
-        }
-        2 => {
-            lib(a).modal = Modal::None;
-            act(a, &Hit { id: H_SETTINGS, ..Default::default() });
         }
         3 => {
             // The Package Store is a Library sheet of its own: it opens without the Settings stack.
@@ -6708,35 +7406,52 @@ fn home_app(a: &mut App, app: i32) {
     }
 }
 
-/// The home's All apps page (2.3, issue #209): every built-in and installed app, most recently
-/// used first, over as many pages as it takes, then What's new and About as the two foot buttons.
-/// Exit is in Settings' sidebar.
+/// The Apps page's foot buttons (What's new, About, Manage apps... and its page arrows): their height and top.
+fn apps_page_foot(ah: i32) -> (i32, i32) {
+    let bh = ui_px(110.0);
+    (bh, ah - margin() - bh)
+}
+/// The Apps page's launchers (#332): the home row's columns (app_row_slots) and as many rows as fit between the
+/// header and the foot buttons, a launcher's height (its square and its name's two lines) and the gap apart.
+fn apps_page_grid(aw: i32, ah: i32) -> (i32, i32) {
+    let top = top_h() + gui_gap();
+    let foot = apps_page_foot(ah).1 - gui_gap();
+    (app_row_slots(aw).0, ((foot - top + gui_gap()) / (apps_h() + gui_gap())).max(1))
+}
+/// The square of the Apps page's launcher in place `local` of a page (from 0, across then down).
+fn apps_page_square(aw: i32, ah: i32, local: i32) -> Rect {
+    let cols = apps_page_grid(aw, ah).0;
+    let (_, step, x0) = app_row_slots(aw);
+    let side = gui_app_square_side();
+    Rect::new(x0 + (local % cols) * step, top_h() + gui_gap() + (local / cols) * (apps_h() + gui_gap()), side, side)
+}
+
+/// The home's All apps page (2.3, issue #209): every launcher of the home's row, in its order
+/// (home_apps: Files, Package Store and Share, then the apps, most recently used first), over as
+/// many pages as it takes, then What's new and About as the two foot buttons. Exit is in Settings'
+/// sidebar.
 fn draw_apps(a: &mut App) {
     let (aw, ah) = (a.w, a.h);
     let apps = home_apps(&a.settings);
     let App { screen: c, lib, .. } = a;
     let s = lib.as_deref_mut().unwrap();
     canvas_fill(c, Rect::new(0, 0, aw, ah), 255);
-    let (head, actions) = gui_header(c, aw, tr("Apps"), false, &[(IconKind::Close, H_APPS_CLOSE)]);
+    let (_, actions) = gui_header(c, aw, tr("Apps"), false, &[(IconKind::Close, H_APPS_CLOSE)]);
     hits_add(&mut s.hits, actions[0].0, H_APPS_CLOSE, 0);
     let m = margin();
     let gap = gui_gap();
-    let (ts, tw) = (apps_h(), app_tile_w());
-    let bh = ui_px(110.0);
-    let by = ah - m - bh;
-    let top = head.foot + gap;
-    let cols = (((aw - 2 * m + gap) / (tw + gap)).max(1)) as usize;
-    let rows = (((by - gap - top + gap) / (ts + gap)).max(1)) as usize;
-    let per = (cols * rows).max(1);
+    let (bh, by) = apps_page_foot(ah);
+    // The home row's even squares (#332), in its columns: the same squares, steps and names.
+    let (cols, rows) = apps_page_grid(aw, ah);
+    let per = (cols * rows).max(1) as usize;
     let pages = ((apps.len() + per - 1) / per).max(1) as i32;
     s.apps_page = s.apps_page.clamp(0, pages - 1);
     let first = s.apps_page as usize * per;
+    let step = app_row_slots(aw).1;
     for (i, app) in apps.iter().skip(first).take(per).enumerate() {
-        let col = (i % cols) as i32;
-        let row = (i / cols) as i32;
-        let r = Rect::new(m + col * (tw + gap), top + row * (ts + gap), tw, ts);
-        gui_app_tile(c, r, &app.icon, &app.label, false);
-        hits_add(&mut s.hits, r, H_APP, app.arg);
+        let sq = apps_page_square(aw, ah, i as i32);
+        let (hit, _) = gui_app_square(c, sq, launcher_label_w(aw, sq, step), &app.icon, &app.label, false);
+        hits_add(&mut s.hits, hit, H_APP, app.arg);
     }
     let bw = ui_px(380.0);
     let whats = Rect::new(m, by, bw, bh);
@@ -7489,6 +8204,16 @@ fn draw_modal(a: &mut App) {
             // (one column, so the levels read in their order)
             draw_pick_cards(a, title, &rows, H_DARKER_PICK, H_DARKER_BACK, 1);
         }
+        Modal::InkEdges => {
+            let cur = clampi(a.settings.ink_edges, 0, 1);
+            let rows: Vec<(String, i32, bool)> = settingsmenu::INK_EDGES_LABELS
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (tr(label).to_string(), i as i32, i as i32 == cur))
+                .collect();
+            // TRANSLATORS: the title of the list of how the pens' strokes are drawn (Settings > Pen): Smooth or Solid.
+            draw_pick_sheet(a, tr("Ink edges"), &rows, H_INK_PICK, H_INK_BACK);
+        }
         Modal::DeviceInfo => draw_device(a),
         Modal::LinkQr => draw_link(a),
         Modal::Kb => {
@@ -7974,6 +8699,7 @@ fn settings_sheet(m: Modal) -> bool {
             | Modal::SideButton
             | Modal::EraserMode
             | Modal::DarkerLines
+            | Modal::InkEdges
             | Modal::DeviceInfo
             | Modal::LinkQr
             | Modal::Updates
@@ -8479,10 +9205,6 @@ fn act(a: &mut App, h: &Hit) {
             a.running = false;
         }
         H_EXIT_NO => close_modal(a),
-        H_ABOUT => {
-            about_open(lib(a));
-            open_modal(a, Modal::About);
-        }
         H_ABOUT_CLOSE => close_modal(a),
         H_ABOUT_PREV | H_ABOUT_NEXT => {
             // (the reader's neighbour, when there is one: a greyed arrow does nothing)
@@ -8971,6 +9693,26 @@ fn act(a: &mut App, h: &Hit) {
             redraw(a, RefreshMode::Ui);
         }
         H_DARKER_BACK => {
+            lib(a).modal = Modal::Settings;
+            redraw(a, RefreshMode::Ui);
+        }
+        // Ink edges (settings.ini ink_edges, 2.3): every brush begun from now on follows it, the open notebook's page
+        // is drawn again with it, and the pictures kept under the other one are not shown (their stamps name it).
+        // Nothing is done per notebook here: a notebook's card is drawn again when it is next opened and left.
+        H_SET_INK => open_modal(a, Modal::InkEdges),
+        H_INK_PICK => {
+            let pick = clampi(h.arg, 0, 1);
+            if a.settings.ink_edges != pick {
+                a.settings.ink_edges = pick;
+                settings_save(&a.settings);
+                ink_edges_set(InkEdges::from_index(pick));
+                let _ = page_render_fingerprint_screen();
+                crate::editor::editor_ink_edges_changed(a);
+            }
+            lib(a).modal = Modal::Settings;
+            redraw(a, RefreshMode::Ui);
+        }
+        H_INK_BACK => {
             lib(a).modal = Modal::Settings;
             redraw(a, RefreshMode::Ui);
         }
@@ -9623,6 +10365,7 @@ fn files_close(a: &mut App, to_library: bool) {
     }
     app_notice_clear(a, NoticeKey::Loading);
     app_notice_clear(a, NoticeKey::Previews);
+    app_notice_clear(a, NoticeKey::Trash);
     if to_library {
         reload(a);
     }
@@ -9780,6 +10523,25 @@ fn files_back(a: &mut App) -> bool {
 
 fn files_tick(a: &mut App, now: u32) {
     with_files(a, |b, a| b.tick(a, now));
+}
+
+/// Files' Empty trash ended (2.3, issue #330: app.rs's poll_jobs, at its last run, done or failed): its toast wherever
+/// the user is (how many entries went, the space freed; or, when its last run failed with nothing deleted, that the
+/// trash was not emptied), its staying notice gone, the Files card's free space read again, and Files, while it is
+/// up, the trash read again (its rows, its sizes, the free space).
+pub fn library_trash_emptied(a: &mut App) {
+    // (its last run's exit status, which bg_poll_job has just noted: 0 when it emptied what it was given)
+    let said = crate::bgwork_empty::empty_finished(crate::bgjob::bg_last_exit() != 0);
+    app_notice_clear(a, NoticeKey::Trash);
+    if let Some(s) = a.lib.as_deref_mut() {
+        if s.files_free.is_some() {
+            s.files_free = crate::browser::files_free_line();
+        }
+        if s.files.open && s.files.mode == BrowseMode::Place {
+            with_files(a, |b, a| b.trash_emptied(a));
+        }
+    }
+    app_toast(a, &said, 4000);
 }
 
 // Two fingers down over the Library (or whatever gestures.ini binds to index-map) open the Graph; a gesture bound to
@@ -10130,7 +10892,7 @@ pub fn library_back(a: &mut App) -> bool {
         Modal::FolderPicture => tap(a, H_LOOK_BACK),
         Modal::FolderLook => tap(a, H_LOOK_DONE),
         Modal::Language | Modal::Koreader | Modal::Shortcuts | Modal::PairMenu | Modal::Updates | Modal::Wifi
-        | Modal::SideButton | Modal::EraserMode | Modal::DarkerLines | Modal::DeviceInfo => {
+        | Modal::SideButton | Modal::EraserMode | Modal::DarkerLines | Modal::InkEdges | Modal::DeviceInfo => {
             if modal == Modal::Updates {
                 crate::packagestore::updates_close(a);
             }
@@ -10699,8 +11461,10 @@ pub fn library_tick(a: &mut App, now: u32) {
     crate::userfonts::userfonts_tick(a, now); // (a font check that ended with no verdict is queued again after its wait)
     // The home's status bar keeps the clock: one redraw when the minute changes (nothing behind a
     // sheet or the keyboard is laying itself out again). The minute is the platform's clock's, as
-    // the bar's own time is (gui_status_bar).
-    if !files_shown(a) && !graph_shown(a) && lib(a).modal == Modal::None {
+    // the bar's own time is (gui_status_bar). Under a press it waits for the lift, as a picture does
+    // (pictures_due_draw): drawn at once it would take the pressed look away under the finger, and the
+    // lift's invert would then leave the control black on the new frame.
+    if !files_shown(a) && !graph_shown(a) && lib(a).modal == Modal::None && lib(a).pressed.is_none() {
         let min = sys_wall_clock() / 60;
         if lib(a).status_min != min {
             lib(a).status_min = min;
@@ -10871,9 +11635,10 @@ pub fn library_tick(a: &mut App, now: u32) {
     // template's picture made for a notebook since may be on its first page, whose card the job drew
     // again (bgwork_template.c: its thumb.pgm is another file now), or a card drawn from a
     // notebook's own picture (picture_card) drew it white meanwhile. Any other job (the templates'
-    // previews) changes no card, and the Library is not drawn again for it.
+    // previews) changes no card, and the Library is not drawn again for it. Under a press it waits for
+    // the lift, as the minute does.
     let s = lib(a);
-    if s.card_gen != bgimage_generation() {
+    if s.card_gen != bgimage_generation() && s.pressed.is_none() {
         s.card_gen = bgimage_generation();
         let mut changed = false;
         for i in 0..s.books.len().min(s.card_stamp.len()) {
@@ -11019,6 +11784,56 @@ fn card_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     0
 }
 
+/// The library.home.* keys (docs/SIM.md, #332): what the home's last draw put where (HomeDrawn). `header` its parts left
+/// to right; `squares` the app row's squares (`x y w h`, joined by `, `), `step` the steps between neighbours, a jump
+/// over empty slots before Show All counted as the steps it spans (one number when they are all the same), `labels` the lines each square's name took; `marks` each mark's name, top row
+/// and height; `mark_ends` each mark's name, first column and the column past its last (#337: the title and foot rules
+/// from 0 to the screen's width, the two inner marks from margin to margin); `marks_in_hits` how many of the screen's
+/// hits cross a mark where it is drawn (a hit is what a press's fast refresh sends); `foot_axis` the centre rows of the + button, the two page arrows and the page line; `fab` the + button's
+/// rect and its shape as ui_frame draws it (`cut` and the corners' cut in Gothic, `round` and the radius in Classic).
+fn home_probe(s: &LibraryState, key: &str) -> Option<String> {
+    let h = &s.home;
+    let rect = |r: Rect| format!("{} {} {} {}", r.x, r.y, r.w, r.h);
+    let centre = |r: Rect| r.y + r.h / 2;
+    Some(match key {
+        "header" => h.header.iter().map(|p| p.0).collect::<Vec<_>>().join(" "),
+        "squares" => h.squares.iter().map(|&r| rect(r)).collect::<Vec<_>>().join(", "),
+        "step" => {
+            // (a gap of empty slots before Show All counts as the steps it spans)
+            let diffs: Vec<i32> = h.squares.windows(2).map(|p| p[1].x - p[0].x).collect();
+            let least = diffs.iter().copied().min().unwrap_or(0).max(1);
+            let mut steps: Vec<i32> = diffs.iter().map(|&d| d / ((d + least / 2) / least).max(1)).collect();
+            steps.sort_unstable();
+            steps.dedup();
+            steps.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" ")
+        }
+        "labels" => h.label_lines.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" "),
+        "marks" => h.marks.iter().map(|m| format!("{} {} {}", m.0, m.1, m.2)).collect::<Vec<_>>().join(", "),
+        "mark_ends" => h.marks.iter().map(|m| format!("{} {} {}", m.0, m.3, m.4)).collect::<Vec<_>>().join(", "),
+        "marks_in_hits" => {
+            let bands: Vec<Rect> = h.marks.iter().map(|m| Rect::new(m.3, m.1 - 1, m.4 - m.3, m.2 + 2)).collect();
+            let n = s.hits.h.iter().filter(|hit| bands.iter().any(|&b| !rect_is_empty(rect_intersect(b, hit.r)))).count();
+            n.to_string()
+        }
+        "foot_axis" => format!(
+            "{} {} {} {}",
+            centre(h.fab),
+            centre(h.pager[0]),
+            centre(h.pager[1]),
+            centre(h.pager[2])
+        ),
+        "fab" => {
+            let shape = match h.fab_shape {
+                GuiFabShape::Cut(k) => format!("cut {k}"),
+                GuiFabShape::Round(k) => format!("round {k}"),
+                GuiFabShape::None => "none".to_string(),
+            };
+            format!("{} {shape}", rect(h.fab))
+        }
+        _ => return None,
+    })
+}
+
 /// The headless runner's "library.*" keys, asked without the prefix (app_probe's contract);
 /// "templates.*" keys reach it whole (docs/SIM.md).
 // The script runner's "library.*" keys (app_probe forwards them without the prefix).
@@ -11112,7 +11927,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         return 0;
     }
     // The full-screen app (2.3): its id, status line, drawn text, error and status-bar choice. "apps"
-    // lists installed app package ids in launcher order; "recent-apps" is the home row's token order.
+    // lists installed app package ids in launcher order; "recent-apps" is settings.ini recent_apps.
     if key == "apps" {
         let ids: Vec<String> = crate::apppkg::app_package_list().into_iter().map(|p| p.id).collect();
         csnprintf!(out, cap, "%s", &ids.join(" "));
@@ -11126,7 +11941,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         return 0;
     }
     if key == "recent-apps" {
-        // The home row's order as settings.ini recent_apps keeps it: built-in names and pkg:<id> tokens.
+        // settings.ini recent_apps as it is kept: built-in names and pkg:<id> tokens, most recently used
+        // first. The home row takes only the packages' order from it, after its pinned three (#319).
         csnprintf!(out, cap, "%s", a.settings.recent_apps.as_str());
         return 0;
     }
@@ -11277,6 +12093,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "eraser-mode");
     } else if key == "sheet" && s.modal == Modal::DarkerLines {
         csnprintf!(out, cap, "darker-lines");
+    } else if key == "sheet" && s.modal == Modal::InkEdges {
+        csnprintf!(out, cap, "ink-edges");
     } else if key == "sheet" && s.modal == Modal::DeviceInfo {
         csnprintf!(out, cap, "about-device");
     } else if key == "device.name" {
@@ -11439,7 +12257,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_EXIT_YES => "exit.yes", H_EXIT_NO => "exit.no",
                 H_MERGE_INTO => "merge.into", H_MERGE_BOTH => "merge.both",
                 H_FILES_OPEN => "files-card.open", H_FILES_HIDE => "files-card.hide",
-                H_BACK => "back", H_ABOUT => "about", H_ABOUT_CLOSE => "about.close",
+                H_BACK => "back", H_ABOUT_CLOSE => "about.close",
                 H_CARD => "card.", H_CARD_MORE => "card-menu.",
                 H_ADD => "add", H_ADD_ACTION => "add.", H_APPS => "apps", H_APPS_CLOSE => "apps.close",
                 H_APPS_PREV => "apps.prev", H_APPS_NEXT => "apps.next", H_APPS_MANAGE => "apps.manage",
@@ -11470,6 +12288,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_SET_SIDE => "pen-button", H_SIDE_PICK => "pen-button.", H_SIDE_BACK => "pen-button.back",
                 H_SET_ERASER => "eraser-mode", H_ERASER_PICK => "eraser-mode.", H_ERASER_BACK => "eraser-mode.back",
                 H_SET_DARKER => "darker-lines", H_DARKER_PICK => "darker-lines.", H_DARKER_BACK => "darker-lines.back",
+                H_SET_INK => "ink-edges", H_INK_PICK => "ink-edges.", H_INK_BACK => "ink-edges.back",
                 H_SET_KINDLE => "kindle-notebooks",
                 H_SET_PINCH => "pinch", H_SET_MIRROR => "mirror",
                 H_SET_DEVICE => "about-device", H_DEVICE_BACK => "about-device.back",
@@ -11478,7 +12297,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             if hit.id == H_LANG_PICK {
                 name.push_str(i18n_language_code(hit.arg).unwrap_or("auto"));
             }
-            if matches!(hit.id, H_SIDE_PICK | H_ERASER_PICK | H_DARKER_PICK) { name.push_str(&hit.arg.to_string()); }
+            if matches!(hit.id, H_SIDE_PICK | H_ERASER_PICK | H_DARKER_PICK | H_INK_PICK) { name.push_str(&hit.arg.to_string()); }
             // A folder look's tiles by name (2.3, issue #230): the icon's, or the picture's file name.
             if hit.id == H_LOOK_ICON {
                 name.push_str(FOLDER_ICONS.get(hit.arg as usize).map_or("", |def| def.name));
@@ -11514,6 +12333,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                         name.push_str(&it.id);
                     }
                 } else {
+                    // (arg 2, Settings, has no launcher since #319; it keeps its name, so a check that the row
+                    // has no `app.settings` sees one that came back)
                     name.push_str(["files", "share", "settings", "store", "", "", "whats-new", "about"].get(hit.arg as usize).copied().unwrap_or(""));
                 }
             }
@@ -11697,6 +12518,10 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         }
     } else if let Some(rest) = key.strip_prefix("card.") {
         return card_probe(a, rest, out, cap);
+    } else if let Some(k) = key.strip_prefix("home.") {
+        // (after home.pending, above)
+        let Some(text) = home_probe(lib(a), k) else { return -1 };
+        csnprintf!(out, cap, "%s", &text);
     } else {
         return -1;
     }
@@ -11745,6 +12570,140 @@ mod tests {
         assert_eq!(folder_icon_def("image").name, "photos");
         assert_eq!(folder_icon_def("copy").name, "documents");
         assert!(FOLDER_PHOTO_PER == 8);
+    }
+
+    // Every folder icon stays in its box (#331, #339): drawn at the smallest size an icon is drawn (the folder icon
+    // sheet's tiles, a box of 193 px upright at 300 dpi), sideways there, and in the tall rects of a folder's card
+    // upright and sideways, it puts black in its rect and nothing outside it.
+    #[test]
+    fn folder_icons_draw_inside_their_rect() {
+        let pad = 12;
+        let mut c = Canvas::default();
+        for (w, h) in [(193, 193), (206, 206), (242, 376), (262, 407)] {
+            for def in FOLDER_ICONS {
+                assert_eq!(canvas_init(&mut c, w + 2 * pad, h + 2 * pad), 0);
+                let r = Rect::new(pad, pad, w, h);
+                (def.art)(&mut c, r);
+                let (mut outside, mut ink) = (0, 0.0f64);
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        let v = c.px[(y * c.stride + x) as usize];
+                        if v == 255 {
+                            continue;
+                        }
+                        if x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h {
+                            outside += 1;
+                        } else {
+                            ink += f64::from(255 - v) / 255.0;
+                        }
+                    }
+                }
+                assert_eq!(outside, 0, "{} draws outside its {w} by {h} rect", def.name);
+                let side = f64::from(w.min(h));
+                assert!(ink > 0.1 * side * side, "{} at {w} by {h}: too little black ({ink:.0} px)", def.name);
+            }
+        }
+    }
+
+    // Every gap of a folder icon holds at the smallest size it is drawn (#339; the icon sheet's tiles, a box of 193 px,
+    // 8 px a unit): its cut-outs, its hollows and the white between a detail and the line round it are 1.5 units
+    // (12 px) or more, so with every black pixel grown by a disc of 5.5 px (a gap of 10 px or less closes along a row
+    // or a column, of about 11 px or less on a slant; 2 px of dot gain far less) each white part is still one part and
+    // no two black parts join.
+    #[test]
+    fn folder_icons_keep_their_gaps_at_the_smallest_size() {
+        // the disc's radius, in half px
+        let (size, pad, grow2) = (193, 12, 11i32);
+        let grow = grow2 / 2;
+        let side = size + 2 * pad;
+        let n = (side * side) as usize;
+        // the parts of the pixels whose value is `of`, 4-connected (8-connected for black): each pixel's part, and how
+        // many parts
+        let parts = |set: &[bool], of: bool| {
+            let mut part = vec![usize::MAX; n];
+            let mut count = 0;
+            let mut stack = Vec::new();
+            let steps: &[(i32, i32)] = if of { &[(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] } else { &[(1, 0), (-1, 0), (0, 1), (0, -1)] };
+            for start in 0..n {
+                if set[start] != of || part[start] != usize::MAX {
+                    continue;
+                }
+                part[start] = count;
+                stack.push(start);
+                while let Some(i) = stack.pop() {
+                    let (x, y) = ((i as i32) % side, (i as i32) / side);
+                    for &(dx, dy) in steps {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && nx < side && ny < side {
+                            let j = (ny * side + nx) as usize;
+                            if set[j] == of && part[j] == usize::MAX {
+                                part[j] = count;
+                                stack.push(j);
+                            }
+                        }
+                    }
+                }
+                count += 1;
+            }
+            (part, count)
+        };
+        let mut c = Canvas::default();
+        for def in FOLDER_ICONS {
+            assert_eq!(canvas_init(&mut c, side, side), 0);
+            (def.art)(&mut c, Rect::new(pad, pad, size, size));
+            let ink: Vec<bool> = (0..n).map(|i| c.px[(i as i32 / side * c.stride + i as i32 % side) as usize] < 128).collect();
+            let mut grown = ink.clone();
+            for (i, _) in ink.iter().enumerate().filter(|(_, &b)| b) {
+                let (x, y) = ((i as i32) % side, (i as i32) / side);
+                for dy in -grow..=grow {
+                    for dx in -grow..=grow {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if 4 * (dx * dx + dy * dy) <= grow2 * grow2 && nx >= 0 && ny >= 0 && nx < side && ny < side {
+                            grown[(ny * side + nx) as usize] = true;
+                        }
+                    }
+                }
+            }
+            let (white, whites) = parts(&ink, false);
+            let (after, _) = parts(&grown, false);
+            let mut seen: Vec<Vec<usize>> = vec![Vec::new(); whites];
+            for i in 0..n {
+                if after[i] != usize::MAX && !seen[white[i]].contains(&after[i]) {
+                    seen[white[i]].push(after[i]);
+                }
+            }
+            for (k, s) in seen.iter().enumerate() {
+                let i = white.iter().position(|&w| w == k).unwrap();
+                let at = ((i as i32) % side - pad, (i as i32) / side - pad);
+                assert!(!s.is_empty(), "{}: a white part (from {at:?} px) is narrower than the rule's 12 px", def.name);
+                assert!(s.len() == 1, "{}: a white part (from {at:?} px) is parted by a gap under the rule's 12 px", def.name);
+            }
+            assert_eq!(parts(&ink, true).1, parts(&grown, true).1, "{}: two black parts are closer than the rule's 12 px", def.name);
+        }
+    }
+
+    // The music icon's stems meet their heads flush (#338): each stem's right edge is where its head's outline runs
+    // straight up, so going down a note, its right edge runs on from the stem into the head's curve without a step
+    // (they once ran half a unit past the heads and ended in one). Drawn at 20 px a unit, the right edge of each
+    // note moves by no more than 2 px from one row to the next, from under the beam to well below the join.
+    #[test]
+    fn folder_icon_music_stems_meet_their_heads_flush() {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 480, 480), 0);
+        art_music(&mut c, Rect::new(0, 0, 480, 480));
+        // (the note's columns, from x0 to x1, and its rows, from y0 to y1, in units)
+        for (name, x0, x1, y0, y1) in [("left", 0, 12, 10.5f32, 19.5f32), ("right", 12, 24, 8.0, 17.5)] {
+            let mut last: Option<i32> = None;
+            for y in (y0 * 20.0) as i32..(y1 * 20.0) as i32 {
+                let row = (y * c.stride) as usize;
+                let edge = (x0 * 20..x1 * 20).rev().find(|&x| c.px[row + x as usize] < 128);
+                let edge = edge.unwrap_or_else(|| panic!("the {name} note has no ink in row {y}"));
+                if let Some(prev) = last {
+                    assert!((edge - prev).abs() <= 2, "the {name} note's right edge steps from {prev} to {edge} px at row {y}");
+                }
+                last = Some(edge);
+            }
+        }
     }
 
     // A folder's menu's Icon & picture... picks one of FOLDER_ICONS for its card and opens its pictures' sheet
@@ -11879,6 +12838,540 @@ mod tests {
         out
     }
 
+    // The home row's order (#319): Files, Package Store and Share first, in that order, however the built-ins were
+    // used; then the installed apps, most recently used first by recent_apps' pkg: tokens, then the ones not used
+    // yet in name order (app_package_list's). Settings is never a launcher.
+    #[test]
+    fn the_home_row_pins_files_the_store_and_share_then_the_apps_by_use() {
+        i18n_set("en");
+        let pkg = |id: &str, name: &str| crate::widgetpkg::WidgetInstall { id: id.into(), name: name.into(), ..Default::default() };
+        // (in name order, as app_package_list gives them)
+        let installed = [
+            pkg("com.example.alpha", "Alpha"),
+            pkg("com.example.beta", "Beta"),
+            pkg("com.example.delta", "Delta"),
+            pkg("com.example.gamma", "Gamma"),
+        ];
+        let p = |i: i32| H_APP_PKG_BASE + i;
+        let order = |recent: &str| {
+            let mut s = Settings::default();
+            settings_default(&mut s);
+            s.recent_apps.set(recent);
+            home_apps_of(&s, &installed).iter().map(|h| h.arg).collect::<Vec<i32>>()
+        };
+        assert_eq!(order("files,share,settings,store"), [0, 3, 1, p(0), p(1), p(2), p(3)], "nothing used: the apps by name");
+        for recent in ["settings,store,share,files", "share,files,store,settings", "store,settings,files,share"] {
+            assert_eq!(order(recent), [0, 3, 1, p(0), p(1), p(2), p(3)], "{recent}: the three stay first, in order");
+        }
+        assert_eq!(
+            order("pkg:com.example.gamma,settings,pkg:com.example.gone,share,pkg:com.example.beta,store,files"),
+            [0, 3, 1, p(3), p(1), p(0), p(2)],
+            "the apps used, last used first (one no longer installed left out), then the rest by name"
+        );
+        let mut s = Settings::default();
+        settings_default(&mut s);
+        let apps = home_apps_of(&s, &[]);
+        assert_eq!(apps.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["Files", "Package Store", "Share"]);
+        assert!(!apps.iter().any(|h| h.arg == 2), "no Settings launcher");
+    }
+
+    // The row as the home draws it and the Apps page as Show All draws it follow home_apps (#319): the pinned three,
+    // left to right, and no Settings tile, whatever recent_apps says.
+    #[test]
+    fn the_home_row_and_the_apps_page_draw_the_pinned_three_and_no_settings() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        a.settings.recent_apps.set("settings,store,share,files");
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let launchers = |a: &mut App| lib(a).hits.h.iter().filter(|h| h.id == H_APP).map(|h| (h.arg, h.r)).collect::<Vec<_>>();
+        for (w, h) in [(1860, 2480), (2480, 1860)] {
+            a.w = w;
+            a.h = h;
+            canvas_free(&mut a.screen);
+            assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+            lib(&mut a).modal = Modal::None;
+            redraw(&mut a, RefreshMode::Ui);
+            let row = launchers(&mut a);
+            assert_eq!(row.iter().map(|l| l.0).collect::<Vec<_>>(), [0, 3, 1], "{w}x{h}: Files, Package Store, Share");
+            assert!(row.windows(2).all(|p| p[0].1.x < p[1].1.x && p[0].1.y == p[1].1.y), "{w}x{h}: in a row, left to right");
+            act(&mut a, &Hit { id: H_APPS, ..Default::default() });
+            assert_eq!(lib(&mut a).modal, Modal::Apps);
+            let page = launchers(&mut a);
+            assert_eq!(page.iter().map(|l| l.0).collect::<Vec<_>>(), [0, 3, 1, 6, 7], "{w}x{h}: the three, then What's new and About");
+            assert_eq!(page[..3].iter().map(|l| l.1.x).collect::<Vec<_>>(), row.iter().map(|l| l.1.x).collect::<Vec<_>>());
+            close_modal(&mut a);
+        }
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The home's header (#332): no bat and nothing that opens What's new, at the top level as in a folder, in Gothic
+    // and Classic; Search, then Settings at the far right. Its band is a plain header's, pixel for pixel (Back and
+    // the folder's name in a folder). What's new opens from the Apps page's foot button, on this version's notes.
+    #[test]
+    fn the_home_has_no_bat_and_whats_new_opens_from_the_apps_page() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut nb = NotebookInfo::default();
+        assert_eq!(store_create("A", "School", PAPER_BLANK, &mut nb), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let tap = |a: &mut App, x: i32, y: i32, t_ms: u32| {
+            for type_ in [InType::TouchDown, InType::TouchUp] {
+                library_event_in(a, &InEvent { type_, x: x as f32, y: y as f32, t_ms, ..Default::default() });
+            }
+        };
+        // (Apps > What's new: the note it opens on)
+        act(&mut a, &Hit { id: H_APPS, ..Default::default() });
+        act(&mut a, &Hit { id: H_APP, arg: 6, ..Default::default() });
+        assert_eq!(lib(&mut a).modal, Modal::About);
+        let note = lib(&mut a).about_note;
+        close_modal(&mut a);
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            for (folder, title, header) in [("", "Library", "title search settings"), ("School", "School", "back title search settings")] {
+                lib(&mut a).cur_folder.set(folder);
+                reload(&mut a);
+                redraw(&mut a, RefreshMode::Ui);
+                assert_eq!(probe(&mut a, "home.header"), header, "{theme:?} {folder:?}");
+                let ids = |a: &mut App| {
+                    let mut v: Vec<(i32, i32)> = lib(a).hits.h.iter().filter(|h| h.r.y < top_h()).map(|h| (h.r.x, h.id)).collect();
+                    v.sort_unstable();
+                    v.into_iter().map(|p| p.1).collect::<Vec<i32>>()
+                };
+                let want: &[i32] = if folder.is_empty() { &[H_SEARCH, H_SETTINGS] } else { &[H_BACK, H_SEARCH, H_SETTINGS] };
+                assert_eq!(ids(&mut a), want, "{theme:?} {folder:?}: the header's controls, left to right");
+                let search = lib(&mut a).hits.h.iter().find(|h| h.id == H_SEARCH).unwrap().r;
+                let settings = lib(&mut a).hits.h.iter().find(|h| h.id == H_SETTINGS).unwrap().r;
+                assert_eq!(settings.x + settings.w, a.w - gui_margin(), "{theme:?}: Settings at the far right");
+                assert!(search.x + search.w < settings.x, "{theme:?}: Search before Settings");
+                // The title (and where the bat stood, left of it) is no control: a tap there opens nothing.
+                let title_y = gui_status_h() + gui_head_h() / 2;
+                for x in [gui_margin() + ui_px(60.0), gui_margin() + ui_px(400.0)] {
+                    if !folder.is_empty() && x < gui_margin() + gui_top_button_h() {
+                        continue;
+                    }
+                    assert_eq!(probe(&mut a, &format!("ui_at.{x}.{title_y}")), "", "{theme:?} {folder:?}");
+                    tap(&mut a, x, title_y, 1000);
+                    assert_eq!(lib(&mut a).modal, Modal::None, "{theme:?} {folder:?}: a tap on the title opens nothing");
+                }
+                // The header's band is a plain header's: nothing drawn beside the title.
+                let (w, h) = (a.w, gui_status_h() + gui_head_h());
+                let mut plain = Canvas::default();
+                assert_eq!(canvas_init(&mut plain, w, h), 0);
+                canvas_fill(&mut plain, Rect::new(0, 0, w, h), 255);
+                gui_header(&mut plain, w, title, !folder.is_empty(), &[(IconKind::Search, H_SEARCH), (IconKind::Gear, H_SETTINGS)]);
+                let row = |c: &Canvas, y: i32| (y * c.stride) as usize..(y * c.stride + w) as usize;
+                let same = (gui_status_h()..gui_status_h() + gui_head_h()).all(|y| a.screen.px[row(&a.screen, y)] == plain.px[row(&plain, y)]);
+                assert!(same, "{theme:?} {folder:?}: the home's header is a plain one");
+                canvas_free(&mut plain);
+            }
+            // What's new opens from the Apps page's foot button, on the note it always opened on.
+            lib(&mut a).cur_folder.clear();
+            reload(&mut a);
+            act(&mut a, &Hit { id: H_APPS, ..Default::default() });
+            let whats = lib(&mut a).hits.h.iter().find(|h| h.id == H_APP && h.arg == 6).map(|h| h.r).expect("What's new on Apps");
+            tap(&mut a, whats.x + whats.w / 2, whats.y + whats.h / 2, 2000);
+            assert_eq!(lib(&mut a).modal, Modal::About, "{theme:?}: Apps > What's new");
+            assert_eq!(lib(&mut a).about_note, note, "{theme:?}");
+            close_modal(&mut a);
+        }
+        ui_set_theme(UiTheme::Gothic);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The home row's even squares (#332), for 1 to 12 apps, upright and sideways: as many apps as fit before Show
+    // All, every square the same size and every step the same, the paper between two at least 40 px, the first at
+    // the left margin and Show All, always the last, at the right margin (within the pixels whole steps leave), and
+    // the names' boxes side by side, never over one another. The Apps page takes the same columns.
+    #[test]
+    fn the_home_rows_squares_are_even_for_one_to_twelve_apps() {
+        let mut a = pen_record_app();
+        let side = gui_app_square_side();
+        for (aw, ah, slots) in [(1860, 2480, 8), (2480, 1860, 11)] {
+            let (n, step, x0) = app_row_slots(aw);
+            assert_eq!(n, slots, "{aw}");
+            assert!(step - side >= ui_px(40.0), "{aw}: {step}");
+            let last_end = x0 + (n - 1) * step + side;
+            assert!(x0 >= margin() && x0 - margin() < n, "{aw}: the first square at the left margin: {x0}");
+            assert!(last_end <= aw - margin() && aw - margin() - last_end < n, "{aw}: the last at the right margin: {last_end}");
+            assert!((x0 - margin() - (aw - margin() - last_end)).abs() <= 1, "{aw}: centred");
+            for apps in 1..=12usize {
+                let sq = home_row_squares(aw, apps);
+                assert_eq!(sq.len(), apps.min(slots as usize - 1) + 1, "{aw} {apps}");
+                assert!(sq.iter().all(|r| r.w == side && r.h == side && r.y == apps_top()), "{aw} {apps}: one size, one row");
+                assert!(sq.windows(2).take(sq.len().saturating_sub(2)).all(|p| p[1].x - p[0].x == step), "{aw} {apps}: one step");
+                assert_eq!(sq[0].x, x0, "{aw} {apps}");
+                assert_eq!(sq.last().unwrap().x + side, last_end, "{aw} {apps}: Show All in the last slot");
+                if apps + 1 >= slots as usize {
+                    assert!(sq.windows(2).all(|p| p[1].x - p[0].x == step), "{aw} {apps}: a full row has one step throughout");
+                }
+            }
+            // (the names' boxes: each square's step, centred on it, so two never overlap)
+            let boxes: Vec<(i32, i32)> = home_row_squares(aw, 12).iter().map(|r| (r.x + (side - step) / 2, r.x + (side - step) / 2 + step)).collect();
+            assert!(boxes.windows(2).all(|p| p[0].1 <= p[1].0), "{aw}: {boxes:?}");
+            // The Apps page: the row's columns, the same squares.
+            a.w = aw;
+            a.h = ah;
+            let (cols, rows) = apps_page_grid(aw, ah);
+            assert_eq!(cols, slots);
+            assert!(rows >= 2, "{aw}: {rows}");
+            for i in 0..cols {
+                let r = apps_page_square(aw, ah, i);
+                assert_eq!((r.x, r.w, r.h), (x0 + i * step, side, side), "{aw} {i}");
+            }
+            let below = apps_page_square(aw, ah, cols);
+            assert_eq!((below.x, below.y - apps_page_square(aw, ah, 0).y), (x0, apps_h() + gui_gap()), "{aw}");
+            let foot = apps_page_foot(ah).1;
+            assert!(apps_page_square(aw, ah, cols * rows - 1).y + apps_h() + gui_gap() <= foot, "{aw}: above the foot buttons");
+        }
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+    }
+
+    // A launcher's hit is the launcher as drawn (#332): its square and the box its name's lines take, on the home's
+    // row and on the Apps page, upright and sideways, in both themes, at every status bar size, in English (Package
+    // Store's name is wider than its square) and in Polish (Show All's takes two lines in Gothic). Every pixel drawn
+    // in a launcher's column, from its square's top to the foot of its name's room, lies in its hit, so a tap on any
+    // letter lands on it and a press covers the whole name; the hit holds the square, is never wider than the step,
+    // ends with the name's last line and stays inside the margins (a long name in the first or last column takes a
+    // smaller size or two lines there), and no two hits overlap.
+    #[test]
+    fn a_launchers_hit_holds_its_square_and_its_whole_name() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let launchers = |a: &mut App, foot: i32| {
+            lib(a).hits.h.iter().filter(|h| (h.id == H_APP || h.id == H_APPS) && h.r.y < foot).map(|h| h.r).collect::<Vec<Rect>>()
+        };
+        let mut wide = 0;
+        for lang in ["en", "pl"] {
+            i18n_set(lang);
+            for size in 0..crate::status::STATUS_SIZES {
+                crate::globalui::gui_status_style(size, false);
+                for theme in [UiTheme::Gothic, UiTheme::Classic] {
+                    ui_set_theme(theme);
+                    for (w, h) in [(1860, 2480), (2480, 1860)] {
+                        a.w = w;
+                        a.h = h;
+                        canvas_free(&mut a.screen);
+                        assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                        let step = app_row_slots(w).1;
+                        for page in [false, true] {
+                            lib(&mut a).modal = Modal::None;
+                            if page {
+                                act(&mut a, &Hit { id: H_APPS, ..Default::default() });
+                                assert_eq!(lib(&mut a).modal, Modal::Apps);
+                            } else {
+                                redraw(&mut a, RefreshMode::Ui);
+                            }
+                            let at = format!("{lang} size {size} {theme:?} {w}x{h} {}", if page { "Apps" } else { "home" });
+                            let hits = launchers(&mut a, if page { apps_page_foot(h).1 } else { grid_top() });
+                            let squares: Vec<Rect> = if page {
+                                (0..hits.len() as i32).map(|i| apps_page_square(w, h, i)).collect()
+                            } else {
+                                lib(&mut a).home.squares.clone()
+                            };
+                            assert_eq!(hits.len(), squares.len(), "{at}");
+                            assert!(hits.len() >= 3, "{at}");
+                            for (i, (&hit, &sq)) in hits.iter().zip(squares.iter()).enumerate() {
+                                assert_eq!(rect_union(hit, sq), hit, "{at} {i}: the hit holds the square");
+                                assert!(hit.w <= step && hit.y == sq.y && hit.h <= apps_h(), "{at} {i}: {hit:?}");
+                                assert!(hit.x >= margin() && hit.x + hit.w <= w - margin(), "{at} {i}: inside the margins: {hit:?}");
+                                assert!(hit.h == sq.h + crate::globalui::gui_app_label_gap() + crate::globalui::gui_app_label_line_h() || hit.h == apps_h(), "{at} {i}: one line or two: {hit:?}");
+                                // (the launcher's column: its step centred on the square, from its top to its room's foot)
+                                let col = Rect::new(sq.x + (sq.w - step) / 2, sq.y, step, apps_h());
+                                let mut outside = Vec::new();
+                                for y in col.y..col.y + col.h {
+                                    for x in col.x.max(0)..(col.x + col.w).min(w) {
+                                        if a.screen.px[(y * a.screen.stride + x) as usize] < 255 && !rect_contains(hit, x, y) {
+                                            outside.push((x, y));
+                                        }
+                                    }
+                                }
+                                assert!(outside.is_empty(), "{at} {i}: drawn outside its hit {hit:?}: {:?}", &outside[..outside.len().min(4)]);
+                                if hit.w > sq.w {
+                                    wide += 1;
+                                }
+                            }
+                            assert!(hits.windows(2).all(|p| p[0].x + p[0].w <= p[1].x || p[0].y != p[1].y), "{at}: no two overlap: {hits:?}");
+                            if page {
+                                close_modal(&mut a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wide > 0, "a name wider than its square was among them");
+        i18n_set("en");
+        crate::globalui::gui_status_style(1, false);
+        ui_set_theme(UiTheme::Gothic);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The home's bands at every status bar size, upright and sideways, in both themes, in English and in Polish (whose
+    // Show All takes two lines in Gothic) (#332): the title rule has as much paper over it as under it, and so has the
+    // section break between the row's lowest name and the chips; the foot rule leaves 40 px of paper over the + button,
+    // every mark lies outside
+    // every hit (a press's fast refresh sends a hit's rect, black and white), the cards end above the foot rule, and
+    // upright the cards are two rows at every size.
+    #[test]
+    fn the_homes_marks_stand_between_its_parts_at_every_status_bar_size() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        for i in 0..12 {
+            let mut nb = NotebookInfo::default();
+            assert_eq!(store_create(&format!("N{i:02}"), "", PAPER_BLANK, &mut nb), 0);
+        }
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let mut seen_lines = [false; 3];
+        for (size, lang) in (0..crate::status::STATUS_SIZES).flat_map(|n| [(n, "en"), (n, "pl")]) {
+            crate::globalui::gui_status_style(size, false);
+            i18n_set(lang);
+            for theme in [UiTheme::Gothic, UiTheme::Classic] {
+                ui_set_theme(theme);
+                for (w, h) in [(1860, 2480), (2480, 1860), (1986, 2648), (2648, 1986)] {
+                    a.w = w;
+                    a.h = h;
+                    canvas_free(&mut a.screen);
+                    assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                    redraw(&mut a, RefreshMode::Ui);
+                    let at = format!("{lang} {theme:?} size {size} {w}x{h}");
+                    let buttons_end = gui_status_h() + (gui_head_h() + gui_top_button_h()) / 2;
+                    let (over, under) = (title_rule_y() - buttons_end, apps_top() - title_rule_y() - gui_title_rule_h());
+                    assert!((over - under).abs() <= 1, "{at}: the title rule {over} {under}");
+                    assert_eq!(over.min(under), if theme == UiTheme::Gothic { ui_px(32.0) } else { ui_px(36.0) }, "{at}");
+                    let fab = fab_rect(w, h);
+                    assert_eq!(fab.y - (foot_rule_y(w, h) + gui_title_rule_h()), ui_px(40.0), "{at}: 40 px over the + button");
+                    assert_eq!(probe(&mut a, "home.marks_in_hits"), "0", "{at}: {}", probe(&mut a, "home.marks"));
+                    let marks = lib(&mut a).home.marks.clone();
+                    assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), ["title", "break", "light", "foot"], "{at}");
+                    assert!(marks.windows(2).all(|p| p[0].1 + p[0].2 < p[1].1), "{at}: top to bottom: {marks:?}");
+                    // The title rule and the foot rule run from the screen's left edge to its right (#337), drawn
+                    // there to the first and the last column; the section break and the light rule from margin to
+                    // margin, paper beside them.
+                    let mg = margin();
+                    let ends: Vec<(i32, i32)> = marks.iter().map(|k| (k.3, k.4)).collect();
+                    assert_eq!(ends, [(0, w), (mg, w - mg), (mg, w - mg), (0, w)], "{at}");
+                    let px = |x: i32, y: i32| a.screen.px[(y * a.screen.stride + x) as usize];
+                    for k in [&marks[0], &marks[3]] {
+                        let y = (k.1..k.1 + k.2).find(|&y| px(w / 2, y) == 0).unwrap_or(-1);
+                        assert!(y >= 0 && px(0, y) == 0 && px(w - 1, y) == 0, "{at}: {} at row {y}", k.0);
+                    }
+                    let light = marks[2].1;
+                    assert_eq!((px(mg - 1, light), px(mg, light), px(w - mg, light)), (255, 136, 255), "{at}: the light rule");
+                    // The section break has as much paper over it, to the foot of the row's lowest name, as under it,
+                    // to the chips, whether the names take one line or two.
+                    let lines = lib(&mut a).home.label_lines.iter().copied().max().unwrap_or(1);
+                    seen_lines[lines as usize] = true;
+                    let name_foot = apps_top() + gui_app_square_side() + crate::globalui::gui_app_label_gap() + lines * crate::globalui::gui_app_label_line_h();
+                    let (over, under) = (marks[1].1 - name_foot, filters_top() - (marks[1].1 + marks[1].2));
+                    assert!((over - under).abs() <= 1 && over >= ui_px(16.0), "{at}: the section break's paper {over} {under} ({lines} lines)");
+                    let (cols, rows, _, _) = grid_geom(w, h);
+                    let last = card_rect(w, h, cols * rows - 1);
+                    assert!(last.y + last.h + gui_gap() <= foot_rule_y(w, h), "{at}: the cards end above the foot rule: {last:?}");
+                    assert!(hair_rule_y() + gui_hair_rule_h() < grid_top() && filters_top() + filters_h() < hair_rule_y(), "{at}");
+                    if h > w {
+                        assert_eq!(rows, 2, "{at}: two rows of cards upright");
+                    }
+                }
+            }
+        }
+        assert!(seen_lines[1] && seen_lines[2], "rows of one line and of two");
+        i18n_set("en");
+        crate::globalui::gui_status_style(1, false);
+        ui_set_theme(UiTheme::Gothic);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A sheet's card starts under the status bar (#337, the owner: sheets "start below the status bar"): the home's
+    // sheets, New notebook (the tallest) among them, upright and sideways at every status bar size, whole on the
+    // screen; New notebook drawn on the home, and its Custom music sheet over it, leave the bar's rows as they are
+    // with no sheet up.
+    #[test]
+    fn the_homes_sheets_start_under_the_status_bar() {
+        let root = std::env::temp_dir().join(format!("grimoire-sheets-bar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        for size in 0..crate::status::STATUS_SIZES {
+            crate::globalui::gui_status_style(size, false);
+            let bar = gui_status_h();
+            for (w, h) in [(1860, 2480), (2480, 1860), (1986, 2648), (2648, 1986)] {
+                let at = format!("size {size} {w}x{h}");
+                for want in [ui_px(620.0), ui_px(1500.0), ui_px(2300.0), 5000] {
+                    let r = sheet_rect(w, h, want);
+                    assert!(r.y >= bar + ui_px(20.0) && r.y + r.h <= h - ui_px(40.0), "{at}: {want} high at {r:?}");
+                }
+                a.w = w;
+                a.h = h;
+                canvas_free(&mut a.screen);
+                assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                // (the bar's rows of the home with no sheet up)
+                let strip = |a: &App| a.screen.px[..(bar * a.screen.stride) as usize].to_vec();
+                lib(&mut a).modal = Modal::None;
+                redraw(&mut a, RefreshMode::Ui);
+                let bare = strip(&a);
+                assert!(bare.iter().any(|&v| v < 128), "{at}: the bar's items");
+                // New notebook on the home
+                lib(&mut a).modal = Modal::New;
+                redraw(&mut a, RefreshMode::Ui);
+                assert!(strip(&a) == bare, "{at}: New notebook's card in the bar's rows");
+                // and its Custom music sheet over it, which has a place of its own (musicbuild.rs)
+                let mut mb = std::mem::take(&mut lib(&mut a).mb);
+                crate::musicbuild::musicbuild_open(&mut mb, &mut a, PAPER_BLANK);
+                lib(&mut a).mb = mb;
+                lib(&mut a).modal = Modal::Music;
+                redraw(&mut a, RefreshMode::Ui);
+                assert!(strip(&a) == bare, "{at}: Custom music's sheet in the bar's rows");
+                let mb = &lib(&mut a).mb;
+                assert!(mb.rect.y >= bar + ui_px(8.0) && mb.rect.y + mb.rect.h <= h - ui_px(8.0), "{at}: Custom music at {:?}", mb.rect);
+                lib(&mut a).modal = Modal::None;
+            }
+        }
+        crate::globalui::gui_status_style(1, false);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The editor's Paper sheet (and the Templates and Photos sheets, which take its place) starts under a notebook's
+    // status bar too (#337: sideways it started at y 27, its title half in the bar's rows at the large bar), whole on
+    // the screen and its tiles fitted to the room left, upright and sideways at every status bar size. Upright it
+    // stays where it was.
+    #[test]
+    fn the_paper_sheet_starts_under_the_status_bar() {
+        let mut a = pen_record_app();
+        for size in 0..crate::status::STATUS_SIZES {
+            crate::globalui::gui_status_style(size, false);
+            let bar = gui_status_h();
+            for (w, h) in [(1860, 2480), (2480, 1860), (1986, 2648), (2648, 1986)] {
+                let at = format!("size {size} {w}x{h}");
+                a.w = w;
+                a.h = h;
+                let mut g = crate::tplsheet::PaperGrid::default();
+                let paper = crate::tplsheet::paper_sheet_rect(&a, &mut g);
+                assert!(paper.y >= bar + ui_px(20.0) && paper.y + paper.h <= h, "{at}: the Paper sheet at {paper:?}");
+                assert!(g.rows >= 1 && g.th > ui_px(200.0), "{at}: its tiles {g:?}");
+                if (w, h) == (1860, 2480) {
+                    assert_eq!(paper.y, 267, "{at}");
+                }
+            }
+        }
+        crate::globalui::gui_status_style(1, false);
+    }
+
+    // The page arrows and "Page N of M" stand on the + button's centre line (#332; they were 27 px under it), upright
+    // and sideways at every status bar size, in the layout and in what the home drew, whose hits are those rects.
+    #[test]
+    fn the_page_arrows_are_on_the_plus_buttons_centre_line() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-pager-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        for i in 0..12 {
+            let mut nb = NotebookInfo::default();
+            assert_eq!(store_create(&format!("N{i:02}"), "", PAPER_BLANK, &mut nb), 0);
+        }
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        for size in 0..crate::status::STATUS_SIZES {
+            crate::globalui::gui_status_style(size, false);
+            for (w, h) in [(1860, 2480), (2480, 1860)] {
+                a.w = w;
+                a.h = h;
+                canvas_free(&mut a.screen);
+                assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                redraw(&mut a, RefreshMode::Ui);
+                let fab = fab_rect(w, h);
+                let axis = fab.y + fab.h / 2;
+                let (prev, next, line) = pager_rects(w, h);
+                for r in [prev, next, line] {
+                    assert_eq!(r.y + r.h / 2, axis, "size {size} {w}x{h}: {r:?} on {fab:?}'s centre line");
+                }
+                assert_eq!(probe(&mut a, "home.foot_axis"), format!("{axis} {axis} {axis} {axis}"), "size {size} {w}x{h}");
+                let next_hit = lib(&mut a).hits.h.iter().find(|h| h.id == H_NEXT).map(|h| h.r);
+                assert_eq!(next_hit, Some(next), "size {size} {w}x{h}: the arrow's hit is where it is drawn");
+                assert!(prev.x + prev.w < next.x && next.x + next.w <= line.x && line.x + line.w < fab.x, "size {size} {w}x{h}");
+            }
+        }
+        crate::globalui::gui_status_style(1, false);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A card's picture follows the card's corners (#332): over a cover filled to its edges, card_frame paints the
+    // paper back outside the frame's shape, Gothic's cut corners and Classic's round ones, so every pixel a filled
+    // frame leaves white is white, and the cover's middle is untouched.
+    #[test]
+    fn a_cards_picture_is_clipped_to_the_cards_corners() {
+        ui_init(300.0);
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            let tb = Rect::new(20, 30, 402, 536);
+            let (w, h) = (tb.x * 2 + tb.w, tb.y * 2 + tb.h);
+            let mut card = Canvas::default();
+            let mut shape = Canvas::default();
+            assert_eq!(canvas_init(&mut card, w, h), 0);
+            assert_eq!(canvas_init(&mut shape, w, h), 0);
+            canvas_fill(&mut card, Rect::new(0, 0, w, h), 255);
+            canvas_fill(&mut card, tb, 0);
+            card_frame(&mut card, tb);
+            canvas_fill(&mut shape, Rect::new(0, 0, w, h), 255);
+            ui_frame(&mut shape, tb, gui_radius(), 0, true, 0);
+            let mut outside = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * card.stride + x) as usize;
+                    if shape.px[i] == 255 {
+                        outside += 1;
+                        assert_eq!(card.px[i], 255, "{theme:?}: ({x}, {y}) is outside the frame and shows the picture");
+                    }
+                }
+            }
+            assert!(outside > w * h - tb.w * tb.h, "{theme:?}: the corners were counted");
+            let mid = ((tb.y + tb.h / 2) * card.stride + tb.x + tb.w / 2) as usize;
+            assert_eq!(card.px[mid], 0, "{theme:?}");
+            canvas_free(&mut card);
+            canvas_free(&mut shape);
+        }
+        ui_set_theme(UiTheme::Gothic);
+    }
+
     // The home is drawn with its bar's minute recorded, so a tick in that minute draws nothing again.
     // Before, the first tick after a start found no minute recorded and drew and refreshed the whole
     // home a second time with nothing on it changed.
@@ -11908,6 +13401,46 @@ mod tests {
         a.dirty = RECT_EMPTY;
         library_tick(&mut a, 300);
         assert!(rect_is_empty(a.dirty) || lib(&mut a).status_min != sys_wall_clock() / 60);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+    }
+
+    // A redraw of the home under a held press waits for the lift: the minute's redraw (or a background job's cards')
+    // would take the pressed look away under the finger, and the lift's invert would then leave the control black on
+    // the new frame. Held, nothing is drawn; lifted away (no tap), the next ticks draw the minute and read the job's
+    // cards, and the control is as it was.
+    #[test]
+    fn the_homes_minute_waits_for_a_held_press_to_lift() {
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        lib(&mut a).items.clear();
+        redraw(&mut a, RefreshMode::Ui);
+        let sq = lib(&mut a).home.squares[1];
+        let hit = lib(&mut a).hits.h.iter().find(|h| h.id == H_APP && rect_contains(h.r, sq.x + 10, sq.y + 10)).map(|h| h.r).expect("a square's hit");
+        let pixels = |a: &App| (hit.y..hit.y + hit.h).flat_map(|y| a.screen.px[(y * a.screen.stride + hit.x) as usize..(y * a.screen.stride + hit.x + hit.w) as usize].to_vec()).collect::<Vec<u8>>();
+        let rest = pixels(&a);
+        let ev = |type_: InType, x: i32, y: i32, t_ms: u32| InEvent { type_, x: x as f32, y: y as f32, t_ms, ..Default::default() };
+        library_event_in(&mut a, &ev(InType::TouchDown, sq.x + sq.w / 2, sq.y + sq.h / 2, 1000));
+        assert!(lib(&mut a).pressed.is_some() && pixels(&a) != rest, "pressed");
+        // the minute turns while the finger is down, and a background job ends: nothing is drawn, and the job's
+        // cards wait to be read again
+        lib(&mut a).status_min -= 1;
+        lib(&mut a).card_gen = bgimage_generation().wrapping_add(1);
+        a.dirty = RECT_EMPTY;
+        library_tick(&mut a, 1100);
+        assert!(rect_is_empty(a.dirty), "drawn under the finger: {:?}", a.dirty);
+        assert_ne!(lib(&mut a).card_gen, bgimage_generation(), "the job's cards wait for the lift");
+        // lifted away from it: the press's look is taken off, and the next tick draws the minute
+        library_event_in(&mut a, &ev(InType::TouchMove, 900, 1500, 1200));
+        library_event_in(&mut a, &ev(InType::TouchUp, 900, 1500, 1250));
+        assert_eq!(lib(&mut a).modal, Modal::None, "no tap");
+        library_tick(&mut a, 1300);
+        assert_eq!(lib(&mut a).status_min, sys_wall_clock() / 60, "the minute drawn after the lift");
+        assert!(pixels(&a) == rest, "the square as it was");
+        library_tick(&mut a, 1400);
+        assert_eq!(lib(&mut a).card_gen, bgimage_generation(), "the job's cards read after the lift");
         library_free(&mut a);
         canvas_free(&mut a.screen);
     }
@@ -13883,6 +15416,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The rows 2.3 brought beside the sleep service's (#282): the Status bar page's size row (its small size is 0.92
+    // of medium since #319) and Settings > Pen's Ink edges row (#320) belong to no service, so a platform whose
+    // system owns sleep lists them as the Kindle does. With the sleep service and without it: Sleep & Clock has its
+    // two rows; the Status bar page has Hide status bar inside Notebooks, Display time as 12 hour and the size,
+    // which a tap moves on, and none of Sleep settings' rows; Pen has Ink edges.
+    #[test]
+    fn the_status_bar_size_and_ink_edges_rows_belong_to_no_service() {
+        let root = std::env::temp_dir().join(format!("grimoire-rows-no-service-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        #[cfg(feature = "sim")]
+        {
+            // (a panel for the press's feedback to go to)
+            let (mut w, mut h) = (a.w, a.h);
+            crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
+        }
+        library_init(&mut a);
+        for services in [None, Some(Services::without("sleep"))] {
+            let without = services.is_some();
+            test_services(services);
+            let rows = |a: &mut App, cat: i32| -> Vec<i32> {
+                lib(a).modal = Modal::Settings;
+                lib(a).settings_cat = cat;
+                hits_clear(&mut lib(a).hits);
+                draw_settings(a);
+                a.lib.as_ref().unwrap().hits.h.iter().map(|h| h.id).collect()
+            };
+            let sleep_clock = rows(&mut a, 2);
+            assert!(sleep_clock.contains(&H_SET_SLEEP) && sleep_clock.contains(&H_SET_CLOCK), "without sleep {without}: Sleep & Clock's rows");
+            act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_CLOCK, arg: 0 });
+            assert_eq!(lib(&mut a).dm.page, crate::dispmenu::DmPage::StatusBar);
+            let mut dm = std::mem::take(&mut lib(&mut a).dm);
+            dispmenu_draw(&mut dm, &mut a);
+            for name in ["notebooks", "time12", "size"] {
+                assert!(dispmenu_control_point(&dm, name).is_some(), "without sleep {without}: Status bar lost {name}");
+            }
+            for name in ["keep_on", "sleep", "pin", "sleep_after"] {
+                assert!(dispmenu_control_point(&dm, name).is_none(), "without sleep {without}: Status bar shows {name}");
+            }
+            let was = a.settings.status_size;
+            let (x, y) = dispmenu_control_point(&dm, "size").unwrap();
+            let mut dirty = RECT_EMPTY;
+            dispmenu_pointer(&mut dm, &mut a, 0, x, y, 1000, &mut dirty);
+            assert_eq!(dispmenu_pointer(&mut dm, &mut a, 2, x, y, 1050, &mut dirty), DmResult::Changed);
+            assert_eq!(a.settings.status_size, (was + 1) % STATUS_SIZES, "without sleep {without}: the size moves on");
+            dm.open = false;
+            lib(&mut a).dm = dm;
+            let pen = rows(&mut a, settings_cat_of(settingsmenu::SettingId::InkEdges));
+            assert!(pen.contains(&H_SET_INK) && pen.contains(&H_SET_PENS), "without sleep {without}: Pen's rows");
+        }
+        test_services(None);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // Each flip of Keep the screen on is in settings.ini on disk, read back from the file: on writes
     // sleep_minutes=0 over the 15 stored, off writes the default over that 0. Each value differs from the one
     // before it and from what a missing file gives (settings_default), so a flip that saved nothing fails here.
@@ -14106,6 +15701,54 @@ mod tests {
         assert_eq!(crate::pdfimport::darker(), crate::pdfwork::Gamma::Off);
         let ini = std::fs::read_to_string(root.join("settings.ini")).unwrap_or_default();
         assert!(!ini.contains("pdf_gamma"), "{ini}");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        i18n_set("en");
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Settings > Pen > Ink edges (2.3, #320): the Pen category's last row shows the setting in use and opens its list as
+    // the eraser's does; a pick is saved, is what every brush begun from then on follows, and comes back to Settings.
+    // Back changes nothing; Solid, the default since #329, leaves no line in settings.ini, Smooth is ink_edges=smooth.
+    #[test]
+    fn ink_edges_row_opens_its_list_and_a_pick_is_kept() {
+        let root = std::env::temp_dir().join(format!("grimoire-ink-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        library_init(&mut a);
+        ink_edges_set(InkEdges::Smooth);
+        lib(&mut a).modal = Modal::Settings;
+        lib(&mut a).settings_cat = settings_cat_of(settingsmenu::SettingId::InkEdges);
+        assert_eq!(lib(&mut a).settings_cat, 3, "the Pen category");
+        hits_clear(&mut lib(&mut a).hits);
+        draw_settings(&mut a);
+        assert!(a.lib.as_ref().unwrap().hits.h.iter().any(|h| h.id == H_SET_INK), "the Pen row");
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_INK, arg: 0 });
+        assert_eq!(lib(&mut a).modal, Modal::InkEdges);
+        for e in 0..2 {
+            assert!(a.lib.as_ref().unwrap().hits.h.iter().any(|h| h.id == H_INK_PICK && h.arg == e), "choice {e}");
+        }
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_INK_BACK, arg: 0 });
+        assert_eq!((a.settings.ink_edges, lib(&mut a).modal, ink_edges()), (0, Modal::Settings, InkEdges::Smooth));
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_INK, arg: 0 });
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_INK_PICK, arg: 1 });
+        assert_eq!((a.settings.ink_edges, lib(&mut a).modal, ink_edges()), (1, Modal::Settings, InkEdges::Solid));
+        let ini = std::fs::read_to_string(root.join("settings.ini")).unwrap_or_default();
+        assert!(ini.lines().any(|l| l.starts_with("settings_version=")) && !ini.contains("ink_edges"), "saved when picked, no line:\n{ini}");
+        // Smooth again: its line
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_INK, arg: 0 });
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_INK_PICK, arg: 0 });
+        assert_eq!((a.settings.ink_edges, ink_edges()), (0, InkEdges::Smooth));
+        let ini = std::fs::read_to_string(root.join("settings.ini")).unwrap_or_default();
+        assert!(ini.lines().any(|l| l == "ink_edges=smooth"), "saved when picked:\n{ini}");
         library_free(&mut a);
         canvas_free(&mut a.screen);
         i18n_set("en");

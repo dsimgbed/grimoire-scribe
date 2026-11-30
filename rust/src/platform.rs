@@ -56,6 +56,12 @@ pub trait Platform: Sync {
     fn display_last_fast_waiting(&self) -> bool {
         false
     }
+    /// display_settle_area: r whole where the platform keeps no record of what it gave the panel (the settle then
+    /// refreshes all of r, as it always has).
+    fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+        let _ = screen;
+        r
+    }
 
     // ---- input.rs ----
     fn input_open(&self, screen_w: i32, screen_h: i32, dpi: f32, pen: Option<&InputCalib>, touch: Option<&InputCalib>) -> i32;
@@ -105,6 +111,13 @@ pub trait Platform: Sync {
     fn sys_wall_clock(&self) -> i64;
     fn sys_services(&self) -> Services;
     fn sys_device_name(&self) -> &'static str;
+    /// sys_status: what the platform's own system last said of the battery and the radios, for the
+    /// status bar where the core cannot read them itself (the kernel's power supply class, Grimoire's
+    /// own Wi-Fi and Bluetooth helpers). Answered from what is at hand, never waiting: the bar asks
+    /// while it draws. Nothing (each part None) where a platform leaves these to the core.
+    fn sys_status(&self) -> crate::status::SystemStatus {
+        crate::status::SystemStatus::default()
+    }
 }
 
 /// An in-tree platform: a unit type whose methods are its modules' functions. `$display`, `$input`
@@ -341,6 +354,10 @@ in_tree_platform!(
             crate::display_fbink::display_last_fast_waiting()
         }
         #[inline]
+        fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+            crate::display_fbink::display_settle_area(screen, r)
+        }
+        #[inline]
         fn input_touch_trace_event(&self, line: &str) {
             crate::input_evdev::input_touch_trace_event(line)
         }
@@ -358,6 +375,14 @@ in_tree_platform!(
         #[inline]
         fn input_touch_trace_event(&self, line: &str) {
             crate::sim_sdl::input_touch_trace_event(line)
+        }
+        #[inline]
+        fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+            crate::sim_sdl::display_settle_area(screen, r)
+        }
+        #[inline]
+        fn sys_status(&self) -> crate::status::SystemStatus {
+            crate::sim_sdl::sys_status()
         }
     }
 );

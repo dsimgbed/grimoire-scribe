@@ -29,6 +29,14 @@ expect library.sheet is none
 expect screen is library
 tap library apps
 wait 200
+# The Apps page lists the home row's launchers in its order (#319): Files, Package Store and Share
+# first, then the app, not used yet; Settings is not one of them (the header's gear opens it). Each is
+# tapped at its square's middle, in the home row's columns (#332).
+expect library.ui_at.139.352 is app.files
+expect library.ui_at.365.352 is app.store
+expect library.ui_at.591.352 is app.share
+expect library.ui_at.817.352 is app.com.example.fixture
+expect library.ui_has.app.settings is 0
 shot 04-all-apps
 # The All apps page's Manage apps... opens the app package manager over the page, as the widget
 # popup's Manage widgets... opens the widget one: its list, a package's page and its settings, which
@@ -102,10 +110,17 @@ wait 300
 expect library.app.open is 0
 expect screen is library
 shot 07-app-system-home
-# The app is first on the home row. Opening Settings must move Settings ahead of it, not push the
-# app behind every built-in.
+# The home row keeps Files, Package Store and Share first, in that order (#319), and the app used
+# comes after them. Settings has no launcher: the header's gear opens it.
 expect library.recent-apps is pkg:com.example.fixture,store,files,share,settings
-tap library app.settings
+expect library.ui_at.139.352 is app.files
+expect library.ui_at.365.352 is app.store
+expect library.ui_at.591.352 is app.share
+expect library.ui_at.817.352 is app.com.example.fixture
+expect library.ui_has.app.settings is 0
+# The gear still records Settings in recent_apps, as before, so an older version reads the line as it
+# wrote it; the row does not move for it.
+tap library settings
 wait 300
 expect library.sheet is settings
 expect library.recent-apps is settings,pkg:com.example.fixture,store,files,share
@@ -114,5 +129,9 @@ shot 08-settings-after-app
 tap library done
 wait 300
 expect library.sheet is none
+expect library.ui_at.139.352 is app.files
+expect library.ui_at.365.352 is app.store
+expect library.ui_at.591.352 is app.share
+expect library.ui_at.817.352 is app.com.example.fixture
 shot 09-home-order
 quit

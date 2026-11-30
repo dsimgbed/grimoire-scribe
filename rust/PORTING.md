@@ -161,6 +161,14 @@ settings page then has only Keep the screen on while Grimoire is open (`sys_prev
 sleep screen is the page, and the Sleep after timer asks nothing. The simulator's
 `GRIMOIRE_SIM_NO_SERVICES` (docs/SIM.md) is that answer for the scenarios.
 
+Where the device's own system reads the battery or runs the radios, a platform can pass on what that
+system last said (`sys_status`, light.rs: the battery, Wi-Fi on or off, Bluetooth on or off, each
+`None` when it does not say). It must answer at once, from what it has: the status bar asks while it
+draws. The bar still reads the kernel's power supply class first, on its 30-second cache, and takes
+the platform's battery only where that read fails; Grimoire's own Wi-Fi and Bluetooth helpers keep
+priority over the platform's radios. The default says nothing, as the Kindle and the simulator do
+(the simulator's `GRIMOIRE_SIM_SYSTEM_STATUS`, docs/SIM.md, is that answer for the scenarios).
+
 And it says what the device is called (`sys_device_name`). The English and the translations say
 Kindle; on a platform with another name every looked-up text has that name in its place, "Kindle
 Scribe" as a whole (i18n.rs, the device's name). No string changes for it. Settings > System >

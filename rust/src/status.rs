@@ -37,6 +37,18 @@ impl Default for Battery {
     }
 }
 
+/// What a platform's own system last said of the battery and the radios (Platform::sys_status), for
+/// the status bar where the core cannot read them itself: the kernel's power supply class, and
+/// Grimoire's own Wi-Fi and Bluetooth helpers. Each part is None where the system does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub battery: Option<Battery>,
+    /// Wi-Fi's radio is on
+    pub wifi: Option<bool>,
+    /// Bluetooth is on
+    pub bluetooth: Option<bool>,
+}
+
 // ---- the text ----
 
 /// "Oct 10, 14:32  87%" (or "Oct 10, 2:32 PM  87%" on the 12-hour clock): the time as the app writes
@@ -220,8 +232,10 @@ pub fn status_touch(_a: &mut App, ev: &InEvent) {
 /// Whether a notebook's bar holds its minute's refresh back (editor_tick): the pen is near, a stroke
 /// or another gesture is in progress, or the driver is in pen mode. A grayscale refresh would end that
 /// mode and wait for the pen's last frame (display_fbink.rs pen_leave), so the bar waits for the pen
-/// to leave, as the clock corner it replaced did. A widget frame's due redraw waits by the same
-/// rule (editor.rs, widget_runtime_tick).
+/// to leave, as the clock corner it replaced did. Pen mode ends at the settle after writing: at its
+/// grayscale refresh or, with Ink edges at Solid, at a pause that sends nothing
+/// (display_settle_area), so the bar's minute comes after either. A widget frame's due redraw waits
+/// by the same rule (editor.rs, widget_runtime_tick).
 pub fn status_busy(a: &App) -> bool {
     PEN_NEAR.with(|n| n.get()) || editor_busy(a) || display_pen_mode_on()
 }
@@ -304,12 +318,27 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
         "reserved" => csnprintf!(out, cap, "%d", status_reserved(a)),
         "live" | "controller" | "shown" => csnprintf!(out, cap, "0"),
         "visible" => csnprintf!(out, cap, "%d", status_bar_visible(a) as i32),
+        // What the bar's right end shows (globalui.rs, status_items): the battery's percent and
+        // whether it charges, then Wi-Fi and Bluetooth, each 1 on, 0 off and -1 not shown.
+        "items" => {
+            let (percent, charging, wifi, bluetooth) = crate::globalui::gui_status_items();
+            csnprintf!(out, cap, "%d %d %d %d", percent, charging, wifi, bluetooth)
+        }
         "text" | "rect" | "icon" | "fill" | "charging" => csnprintf!(out, cap, "%s", ""),
         "zone" => {
             let r = status_zone(a);
             csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h)
         }
         "front" => csnprintf!(out, cap, "%d", editor_page_in_front(a) as i32),
+        // where a notebook's bar draws its two groups (#337: one steps aside from the toolbar standing near it), "LX
+        // LY LW LH RX RY RW RH", "0 0 0 0" for a group not drawn; empty where no notebook's bar is drawn
+        "groups" => match crate::editor::editor_bar_groups(a) {
+            Some(g) => {
+                let [l, r] = g.boxes().map(|b| if rect_is_empty(b) { RECT_EMPTY } else { b });
+                csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
+            }
+            None => csnprintf!(out, cap, "%s", ""),
+        },
         _ => return -1,
     };
     0
