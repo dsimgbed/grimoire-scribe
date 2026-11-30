@@ -56,7 +56,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 }
 
 fn repo_ok(repo: &str) -> bool {
-    let part = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
+    let part = |p: &str| !p.is_empty() && p.bytes().any(|c| c != b'.') && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
     match repo.split_once('/') {
         Some((o, n)) => part(o) && part(n),
         None => false,
@@ -89,6 +89,7 @@ pub fn send_parse_destinations(text: &str) -> (Vec<Destination>, Vec<String>) {
     let mut warns: Vec<String> = Vec::new();
     let mut secs: Vec<Raw> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -96,8 +97,10 @@ pub fn send_parse_destinations(text: &str) -> (Vec<Destination>, Vec<String>) {
         }
         if let Some(rest) = line.strip_prefix('[') {
             let key = rest.split(']').next().unwrap_or("").trim().to_string();
-            let dup = seen.contains(&key);
-            if dup {
+            let dup = key.is_empty() || seen.contains(&key);
+            if key.is_empty() {
+                warns.push("destinations: empty section header [] ignored".to_string());
+            } else if dup {
                 warns.push(format!("destinations: duplicate section [{key}] ignored"));
             } else {
                 seen.push(key.clone());
@@ -110,7 +113,10 @@ pub fn send_parse_destinations(text: &str) -> (Vec<Destination>, Vec<String>) {
             });
             continue;
         }
-        let Some(sec) = secs.last_mut() else { continue };
+        let Some(sec) = secs.last_mut() else {
+            warns.push("destinations: line before any section ignored".to_string());
+            continue;
+        };
         if sec.dup {
             continue;
         }
@@ -247,6 +253,9 @@ pub fn send_expand_path(template: &str, v: &PathVars) -> Result<String, String> 
     let joined: Vec<&str> = out.split('/').filter(|s| !s.is_empty()).collect();
     if joined.is_empty() {
         return Err("path is empty".into());
+    }
+    if joined.iter().any(|s| *s == "." || *s == "..") {
+        return Err("path has a '.' or '..' segment".into());
     }
     Ok(joined.join("/"))
 }

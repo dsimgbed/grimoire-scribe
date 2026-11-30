@@ -29,6 +29,14 @@ fn cfg_rejects_bad_sections() {
     let (d, w) = send_parse_destinations(txt);
     check!(d.len() == 1 && d[0].key == "ok");
     check!(w.len() == 4);
+    for bad in ["[a]\nrepo=css-hq\npath=p\n", "[b]\nrepo=o/r\npath=\n", "[c]\nrepo=o/r\npath=/abs\n", "[d]\nrepo=o/r\npath=a/../b\n", "[e]\nrepo=./..\npath=p\n", "[e]\nrepo=a/..\npath=p\n"] {
+        let (d, w) = send_parse_destinations(&format!("{bad}[ok]\nrepo=o/r\npath=p\n"));
+        check!(d.len() == 1 && d[0].key == "ok" && w.len() == 1);
+    }
+    let (d, w) = send_parse_destinations("repo=o/r\n[]\nrepo=o/r\npath=p\n[ok]\nrepo=o/r\npath=p\n");
+    check!(d.len() == 1 && w.len() == 2);
+    let (d, w) = send_parse_destinations("\u{feff}[a]\nrepo=o/r\npath=p\n");
+    check!(d.len() == 1 && w.is_empty());
     let (d, w) = send_parse_destinations("[a]\nrepo=o/r\npath=p\nbogus=1\n[a]\nrepo=o/other\npath=q\n");
     check!(d.len() == 1 && d[0].repo == "o/r" && w.len() == 2);
 }
@@ -77,6 +85,16 @@ fn expand_rejects_unknown() {
     check!(send_expand_path("{folder}", &vars("", "n")).is_err());
 }
 
+fn expand_hardening() {
+    check!(send_expand_path("x/{folder}../y", &vars("", "n")).is_err());
+    check!(send_expand_path("x/./y", &vars("", "n")).is_err());
+    check!(send_expand_path("{folder}/{notebook}", &vars("a:b/c", "n")).as_deref() == Ok("a_b/c/n"));
+}
+
+fn load_missing_file() {
+    check!(send_load_destinations(std::path::Path::new("/nonexistent-grimoire-send-dir")).is_empty());
+}
+
 fn send_destinations_for_filters() {
     let (d, _) = send_parse_destinations("[a]\nrepo=o/r\npath=p\nfolders=Essay/*\n[b]\nrepo=o/r\npath=p\n");
     check!(send_destinations_for(&d, "Essay/X").len() == 2);
@@ -95,5 +113,7 @@ fn test_send() {
     run!(expand_sanitizes_names);
     run!(expand_rejects_unknown);
     run!(send_destinations_for_filters);
+    run!(expand_hardening);
+    run!(load_missing_file);
     done();
 }
