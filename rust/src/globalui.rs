@@ -1340,7 +1340,8 @@ thread_local! {
 /// memory and taken as they are now, so the group's box makes room for a battery as soon as one has been read; and
 /// Bluetooth's helper, looked at again every half minute as the battery is (battery_cached), since a notebook's bar
 /// asks at every flush (editor.rs editor_bar_heal) and that is a look at a file. A radio the platform's own system
-/// speaks of counts as its helper would (sys_status, from memory: nothing on the built-in platforms).
+/// has spoken of counts as its helper would, from then on (sys_status, SYSTEM_RADIOS_SEEN: nothing on the built-in
+/// platforms).
 fn status_presence() -> (bool, bool, bool) {
     const REFRESH_MS: u32 = 30_000;
     let bluetooth = BT_PRESENCE.with(|cell| {
@@ -1354,7 +1355,19 @@ fn status_presence() -> (bool, bool, bool) {
         present
     });
     let system = sys_status();
-    (BATTERY_SEEN.with(|s| s.get()), bluetooth || system.bluetooth.is_some(), wifi_available() || system.wifi.is_some())
+    let (bt_seen, wifi_seen) = SYSTEM_RADIOS_SEEN.with(|c| {
+        let (bt, wifi) = c.get();
+        let seen = (bt || system.bluetooth.is_some(), wifi || system.wifi.is_some());
+        c.set(seen);
+        seen
+    });
+    (BATTERY_SEEN.with(|s| s.get()), bluetooth || bt_seen, wifi_available() || wifi_seen)
+}
+
+thread_local! {
+    /// The radios the platform's own system has named once (Bluetooth, Wi-Fi): status_presence keeps their room from
+    /// then on, as BATTERY_SEEN keeps a battery's, so an answer that comes and goes never narrows the right group.
+    static SYSTEM_RADIOS_SEEN: Cell<(bool, bool)> = const { Cell::new((false, false)) };
 }
 
 fn status_group_widths_for((battery, bluetooth, wifi): (bool, bool, bool)) -> (i32, i32) {
@@ -1895,6 +1908,27 @@ mod tests {
         assert_eq!(rw, status_group_widths_for((true, false, false)).1, "the battery's room at once");
         assert!(rw > 0);
         gui_status_style(1, false);
+    }
+
+    // A radio the platform's own system has named keeps its room in the right group (SYSTEM_RADIOS_SEEN), as a battery
+    // read once does: a platform whose answer comes and goes must not make the group's box grow and shrink.
+    #[test]
+    fn a_radio_the_platforms_system_named_keeps_its_room() {
+        BATTERY_SEEN.with(|s| s.set(false));
+        SYSTEM_RADIOS_SEEN.with(|s| s.set((false, false)));
+        // (the unit tests have no Bluetooth helper and no Wi-Fi helper)
+        crate::light::test_status(None);
+        assert_eq!(status_presence(), (false, false, false), "nothing named yet");
+        crate::light::test_status(Some(SystemStatus { wifi: Some(true), ..SystemStatus::default() }));
+        assert_eq!(status_presence(), (false, false, true), "Wi-Fi named");
+        // the system says nothing for a while: Wi-Fi keeps its room
+        crate::light::test_status(None);
+        assert_eq!(status_presence(), (false, false, true), "kept");
+        // Bluetooth named off: it has a place too, off or on
+        crate::light::test_status(Some(SystemStatus { bluetooth: Some(false), ..SystemStatus::default() }));
+        assert_eq!(status_presence(), (false, true, true));
+        crate::light::test_status(None);
+        assert_eq!(status_presence(), (false, true, true), "both kept");
     }
 
     // Where a notebook's bar puts each group (#337), the small bar on a Scribe upright (1860 wide): where every screen's

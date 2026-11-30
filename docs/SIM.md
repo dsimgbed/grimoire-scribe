@@ -390,7 +390,8 @@ clears it between runs.
 radios (`sys_status`, light.rs): `battery` (the script's `battery`, full until it sets one), `wifi=1` or
 `wifi=0`, and `bluetooth=1` or `bluetooth=0`. The status bar takes the battery where the power supply
 class gives none, and each radio where Grimoire has no helper of its own for it (`GRIMOIRE_WIFI_SCRIPT`,
-`GRIMOIRE_BT_SCRIPT`, which keep priority). Without it the simulator's system says nothing, as the
+`GRIMOIRE_BT_SCRIPT`, or the stand-in `GRIMOIRE_BT_API`, which keep priority). It is read once, and a
+part it does not take is written to the log. Without it the simulator's system says nothing, as the
 Kindle's. The scenario harness clears it between runs.
 `GRIMOIRE_SIM_DEVICE_NAME=NAME` makes the simulator a platform whose device is called NAME: every
 text that is looked up says NAME where it says Kindle (i18n.rs, the device's name), and Settings >

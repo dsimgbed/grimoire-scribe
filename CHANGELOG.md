@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.0 (unreleased)
+
+<!-- RELEASE-PLACEHOLDER (2.3.0): what 2.3.0 brings after 2.3.0-beta.1 (nebuff's Polish and Japanese texts, Spanish, fixes), one entry each in plain words, then delete this line. -->
+
+- Housekeeping: where the device's own system tells the status bar whether Wi-Fi and Bluetooth are on, the bar keeps
+  a radio's place once it has been told of it, so the items beside a notebook's toolbar never move when that word comes
+  and goes; Grimoire's own Bluetooth helper keeps priority over the system's word, now tested as Wi-Fi's was (#348).
+
 ## 2.3.0-beta.1 (2026-11-27)
 
 - **A new home** (#225, nebuff; #319, #332). The Library opens as a home screen: the status bar at the top, then the

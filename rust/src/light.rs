@@ -210,7 +210,24 @@ pub fn sys_battery_reap() {
 /// the status bar where the core cannot read them itself. Never waits.
 #[inline]
 pub fn sys_status() -> crate::status::SystemStatus {
+    #[cfg(test)]
+    if let Some(s) = TEST_STATUS.get() {
+        return s;
+    }
     active().sys_status()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A unit test's answer in place of the platform's, on that test's thread alone (`test_status`).
+    static TEST_STATUS: Cell<Option<crate::status::SystemStatus>> = const { Cell::new(None) };
+}
+
+/// Unit tests: `sys_status` answers `s` on this thread until it is called again with None (the
+/// platform's answer again), as `test_services` does for `sys_services`.
+#[cfg(test)]
+pub fn test_status(s: Option<crate::status::SystemStatus>) {
+    TEST_STATUS.set(s);
 }
 /// The wall clock, unix seconds: what the corner shows (the simulator's script can set it).
 #[inline]
