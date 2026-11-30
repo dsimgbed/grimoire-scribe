@@ -1,5 +1,7 @@
 # settings: status_size=1
 # settings: ink_edges=smooth
+# settings: current_tool=0
+# settings: draw_tool=0
 # env: GRIMOIRE_SIM_CLOCK=script
 # env: TZ=UTC
 # rust-only

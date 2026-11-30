@@ -6,7 +6,8 @@
 # that translation changes, look at the 16 sheets again and record their lines (the ja lines were, when #136
 # translated it; the empty sheets were recorded again for #195's tiles and 18-a-page grid, and every Classic line
 # for 2.3's Classic, #209: rounder corners, and no rule under a sheet's title; the ja and pl Templates lines again
-# when #315 translated From a notebook..., looked at in all four layouts).
+# when #315 translated From a notebook..., looked at in all four layouts; the es Templates lines again when #351
+# translated it, which had shown in English: Desde un cuaderno..., on two lines in its tile).
 tplsheet empty0 en pg templates ed65964e1cb17520
 tplsheet empty0 en pg photos fe290deb3196fe43
 tplsheet empty0 en pc templates 874df6248ae8926c
@@ -15,13 +16,13 @@ tplsheet empty0 en lg templates e79b691992ba5d6d
 tplsheet empty0 en lg photos 68d534432714af00
 tplsheet empty0 en lc templates 88dcaf9ca116e7f7
 tplsheet empty0 en lc photos a893b05c1386bab0
-tplsheet empty0 es pg templates e113bed5cfe7723a
+tplsheet empty0 es pg templates 5928ef6068127952
 tplsheet empty0 es pg photos e7bb4ae46535c6db
-tplsheet empty0 es pc templates 9bb84ccf4ace2d4c
+tplsheet empty0 es pc templates 82918bfdc1103b43
 tplsheet empty0 es pc photos ceb9c90db61121a5
-tplsheet empty0 es lg templates 006d7917955dd0d7
+tplsheet empty0 es lg templates bc7ea95d0f05e35f
 tplsheet empty0 es lg photos 9eaa7e90d64120c8
-tplsheet empty0 es lc templates f58f2fed6610f29d
+tplsheet empty0 es lc templates 4c38b1becb16b58c
 tplsheet empty0 es lc photos 27778bbdd7336a76
 tplsheet empty0 ja pg templates 08d655bda5b16614
 tplsheet empty0 ja pg photos 2b56c2b2764afd29
@@ -47,13 +48,13 @@ tplsheet empty1 en lg templates cd70dd69b08a736d
 tplsheet empty1 en lg photos 68d534432714af00
 tplsheet empty1 en lc templates 13775b4325e9103c
 tplsheet empty1 en lc photos a893b05c1386bab0
-tplsheet empty1 es pg templates 43b110de05bbbc3a
+tplsheet empty1 es pg templates bbc641689de6c352
 tplsheet empty1 es pg photos e7bb4ae46535c6db
-tplsheet empty1 es pc templates 138a18c84d4e87b2
+tplsheet empty1 es pc templates 30dbe721e3556b31
 tplsheet empty1 es pc photos ceb9c90db61121a5
-tplsheet empty1 es lg templates dfa6078c0fa0c8d7
+tplsheet empty1 es lg templates 9bb737d18948db5f
 tplsheet empty1 es lg photos 9eaa7e90d64120c8
-tplsheet empty1 es lc templates 383103cfd2232643
+tplsheet empty1 es lc templates 35a0427ed4e6101a
 tplsheet empty1 es lc photos 27778bbdd7336a76
 tplsheet empty1 ja pg templates 86e67c31012e31ef
 tplsheet empty1 ja pg photos 2b56c2b2764afd29

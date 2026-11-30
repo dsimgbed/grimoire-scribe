@@ -10,7 +10,7 @@ use std::rc::Rc;
 use testlib::*;
 
 const DPI: f32 = 300.0;
-const SOLID_PENS: [ToolKind; 5] = [TOOL_BALLPOINT, TOOL_FINELINER, TOOL_FOUNTAIN, TOOL_MARKER, TOOL_CALLIGRAPHY];
+const SOLID_PENS: [ToolKind; 6] = [TOOL_BALLPOINT, TOOL_FINELINER, TOOL_FOUNTAIN, TOOL_MARKER, TOOL_CALLIGRAPHY, TOOL_INK_PEN];
 
 fn params(t: ToolKind) -> ToolParams {
     let mut p = ToolParams::default();
@@ -170,7 +170,7 @@ fn solid_widths_are_the_ones_judged() {
     }
 }
 
-// The rule at the defaults: exactly the ballpoint, fineliner, fountain pen, marker and calligraphy pen; a pen turned
+// The rule at the defaults: exactly the ballpoint, fineliner, fountain pen, marker, calligraphy pen and ink pen; a pen turned
 // down to a light gray, a colour of a palette, the pencils, charcoal, the highlighter (either tip) and the eraser never.
 fn the_rule_takes_the_solid_pens() {
     for t in 0..TOOL_COUNT as i32 {

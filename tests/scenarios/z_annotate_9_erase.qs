@@ -4,6 +4,8 @@
 # copy: tests/fixtures/annotate/page-12 import/.annotate
 # settings: eraser_mode=1
 # settings: side_button=3
+# settings: current_tool=0
+# settings: draw_tool=0
 # pdfs: 1
 # Notes on a page KOReader sent, then the precise eraser and white ink (the pen's button held) over
 # them: they take the ink away down to the page's picture, which stays (the book's text is not

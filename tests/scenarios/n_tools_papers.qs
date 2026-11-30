@@ -29,7 +29,7 @@ expect editor.tool is marker
 pen curve 300 900 40 70 0.7 4
 pentap panel tool-picker
 pentap 1188 561
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pen curve 300 1200 40 70 0.7 4
 wait 700
 shot 03-pens-on-music

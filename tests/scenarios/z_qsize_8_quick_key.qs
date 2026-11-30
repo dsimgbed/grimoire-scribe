@@ -1,6 +1,11 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
-# settings: panel_tools=fineliner
+# settings: panel_tools=inkpen
+# settings: inkpen.size_min_mm=0.1000
+# settings: inkpen.size_max_mm=0.2800
+# settings: current_tool=0
+# settings: draw_tool=0
+# (the Ink pen at its first chip, 0.28 mm, as the fineliner these checks were first written for began at its first)
 # copy: tests/fixtures/size-keys .
 # rust-only
 # The size keys from a shortcuts.ini that binds them (quick-size has no starter key: this file gives it Q). quick-size
@@ -16,16 +21,16 @@ tap library paper.1
 tap 1564 2254
 wait 400
 expect screen is editor
-expect editor.pins is fineliner
-tap panel tool:fineliner
+expect editor.pins is inkpen
+tap panel tool:inkpen
 wait 200
-expect editor.tool is fineliner
-expect editor.at.tool:fineliner is 1768 466
-expect settings.fineliner.size_max_mm is 0.2500
-# Q: the fineliner's card beside its pin, its 0.25 mm chip lit, no contact owning it
+expect editor.tool is inkpen
+expect editor.at.tool:inkpen is 1768 466
+expect settings.inkpen.size_max_mm is 0.2800
+# Q: the Ink pen's card beside its pin, its 0.28 mm chip lit, no contact owning it
 key 16 0
 wait 200
-expect editor.quicksize is fineliner
+expect editor.quicksize is inkpen
 expect editor.modal is quick-size
 expect editor.owner is none
 expect editor.quicksize.current is 0
@@ -39,12 +44,12 @@ expect editor.modal is none
 # Q, then Shift+]: a pick (the card closes), the next chip, the toast
 key 16 0
 wait 200
-expect editor.quicksize is fineliner
+expect editor.quicksize is inkpen
 key 27 2
 wait 200
 expect editor.quicksize is 0
-expect settings.fineliner.size_max_mm is 0.3500
-expect toast is Size: 0.35 mm
+expect settings.inkpen.size_max_mm is 0.4000
+expect toast is Size: 0.4 mm
 expect editor.undo_kind is
 # The eraser in use: its card beside the eraser's button; Esc closes it
 key 18 0
@@ -75,7 +80,7 @@ wait 300
 # Select mode on: neither key does anything (the earlier toasts long gone)
 key 18 0
 wait 200
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 key 31 0
 wait 1500
 expect editor.select is armed
@@ -86,4 +91,4 @@ key 27 2
 wait 200
 expect editor.quicksize is 0
 expect toast is
-expect settings.fineliner.size_max_mm is 0.3500
+expect settings.inkpen.size_max_mm is 0.4000

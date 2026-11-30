@@ -1,6 +1,8 @@
 # settings: status_mode=1
 # settings: mirror_pdf=0
 # settings: eraser_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # Issue #204: a resize and the opposite one give the page back, as they did when a resize kept the widths. A word
 # one pass of the default precise eraser (8 mm) took away with a few pixels to spare, lassoed with a word that

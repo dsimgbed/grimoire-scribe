@@ -17,7 +17,7 @@ wait 400
 expect screen is editor
 pentap panel tool-picker
 pentap 1188 561
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pen line 300 500 1500 520 40 0.6 0.6
 pen line 300 700 1500 720 40 0.6 0.6
 pen line 300 900 1500 920 40 0.6 0.6

@@ -47,13 +47,13 @@ pentap panel tool-picker
 wait 200
 pentap panel picker.pin-mode
 wait 200
-pentap panel picker.tool:fineliner
+pentap panel picker.tool:inkpen
 wait 200
 pentap panel picker.pin-mode
 wait 200
 pentap 300 1800
 wait 200
-expect editor.pins is highlighter,fineliner
+expect editor.pins is highlighter,inkpen
 expect editor.panel_fits is 1
 rotate 1
 wait 300
@@ -72,7 +72,7 @@ pentap panel picker.pin-mode
 wait 200
 pentap 300 1800
 wait 200
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.panel_fits is 1
 rotate 1
 wait 300
@@ -88,14 +88,14 @@ wait 200
 pentap panel picker.tool:calligraphy
 wait 200
 expect toast is Toolbar full (3 pens). Unpin one first.
-expect editor.pins is highlighter,fineliner,marker
-expect settings.panel_tools is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
+expect settings.panel_tools is highlighter,inkpen,marker
 expect editor.modal is tools
 pentap panel picker.pin-mode
 wait 200
 pentap 300 1800
 wait 200
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.panel_fits is 1
 rotate 1
 wait 300

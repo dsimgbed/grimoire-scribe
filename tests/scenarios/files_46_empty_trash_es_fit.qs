@@ -4,8 +4,8 @@
 # generate: tests/files_trash_tree.py
 # env: GRIMOIRE_LANG=es
 # env: GRIMOIRE_CHECK_FIT=1
-# Empty trash (2.3, issue #330) with the language set to es, every text checked for fit (its new texts are English
-# there until they are translated): the Trash place with Empty trash on its path bar, its question, the job's staying
+# Empty trash (2.3, issue #330) with the language set to es, every text checked for fit (Vaciar papelera and the
+# rest, in Spanish since 2.3.0-beta.2): the Trash place with Empty trash on its path bar, its question, the job's staying
 # notice and toast, and the place that says the trash is empty. files_44_empty_trash runs it in English.
 # rust-only
 wait 3600

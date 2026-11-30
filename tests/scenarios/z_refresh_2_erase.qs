@@ -1,4 +1,6 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # Issue #11, erasing: the eraser's fast (DU) frames turn ink back to paper and leave a trace of it that the
 # grayscale refresh after them cannot reach. editor.wear counts what it took (thousandths of the screen, each

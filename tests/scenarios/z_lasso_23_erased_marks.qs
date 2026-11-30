@@ -1,6 +1,8 @@
 # settings: status_mode=1
 # settings: mirror_pdf=0
 # settings: eraser_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # Issue #187, the steps reported, with the precise eraser: a page lassoed whole, copied, pasted on the next page,
 # some of the pasted ink erased, a few bits added and erased, the page lassoed whole again; then the page it was

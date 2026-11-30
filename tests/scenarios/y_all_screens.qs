@@ -696,7 +696,7 @@ pen leave
 expect editor.quicksize is 0
 pentap panel tool-picker
 wait 100
-expect editor.tool is pencil
+expect editor.tool is inkpen
 pentap panel tool-picker
 wait 50
 tap panel picker.tool:mech
@@ -744,15 +744,15 @@ pen leave
 expect editor.quicksize is 0
 pentap panel tool-picker
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 100
 expect editor.modal is none
 touch down 1768 358
 wait 700
 touch up 1768 358
 wait 100
-expect editor.quicksize is fineliner
-shot 23-quick-sizes-fineliner
+expect editor.quicksize is inkpen
+shot 23-quick-sizes-inkpen
 pentap 400 1200
 wait 150
 pen leave
@@ -847,18 +847,18 @@ expect editor.pin_mode is 1
 shot 24-tools-pin-mode
 tap panel picker.tool:highlighter
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 50
 tap panel picker.tool:marker
 wait 50
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 tap panel picker.tool:calligraphy
 wait 50
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 shot 24-tools-pin-cap
 tap panel picker.tool:highlighter
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 50
 tap panel picker.tool:marker
 wait 50
