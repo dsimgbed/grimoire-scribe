@@ -4,6 +4,7 @@
 mod testlib;
 use grimoire::json_min::*;
 use grimoire::send_config::*;
+use grimoire::send_github::*;
 use grimoire::send_record::*;
 use testlib::*;
 
@@ -236,6 +237,226 @@ fn info_json_escapes() {
     }
 }
 
+// ---- GitHub upload (send_github.rs) over the fake curl ----
+
+fn fake_curl() -> String {
+    format!("{}/tests/fixtures/send/fake_curl.py", env!("CARGO_MANIFEST_DIR"))
+}
+
+struct Env {
+    work: std::path::PathBuf,
+    log: std::path::PathBuf,
+    pdf: std::path::PathBuf,
+    pdf_bytes: Vec<u8>,
+}
+
+fn gh_env(name: &str) -> Env {
+    let base = std::path::PathBuf::from(tl_tmp()).join(format!("send-gh-{name}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let log = base.join("calls.log");
+    // Safe: the test runs with --test-threads=1 and one #[test] fn.
+    std::env::set_var("FAKE_CURL_LOG", &log);
+    let pdf = base.join("n.pdf");
+    let pdf_bytes: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    std::fs::write(&pdf, &pdf_bytes).unwrap();
+    Env { work, log, pdf, pdf_bytes }
+}
+
+fn gh_up(e: &Env, repo: &str) -> GhUpload {
+    GhUpload {
+        repo: repo.into(),
+        branch: "main".into(),
+        files: vec![
+            ("sub/n.pdf".into(), GhContent::File(e.pdf.clone())),
+            ("sub/n.grimoire.json".into(), GhContent::Text("{\"schema\": 1}\n".into())),
+        ],
+        message: "scribe: n \u{2192} Dest (3 pages)".into(),
+    }
+}
+
+fn gh_calls(e: &Env) -> Vec<(String, String, Option<String>, bool, String)> {
+    let text = std::fs::read_to_string(&e.log).unwrap_or_default();
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let mut toks = vec![JsonTok::default(); 256 + line.len() / 2];
+        assert!(json_parse(line.as_bytes(), &mut toks) > 0);
+        let b = line.as_bytes();
+        let get = |k: &str| {
+            let t = json_get(b, &toks, 0, k);
+            let mut out = Vec::new();
+            if t >= 0 && json_string(b, &toks[t as usize], &mut out, 1 << 20) {
+                Some(String::from_utf8_lossy(&out).into_owned())
+            } else {
+                None
+            }
+        };
+        let auth = json_get(b, &toks, 0, "cfg_has_auth");
+        let mut has = false;
+        json_bool(&toks[auth as usize], &mut has);
+        v.push((get("method").unwrap(), get("url").unwrap(), get("body"), has, line.to_string()));
+    }
+    v
+}
+
+fn b64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn b64(bytes: &[u8]) -> String {
+    let mut out = Vec::new();
+    base64_encode_to(&mut &bytes[..], &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn jfield(text: &str, key: &str) -> Option<String> {
+    let mut toks = vec![JsonTok::default(); 64 + text.len() / 2];
+    if json_parse(text.as_bytes(), &mut toks) <= 0 {
+        return None;
+    }
+    let t = json_get(text.as_bytes(), &toks, 0, key);
+    let mut out = Vec::new();
+    if t >= 0 && json_string(text.as_bytes(), &toks[t as usize], &mut out, 1 << 20) {
+        Some(String::from_utf8_lossy(&out).into_owned())
+    } else {
+        None
+    }
+}
+
+fn base64_matches_known_vectors() {
+    check!(b64(b"") == "");
+    check!(b64(b"f") == "Zg==");
+    check!(b64(b"fo") == "Zm8=");
+    check!(b64(b"foo") == "Zm9v");
+    check!(b64(b"foobar") == "Zm9vYmFy");
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2246822519) >> 11) as u8).collect();
+    check!(b64_decode(&b64(&data)) == data);
+}
+
+fn gh_upload_happy_path() {
+    let e = gh_env("happy");
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/ok"));
+    check!(r == Ok("c1".to_string()));
+    let c = gh_calls(&e);
+    let seq: Vec<(&str, &str)> = c.iter().map(|x| (x.0.as_str(), x.1.rsplit("/git/").next().unwrap_or(""))).collect();
+    check!(seq == vec![("GET", "ref/heads/main"), ("GET", "commits/c0"), ("POST", "blobs"), ("POST", "trees"), ("POST", "commits"), ("PATCH", "refs/heads/main")]);
+    check!(c[0].1 == "https://api.github.com/repos/x/ok/git/ref/heads/main");
+    let blob = c[2].2.clone().unwrap_or_default();
+    check!(jfield(&blob, "encoding") == Some("base64".into()));
+    check!(b64_decode(&jfield(&blob, "content").unwrap_or_default()) == e.pdf_bytes);
+    let tree = c[3].2.clone().unwrap_or_default();
+    check!(tree.contains("\"base_tree\":\"t0\""));
+    check!(tree.contains("\"path\":\"sub/n.pdf\"") && tree.contains("\"sha\":\"b1\""));
+    check!(tree.contains("\"path\":\"sub/n.grimoire.json\"") && tree.contains("\"content\":\"{\\\"schema\\\": 1}\\n\""));
+    check!(tree.contains("\"mode\":\"100644\"") && tree.contains("\"type\":\"blob\""));
+    let commit = c[4].2.clone().unwrap_or_default();
+    check!(jfield(&commit, "message") == Some("scribe: n \u{2192} Dest (3 pages)".into()));
+    check!(jfield(&commit, "tree") == Some("t1".into()));
+    check!(commit.contains("\"parents\":[\"c0\"]"));
+    let patch = c[5].2.clone().unwrap_or_default();
+    check!(patch.contains("\"force\":false") && jfield(&patch, "sha") == Some("c1".into()));
+}
+
+fn gh_token_never_in_argv() {
+    let e = gh_env("argv");
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/ok"));
+    check!(r.is_ok());
+    let c = gh_calls(&e);
+    check!(c.len() == 6);
+    for call in &c {
+        check!(!call.4.contains("ghp_TESTSECRET"));
+        check!(call.3);
+    }
+    check!(!e.work.join("curl.cfg").exists());
+    check!(std::fs::read_dir(&e.work).map(|d| d.count()).unwrap_or(1) == 0);
+}
+
+fn gh_maps_errors() {
+    for (repo, want) in [("x/denied", SendError::TokenRejected), ("x/forbidden", SendError::Forbidden), ("x/missing", SendError::NotFound), ("x/offline", SendError::Offline)] {
+        let e = gh_env("err");
+        let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, repo));
+        check!(r == Err(want));
+        check!(!e.work.join("curl.cfg").exists());
+    }
+}
+
+fn gh_retries_non_fast_forward() {
+    let e = gh_env("racy");
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/racy"));
+    check!(r == Ok("c1".to_string()));
+    let c = gh_calls(&e);
+    check!(c.iter().filter(|x| x.0 == "PATCH").count() == 2);
+    check!(c.iter().filter(|x| x.0 == "POST" && x.1.ends_with("/blobs")).count() == 1);
+}
+
+fn gh_rejects_oversize() {
+    let e = gh_env("big");
+    let big = e.work.join("..").join("big.pdf");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(SEND_MAX_PDF_BYTES + 1).unwrap();
+    let mut up = gh_up(&e, "x/ok");
+    up.files[0].1 = GhContent::File(big);
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &up);
+    check!(r == Err(SendError::TooLarge(SEND_MAX_PDF_BYTES + 1)));
+    check!(gh_calls(&e).is_empty());
+}
+
+fn gh_errors_never_contain_token() {
+    let e = gh_env("leaky");
+    let r = gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/leaky"));
+    match r {
+        Err(SendError::Other(m)) => check!(!m.contains("ghp_TESTSECRET") && m.contains("***")),
+        _ => check!(false),
+    }
+    check!(gh_scrub("a ghp_TESTSECRET b", "ghp_TESTSECRET") == "a *** b");
+    check!(gh_scrub(&"x".repeat(400), "tok").chars().count() <= 160);
+}
+
+fn gh_rejects_bad_inputs() {
+    let e = gh_env("bad");
+    for tok in ["a\"b", "a b", "a\\b", "a\nb", ""] {
+        check!(matches!(gh_upload(&fake_curl(), tok, &e.work, &gh_up(&e, "x/ok")), Err(SendError::Setup(_))));
+    }
+    for br in ["a b", "a/../b", "/lead", ""] {
+        let mut up = gh_up(&e, "x/ok");
+        up.branch = br.into();
+        check!(matches!(gh_upload(&fake_curl(), "ghp_x", &e.work, &up), Err(SendError::Setup(_))));
+    }
+    check!(gh_calls(&e).is_empty());
+    check!(!e.work.join("curl.cfg").exists());
+}
+
+fn token_file_rules() {
+    let d = std::path::PathBuf::from(tl_tmp()).join("send-gh-token");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    check!(matches!(send_read_token(&d), Err(SendError::Setup(_))));
+    std::fs::write(d.join(SEND_TOKEN_FILE), "  ghp_x\n").unwrap();
+    check!(send_read_token(&d) == Ok("ghp_x".to_string()));
+    std::fs::write(d.join(SEND_TOKEN_FILE), " \n").unwrap();
+    check!(matches!(send_read_token(&d), Err(SendError::Setup(_))));
+}
+
 #[test]
 fn test_send() {
     run!(cfg_parses_spec_example);
@@ -256,5 +477,14 @@ fn test_send() {
     run!(local_date_shape);
     run!(info_json_shape);
     run!(info_json_escapes);
+    run!(base64_matches_known_vectors);
+    run!(gh_upload_happy_path);
+    run!(gh_token_never_in_argv);
+    run!(gh_maps_errors);
+    run!(gh_retries_non_fast_forward);
+    run!(gh_rejects_oversize);
+    run!(gh_errors_never_contain_token);
+    run!(gh_rejects_bad_inputs);
+    run!(token_file_rules);
     done();
 }
