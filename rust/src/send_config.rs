@@ -175,15 +175,21 @@ pub fn send_parse_destinations(text: &str) -> (Vec<Destination>, Vec<String>) {
 
 /// Loads `<send_dir>/destinations.ini`. A missing or unreadable file is no destinations; warnings are logged.
 pub fn send_load_destinations(send_dir: &Path) -> Vec<Destination> {
-    let path = send_dir.join(SEND_DESTINATIONS_FILE);
-    let Some(bytes) = crate::util::read_file_max(&path.to_string_lossy(), SEND_CONFIG_MAX) else {
-        return Vec::new();
-    };
-    let (dests, warns) = send_parse_destinations(&String::from_utf8_lossy(&bytes));
+    let (dests, warns) = send_read_destinations(send_dir);
     for w in &warns {
         qlog!("%s", w.as_str());
     }
     dests
+}
+
+/// destinations.ini's destinations and its warnings, nothing logged (the More menu reads it on every draw;
+/// the sheet's open logs them once). A missing or unreadable file: none of either.
+pub fn send_read_destinations(send_dir: &Path) -> (Vec<Destination>, Vec<String>) {
+    let path = send_dir.join(SEND_DESTINATIONS_FILE);
+    let Some(bytes) = crate::util::read_file_max(&path.to_string_lossy(), SEND_CONFIG_MAX) else {
+        return (Vec::new(), Vec::new());
+    };
+    send_parse_destinations(&String::from_utf8_lossy(&bytes))
 }
 
 /// `*` matches any run of characters (`/` too); everything else is literal, case-sensitive.

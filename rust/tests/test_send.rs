@@ -453,6 +453,12 @@ fn gh_errors_never_contain_token() {
         Err(SendError::Other(m)) => check!(!m.contains("ghp_TESTSECRET") && m.contains("***")),
         _ => check!(false),
     }
+    // a token straddling byte 400 of the message (131 three-byte chars first): scrubbed before any cut
+    let e = gh_env("leakylong");
+    match gh_upload(&fake_curl(), "ghp_TESTSECRET", &e.work, &gh_up(&e, "x/leakylong")) {
+        Err(SendError::Other(m)) => check!(!m.contains("ghp_") && m.contains("***")),
+        _ => check!(false),
+    }
     check!(gh_scrub("a ghp_TESTSECRET b", "ghp_TESTSECRET") == "a *** b");
     check!(gh_scrub(&"x".repeat(400), "tok").chars().count() <= 160);
 }
@@ -728,6 +734,27 @@ fn send_queue_clears_stale_result() {
     std::env::remove_var("GRIMOIRE_SEND_CURL");
 }
 
+fn send_queue_reports_unwritable_request() {
+    use grimoire::prelude::{bg_busy, canvas_init, App};
+    let j = job_env("qfail", true);
+    // a regular file where the send dir should be: the request cannot be written
+    let file = j.env.send_dir.with_file_name("not-a-dir");
+    std::fs::write(&file, "x").unwrap();
+    let env = SendEnv { send_dir: file.clone(), curl: fake_curl() };
+    check!(!bg_busy());
+    check!(!send_queue(&env, &req(&j, "css-essay")));
+    check!(!bg_busy());
+    check!(!send_queue(&j.env, &SendRequest { nb_id: "../bad".into(), ..req(&j, "css-essay") }));
+    // the sheet's end says so instead of "Sending to…"
+    std::env::set_var("GRIMOIRE_SEND_DIR", &file);
+    let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    send_sheet_submit(&mut a, &req(&j, "css-essay"), "CSS Essay");
+    check!(a.toast.as_str() == "Send failed: couldn't save the request");
+    check!(!bg_busy());
+    std::env::remove_var("GRIMOIRE_SEND_DIR");
+}
+
 fn finished_message_without_result() {
     let j = job_env("nores", true);
     check!(send_finished_message(&j.env, &j.id) == "Send failed: see grimoire.log");
@@ -836,6 +863,12 @@ fn offered_only_when_matching() {
     std::fs::write(env.send_dir.join("destinations.ini"), "[a]\nrepo = o/r\npath = p\nfolders = Essay/*\n").unwrap();
     check!(send_offered(&env, &sheet_nb("Essay/X")));
     check!(!send_offered(&env, &sheet_nb("")));
+    // the menu's quiet read hands back the warnings instead of logging them; the same destinations
+    std::fs::write(env.send_dir.join("destinations.ini"), "[a]\nrepo = o/r\npath = p\nfolders = Essay/*\nbogus = 1\n").unwrap();
+    let (d, w) = send_read_destinations(&env.send_dir);
+    check!(d.len() == 1 && w.len() == 1);
+    check!(d == send_load_destinations(&env.send_dir));
+    check!(send_offered(&env, &sheet_nb("Essay/X")));
 }
 
 #[test]
@@ -877,6 +910,7 @@ fn test_send() {
     run!(send_env_overrides);
     run!(send_run_without_curl_fails_closed);
     run!(send_queue_clears_stale_result);
+    run!(send_queue_reports_unwritable_request);
     run!(finished_message_without_result);
     run!(result_messages);
     run!(sheet_defaults_and_cycling);

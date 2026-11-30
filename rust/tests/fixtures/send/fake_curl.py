@@ -69,6 +69,9 @@ def main():
         reply(403, {"message": "Forbidden"})
     if "missing" in repo:
         reply(404, {"message": "Not Found"})
+    if "leakylong" in repo:
+        tok = (auth_value or "").split()[-1] if auth_value else ""
+        reply(500, {"message": "\u20ac" * 131 + tok + " tail"})
     if "leaky" in repo:
         reply(500, {"message": "boom: " + (auth_value or "")})
     if method == "PATCH":

@@ -119,6 +119,15 @@ impl Ctx<'_> {
         gh_scrub(s, self.token)
     }
 
+    /// The token replaced, nothing cut (gh_scrub cuts to 160 characters).
+    fn scrub_all(&self, s: &str) -> String {
+        if self.token.is_empty() {
+            s.to_string()
+        } else {
+            s.replace(self.token, "***")
+        }
+    }
+
     fn call(&mut self, method: &str, path: &str, body: Option<&Path>) -> Result<Reply, SendError> {
         self.call_t(method, path, body, false)
     }
@@ -187,9 +196,12 @@ impl Ctx<'_> {
             404 if lookup => SendError::NotFound,
             413 => SendError::TooLarge(self.largest),
             _ => {
+                // The whole message (it is no longer than the body), scrubbed before any cut: a cut first
+                // could leave the start of a token that straddles it.
                 let msg = parse_json(r.body.as_bytes())
-                    .and_then(|(t, _)| jstr(r.body.as_bytes(), &t, 0, "message", 400))
+                    .and_then(|(t, _)| jstr(r.body.as_bytes(), &t, 0, "message", r.body.len() + 1))
                     .unwrap_or_default();
+                let msg = self.scrub_all(&msg);
                 let line = msg.lines().next().unwrap_or("");
                 let line = if line.is_empty() { format!("HTTP {}", r.status) } else { line.to_string() };
                 SendError::Other(self.scrub(&line))

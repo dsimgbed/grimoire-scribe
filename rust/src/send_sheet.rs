@@ -5,7 +5,7 @@
 //! Design: docs/superpowers/specs/2026-11-30-grimoire-send-to-github-design.md.
 
 use crate::prelude::*;
-use crate::send_config::{send_destinations_for, send_load_destinations, Destination};
+use crate::send_config::{send_destinations_for, send_load_destinations, send_read_destinations, Destination};
 use crate::send_job::{send_env, send_queue, SendEnv, SendRequest};
 
 const SS_DEST: i32 = 1;
@@ -47,8 +47,9 @@ pub enum SsResult {
 }
 
 /// Whether the notebook's menu offers Send to…: at least one destination in destinations.ini matches its folder.
+/// Quiet: the menu asks on every draw, so config warnings are logged only when the sheet opens.
 pub fn send_offered(env: &SendEnv, nb: &NotebookInfo) -> bool {
-    !send_destinations_for(&send_load_destinations(&env.send_dir), nb.folder.as_str()).is_empty()
+    !send_destinations_for(&send_read_destinations(&env.send_dir).0, nb.folder.as_str()).is_empty()
 }
 
 fn dest(s: &SendSheet) -> Option<&Destination> {
@@ -266,9 +267,14 @@ pub fn send_sheet_pointer(s: &mut SendSheet, a: &mut App, ev: &InEvent, dirty: &
 }
 
 /// The Library's end of Send: queue the job (always with send_env(), where poll_jobs reads the result) and
-/// say so until the result's toast replaces it. The sheet is closed by then.
+/// say so until the result's toast replaces it, or say at once that it could not be queued. The sheet is
+/// closed by then.
 pub fn send_sheet_submit(a: &mut App, req: &SendRequest, label: &str) {
-    send_queue(&send_env(), req);
+    if !send_queue(&send_env(), req) {
+        // TRANSLATORS: a toast when a send could not even start (the request file could not be written).
+        app_toast(a, tr("Send failed: couldn't save the request"), 6000);
+        return;
+    }
     let mut msg = String::new();
     // TRANSLATORS: a toast while a notebook uploads (about 1700 px at 44 px): %s is the destination's name.
     csnprintf!(&mut msg, 256, tr("Sending to %s..."), label);

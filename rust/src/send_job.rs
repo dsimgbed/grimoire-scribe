@@ -102,16 +102,18 @@ pub fn send_write_request(env: &SendEnv, r: &SendRequest) -> i32 {
 
 /// Writes the request and queues the job (the user waits on it: its end is reported through poll_jobs).
 /// With no send of this notebook pending, a result left from an earlier one goes first.
-pub fn send_queue(env: &SendEnv, r: &SendRequest) {
+/// false: the request could not be written and nothing was queued (no result will come).
+pub fn send_queue(env: &SendEnv, r: &SendRequest) -> bool {
     if id_ok(&r.nb_id) && !bg_pending(BgKind::SendGithub, &r.nb_id) {
         let _ = std::fs::remove_file(job_file(env, &r.nb_id, "result"));
     }
     if send_write_request(env, r) != 0 {
         qlog!("send: cannot write the request for %s", r.nb_id.as_str());
-        return;
+        return false;
     }
     let dir = env.send_dir.to_string_lossy().into_owned();
     bg_queue(BgKind::SendGithub, Some(&r.nb_id), Some(&dir), 0.0, true);
+    true
 }
 
 fn status_of(e: &Option<SendError>) -> &'static str {
