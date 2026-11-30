@@ -1127,7 +1127,6 @@ fn quick_sizes_round_trip() {
     }
 }
 
-#[test]
 // An Ink pen stroke in a page file (2.3.0-beta.2) is the fineliner's, tool id 6, with tip variant 1 in ext[2]'s low
 // bits (FORMAT.md, Tip variants): no tool id past 9, which 1.0.0-beta sets aside as damage. It reads back as the Ink
 // pen, with ext[2]'s flag bits as they were, and the page is an ordinary one, written again byte for byte. A
@@ -1161,6 +1160,7 @@ fn ink_pen_strokes_are_the_fineliners_variant() {
     check!(page_deserialize(&newer, &mut r) == 0 && r.as_ref().is_some_and(|r| r.readonly && r.strokes.len() == 2));
 }
 
+#[test]
 fn test_format() {
     let r = format!("{}/format-{}", tl_tmp(), std::process::id());
     let _ = ROOT.set(r.clone());
