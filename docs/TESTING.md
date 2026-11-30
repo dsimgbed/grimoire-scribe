@@ -3679,8 +3679,17 @@ the Ink pen on both platforms before 2.3.0 ("i want the next release to be a bet
 platforms, ready for upgrade to stable when beta.2 is pushed"). It holds CHANGELOG's 2.3.0-beta.2 section: main
 brought in (#352: #345's merge back, the README's Supernote section #346, the status bar's follow-ups #348), Spanish
 for every text (#351, with Empty trash's texts, which the template on main had missed until the Ink pen's change made
-it from the sources again) and the Ink pen (#350). Automated: the full gate on the release commit with the pinned
-toolchain. Not yet on a Kindle.
+it from the sources again), the Ink pen (#350, through #354) and the Fountain and Calligraphy pens' new icons (#355,
+through #356, which the owner chose from a mockup: "a is fine"). Four scenarios that named this version now hold
+What's new without naming one (#302). Automated: the full gate on the release commit with the pinned toolchain.
+Crate ages: no crate changed since 2.3.0-beta.1; wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3
+(2026-11-24) are still younger than two weeks at the tag, the same versions 2.2.0 and 2.3.0-beta.1 shipped under the
+owner's waiver of 2026-11-25. Two gated integrations of release/2.3.0 with #354 and the commits above were installed
+on the owner's Scribe (firmware 5.20.1.0.2) on 2026-11-30, each after a backup, with the notebooks unchanged and
+KOReader left alone: `5ec2612f` (build `2f87c678e0a5`, without the new icons) and `0b7fbac0` (build `1fe494a659a6`,
+with #356 too, the tree of this release's code). Asked to look at the new pen icons, the Ink pen and its taper,
+pages written with the fineliner and a pinned fineliner, the owner said: "it's good". The tagged commit is that tree
+with this TESTING text added; its binary is byte for byte the one the owner tested (the release gate's cmp).
 
 ## 2.3.0-beta.1
 
