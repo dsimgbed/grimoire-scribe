@@ -1209,22 +1209,42 @@ pub fn sys_battery_reap() {}
 /// Nothing, as on the Kindle, unless GRIMOIRE_SIM_SYSTEM_STATUS names what the platform's system tells
 /// (docs/SIM.md): `battery` (the script's `battery`), `wifi=1` or `wifi=0`, `bluetooth=1` or
 /// `bluetooth=0`, split by commas. A platform whose system owns the battery reading and the radios.
+///
+/// The variable is read once, at the first ask (the bar asks at every draw); a part it does not take is
+/// written to the log then, so a scenario's typo does not pass for a system that says nothing.
 pub fn sys_status() -> SystemStatus {
-    let Ok(said) = std::env::var("GRIMOIRE_SIM_SYSTEM_STATUS") else {
-        return SystemStatus::default();
-    };
-    let mut s = SystemStatus::default();
-    for part in said.split(',').map(str::trim) {
+    static SAID: std::sync::OnceLock<SystemSaid> = std::sync::OnceLock::new();
+    let &(battery, wifi, bluetooth) = SAID.get_or_init(|| {
+        let Ok(value) = std::env::var("GRIMOIRE_SIM_SYSTEM_STATUS") else {
+            return (false, None, None);
+        };
+        let (said, unknown) = system_status_said(&value);
+        for part in unknown {
+            qlog_str(&format!("sim: GRIMOIRE_SIM_SYSTEM_STATUS: \"{part}\" is not one of battery, wifi=0|1, bluetooth=0|1; left out"));
+        }
+        said
+    });
+    SystemStatus { battery: battery.then(|| with(|st| st.battery)), wifi, bluetooth }
+}
+
+/// What GRIMOIRE_SIM_SYSTEM_STATUS names: the battery (the script's), Wi-Fi and Bluetooth.
+type SystemSaid = (bool, Option<bool>, Option<bool>);
+
+/// GRIMOIRE_SIM_SYSTEM_STATUS's parts (`sys_status`): what it names, and the parts it does not take.
+fn system_status_said(value: &str) -> (SystemSaid, Vec<String>) {
+    let mut said = (false, None, None);
+    let mut unknown = Vec::new();
+    for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match part {
-            "battery" => s.battery = Some(with(|st| st.battery)),
-            "wifi=1" => s.wifi = Some(true),
-            "wifi=0" => s.wifi = Some(false),
-            "bluetooth=1" => s.bluetooth = Some(true),
-            "bluetooth=0" => s.bluetooth = Some(false),
-            _ => {}
+            "battery" => said.0 = true,
+            "wifi=1" => said.1 = Some(true),
+            "wifi=0" => said.1 = Some(false),
+            "bluetooth=1" => said.2 = Some(true),
+            "bluetooth=0" => said.2 = Some(false),
+            other => unknown.push(other.to_string()),
         }
     }
-    s
+    (said, unknown)
 }
 pub fn sys_wall_clock() -> i64 {
     with(|st| st.clock).unwrap_or_else(wall_time)
@@ -3623,6 +3643,17 @@ fn scan_hex(b: &[u8], h: usize, neg: bool) -> (CNum<'_>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_status_switch_takes_its_parts_and_names_the_rest() {
+        assert_eq!(system_status_said(""), ((false, None, None), vec![]));
+        assert_eq!(system_status_said("battery,wifi=1,bluetooth=0"), ((true, Some(true), Some(false)), vec![]));
+        assert_eq!(system_status_said(" wifi=0 , bluetooth=1 "), ((false, Some(false), Some(true)), vec![]));
+        // a typo is named, not taken for a system that says nothing
+        let (said, unknown) = system_status_said("battery,wifi=on,bluetoth=1");
+        assert_eq!(said, (true, None, None));
+        assert_eq!(unknown, vec!["wifi=on".to_string(), "bluetoth=1".to_string()]);
+    }
 
     fn fresh() {
         with(|st| *st = State::default());
