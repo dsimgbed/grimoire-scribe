@@ -2733,6 +2733,10 @@ fn poll_jobs(a: &mut App) -> i32 {
         crate::editor::editor_previews_done(a,done_id.as_str());
         return 0;
     }
+    if done == BgKind::SendGithub as i32 { // fork: Send to GitHub
+        crate::send_job::send_job_finished(a, done_id.as_str());
+        return 0;
+    }
     if done == BgKind::GraphLayout as i32 {
         crate::editor::editor_map_done(a,done_id.as_str(), r > 0);
         return 0;

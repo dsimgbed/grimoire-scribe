@@ -56,6 +56,8 @@ pub enum BgKind {
     /// notebook..., 2.2, issue #195), drawn in the child (bgwork_template.rs). Ends 0, or -1 (not made: the page does
     /// not read, its paper's picture is missing, or the id it was given is not in the notebook's bg/index.ini).
     PageTemplate = 11,
+    /// id: the notebook, path: the send dir; "Send to…" (send_job.rs) exports and uploads it. Ends 0 or 1.
+    SendGithub = 12, // fork: Send to GitHub
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -387,8 +389,8 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 12] =
-    ["export", "compaction", "template", "import", "map layout", "page previews", "library map layout", "PDF import", "font check", "file previews", "file copy", "page template"];
+const K_KIND_NAMES: [&str; 13] = // fork: Send to GitHub (13, "send")
+    ["export", "compaction", "template", "import", "map layout", "page previews", "library map layout", "PDF import", "font check", "file previews", "file copy", "page template", "send"];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
 struct State {
@@ -503,6 +505,7 @@ fn run_job(j: &Job) -> i32 {
         BgKind::CopyFile => crate::bgwork_copy::bg_copy_file(j.id.as_str(), j.dir.as_str()),
         BgKind::PageTemplate => crate::bgwork_template::bg_page_template(j.id.as_str(), j.dir.as_str(), j.dpi),
         BgKind::FilePreviews => crate::bgwork_previews::bg_file_preview(j.dir.as_str()),
+        BgKind::SendGithub => crate::send_job::send_job_run(j.id.as_str(), j.dir.as_str()), // fork: Send to GitHub
     }
 }
 

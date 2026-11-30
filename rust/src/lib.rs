@@ -104,6 +104,7 @@ pub mod zotero_view; // the Library screen's built-in Zotero catalog browser mod
 pub mod send_config; // "Send to…": destinations.ini parsing, folder matching, upload path templates
 pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, the .grimoire.json info file
 pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git Data API, one commit per send)
+pub mod send_job; // "Send to…": the background send job (export, upload, remember, result toast)
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;

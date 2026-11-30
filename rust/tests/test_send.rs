@@ -6,6 +6,7 @@ use grimoire::json_min::*;
 use grimoire::send_config::*;
 use grimoire::send_github::*;
 use grimoire::send_record::*;
+use grimoire::send_job::*;
 use testlib::*;
 
 fn cfg_parses_spec_example() {
@@ -480,6 +481,227 @@ fn token_file_rules() {
     check!(matches!(send_read_token(&d), Err(SendError::Setup(_))));
 }
 
+// ---- the send job (send_job.rs): export, upload, remember, result ----
+
+const DAY1: i64 = 1764491400;
+
+struct Job {
+    env: SendEnv,
+    id: String,
+    log: std::path::PathBuf,
+}
+
+fn wave(seed: u32, y: f32) -> Box<grimoire::prelude::Stroke> {
+    use grimoire::prelude::*;
+    let mut p = ToolParams::default();
+    tool_params_default(TOOL_PENCIL, &mut p);
+    let mut s = stroke_new(TOOL_PENCIL, &p, seed);
+    for i in 0..30 {
+        let q = PenSample { x: 100.0 + 20.0 * i as f32, y: y + 6.0 * (i % 5) as f32, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, t_ms: i as u32 * 7 };
+        stroke_append(&mut s, &q, 300.0);
+    }
+    s
+}
+
+const DESTS: &str = "[css-essay]\nlabel = CSS Essay\nrepo = dsimgbed/css-hq\npath = submissions/scribe/{folder}/{notebook}\nfolders = Essay/*\n\n[dated]\nlabel = Dated\nrepo = x/ok\npath = x/{date}/{notebook}\n\n[nope]\nlabel = Nope\nrepo = x/denied\npath = p/{notebook}\n";
+
+/// A store in tmp with "Notebook Nov 27" (folder "Essay/Prompt Dissection", 2 pages with a stroke each), and a
+/// send dir beside it with destinations.ini and (when `token`) github_token.
+fn job_env(tag: &str, token: bool) -> Job {
+    use grimoire::prelude::*;
+    let base = std::path::PathBuf::from(tl_tmp()).join(format!("send-job-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    assert_eq!(store_init(root.to_str().unwrap()), 0);
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_create("Notebook Nov 27", "Essay/Prompt Dissection", PAPER_NARROW_NM, &mut nb), 0);
+    assert_eq!(store_add_page(&mut nb, 1, PAPER_NARROW_NM), 0);
+    for i in 0..2 {
+        let mut p = page_new(800, 1000, PAPER_NARROW_NM);
+        page_add(&mut p, wave(i as u32 + 1, 200.0 + 40.0 * i as f32));
+        assert_eq!(store_save_page(&nb, i as i32, &p), 0);
+    }
+    let send_dir = base.join("send");
+    std::fs::create_dir_all(&send_dir).unwrap();
+    std::fs::write(send_dir.join("destinations.ini"), DESTS).unwrap();
+    if token {
+        std::fs::write(send_dir.join("github_token"), "ghp_TESTSECRET\n").unwrap();
+    }
+    let log = base.join("calls.log");
+    // Safe: the test runs with --test-threads=1 and one #[test] fn.
+    std::env::set_var("FAKE_CURL_LOG", &log);
+    Job { env: SendEnv { send_dir, curl: fake_curl() }, id: nb.id.as_str().to_string(), log }
+}
+
+fn req(j: &Job, dest: &str) -> SendRequest {
+    SendRequest { nb_id: j.id.clone(), dest_key: dest.into(), ocr: true, prompt: "strict".into() }
+}
+
+fn result_text(j: &Job) -> String {
+    std::fs::read_to_string(j.env.send_dir.join("jobs").join(format!("{}.result", j.id))).unwrap_or_default()
+}
+
+fn tmp_pdf(j: &Job) -> std::path::PathBuf {
+    j.env.send_dir.join("tmp").join(format!("{}.pdf", j.id))
+}
+
+/// Every string value in a JSON text that follows the key `key`, at any depth.
+fn jall(text: &str, key: &str) -> Vec<String> {
+    let mut toks = vec![JsonTok::default(); 64 + text.len() / 2];
+    let n = json_parse(text.as_bytes(), &mut toks);
+    let mut v = Vec::new();
+    for i in 0..(n.max(1) - 1) as usize {
+        let t = &toks[i];
+        if t.type_ == JsonType::String && &text.as_bytes()[t.start as usize..t.end as usize] == key.as_bytes() && toks[i + 1].type_ == JsonType::String {
+            let mut out = Vec::new();
+            if json_string(text.as_bytes(), &toks[i + 1], &mut out, 1 << 24) {
+                v.push(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+    }
+    v
+}
+
+/// (url, body) of each fake curl call.
+fn job_calls(j: &Job) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(&j.log).unwrap_or_default();
+    text.lines().map(|l| (jfield(l, "url").unwrap_or_default(), jfield(l, "body").unwrap_or_default())).collect()
+}
+
+fn send_run_happy_path() {
+    let j = job_env("happy", true);
+    check!(send_write_request(&j.env, &req(&j, "css-essay")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    let want = "submissions/scribe/Essay/Prompt Dissection/Notebook Nov 27";
+    check!(r.error.is_none());
+    check!(r.pages == 2 && r.path == want && r.dest_label == "CSS Essay" && r.repo == "dsimgbed/css-hq");
+    let calls = job_calls(&j);
+    let blob = calls.iter().find(|c| c.0.ends_with("/git/blobs")).map(|c| c.1.clone()).unwrap_or_default();
+    check!(b64_decode(&jfield(&blob, "content").unwrap_or_default()).starts_with(b"%PDF"));
+    let tree = calls.iter().find(|c| c.0.ends_with("/git/trees")).map(|c| c.1.clone()).unwrap_or_default();
+    let paths = jall(&tree, "path");
+    check!(paths == vec![format!("{want}.pdf"), format!("{want}.grimoire.json")]);
+    let info = jall(&tree, "content").into_iter().next().unwrap_or_default();
+    check!(jfield(&info, "notebook_id").as_deref() == Some(j.id.as_str()));
+    check!(jfield(&info, "destination").as_deref() == Some("css-essay"));
+    check!(jfield(&info, "prompt").as_deref() == Some("strict"));
+    check!(jfield(&info, "sent_at") == Some(send_utc_iso(DAY1)));
+    check!(info.contains("\"page_count\": 2"));
+    let commit = calls.iter().find(|c| c.0.ends_with("/git/commits")).map(|c| c.1.clone()).unwrap_or_default();
+    check!(jfield(&commit, "message").as_deref() == Some("scribe: Notebook Nov 27 \u{2192} CSS Essay (2 pages)"));
+    check!(calls.iter().all(|c| c.0.contains("/repos/dsimgbed/css-hq/")));
+    check!(send_state_lookup(&j.env.send_dir, &j.id, "css-essay").as_deref() == Some(want));
+    check!(!tmp_pdf(&j).exists());
+    let res = result_text(&j);
+    check!(res.lines().any(|l| l == "status = ok"));
+    check!(res.lines().any(|l| l == format!("path = {want}")));
+    check!(!res.contains("ghp_TESTSECRET"));
+}
+
+fn send_run_reuses_remembered_path() {
+    let j = job_env("reuse", true);
+    check!(send_write_request(&j.env, &req(&j, "dated")) == 0);
+    let r1 = send_run(&j.env, &j.id, DAY1);
+    check!(r1.error.is_none());
+    check!(r1.path == format!("x/{}/Notebook Nov 27", send_local_date(DAY1)));
+    check!(grimoire::prelude::store_rename(&j.id, "Renamed") == 0);
+    check!(send_write_request(&j.env, &req(&j, "dated")) == 0);
+    let r2 = send_run(&j.env, &j.id, DAY1 + 86400);
+    check!(r2.error.is_none() && r2.path == r1.path);
+    let calls = job_calls(&j);
+    let tree = calls.iter().rev().find(|c| c.0.ends_with("/git/trees")).map(|c| c.1.clone()).unwrap_or_default();
+    check!(jall(&tree, "path").first().cloned() == Some(format!("{}.pdf", r1.path)));
+}
+
+fn send_run_error_results() {
+    let j = job_env("denied", true);
+    check!(send_write_request(&j.env, &req(&j, "nope")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    check!(r.error == Some(SendError::TokenRejected));
+    check!(send_state_lookup(&j.env.send_dir, &j.id, "nope").is_none());
+    check!(!tmp_pdf(&j).exists());
+    check!(result_text(&j).lines().any(|l| l == "status = token"));
+
+    let j = job_env("notoken", false);
+    check!(send_write_request(&j.env, &req(&j, "css-essay")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    check!(matches!(r.error, Some(SendError::Setup(_))));
+    check!(result_text(&j).lines().any(|l| l == "status = setup"));
+    check!(job_calls(&j).is_empty());
+
+    let j = job_env("nodest", true);
+    check!(send_write_request(&j.env, &req(&j, "gone")) == 0);
+    check!(matches!(send_run(&j.env, &j.id, DAY1).error, Some(SendError::Setup(_))));
+    let j = job_env("noreq", true);
+    check!(matches!(send_run(&j.env, &j.id, DAY1).error, Some(SendError::Setup(_))));
+    check!(result_text(&j).lines().any(|l| l == "status = setup"));
+}
+
+fn send_take_result_consumes() {
+    let j = job_env("take", true);
+    check!(send_write_request(&j.env, &req(&j, "css-essay")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    let t = send_take_result(&j.env, &j.id);
+    check!(t.as_ref() == Some(&r));
+    check!(send_take_result(&j.env, &j.id).is_none());
+    check!(!j.env.send_dir.join("jobs").join(format!("{}.req", j.id)).exists());
+    check!(!j.env.send_dir.join("jobs").join(format!("{}.result", j.id)).exists());
+
+    let j = job_env("take-err", true);
+    check!(send_write_request(&j.env, &req(&j, "nope")) == 0);
+    let r = send_run(&j.env, &j.id, DAY1);
+    check!(send_take_result(&j.env, &j.id) == Some(r));
+}
+
+fn send_queue_runs_in_background() {
+    use grimoire::prelude::{bg_busy, bg_poll_job, sleep_ms, BgKind, FixedStr};
+    let j = job_env("queue", true);
+    // (the child takes its curl from the environment, as on the Kindle: never the real one here)
+    std::env::set_var("GRIMOIRE_SEND_CURL", fake_curl());
+    check!(!bg_busy());
+    send_queue(&j.env, &req(&j, "css-essay"));
+    let (mut kind, mut res, mut id, mut ms) = (-1, 0, FixedStr::new(), 0);
+    while bg_busy() && ms < 60000 {
+        let r = bg_poll_job(Some(&mut kind), Some(&mut id));
+        if kind >= 0 {
+            res = r;
+            break;
+        }
+        sleep_ms(5);
+        ms += 5;
+    }
+    check!(kind == BgKind::SendGithub as i32 && res == 1 && id.as_str() == j.id);
+    let t = send_take_result(&j.env, &j.id);
+    check!(t.as_ref().map(|t| t.error.is_none() && t.pages == 2) == Some(true));
+    check!(send_state_lookup(&j.env.send_dir, &j.id, "css-essay").is_some());
+}
+
+fn send_env_overrides() {
+    std::env::set_var("GRIMOIRE_SEND_DIR", "/x/send");
+    std::env::set_var("GRIMOIRE_SEND_CURL", "/x/curl");
+    let e = send_env();
+    check!(e.send_dir == std::path::PathBuf::from("/x/send") && e.curl == "/x/curl");
+    std::env::set_var("GRIMOIRE_SEND_DIR", "");
+    std::env::remove_var("GRIMOIRE_SEND_CURL");
+    let e = send_env();
+    check!(e.send_dir == std::path::PathBuf::from(grimoire::prelude::store_root()).join("send") && e.curl == "curl");
+    std::env::remove_var("GRIMOIRE_SEND_DIR");
+}
+
+fn result_messages() {
+    let ok = SendResult { error: None, dest_label: "CSS Essay".into(), path: "p".into(), pages: 2, repo: "dsimgbed/css-hq".into() };
+    check!(send_result_message(&ok) == "Sent to CSS Essay");
+    let with = |e: SendError| SendResult { error: Some(e), ..ok.clone() };
+    check!(send_result_message(&with(SendError::TooLarge(60 * 1024 * 1024))).contains("60 MB"));
+    check!(send_result_message(&with(SendError::Other("boom".into()))) == "Send failed: boom");
+    check!(send_result_message(&with(SendError::Setup("no GitHub token".into()))) == "Send failed: no GitHub token");
+    check!(send_result_message(&with(SendError::Forbidden)).contains("dsimgbed/css-hq"));
+    check!(send_result_message(&with(SendError::TokenRejected)) == "Send failed: GitHub rejected the token (expired?)");
+    for e in [SendError::Offline, SendError::NotFound, SendError::Conflict, SendError::Export] {
+        check!(send_result_message(&with(e)).starts_with("Send failed: "));
+    }
+}
+
 #[test]
 fn test_send() {
     run!(cfg_parses_spec_example);
@@ -511,5 +733,12 @@ fn test_send() {
     run!(gh_errors_never_contain_token);
     run!(gh_rejects_bad_inputs);
     run!(token_file_rules);
+    run!(send_run_happy_path);
+    run!(send_run_reuses_remembered_path);
+    run!(send_run_error_results);
+    run!(send_take_result_consumes);
+    run!(send_queue_runs_in_background);
+    run!(send_env_overrides);
+    run!(result_messages);
     done();
 }
