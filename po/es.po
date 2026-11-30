@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Grimoire 1.0.0-beta\n"
 "Report-Msgid-Bugs-To: https://github.com/ganten1998/grimoire-scribe/issues\n"
-"POT-Creation-Date: 2026-11-27 07:51-0600\n"
+"POT-Creation-Date: 2026-11-30 08:19-0600\n"
 "PO-Revision-Date: 2026-10-20 08:02-0500\n"
 "Last-Translator: draft\n"
 "Language-Team: Spanish\n"
@@ -162,8 +162,8 @@ msgstr "Estilográfica"
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
-msgid "Fineliner"
-msgstr "Marcador fino"
+msgid "Ink pen"
+msgstr "Pluma de tinta"
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
@@ -1037,6 +1037,23 @@ msgstr "Ruta demasiado larga."
 msgid "Couldn't copy file. Is the storage full?"
 msgstr "No se pudo copiar el archivo. ¿Está lleno el almacenamiento?"
 
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) when Empty trash deleted nothing because it
+#. could not work on the trash (it could not be written, or another Empty trash was at work on it). One line
+#. of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+msgid "Couldn't empty the trash."
+msgstr "No se pudo vaciar la papelera."
+
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) once Empty trash has ended: %d is how many
+#. entries of the trash were deleted for good, %s the space that freed ("Deleted 12 entries, freed 3.4 MB."). One
+#. line of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+#, c-format
+msgid "Deleted %d entry, freed %s."
+msgid_plural "Deleted %d entries, freed %s."
+msgstr[0] "Se borró %d elemento; espacio liberado: %s."
+msgstr[1] "Se borraron %d elementos; espacio liberado: %s."
+
 #: rust/src/bgwork_template.rs
 msgid "Templates for Grimoire"
 msgstr "Plantillas para Grimoire"
@@ -1241,6 +1258,7 @@ msgid "Couldn't restore."
 msgstr "No se pudo restaurar."
 
 #. TRANSLATORS: a file's size in kilobytes, in the file picker's rows and cards (small text).
+#. TRANSLATORS: (also) Empty trash's question and its toast, for a size of nothing: "0 KB".
 #: rust/src/browser.rs
 #, c-format
 msgid "%d KB"
@@ -1378,6 +1396,12 @@ msgstr "Cancelar"
 msgid "Go to"
 msgstr "Ir a"
 
+#. TRANSLATORS: the title of the question Files' Trash asks before Empty trash deletes its entries for good
+#. (the sheet's title, at most about 1400 px at 56 px in bold).
+#: rust/src/browser.rs
+msgid "Empty the trash?"
+msgstr "¿Vaciar la papelera?"
+
 #. TRANSLATORS: in Files too, the answers to the question before a file or folder of Grimoire's own folders
 #. is deleted: into the trash folder on the Kindle's storage (%s), from where Files' Trash can put it back,
 #. or keep it (1470 px at 44 px in bold).
@@ -1500,6 +1524,23 @@ msgstr "Movido a %s"
 msgid "Restored to %s."
 msgstr "Restaurado en %s."
 
+#. TRANSLATORS: Files' Trash: the chip on its path bar (one or two words of at most about 400 px at 34 px in
+#. bold), and the first answer of the question it opens (1470 px at 44 px in bold): every entry the Trash
+#. lists is deleted for good, it cannot be restored.
+#: rust/src/browser.rs
+msgid "Empty trash"
+msgstr "Vaciar papelera"
+
+#. TRANSLATORS: Files' Trash: the line under the title of the question Empty trash asks (on two lines at most
+#. of about 1400 px at 44 px): %d is how many entries it lists, %s their size ("12 entries (3.4 MB) will be
+#. deleted for good."); they cannot be restored after.
+#: rust/src/browser.rs
+#, c-format
+msgid "%d entry (%s) will be deleted for good."
+msgid_plural "%d entries (%s) will be deleted for good."
+msgstr[0] "%d elemento (%s) se borrará para siempre."
+msgstr[1] "%d elementos (%s) se borrarán para siempre."
+
 #. TRANSLATORS: the file picker's top line when the Kindle has under 200 MB free (one line, about 800 px at 44 px).
 #: rust/src/browser.rs
 msgid "Kindle storage nearly full."
@@ -1511,11 +1552,6 @@ msgstr "Almacenamiento del Kindle casi lleno."
 msgid "Showing the first %d."
 msgstr "Se muestran los primeros %d."
 
-#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px, centred).
-#: rust/src/browser.rs
-msgid "Nothing here to use."
-msgstr "Nada que usar aquí."
-
 #. TRANSLATORS: between the Library's page buttons (1320 px at 44 px).
 #. TRANSLATORS: between the home's page buttons, as before (1320 px at 44 px).
 #. TRANSLATORS: (also) between the Templates sheet's page buttons, in bold: 440 px at 44 px.
@@ -1523,6 +1559,18 @@ msgstr "Nada que usar aquí."
 #, c-format
 msgid "Page %d of %d"
 msgstr "Página %d de %d"
+
+#. TRANSLATORS: Files' Trash with no entry in it (after Empty trash, or before anything was deleted): one
+#. line, 44 px in bold, centred, at most about 1400 px.
+#: rust/src/browser.rs
+msgid "The trash is empty."
+msgstr "La papelera está vacía."
+
+#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px,
+#. centred).
+#: rust/src/browser.rs
+msgid "Nothing here to use."
+msgstr "Nada que usar aquí."
 
 #. TRANSLATORS: Files' Sort chip on its path bar while the newest files come first (one word of about
 #. 220 px at 34 px in bold; a tap sorts by size, the largest first).
@@ -1589,11 +1637,22 @@ msgstr "Nombre"
 msgid "Loading..."
 msgstr "Cargando..."
 
+#. TRANSLATORS: the staying notice while Empty trash deletes the entries of Files' Trash for good (one line,
+#. about 700 px at 44 px).
+#: rust/src/browser.rs
+msgid "Emptying the trash..."
+msgstr "Vaciando la papelera..."
+
 #. TRANSLATORS: the staying notice while Files makes the previews of the files on screen in its Covers view
 #. (one line, about 700 px at 44 px).
 #: rust/src/browser.rs
 msgid "Making previews..."
 msgstr "Creando vistas previas..."
+
+#: rust/src/brush.rs
+msgctxt "tool"
+msgid "Fineliner"
+msgstr "Marcador fino"
 
 #: rust/src/brush.rs
 msgctxt "tool"
@@ -3099,6 +3158,14 @@ msgstr "espacio"
 msgid "Package Store"
 msgstr "Tienda de paquetes"
 
+#: rust/src/library.rs rust/src/mapview.rs rust/src/packagestore.rs
+msgid "All"
+msgstr "Todo"
+
+#: rust/src/library.rs
+msgid "Folders"
+msgstr "Carpetas"
+
 #: rust/src/library.rs
 msgid "Name (A-Z)"
 msgstr "Nombre (A-Z)"
@@ -3188,14 +3255,6 @@ msgstr "No se pudo guardar el cambio."
 #: rust/src/library.rs
 msgid "Show All"
 msgstr "Ver todo"
-
-#: rust/src/library.rs rust/src/mapview.rs rust/src/packagestore.rs
-msgid "All"
-msgstr "Todo"
-
-#: rust/src/library.rs
-msgid "Folders"
-msgstr "Carpetas"
 
 #: rust/src/library.rs
 msgid "Sort"
@@ -7004,12 +7063,6 @@ msgstr "Copiado"
 
 #~ msgid "Page cleared"
 #~ msgstr "Se limpió la página"
-
-#, c-format
-#~ msgid "Deleted %d page (kept in %s)"
-#~ msgid_plural "Deleted %d pages (kept in %s)"
-#~ msgstr[0] "Se borró %d página (guardada en %s)"
-#~ msgstr[1] "Se borraron %d páginas (guardadas en %s)"
 
 #, c-format
 #~ msgid "This page is a copy of page %d."

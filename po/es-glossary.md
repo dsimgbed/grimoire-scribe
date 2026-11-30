@@ -29,6 +29,7 @@ build/shots/l10n/es-gothic/ and es-classic/ show every screen in Spanish.
 | Ballpoint | **Bolígrafo** | *Pluma* (Mexico), *birome* (Argentina, Uruguay), *lápiz pasta* (Chile), *lapicero* (Peru). |
 | Fountain pen | **Estilográfica** | *Pluma estilográfica* is 288 px, wider than the tool picker's 284; *pluma fuente* (Mexico, Chile). |
 | Fineliner | **Marcador fino** | *Rotulador fino* (Spain), *plumón fino* (Chile, Peru), *microfibra* (Argentina). |
+| Ink pen | **Pluma de tinta** | *Pluma* alone is the ballpoint in Mexico and the fountain pen in Spain, beside *Bolígrafo* and *Estilográfica*; *Tinta* alone does not name a pen. |
 | Marker | **Marcador** | *Rotulador* (Spain), *plumón* (Mexico, Chile, Peru). In Spain *marcador* is also a bookmark. |
 | Highlighter | **Resaltador** | *Subrayador* or *fluorescente* (Spain), *marcatextos* (Mexico). |
 | Eraser | **Borrador** | *Goma* (Spain). |
@@ -236,3 +237,4 @@ require abbreviating *Actualizaciones*. Record-card refusal lines are tested in 
 | System Updates, Package Updates; Check (its button) | **Actualizaciones del sistema**, **Actualizaciones de paquetes**; **Buscar** | *Comprobar* is wider than the button's 128 px of label; *Buscar* as *Buscar actualizaciones*. |
 | Import Kindle notebooks; the Kindle app; the cloud | **Importar cuadernos del Kindle**; **la app del Kindle**; **la nube** | |
 | From a notebook... (Templates) | **Desde un cuaderno...** | As *Desde un archivo...*. |
+| Trash; Empty trash (chip, question); its entries; for good | **Papelera**; **Vaciar papelera**, *¿Vaciar la papelera?*; **elementos**; **para siempre** | The toast says *espacio liberado: %s*, so no verb has to agree with a size. |
