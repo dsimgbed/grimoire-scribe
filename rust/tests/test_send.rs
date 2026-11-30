@@ -2,7 +2,9 @@
 //! config, folder matching and path templates.
 
 mod testlib;
+use grimoire::json_min::*;
 use grimoire::send_config::*;
+use grimoire::send_record::*;
 use testlib::*;
 
 fn cfg_parses_spec_example() {
@@ -102,6 +104,110 @@ fn send_destinations_for_filters() {
     check!(top.len() == 1 && top[0].key == "b");
 }
 
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("grimoire-send-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn state_roundtrip() {
+    let d = tmp_dir("state");
+    check!(send_state_lookup(&d, "nb1", "d1").is_none());
+    check!(send_state_remember(&d, "nb1", "d1", "p/a") == 0);
+    check!(send_state_lookup(&d, "nb1", "d1").as_deref() == Some("p/a"));
+    check!(send_state_remember(&d, "nb1", "d1", "p/b") == 0);
+    check!(send_state_lookup(&d, "nb1", "d1").as_deref() == Some("p/b"));
+    let txt = std::fs::read_to_string(d.join(SEND_STATE_FILE)).unwrap_or_default();
+    check!(txt.lines().filter(|l| l.starts_with("nb1\td1\t")).count() == 1);
+    check!(send_state_remember(&d, "nb1", "d2", "q") == 0);
+    check!(send_state_remember(&d, "nb2", "d1", "r") == 0);
+    check!(send_state_lookup(&d, "nb1", "d1").as_deref() == Some("p/b"));
+    check!(send_state_lookup(&d, "nb1", "d2").as_deref() == Some("q"));
+    check!(send_state_lookup(&d, "nb2", "d1").as_deref() == Some("r"));
+    check!(send_state_lookup(&d, "nb2", "d2").is_none());
+    check!(send_state_remember(&d, "nb\t1", "d1", "p") != 0);
+    check!(send_state_remember(&d, "nb1", "d\n1", "p") != 0);
+    check!(send_state_remember(&d, "nb1", "d1", "p\tq") != 0);
+    check!(send_state_remember(&d, "nb1", "d1", "p\nq") != 0);
+    check!(send_state_lookup(&d, "nb1", "d1").as_deref() == Some("p/b"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn state_ignores_bad_lines() {
+    let d = tmp_dir("bad");
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join(SEND_STATE_FILE), "garbage\n\t\t\nnbx\tdx\tpath/x\n");
+    check!(send_state_lookup(&d, "nbx", "dx").as_deref() == Some("path/x"));
+    check!(send_state_lookup(&d, "garbage", "").is_none());
+    check!(send_state_remember(&d, "n2", "d2", "y") == 0);
+    check!(send_state_lookup(&d, "nbx", "dx").as_deref() == Some("path/x"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn utc_iso_known_values() {
+    check!(send_utc_iso(0) == "1970-01-01T00:00:00Z");
+    check!(send_utc_iso(951782400) == "2000-02-29T00:00:00Z");
+    check!(send_utc_iso(1764491400) == "2025-11-30T08:30:00Z");
+    check!(send_utc_iso(4102444799) == "2099-12-31T23:59:59Z");
+}
+
+fn local_date_shape() {
+    let s = send_local_date(1764491400);
+    let b = s.as_bytes();
+    check!(b.len() == 10 && b[4] == b'-' && b[7] == b'-' && s.starts_with("2025-"));
+}
+
+fn sample_info() -> SendInfo {
+    SendInfo {
+        notebook_id: "id-1".into(),
+        notebook: "N".into(),
+        folder: "F".into(),
+        page_count: 3,
+        sent_at: "2025-11-30T08:30:00Z".into(),
+        destination: "css-essay".into(),
+        ocr: true,
+        prompt: "strict".into(),
+        grimoire_version: grimoire::util::GRIMOIRE_VERSION.into(),
+    }
+}
+
+fn parse<'a>(text: &'a [u8], toks: &'a mut [JsonTok]) -> bool {
+    json_parse(text, toks) > 0
+}
+
+fn info_json_shape() {
+    let s = send_info_json(&sample_info());
+    check!(s.starts_with("{\n  \"schema\": 1,\n  \"notebook_id\""));
+    check!(s.ends_with("}\n"));
+    let mut toks = [JsonTok::default(); 64];
+    check!(parse(s.as_bytes(), &mut toks));
+    let g = |k: &str| json_get(s.as_bytes(), &toks, 0, k);
+    let mut n = 0;
+    check!(json_int(s.as_bytes(), &toks[g("schema") as usize], &mut n) && n == 1);
+    check!(json_int(s.as_bytes(), &toks[g("page_count") as usize], &mut n) && n == 3);
+    let mut b = false;
+    check!(json_bool(&toks[g("ocr") as usize], &mut b) && b);
+    let mut out = Vec::new();
+    check!(json_string(s.as_bytes(), &toks[g("prompt") as usize], &mut out, 256) && out == b"strict");
+    check!(json_string(s.as_bytes(), &toks[g("grimoire_version") as usize], &mut out, 256));
+    check!(out == grimoire::util::GRIMOIRE_VERSION.as_bytes());
+    check!(json_string(s.as_bytes(), &toks[g("sent_at") as usize], &mut out, 256) && out == b"2025-11-30T08:30:00Z");
+}
+
+fn info_json_escapes() {
+    let mut i = sample_info();
+    i.notebook = "Quote \" and \\ back\nslash".into();
+    i.folder = "Précis/اردو".into();
+    let s = send_info_json(&i);
+    let mut toks = [JsonTok::default(); 64];
+    check!(parse(s.as_bytes(), &mut toks));
+    let mut out = Vec::new();
+    check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "notebook") as usize], &mut out, 256));
+    check!(out == i.notebook.as_bytes());
+    check!(json_string(s.as_bytes(), &toks[json_get(s.as_bytes(), &toks, 0, "folder") as usize], &mut out, 256));
+    check!(out == i.folder.as_bytes());
+}
+
 #[test]
 fn test_send() {
     run!(cfg_parses_spec_example);
@@ -115,5 +221,11 @@ fn test_send() {
     run!(send_destinations_for_filters);
     run!(expand_hardening);
     run!(load_missing_file);
+    run!(state_roundtrip);
+    run!(state_ignores_bad_lines);
+    run!(utc_iso_known_values);
+    run!(local_date_shape);
+    run!(info_json_shape);
+    run!(info_json_escapes);
     done();
 }
