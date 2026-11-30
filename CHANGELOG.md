@@ -13,6 +13,8 @@
   gesture set to it, move to the Ink pen when Grimoire starts, and everything written with the fineliner looks exactly
   as it did. A page file holds an Ink pen stroke as the fineliner's with a tip variant (docs/FORMAT.md), so every
   earlier version opens such a page and draws its strokes as this one does.
+- **Pen icons** (#355). The Fountain pen's icon is the whole pen, body and nib, at the same lean as the pens beside it,
+  and the Calligraphy pen's is the nib, since it is a broad-edge nib. The quill is gone from the Tools sheet.
 - Housekeeping: where the device's own system tells the status bar whether Wi-Fi and Bluetooth are on, the bar keeps
   a radio's place once it has been told of it, so the items beside a notebook's toolbar never move when that word comes
   and goes; Grimoire's own Bluetooth helper keeps priority over the system's word, now tested as Wi-Fi's was (#348).
