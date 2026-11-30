@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.0 (unreleased)
+
+<!-- RELEASE-PLACEHOLDER (2.3.0): what 2.3.0 brings after 2.3.0-beta.1 (nebuff's Polish and Japanese texts, Spanish, fixes), one entry each in plain words, then delete this line. -->
+
 ## 2.3.0-beta.1 (2026-11-27)
 
 - **A new home** (#225, nebuff; #319, #332). The Library opens as a home screen: the status bar at the top, then the
