@@ -1,0 +1,480 @@
+//! Ask (Gemini from the Kindle): target pages, section ranges, the source PDF lookup, request parts and the
+//! cost estimate, ai_context.rs.
+
+mod testlib;
+use grimoire::ai_answers::*;
+use grimoire::ai_context::*;
+use grimoire::ai_gemini::Part;
+use grimoire::ai_presets::*;
+use grimoire::bgimage::*;
+use grimoire::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use testlib::*;
+
+const W: i32 = 620;
+const H: i32 = 826;
+const DPI: f32 = 100.0;
+const NOTES_PID: u32 = 2;
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/nb_spain")
+}
+
+fn tiny_pdf() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/tiny.pdf")
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!("ask_ctx_{}_{}_{}", std::process::id(), tag, N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The fixture notebook copied into a fresh store, with its Zotero PDF pointing at the tiny PDF.
+fn open_fixture(tag: &str) -> (NotebookInfo, PathBuf) {
+    let root = tmp(tag);
+    assert_eq!(store_init(root.to_str().unwrap()), 0);
+    store_set_device(DPI, W, H);
+    let dir = root.join("notebooks").join("spain");
+    copy_dir(&fixture_dir(), &dir);
+    set_pdf_path(&dir, tiny_pdf().to_str().unwrap());
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_load_info("spain", &mut nb), 0);
+    (nb, root)
+}
+
+fn set_pdf_path(nb_dir: &Path, path: &str) {
+    let f = nb_dir.join("zotero_source.json");
+    let t = std::fs::read_to_string(&f).unwrap();
+    let start = t.find("\"pdf_local_path\":\"").unwrap() + "\"pdf_local_path\":\"".len();
+    let end = start + t[start..].find('"').unwrap();
+    std::fs::write(&f, format!("{}{}{}", &t[..start], path, &t[end..])).unwrap();
+}
+
+fn preset(model: Option<&str>) -> Preset {
+    Preset {
+        id: "t".into(),
+        label: "T".into(),
+        output: OutputKind::Marks,
+        pages: PagesSel::ThisPage,
+        context: ContextLevel::Nearby,
+        web: false,
+        placement: Placement::After,
+        model: model.map(|m| m.to_string()),
+        prompt: "p".into(),
+    }
+}
+
+fn names(v: &[(i32, &str)]) -> Vec<(i32, String)> {
+    v.iter().map(|(i, s)| (*i, s.to_string())).collect()
+}
+
+fn section_from_names() {
+    let docs = [true; 6];
+    let no_answers = [false; 6];
+    check!(section_range(&names(&[(0, "A"), (3, "B")]), &docs, &no_answers, 2, 60) == Some((0, 2)));
+    check!(section_range(&names(&[(0, "A"), (3, "B")]), &docs, &no_answers, 3, 60) == Some((3, 5)));
+    // no names, or none at or before the page
+    check!(section_range(&[], &docs, &no_answers, 2, 60).is_none());
+    check!(section_range(&names(&[(3, "B")]), &docs, &no_answers, 2, 60).is_none());
+    // a named answer page and a named notes page inside the range do not cut it; a document page with no name does not either
+    let doc = [true, true, false, true, true, true];
+    let ans = [false, false, true, false, false, false];
+    let nm = names(&[(0, "A"), (2, "Answers - p.1"), (4, "B")]);
+    check!(section_range(&nm, &doc, &ans, 1, 60) == Some((0, 3)));
+    check!(section_range(&nm, &doc, &ans, 5, 60) == Some((4, 5)));
+    // standing on the answer page, the section is the one it sits in
+    check!(section_range(&nm, &doc, &ans, 2, 60) == Some((0, 3)));
+    let notes_named = names(&[(0, "A"), (2, "My notes"), (4, "B")]);
+    check!(section_range(&notes_named, &doc, &[false; 6], 1, 60) == Some((0, 3)));
+    // a blank name is no name
+    check!(section_range(&names(&[(0, "  ")]), &docs, &no_answers, 0, 60).is_none());
+    // 100 pages are cut to 60: from the start, or around the page when it lies further in
+    let big = vec![true; 101];
+    let none = vec![false; 101];
+    let nm = names(&[(0, "Long chapter")]);
+    check!(section_range(&nm, &big, &none, 0, 60) == Some((0, 59)));
+    check!(section_range(&nm, &big, &none, 59, 60) == Some((0, 59)));
+    let (lo, hi) = section_range(&nm, &big, &none, 80, 60).unwrap();
+    check!(hi - lo + 1 == 60 && lo <= 80 && 80 <= hi && hi <= 100);
+    let (lo, hi) = section_range(&nm, &big, &none, 100, 60).unwrap();
+    check!((lo, hi) == (41, 100));
+}
+
+fn nearby_includes_notes_page() {
+    let (nb, _root) = open_fixture("nearby");
+    let a = NotebookAnswers::default();
+    let s = AiSettings::default();
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.len() == 1 && plan.targets[0].index == 0 && plan.targets[0].page_id == 1);
+    check!(plan.targets[0].label.starts_with("p.1") && plan.targets[0].label.contains("1. Introduction"));
+    check!(plan.context_pages.len() == 1 && plan.context_pages[0].page_id == NOTES_PID && plan.context_pages[0].index == 1);
+    check!(plan.context_pages[0].label == "p.2");
+    check!(plan.est_images == 2 && plan.whole_book.is_none());
+    // from the notes page, the document pages either side
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 2]);
+    // a wider radius, and answer pages never count
+    let wide = AiSettings { nearby_radius: 2, ..AiSettings::default() };
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &wide, &a);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 2, 3]);
+    let mut ans = NotebookAnswers::default();
+    ans.answer_pages.insert(3, 1);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &wide, &ans);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![1, 3]);
+}
+
+fn section_pages_and_context() {
+    let (nb, _root) = open_fixture("section");
+    let a = NotebookAnswers::default();
+    let s = AiSettings::default();
+    // names on pages 1 and 4: from the notes page the section is pages 1..3
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::Section, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 1, 2]);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![3]);
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Section, &s, &a);
+    check!(plan.targets.len() == 1 && plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 2]);
+    // page 4 starts the next section
+    let plan = plan_ask(&nb, 3, &preset(None), PagesSel::Section, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![3]);
+}
+
+fn new_marks_targets() {
+    let (nb, _root) = open_fixture("newmarks");
+    let s = AiSettings::default();
+    let mut a = NotebookAnswers::default();
+    // no ink anywhere: nothing to answer
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty() && plan.est_images == 0);
+    // ink on the notes page and the third page
+    for index in [1, 2] {
+        let mut p: Option<Box<Page>> = None;
+        check!(store_read_page(&nb, index, &mut p) == 0);
+        let mut p = p.unwrap();
+        page_add(&mut p, stroke_at(&[(100.0, 100.0), (200.0, 120.0), (300.0, 130.0)], TOOL_BALLPOINT, 1.0));
+        check!(store_save_page(&nb, index, &p) == 0);
+    }
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![1, 2]);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 3]);
+    // once recorded, a page is not new until its ink changes
+    for (pid, fp) in page_fingerprints(&nb, &a) {
+        if pid == 2 {
+            a.fingerprints.insert(pid, fp);
+        }
+    }
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![2]);
+}
+
+fn whole_book_needs_known_pdf() {
+    let (nb, root) = open_fixture("whole");
+    let a = NotebookAnswers::default();
+    let s = AiSettings::default();
+    let dir = root.join("notebooks").join("spain");
+    // the Zotero path exists: the whole book is the PDF, and no pages ride beside it
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &s, &a);
+    check!(plan.whole_book == Some(tiny_pdf()) && plan.context_pages.is_empty() && plan.want_whole_book);
+    check!(plan.est_images == 1 + 2);
+    // not asked for: the PDF is only known
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    check!(plan.whole_book.is_none() && plan.source_pdf == Some(tiny_pdf()));
+    // the Zotero path is gone and there is no source.ini record: no whole book (the nearby pages stand in)
+    set_pdf_path(&dir, "/nonexistent/book.pdf");
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &s, &a);
+    check!(plan.whole_book.is_none() && plan.source_pdf.is_none());
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 2]);
+    let mut plan = plan;
+    resolve_source_pdf(&nb, &mut plan, &root.join("docs"));
+    check!(plan.whole_book.is_none() && plan.source_pdf.is_none() && plan.context_pages.len() == 2);
+    // with no zotero_source.json either
+    std::fs::remove_file(dir.join("zotero_source.json")).unwrap();
+    check!(find_source_pdf(&dir, &root, &root.join("docs")).is_none());
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &s, &a);
+    check!(plan.whole_book.is_none());
+}
+
+fn write_sized(path: &Path, size: usize, seed: u8) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let data: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    std::fs::write(path, data).unwrap();
+}
+
+fn record_line(data: &[u8]) -> String {
+    format!("file=sha256:{}:{}:{}\n", grimoire::sha256::sha256_of(data), data.len(), "0123456789abcdef0123456789abcdef")
+}
+
+fn find_pdf_by_hash() {
+    let root = tmp("findhash");
+    let docs = root.join("docs");
+    let nb_dir = root.join("nb");
+    std::fs::create_dir_all(&nb_dir).unwrap();
+    write_sized(&docs.join("a/decoy.pdf"), 5000, 1);
+    write_sized(&docs.join("b/c/real.pdf"), 5000, 2);
+    write_sized(&docs.join("other.pdf"), 4999, 2);
+    let real = std::fs::read(docs.join("b/c/real.pdf")).unwrap();
+    std::fs::write(nb_dir.join("source.ini"), format!("# x\nbook=abc\n{}", record_line(&real))).unwrap();
+    check!(find_source_pdf(&nb_dir, &root, &docs) == Some(docs.join("b/c/real.pdf")));
+    // import/done is searched too
+    let moved = root.join("import/done/Spain.pdf");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(docs.join("b/c/real.pdf"), &moved).unwrap();
+    check!(find_source_pdf(&nb_dir, &root, &docs) == Some(moved.clone()));
+    // a record no file matches (same size, other bytes), a malformed record, and none at all
+    let mut other = real.clone();
+    other[0] ^= 1;
+    std::fs::write(nb_dir.join("source.ini"), record_line(&other)).unwrap();
+    check!(find_source_pdf(&nb_dir, &root, &docs).is_none());
+    std::fs::write(nb_dir.join("source.ini"), "file=md5:abc:5000:key\nfile=sha256:ABC:5000:key\n").unwrap();
+    check!(find_source_pdf(&nb_dir, &root, &docs).is_none());
+    std::fs::remove_file(nb_dir.join("source.ini")).unwrap();
+    check!(find_source_pdf(&nb_dir, &root, &docs).is_none());
+    // too deep is not searched
+    std::fs::write(nb_dir.join("source.ini"), record_line(&real)).unwrap();
+    std::fs::remove_file(&moved).unwrap();
+    write_sized(&docs.join("1/2/3/4/5/deep.pdf"), 5000, 2);
+    check!(find_source_pdf(&nb_dir, &root, &docs).is_none());
+    write_sized(&docs.join("1/2/3/4/ok.pdf"), 5000, 2);
+    check!(find_source_pdf(&nb_dir, &root, &docs) == Some(docs.join("1/2/3/4/ok.pdf")));
+    // Zotero's own path wins when it exists
+    let zdir = root.join("nbz");
+    std::fs::create_dir_all(&zdir).unwrap();
+    let (_nb, fx_root) = open_fixture("zpath");
+    std::fs::copy(fx_root.join("notebooks/spain/zotero_source.json"), zdir.join("zotero_source.json")).unwrap();
+    std::fs::write(zdir.join("source.ini"), record_line(&real)).unwrap();
+    check!(find_source_pdf(&zdir, &root, &docs) == Some(tiny_pdf()));
+}
+
+fn resolve_finds_hash_for_whole_book() {
+    let (nb, root) = open_fixture("resolve");
+    let dir = root.join("notebooks").join("spain");
+    set_pdf_path(&dir, "/nonexistent/book.pdf");
+    let docs = root.join("docs");
+    write_sized(&docs.join("Spain.pdf"), 3000, 9);
+    let data = std::fs::read(docs.join("Spain.pdf")).unwrap();
+    std::fs::write(dir.join("source.ini"), record_line(&data)).unwrap();
+    let a = NotebookAnswers::default();
+    let mut plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &AiSettings::default(), &a);
+    check!(plan.whole_book.is_none() && plan.context_pages.len() == 2);
+    resolve_source_pdf(&nb, &mut plan, &docs);
+    check!(plan.whole_book == Some(docs.join("Spain.pdf")) && plan.context_pages.is_empty());
+    let work = root.join("work");
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &work).unwrap();
+    check!(parts.len() == 3 && matches!(&parts[1], Part::Pdf(p) if *p == docs.join("Spain.pdf")) && matches!(&parts[2], Part::Png(_)));
+    check!(matches!(&parts[0], Part::Text(t) if t.contains("whole source book")));
+}
+
+fn stroke_at(pts: &[(f32, f32)], tool: ToolKind, mm: f32) -> Box<Stroke> {
+    let mut tp = ToolParams::default();
+    tool_params_default(tool, &mut tp);
+    tp.size_min_mm = mm;
+    tp.size_max_mm = mm;
+    let mut s = stroke_new(tool, &tp, 7);
+    for (i, (x, y)) in pts.iter().enumerate() {
+        let q = PenSample { x: *x, y: *y, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, t_ms: i as u32 * 4 };
+        stroke_append(&mut s, &q, DPI);
+    }
+    s
+}
+
+fn decode(path: &Path) -> (Vec<u8>, i32, i32) {
+    let data = std::fs::read(path).unwrap();
+    let mut pic = BgPicture { px: Vec::new(), w: 0, h: 0, ch: 0 };
+    let mut why = "";
+    assert_eq!(bgimage_decode(&data, &mut pic, &mut why), 0);
+    assert_eq!(pic.ch, 1);
+    (pic.px, pic.w, pic.h)
+}
+
+/// The lightest and darkest pixel of a rectangle.
+fn range_in(px: &[u8], w: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> (u8, u8) {
+    let (mut lo, mut hi) = (255u8, 0u8);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let v = px[(y * w + x) as usize];
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    (lo, hi)
+}
+
+fn png_paths(parts: &[Part]) -> Vec<PathBuf> {
+    parts.iter().filter_map(|p| if let Part::Png(f) = p { Some(f.clone()) } else { None }).collect()
+}
+
+fn parts_grey_answered() {
+    let (nb, root) = open_fixture("grey");
+    // two thick lines on the notes page: the upper one is answered, the lower is not
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut p) == 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(100.0, 200.0), (200.0, 200.0), (300.0, 200.0)], TOOL_FINELINER, 2.0));
+    page_add(&mut p, stroke_at(&[(100.0, 500.0), (200.0, 500.0), (300.0, 500.0)], TOOL_FINELINER, 2.0));
+    check!(store_save_page(&nb, 1, &p) == 0);
+    let mut a = NotebookAnswers::default();
+    let bx = stroke_box_k(p.strokes[0].bbox, W, H);
+    a.items.push(MarkItem { n: 1, page_id: NOTES_PID, box_k: bx, answer_page_id: 9 });
+    check!(stroke_is_answered(&a, NOTES_PID, bx) && !stroke_is_answered(&a, NOTES_PID, stroke_box_k(p.strokes[1].bbox, W, H)));
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let work = root.join("work");
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &work).unwrap();
+    let pngs = png_paths(&parts);
+    check!(pngs.len() == 3);
+    // the notes page is the one to answer: it comes first
+    let (px, w, h) = decode(&pngs[0]);
+    check!(w == W && h == H);
+    let (lo_answered, hi_answered) = range_in(&px, w, 150, 197, 250, 204);
+    check!(lo_answered >= 150 && lo_answered < 230);
+    check!(hi_answered >= 150);
+    let (lo_new, _) = range_in(&px, w, 150, 497, 250, 504);
+    check!(lo_new < 80);
+    // the text names every image
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    check!(t.contains("Spain 1492") && t.contains("A History of Spain") && t.contains("J. Lynch") && t.contains("1991"));
+    check!(t.contains("Image 1 is p.2.") && t.contains("Image 2 is p.1") && t.contains("Image 3 is p.3"));
+    check!(t.contains("(context)"));
+    // without a record the same page is all black ink
+    let none = NotebookAnswers::default();
+    let parts = build_parts(&nb, &plan, &preset(None), &none, &root.join("work2")).unwrap();
+    let (px, w, _) = decode(&png_paths(&parts)[0]);
+    check!(range_in(&px, w, 150, 197, 250, 204).0 < 80);
+    // an erase stroke still cuts the answered ink it crosses
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut p) == 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(200.0, 190.0), (200.0, 210.0)], TOOL_ERASER, 6.0));
+    check!(store_save_page(&nb, 1, &p) == 0);
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("work3")).unwrap();
+    let (px, w, _) = decode(&png_paths(&parts)[0]);
+    check!(range_in(&px, w, 198, 197, 202, 204).0 >= 230);
+}
+
+fn estimate_matches_formula() {
+    let s = AiSettings::default();
+    let want = (5.0 * 1120.0 + 1500.0) * 0.75e-6 + 3000.0 * 3.75e-6;
+    check_near!(estimate_cost(5, &preset(None), &s), want, 1e-12);
+    check_near!(estimate_cost(5, &preset(Some("gemini-3.8-flash")), &s), want, 1e-12);
+    check_near!(estimate_cost(0, &preset(None), &s), 1500.0 * 0.75e-6 + 3000.0 * 3.75e-6, 1e-12);
+    // a preset's model has its own price; a model with no price is estimated at the dearest listed
+    let mut s2 = s.clone();
+    s2.prices.insert("cheap".into(), Prices { input_per_m: 0.25, output_per_m: 1.5, search_per_k: 14.0, free_searches: 5000 });
+    check_near!(estimate_cost(5, &preset(Some("cheap")), &s2), (5.0 * 1120.0 + 1500.0) * 0.25e-6 + 3000.0 * 1.5e-6, 1e-12);
+    check_near!(estimate_cost(5, &preset(Some("unknown")), &s2), want, 1e-12);
+    // the plan carries the estimate of the images it counts
+    let (nb, _root) = open_fixture("estimate");
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &NotebookAnswers::default());
+    check!(plan.est_images == 3);
+    check_near!(plan.est_cost, estimate_cost(3, &preset(None), &s), 1e-12);
+}
+
+fn inline_limit_steps() {
+    let (nb, root) = open_fixture("limit");
+    // some ink so the pictures are not all alike
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut p) == 0);
+    let mut p = p.unwrap();
+    for k in 0..40 {
+        let y = 60.0 + k as f32 * 15.0;
+        page_add(&mut p, stroke_at(&[(40.0, y), (300.0, y + 9.0), (580.0, y)], TOOL_PENCIL, 0.5));
+    }
+    check!(store_save_page(&nb, 1, &p) == 0);
+    let a = NotebookAnswers::default();
+    let s = AiSettings { nearby_radius: 2, ..AiSettings::default() };
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    check!(plan.context_pages.len() == 3);
+    let size = |parts: &[Part]| png_paths(parts).iter().map(|f| std::fs::metadata(f).unwrap().len()).sum::<u64>();
+    let full = build_parts_with(&nb, &plan, &preset(None), &a, &root.join("w0"), &InlineBudget { max_bytes: u64::MAX, min_width: 100 }).unwrap();
+    let full_size = size(&full);
+    check!(png_paths(&full).len() == 4);
+    // a limit just under the total: the pictures are made narrower, all pages kept
+    let b = InlineBudget { max_bytes: full_size - 1, min_width: 100 };
+    let narrow = build_parts_with(&nb, &plan, &preset(None), &a, &root.join("w1"), &b).unwrap();
+    check!(png_paths(&narrow).len() == 4 && size(&narrow) <= b.max_bytes);
+    let (_, w, h) = decode(&png_paths(&narrow)[0]);
+    check!(w < W && w >= 100 && h > 0);
+    // with no room to narrow, the context goes to the PDF when it is known (a Pdf part, 0 inline bytes)
+    let one = std::fs::metadata(&png_paths(&full)[0]).unwrap().len();
+    let b = InlineBudget { max_bytes: one + 200, min_width: W };
+    let swapped = build_parts_with(&nb, &plan, &preset(None), &a, &root.join("w2"), &b).unwrap();
+    check!(png_paths(&swapped).len() == 1);
+    check!(matches!(&swapped[1], Part::Pdf(f) if *f == tiny_pdf()));
+    check!(matches!(&swapped[0], Part::Text(t) if t.contains("for context") && t.contains("Image 1 is p.2.") && !t.contains("Image 2")));
+    // with no PDF known, the farthest context pages are dropped first
+    let mut plan2 = plan.clone();
+    plan2.source_pdf = None;
+    let two = std::fs::metadata(&png_paths(&full)[1]).unwrap().len() + one;
+    let b = InlineBudget { max_bytes: two + 200, min_width: W };
+    let dropped = build_parts_with(&nb, &plan2, &preset(None), &a, &root.join("w3"), &b).unwrap();
+    let kept = png_paths(&dropped).len();
+    check!((2..4).contains(&kept) && !dropped.iter().any(|p| matches!(p, Part::Pdf(_))));
+    check!(matches!(&dropped[0], Part::Text(t) if t.contains("Image 1 is p.2.") && t.contains("p.1") && !t.contains("p.4")));
+    // a target that cannot fit is an error, not a half request
+    let b = InlineBudget { max_bytes: 10, min_width: W };
+    check!(build_parts_with(&nb, &plan2, &preset(None), &a, &root.join("w4"), &b).is_err());
+    // a page that is gone is an error too
+    let mut gone = plan.clone();
+    gone.targets[0].index = 99;
+    check!(build_parts(&nb, &gone, &preset(None), &a, &root.join("w5")).is_err());
+}
+
+fn fingerprint_stable_across_reload() {
+    let (nb, _root) = open_fixture("fp");
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut p) == 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(100.3, 200.7), (200.11, 210.9), (300.5, 205.25)], TOOL_FINELINER, 0.28));
+    page_add(&mut p, stroke_at(&[(50.0, 400.0), (120.6, 433.3)], TOOL_PENCIL, 0.2));
+    let before = ink_fingerprint(&p);
+    check!(before != EMPTY_INK_FINGERPRINT);
+    check!(store_save_page(&nb, 1, &p) == 0);
+    let mut r: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut r) == 0);
+    let after_read = ink_fingerprint(&r.unwrap());
+    let mut l: Option<Box<Page>> = None;
+    check!(store_load_page(&nb, 1, W, H, &mut l) == 0);
+    let after_load = ink_fingerprint(&l.unwrap());
+    eprintln!("fingerprints: before {before:016x}, read {after_read:016x}, load {after_load:016x}");
+    check!(after_read == before);
+    check!(after_load == before);
+    // reloaded ink saved again hashes the same (a second run must not see new marks)
+    let mut r: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut r) == 0);
+    let r = r.unwrap();
+    check!(store_save_page(&nb, 1, &r) == 0);
+    let mut r2: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 1, &mut r2) == 0);
+    check!(ink_fingerprint(&r2.unwrap()) == after_read);
+}
+
+#[test]
+fn test_ask_context() {
+    run!(section_from_names);
+    run!(nearby_includes_notes_page);
+    run!(section_pages_and_context);
+    run!(new_marks_targets);
+    run!(whole_book_needs_known_pdf);
+    run!(find_pdf_by_hash);
+    run!(resolve_finds_hash_for_whole_book);
+    run!(parts_grey_answered);
+    run!(estimate_matches_formula);
+    run!(inline_limit_steps);
+    run!(fingerprint_stable_across_reload);
+    done();
+}

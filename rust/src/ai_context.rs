@@ -1,0 +1,614 @@
+//! Ask (Gemini from the Kindle): from a notebook to the parts of a request. Works out which pages a query
+//! reads and which only give context (nearby pages, a section, the whole book), where the source PDF is,
+//! renders pages as grey pictures with the marks already answered drawn light grey, and keeps the inline
+//! request under its size limit. No network: `build_parts` only writes files into the job's work dir.
+//! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, sections 2 and 4.
+
+use crate::ai_answers::*;
+use crate::ai_gemini::Part;
+use crate::ai_presets::*;
+use crate::prelude::*;
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// A section is never longer than this many pages.
+pub const SECTION_CAP: i32 = 60;
+/// One inline request stays at or under this many bytes (the docs conflict on 20 MB or 100 MB: assume 20).
+pub const INLINE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// Downscaling never goes narrower than this (the model reads a page at about this size).
+pub const MIN_WIDTH_PX: i32 = 1240;
+/// The grey an answered mark is drawn in.
+const ANSWERED_GREY: u32 = 170;
+/// Input tokens a page picture costs at high media resolution, and the fixed part of a request.
+const TOKENS_PER_IMAGE: f64 = 1120.0;
+const TOKENS_FIXED: f64 = 1500.0;
+/// Output tokens a reply is assumed to take (thinking included).
+const TOKENS_OUT: f64 = 3000.0;
+/// find_source_pdf looks this deep, and at this many directory entries at most.
+const FIND_DEPTH: u32 = 4;
+const FIND_ENTRIES: u32 = 5000;
+/// Largest source.ini that is read.
+const SOURCE_INI_MAX: usize = 1 << 20;
+
+/// A notebook page in a request: its place, its id (which survives moves) and the name the model sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRef {
+    pub index: i32,
+    pub page_id: u32,
+    /// `p.2`, or `p.2 (Introduction)` for a named page. It starts with the page number, which is what
+    /// the model answers with (`page`).
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskPlan {
+    /// the pages the query looks at, in notebook order
+    pub targets: Vec<PageRef>,
+    /// extra reading as page pictures, in notebook order (empty when the whole book is sent)
+    pub context_pages: Vec<PageRef>,
+    /// Some: the whole book is sent as its PDF. At plan time this is only "the Zotero path exists";
+    /// `resolve_source_pdf` adds the hash search, in the child.
+    pub whole_book: Option<PathBuf>,
+    pub est_images: u32,
+    pub est_cost: f64,
+    /// The source PDF when it is known, whatever the context: the stand-in for context pages that do not
+    /// fit inline. (An addition to the interface, with `want_whole_book`.)
+    pub source_pdf: Option<PathBuf>,
+    /// The context asked for is the whole book. While no PDF is known, `context_pages` holds the nearby
+    /// pages that stand in for it.
+    pub want_whole_book: bool,
+}
+
+// ---- sections ----
+
+/// "This section": from the nearest document page at or before `at` that has an outline name, up to the
+/// page before the next such page, at most `cap` pages. `names` are (page index, name); a page counts as
+/// an edge only when it is a document page and not an answer page, so a named answer page, a named notes
+/// page or a document page without a name never cut a section. None when no named page lies at or before
+/// `at`. A section longer than `cap` is cut to `cap` pages from its start, or around `at` when `at` is
+/// further in.
+pub fn section_range(names: &[(i32, String)], doc_pages: &[bool], answer_pages: &[bool], at: i32, cap: i32) -> Option<(i32, i32)> {
+    let n = doc_pages.len() as i32;
+    if n == 0 || cap < 1 {
+        return None;
+    }
+    let at = at.clamp(0, n - 1);
+    let named: HashSet<i32> = names.iter().filter(|(_, s)| !s.trim().is_empty()).map(|(i, _)| *i).collect();
+    let edge = |i: i32| named.contains(&i) && doc_pages[i as usize] && !answer_pages.get(i as usize).copied().unwrap_or(false);
+    let start = (0..=at).rev().find(|&i| edge(i))?;
+    let end = (start + 1..n).find(|&i| edge(i)).map_or(n - 1, |i| i - 1);
+    if end - start + 1 <= cap {
+        return Some((start, end));
+    }
+    let lo = if at > start + cap - 1 { (at - cap / 2).clamp(start, end - cap + 1) } else { start };
+    Some((lo, lo + cap - 1))
+}
+
+// ---- the notebook as the planner sees it ----
+
+struct Book {
+    ids: Vec<u32>,
+    doc: Vec<bool>,
+    answer: Vec<bool>,
+    /// outline names by page index (what nav.ini holds)
+    names: Vec<(i32, String)>,
+}
+
+impl Book {
+    fn load(nb: &NotebookInfo, a: &NotebookAnswers) -> Book {
+        let mut nav = Nav::default();
+        nav_init(&mut nav);
+        let _ = nav_load_names(nb.id.as_str(), &mut nav);
+        let n = nb.npages();
+        let mut b = Book { ids: nb.page_ids.clone(), doc: Vec::new(), answer: Vec::new(), names: Vec::new() };
+        for i in 0..n {
+            let pid = nb.page_ids[i as usize];
+            b.doc.push(paper_is_document(store_page_paper(nb, i)));
+            b.answer.push(a.answer_pages.contains_key(&pid));
+            let name = nav_name(&nav, pid);
+            if !name.is_empty() {
+                b.names.push((i, name.to_string()));
+            }
+        }
+        b
+    }
+
+    fn n(&self) -> i32 {
+        self.ids.len() as i32
+    }
+
+    fn label(&self, i: i32) -> String {
+        match self.names.iter().find(|(j, _)| *j == i) {
+            Some((_, name)) => format!("p.{} ({})", i + 1, name),
+            None => format!("p.{}", i + 1),
+        }
+    }
+
+    fn page_ref(&self, i: i32) -> PageRef {
+        PageRef { index: i, page_id: self.ids[i as usize], label: self.label(i) }
+    }
+
+    fn section(&self, at: i32) -> Option<(i32, i32)> {
+        section_range(&self.names, &self.doc, &self.answer, at, SECTION_CAP)
+    }
+
+    /// The pages of `lo..=hi` that are not answer pages.
+    fn plain_in(&self, lo: i32, hi: i32) -> Vec<i32> {
+        (lo.max(0)..=hi.min(self.n() - 1)).filter(|&i| !self.answer[i as usize]).collect()
+    }
+
+    /// Up to `radius` pages each side of `i`, counting only pages that are not answer pages.
+    fn around(&self, i: i32, radius: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        for dir in [-1, 1] {
+            let (mut j, mut got) = (i + dir, 0);
+            while j >= 0 && j < self.n() && got < radius {
+                if !self.answer[j as usize] {
+                    out.push(j);
+                    got += 1;
+                }
+                j += dir;
+            }
+        }
+        out
+    }
+}
+
+/// (page id, ink fingerprint) of every page that is not an answer page, in notebook order. It reads each
+/// page file (a page with no ink is a few bytes), never a picture.
+pub fn page_fingerprints(nb: &NotebookInfo, a: &NotebookAnswers) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    for i in 0..nb.npages() {
+        let pid = nb.page_ids[i as usize];
+        if a.answer_pages.contains_key(&pid) {
+            continue;
+        }
+        let mut p: Option<Box<Page>> = None;
+        if store_read_page(nb, i, &mut p) == 0 {
+            if let Some(p) = p {
+                out.push((pid, ink_fingerprint(&p)));
+            }
+        }
+    }
+    out
+}
+
+// ---- the source PDF ----
+
+struct ZoteroMeta {
+    title: String,
+    authors: String,
+    year: String,
+    pdf_local_path: String,
+}
+
+/// `zotero_source.json` of a notebook directory, read leniently: the fields Ask uses.
+fn read_zotero_meta(nb_dir: &Path) -> Option<ZoteroMeta> {
+    let path = nb_dir.join("zotero_source.json");
+    let bytes = match bridge_read(path.to_str()?, 2 * 1024 * 1024) {
+        Ok(Some(b)) => b,
+        _ => return None,
+    };
+    let (toks, _) = crate::zotero_bridge::parse_json(&bytes)?;
+    let s = |key: &str, max: usize| crate::zotero_bridge::jstr_strict(&bytes, &toks, 0, key, max).unwrap_or_default();
+    let pdf = crate::zotero_bridge::jclean_path(&bytes, &toks, 0, "pdf_local_path", 1024).unwrap_or_default();
+    Some(ZoteroMeta { title: s("title", 512), authors: s("authors", 256), year: s("year", 256), pdf_local_path: pdf })
+}
+
+fn nb_dir_of(nb: &NotebookInfo) -> Option<PathBuf> {
+    let mut d = String::new();
+    (store_notebook_dir(nb.id.as_str(), &mut d, 600) == 0).then(|| PathBuf::from(d))
+}
+
+/// The Zotero path alone, as a plan reads it (a stat, no search).
+fn zotero_pdf(nb: &NotebookInfo) -> Option<PathBuf> {
+    let m = read_zotero_meta(&nb_dir_of(nb)?)?;
+    let p = PathBuf::from(&m.pdf_local_path);
+    (!m.pdf_local_path.is_empty() && p.is_file()).then_some(p)
+}
+
+/// The notebook's source `file=sha256:..` record (source.ini), if it has one.
+fn source_record(nb_dir: &Path) -> Option<crate::pdfimport::FileRecord> {
+    let (mut f, md) = open_read_nofollow(nb_dir.join("source.ini").to_str()?).ok()?;
+    if !md.is_file() || md.len() > SOURCE_INI_MAX as u64 {
+        return None;
+    }
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).ok()?;
+    // (each line on its own, as bytes: a line that is no UTF-8 does not hide a record beside it)
+    b.split(|&c| c == b'\n').filter_map(|l| std::str::from_utf8(l).ok()).find_map(|l| crate::pdfimport::file_record_parse(l.trim()))
+}
+
+/// Files of exactly `size` bytes under `dir`: depth at most FIND_DEPTH, at most FIND_ENTRIES directory entries
+/// in all (`left` is what remains). Links are not followed.
+fn files_of_size(dir: &Path, size: u64, depth: u32, left: &mut u32, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+        let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
+        if md.is_file() && md.len() == size {
+            out.push(e.path());
+        } else if md.is_dir() && depth < FIND_DEPTH {
+            files_of_size(&e.path(), size, depth + 1, left, out);
+        }
+    }
+}
+
+/// SHA-256 of a file, hex, read in pieces. None on a read error.
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = crate::sha256::Sha256::new();
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(crate::sha256::sha256_hex(&h.finish()))
+}
+
+/// The PDF a notebook was made from: Zotero's `pdf_local_path` if that file exists; else the file matching
+/// `source.ini`'s `file=sha256:<hash>:<size>:<key>` record, found by size and then SHA-256 under
+/// `<store_root>/import/done/` and `docs_dir`. Reads whole files: call it from the job child only.
+pub fn find_source_pdf(nb_dir: &Path, store_root: &Path, docs_dir: &Path) -> Option<PathBuf> {
+    if let Some(m) = read_zotero_meta(nb_dir) {
+        let p = PathBuf::from(&m.pdf_local_path);
+        if !m.pdf_local_path.is_empty() && p.is_file() {
+            return Some(p);
+        }
+    }
+    let rec = source_record(nb_dir)?;
+    let mut left = FIND_ENTRIES;
+    let mut cands = Vec::new();
+    for root in [store_root.join("import").join("done"), docs_dir.to_path_buf()] {
+        files_of_size(&root, rec.size, 0, &mut left, &mut cands);
+    }
+    cands.into_iter().find(|c| file_sha256_hex(c).is_some_and(|h| h == rec.sha256))
+}
+
+// ---- the plan ----
+
+fn price_of(s: &AiSettings, model: &str) -> Prices {
+    if let Some(p) = s.prices.get(model) {
+        return *p;
+    }
+    // A model with no price listed is charged as the dearest one listed: an estimate must not be low.
+    let dear = s.prices.values().copied().max_by(|a, b| (a.input_per_m + a.output_per_m).total_cmp(&(b.input_per_m + b.output_per_m)));
+    dear.or_else(|| AiSettings::default().prices.values().copied().next()).unwrap_or(Prices { input_per_m: 0.75, output_per_m: 3.75, search_per_k: 14.0, free_searches: 5000 })
+}
+
+/// The model's name for a preset: its own, else the settings'.
+pub fn model_for<'a>(p: &'a Preset, s: &'a AiSettings) -> &'a str {
+    p.model.as_deref().unwrap_or(&s.model)
+}
+
+/// The cost of a request of `images` page pictures: `(images * 1120 + 1500)` input tokens and 3,000 output
+/// tokens at the model's prices (searches are not in it).
+pub fn estimate_cost(images: u32, p: &Preset, s: &AiSettings) -> f64 {
+    let pr = price_of(s, model_for(p, s));
+    (images as f64 * TOKENS_PER_IMAGE + TOKENS_FIXED) * pr.input_per_m / 1e6 + TOKENS_OUT * pr.output_per_m / 1e6
+}
+
+/// What a query reads and what it takes along. Cheap: it reads the page files (for new marks) and a few
+/// small ini files, never a picture, so the sheet can call it for its cost line.
+pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: ContextLevel, s: &AiSettings, a: &NotebookAnswers) -> AskPlan {
+    let book = Book::load(nb, a);
+    let n = book.n();
+    let at = at.clamp(0, (n - 1).max(0));
+    let mut tix: Vec<i32> = Vec::new();
+    if n > 0 {
+        tix = match pages {
+            PagesSel::ThisPage => vec![at],
+            PagesSel::Section => book.section(at).map_or(vec![at], |(lo, hi)| book.plain_in(lo, hi)),
+            PagesSel::NewMarks => {
+                let fps = page_fingerprints(nb, a);
+                let new: HashSet<u32> = pages_with_new_marks(a, &fps).into_iter().collect();
+                (0..n).filter(|&i| new.contains(&book.ids[i as usize])).collect()
+            }
+        };
+    }
+    tix.sort_unstable();
+    tix.dedup();
+    let source_pdf = zotero_pdf(nb);
+    let want_whole_book = ctx == ContextLevel::WholeBook;
+    let whole_book = if want_whole_book { source_pdf.clone() } else { None };
+    let mut cix: Vec<i32> = Vec::new();
+    // (the whole book with no known PDF reads the nearby pages instead, until the child finds one)
+    if whole_book.is_none() {
+        let by_section = (ctx == ContextLevel::Section).then(|| book.section(at)).flatten();
+        match by_section {
+            Some((lo, hi)) => cix = book.plain_in(lo, hi),
+            None => {
+                for &t in &tix {
+                    cix.extend(book.around(t, s.nearby_radius as i32));
+                }
+            }
+        }
+        cix.sort_unstable();
+        cix.dedup();
+        cix.retain(|i| !tix.contains(i));
+    }
+    let mut est_images = tix.len() as u32 + cix.len() as u32;
+    if whole_book.is_some() {
+        // a PDF page is about half a picture's tokens
+        est_images += (book.doc.iter().filter(|&&d| d).count() as u32).div_ceil(2);
+    }
+    AskPlan {
+        targets: tix.iter().map(|&i| book.page_ref(i)).collect(),
+        context_pages: cix.iter().map(|&i| book.page_ref(i)).collect(),
+        whole_book,
+        est_images,
+        est_cost: estimate_cost(est_images, p, s),
+        source_pdf,
+        want_whole_book,
+    }
+}
+
+/// In the child, before `build_parts`: finds the source PDF by hash when the Zotero path did not give it,
+/// and for a whole-book plan sends the book instead of the nearby pages that stood in for it.
+pub fn resolve_source_pdf(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir: &Path) {
+    if plan.source_pdf.is_none() {
+        if let Some(dir) = nb_dir_of(nb) {
+            plan.source_pdf = find_source_pdf(&dir, Path::new(&store_root()), docs_dir);
+        }
+    }
+    if plan.want_whole_book && plan.whole_book.is_none() && plan.source_pdf.is_some() {
+        plan.whole_book = plan.source_pdf.clone();
+        plan.context_pages.clear();
+    }
+}
+
+// ---- pictures ----
+
+/// A page as the owner sees it, 8-bit grey, with the strokes the answers record cover drawn at grey 170.
+/// Erase strokes go to both passes, so they cut whichever ink they cut on the page.
+fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> Result<(Vec<u8>, i32, i32), String> {
+    let mut p: Option<Box<Page>> = None;
+    if store_read_page(nb, index, &mut p) != 0 {
+        return Err(format!("page {} cannot be read", index + 1));
+    }
+    let Some(mut p) = p else { return Err(format!("page {} cannot be read", index + 1)) };
+    if p.w < 1 || p.h < 1 || p.w > 6000 || p.h > 6000 {
+        return Err(format!("page {} has an unusable size", index + 1));
+    }
+    let pid = nb.page_ids[index as usize];
+    let (w, h) = (p.w, p.h);
+    let whole = Rect { x: 0, y: 0, w, h };
+    let answered: Vec<bool> = p.strokes.iter().map(|s| !stroke_is_erase(s) && stroke_is_answered(a, pid, stroke_box_k(s.bbox, w, h))).collect();
+    let mut c = Canvas::default();
+    if canvas_init(&mut c, w, h) != 0 {
+        return Err("no memory for a page".to_string());
+    }
+    if !answered.contains(&true) {
+        page_render_layers(&mut c, &p, whole, dpi, PAGE_LAYER_ALL);
+        let px = std::mem::take(&mut c.px);
+        return Ok((px, w, h));
+    }
+    // paper and unanswered ink, then the answered ink alone on white, laid over as grey
+    let all = std::mem::take(&mut p.strokes);
+    let mut other = (*p).clone();
+    for (s, &ans) in all.iter().zip(&answered) {
+        if !ans {
+            other.strokes.push(s.clone());
+        }
+        if ans || stroke_is_erase(s) {
+            p.strokes.push(s.clone());
+        }
+    }
+    drop(all);
+    page_render_layers(&mut c, &other, whole, dpi, PAGE_LAYER_ALL);
+    let mut ink = Canvas::default();
+    if canvas_init(&mut ink, w, h) != 0 {
+        return Err("no memory for a page".to_string());
+    }
+    page_render_layers(&mut ink, &p, whole, dpi, PAGE_LAYER_INK);
+    let mut px = std::mem::take(&mut c.px);
+    for (o, &i) in px.iter_mut().zip(&ink.px) {
+        let cover = 255 - i as u32;
+        let grey = 255 - cover * (255 - ANSWERED_GREY) / 255;
+        *o = (*o).min(grey as u8);
+    }
+    Ok((px, w, h))
+}
+
+/// `src` (sw x sh) averaged down to dw x dh: each pixel the mean of the box of source pixels it covers.
+fn resize_gray(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as i64, sh as i64, dw as i64, dh as i64);
+    let mut out = Vec::with_capacity((dw * dh) as usize);
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut sum = 0u64;
+            for j in y0..y1 {
+                let row = (j * sw) as usize;
+                sum += src[row + x0 as usize..row + x1 as usize].iter().map(|&v| v as u64).sum::<u64>();
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u64;
+            out.push(((sum + n / 2) / n) as u8);
+        }
+    }
+    out
+}
+
+struct Img {
+    r: PageRef,
+    target: bool,
+    full: PathBuf,
+    cur: PathBuf,
+    bytes: u64,
+    w: i32,
+    h: i32,
+}
+
+/// `img` written again `tw` px wide (never wider than it is), from its full-size file.
+fn downscale(img: &mut Img, tw: i32, work: &Path, k: usize) -> Result<(), String> {
+    if tw >= img.w && img.cur == img.full {
+        return Ok(());
+    }
+    let data = std::fs::read(&img.full).map_err(|e| format!("cannot read a page picture: {e}"))?;
+    let mut pic = BgPicture { px: Vec::new(), w: 0, h: 0, ch: 0 };
+    let mut why = "";
+    if bgimage_decode(&data, &mut pic, &mut why) != 0 || pic.ch != 1 {
+        return Err("cannot decode a page picture".to_string());
+    }
+    let tw = tw.min(pic.w).max(1);
+    let th = ((pic.h as i64 * tw as i64 + pic.w as i64 / 2) / pic.w as i64).max(1) as i32;
+    let small = resize_gray(&pic.px, pic.w, pic.h, tw, th);
+    let png = encode_png_gray(&small, tw, th);
+    if png.is_empty() {
+        return Err("cannot encode a page picture".to_string());
+    }
+    let path = work.join(format!("ask-{}-w{}.png", k + 1, tw));
+    std::fs::write(&path, &png).map_err(|e| format!("cannot write a page picture: {e}"))?;
+    if img.cur != img.full && img.cur != path {
+        let _ = std::fs::remove_file(&img.cur);
+    }
+    img.cur = path;
+    img.bytes = png.len() as u64;
+    img.w = tw;
+    img.h = th;
+    Ok(())
+}
+
+fn remove_files(i: &Img) {
+    let _ = std::fs::remove_file(&i.cur);
+    let _ = std::fs::remove_file(&i.full);
+}
+
+/// How big one inline request may be, and how narrow a page picture may be made to fit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineBudget {
+    pub max_bytes: u64,
+    pub min_width: i32,
+}
+
+impl Default for InlineBudget {
+    fn default() -> Self {
+        InlineBudget { max_bytes: INLINE_MAX_BYTES, min_width: MIN_WIDTH_PX }
+    }
+}
+
+/// The request's parts, in order: one text part (the notebook, the Zotero title, which image is which
+/// page), the PDF when one goes along, then the page pictures (the pages to answer, then the context).
+/// Runs in the child only.
+pub fn build_parts(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path) -> Result<Vec<Part>, String> {
+    build_parts_with(nb, plan, p, a, work, &InlineBudget::default())
+}
+
+/// `build_parts` with another size limit (the tests'). While the pictures are over `max_bytes` it takes
+/// these steps in turn, logging each: it makes every picture narrower (down to `min_width`); it replaces
+/// the context pictures with the source PDF, when one is known; it drops the context pages farthest from a
+/// page to answer, one at a time. A `Part::Pdf` counts as 0 bytes here: the job uploads a PDF that would
+/// push the inline total over the limit (a whole book always) and swaps it for a `Part::FileUri`.
+pub fn build_parts_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<Vec<Part>, String> {
+    let _ = p;
+    std::fs::create_dir_all(work).map_err(|e| format!("cannot make the work folder: {e}"))?;
+    let dpi = store_dpi();
+    let mut imgs: Vec<Img> = Vec::new();
+    let all = plan.targets.iter().map(|r| (r, true)).chain(plan.context_pages.iter().map(|r| (r, false)));
+    for (k, (r, target)) in all.enumerate() {
+        let (px, w, h) = render_grey(nb, r.index, a, dpi)?;
+        let png = encode_png_gray(&px, w, h);
+        if png.is_empty() {
+            return Err("cannot encode a page picture".to_string());
+        }
+        let path = work.join(format!("ask-{}.png", k + 1));
+        std::fs::write(&path, &png).map_err(|e| format!("cannot write a page picture: {e}"))?;
+        imgs.push(Img { r: r.clone(), target, full: path.clone(), cur: path, bytes: png.len() as u64, w, h });
+    }
+    let total = |v: &[Img]| v.iter().map(|i| i.bytes).sum::<u64>();
+    let mut pdf_for_context: Option<PathBuf> = None;
+    qlog!("ask: %d page pictures, %u bytes inline", imgs.len() as i32, total(&imgs) as u32);
+
+    // 1. narrower pictures
+    if total(&imgs) > budget.max_bytes {
+        let w0 = imgs.iter().map(|i| i.w).max().unwrap_or(0);
+        let mut tiers = Vec::new();
+        for tw in [w0 * 4 / 5, budget.min_width] {
+            if tw >= budget.min_width && tw < w0 && !tiers.contains(&tw) {
+                tiers.push(tw);
+            }
+        }
+        for tw in tiers {
+            for (k, img) in imgs.iter_mut().enumerate() {
+                downscale(img, tw, work, k)?;
+            }
+            qlog!("ask: page pictures made %d px wide: %u bytes", tw, total(&imgs) as u32);
+            if total(&imgs) <= budget.max_bytes {
+                break;
+            }
+        }
+    }
+    // 2. the context as the source PDF
+    if total(&imgs) > budget.max_bytes && plan.whole_book.is_none() && imgs.iter().any(|i| !i.target) {
+        if let Some(pdf) = &plan.source_pdf {
+            for gone in imgs.iter().filter(|i| !i.target) {
+                remove_files(gone);
+            }
+            imgs.retain(|i| i.target);
+            pdf_for_context = Some(pdf.clone());
+            qlog!("ask: context pages replaced by the source PDF (%u bytes inline)", total(&imgs) as u32);
+        }
+    }
+    // 3. fewer context pages, the farthest first
+    while total(&imgs) > budget.max_bytes {
+        let near = |i: &Img| plan.targets.iter().map(|t| (t.index - i.r.index).abs()).min().unwrap_or(0);
+        let Some(at) = imgs.iter().enumerate().filter(|(_, i)| !i.target).max_by_key(|(_, i)| near(i)).map(|(k, _)| k) else {
+            return Err("the pages are too big to send in one request".to_string());
+        };
+        let gone = imgs.remove(at);
+        remove_files(&gone);
+        qlog!("ask: dropped the context page %d (%u bytes inline)", gone.r.index + 1, total(&imgs) as u32);
+    }
+
+    // the text part, now that it is known what goes along
+    let mut text = String::new();
+    text.push_str(&format!("Notebook: \"{}\".", nb.name.as_str()));
+    if let Some(m) = nb_dir_of(nb).and_then(|d| read_zotero_meta(&d)) {
+        if !m.title.is_empty() {
+            text.push_str(&format!(" Source: \"{}\"", m.title));
+            if !m.authors.is_empty() {
+                text.push_str(&format!(" by {}", m.authors));
+            }
+            if !m.year.is_empty() {
+                text.push_str(&format!(" ({})", m.year));
+            }
+            text.push('.');
+        }
+    }
+    text.push('\n');
+    let book_pdf = plan.whole_book.as_ref().or(pdf_for_context.as_ref());
+    if plan.whole_book.is_some() {
+        text.push_str("The attached PDF is the whole source book. Its page numbers are the book's own, not the notebook's.\n");
+    } else if pdf_for_context.is_some() {
+        text.push_str("The attached PDF is the source book, for context. Its page numbers are the book's own, not the notebook's.\n");
+    }
+    for (k, i) in imgs.iter().enumerate() {
+        text.push_str(&format!("Image {} is {}{}.\n", k + 1, i.r.label, if i.target { "" } else { " (context)" }));
+    }
+    let mut parts = vec![Part::Text(text)];
+    if let Some(pdf) = book_pdf {
+        parts.push(Part::Pdf(pdf.clone()));
+    }
+    for i in &imgs {
+        parts.push(Part::Png(i.cur.clone()));
+    }
+    // (the full-size files a smaller picture replaced are not sent)
+    for i in &imgs {
+        if i.cur != i.full {
+            let _ = std::fs::remove_file(&i.full);
+        }
+    }
+    Ok(parts)
+}
