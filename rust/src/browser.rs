@@ -2742,8 +2742,9 @@ impl Browser {
             ui_frame(c, r, u(16.0), 0, false, u(3.0));
             ui_icon(c, icon, Rect::new(r.x + u(24.0), r.y + (r.h - iw) / 2, iw, iw), 0);
             let tx = r.x + u(24.0) + iw + u(14.0);
-            // (a word, not a name: the fit check hears of one cut short)
-            font_draw_left(c, FontFace::Bold, small, Rect::new(tx, r.y, r.x + r.w - tx - u(20.0), r.h), label, 0);
+            // (a word, not a name: the fit check hears of one cut short; one too long for a third of a narrow
+            // screen's bar, #365, takes two lines)
+            ui_text(c, FontFace::Bold, small, small, Rect::new(tx, r.y, r.x + r.w - tx - u(20.0), r.h), label, 2, false, 0);
             r
         };
         // (none in the trash: it keeps its own order, by the time in each name, and lists all it holds. Its one chip

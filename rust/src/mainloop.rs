@@ -571,18 +571,28 @@ fn run() -> i32 {
     app_shutdown(&mut app);
     display_wait();
     input_close();
+    // (said before display_close: a headless run whose expect checks failed exits there, with status 3, and a
+    // fit check's count is wanted most then)
+    #[cfg(feature = "sim")]
+    let cuts = fit_summary();
     display_close(); // (a headless run whose expect checks failed exits here, with status 3)
     #[cfg(feature = "sim")]
-    {
-        let cuts = FIT.with(|f| f.borrow().cuts);
-        if cuts != 0 {
-            use std::io::Write;
-            let _ = std::io::stderr()
-                .write_all(cformat!("fit: %d text%s cut short to fit\n", cuts, if cuts == 1 { "" } else { "s" }).as_bytes());
-            return 3;
-        }
+    if cuts != 0 {
+        return 3;
     }
     status
+}
+
+#[cfg(feature = "sim")]
+/// The fit check's last line, `fit: N texts cut short to fit`, when it listed any; how many it listed.
+fn fit_summary() -> i32 {
+    let cuts = FIT.with(|f| f.borrow().cuts);
+    if cuts != 0 {
+        use std::io::Write;
+        let _ = std::io::stderr()
+            .write_all(cformat!("fit: %d text%s cut short to fit\n", cuts, if cuts == 1 { "" } else { "s" }).as_bytes());
+    }
+    cuts
 }
 
 #[cfg(all(test, feature = "sim"))]

@@ -1,7 +1,8 @@
 //! panel.h: the editor's floating panel's measures, as pure logic (unit-tested on the host by
 //! tests/test_panel.c): its 14 buttons and one more for each pen pinned under the tool button, and
 //! how they shrink to fit a screen too short for them (the Kindle turned sideways, with pens
-//! pinned). The panel is sized to leave 12 px free above and below it, though it may be dragged up
+//! pinned), and on a screen shorter still (a 1404x1872 one turned sideways) stand in two columns.
+//! The panel is sized to leave 12 px free above and below it, though it may be dragged up
 //! to the screen's very edges. Then the pens on it, which next and previous tool go through, and the
 //! tool picker's, which its own next and previous go through.
 
@@ -13,19 +14,43 @@ pub const PANEL_BUTTONS: i32 = 14;
 /// px at 300 dpi, the room panel_fit leaves above and below the panel
 pub const PANEL_MARGIN: i32 = 12;
 
+/// px at 300 dpi: the smallest a button of the one column may shrink to (7.5 mm, the least any Scribe's
+/// screen takes: 93 px with three pens pinned sideways on the 1860x2480 one). Where the column's would come out
+/// smaller, the panel stands in two columns (panel_fit).
+pub const PANEL_MIN_BUTTON: i32 = 88;
+
 /// How far the panel is shrunk: every measure by scale, and the room between the buttons (their
 /// gaps and the dividers) by space as well. The room gives first, so that the buttons, which are
-/// what a finger aims at, keep their size as long as it can make up the difference.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// what a finger aims at, keep their size as long as it can make up the difference. cols is 1, or 2
+/// on a screen too short for the one column's buttons to keep PANEL_MIN_BUTTON: the pens, the eraser,
+/// shapes and Pen feel with undo, redo and clear on the left, the pages and the rest on the right, each
+/// group whole and in its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelFit {
     pub scale: f32,
     pub space: f32,
+    pub cols: i32,
 }
 
-/// expanded (icons only)
+/// expanded (icons only), one column of buttons
 #[inline]
 pub fn panel_w() -> i32 {
     ui_px(128.0)
+}
+/// The expanded panel's width for its fit: panel_w, or with two columns the second column 14 px right of the
+/// first, the same 14 px margin at either side.
+#[inline]
+pub fn panel_width(f: PanelFit) -> i32 {
+    if f.cols == 2 {
+        2 * panel_w() - ui_px(14.0)
+    } else {
+        panel_w()
+    }
+}
+/// Where the second column's buttons start, from the panel's left edge (two columns).
+#[inline]
+pub fn panel_col2_dx() -> i32 {
+    panel_w()
 }
 /// the collapsed square
 #[inline]
@@ -115,22 +140,26 @@ pub fn panel_page_label(page: i32, npages: i32, f: PanelFit) -> String {
 }
 
 /// The header, the buttons (pins of them pinned pens) each with the gap under it, the page label,
-/// the 3 dividers. Must match draw_panel.
+/// the 3 dividers. Must match draw_panel. In two columns, the header and the taller column: the left one's
+/// 7 buttons, the pins and its divider, or the right one's 7 buttons, the page label and its divider (the
+/// divider above Previous is the column's top).
 pub fn panel_height(f: PanelFit, pins: i32) -> i32 {
-    panel_head_h(f)
-        + panel_gap(f)
-        + (PANEL_BUTTONS + pins) * (panel_btn_h(f) + panel_gap(f))
-        + panel_label_h(f)
-        + panel_gap(f)
-        + 3 * panel_div_h(f)
-        + ui_px(6.0)
+    let row = panel_btn_h(f) + panel_gap(f);
+    let body = if f.cols == 2 {
+        let left = (7 + pins) * row + panel_div_h(f);
+        let right = 7 * row + panel_label_h(f) + panel_gap(f) + panel_div_h(f);
+        left.max(right)
+    } else {
+        (PANEL_BUTTONS + pins) * row + panel_label_h(f) + panel_gap(f) + 3 * panel_div_h(f)
+    };
+    panel_head_h(f) + panel_gap(f) + body + ui_px(6.0)
 }
 
-/// The fit for a screen screen_h px tall: full size where the panel fits within its margins; else
-/// the room between the buttons down to half, then everything, each step measured in whole pixels
-/// as the panel is drawn (the measures round, so a scale that should fit can round back over).
-pub fn panel_fit(screen_h: i32, pins: i32) -> PanelFit {
-    let mut f = PanelFit { scale: 1.0, space: 1.0 };
+/// The fit in `cols` columns for a screen screen_h px tall: full size where the panel fits within its margins;
+/// else the room between the buttons down to half, then everything, each step measured in whole pixels as the
+/// panel is drawn (the measures round, so a scale that should fit can round back over).
+fn fit_in(screen_h: i32, pins: i32, cols: i32) -> PanelFit {
+    let mut f = PanelFit { scale: 1.0, space: 1.0, cols };
     let room = screen_h - 2 * ui_px(PANEL_MARGIN as f32);
     let mut s = 95;
     while s >= 50 && panel_height(f, pins) > room {
@@ -143,6 +172,22 @@ pub fn panel_fit(screen_h: i32, pins: i32) -> PanelFit {
         s -= 1;
     }
     f
+}
+
+/// The fit for a screen screen_h px tall: the one column, shrunk as it must (fit_in), while its buttons keep
+/// PANEL_MIN_BUTTON; on a shorter screen two columns, shrunk as they must in turn, where their buttons come out
+/// bigger than the one column's would.
+pub fn panel_fit(screen_h: i32, pins: i32) -> PanelFit {
+    let one = fit_in(screen_h, pins, 1);
+    if panel_btn_h(one) >= ui_px(PANEL_MIN_BUTTON as f32) {
+        return one;
+    }
+    let two = fit_in(screen_h, pins, 2);
+    if panel_btn_h(two) > panel_btn_h(one) {
+        two
+    } else {
+        one
+    }
 }
 
 // ---- its pens ----
