@@ -1,8 +1,28 @@
 # Changelog
 
-## 2.4.0 (unreleased)
+## 2.3.1 (2026-12-01)
 
-<!-- RELEASE-PLACEHOLDER (2.4.0): what 2.4.0 brings after 2.3.0 (nebuff's Polish and Japanese texts, fixes, new features), one entry each in plain words, then delete this line. -->
+- **Smaller screens** (#360). Grimoire fits a 1404x1872 screen at 300 dpi, the Supernote Nomad's, upright and
+  sideways, in English, Spanish, Japanese and Polish. Nothing changes at the Kindle Scribe's sizes but what is listed
+  under the next entry. New notebook's four buttons share their row where they do not fit, so Create is always there,
+  and held sideways its paper tiles run down the left with the name, Rename and the folder beside them; paper labels
+  never break a word (#361). Pen feel keeps its sliders at their full height: upright on two pages, sideways in a
+  column beside the curve and the test pad (#362). Custom music fits upright and sideways, its Cancel and Use layout on
+  the screen (#363). Calibration's text moves below the top targets, Gestures and Buttons groups that do not fit take
+  pages, the link strip ends beside the toolbar, Share's address takes a smaller size rather than losing its port, and
+  the home shows two rows of cards upright (#364). The toolbar goes to two columns where one would shrink its buttons,
+  a title takes a smaller size before it is cut, the Package Store's texts fit, and a word too long for a Files chip
+  takes two lines (#365).
+- **On the Kindle Scribe too.** Pen feel held sideways has the column of sliders (they were 40 to 52 px apart, their
+  knobs overlapping); calibration's note after a missed tap, in Spanish and Polish, no longer runs under the first
+  target; held sideways, the link strip no longer covers the toolbar's Library or Settings button; the Spanish and
+  Polish titles of Darker lines in imported PDFs and Polish Pen feel titles show whole; Package Store cards in Classic
+  and Japanese leave out their category where it did not fit; a selected Polish paper label shows whole in bold.
+- What's new for 2.3.1 (the owner's choice of text, 2026-12-01).
+- Polish and Japanese still show 54 of the 1,276 texts in English each; no new texts came with these fixes.
+- Housekeeping: a unit test that compares drawn status bars holds its clock (#371); the headless runner's fit check
+  prints its count also for a run whose checks failed, and probes for the rects these fixes are checked by
+  (docs/SIM.md).
 
 ## 2.3.0 (2026-11-30)
 

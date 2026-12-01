@@ -3672,6 +3672,16 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.3.1
+
+From `release/2.3.1`, cut from main at 02a4ad44: 2.3.0 with the 1404x1872 layout fixes (#360: #361 to #365, merged as
+#366 to #370) and #371's test fix, after the owner chose (2026-12-01) a core 2.3.1 for the Supernote build's 2.3 stable
+and its Nomad support. What's new is docs/whatsnew/2.3.1.md (the owner's choice of text). Polish and Japanese still
+show 54 of the 1,276 texts in English each. Automated: each fix's own gate, the five merged with the test fix in one
+gate (tree df7d0fbf, main's), and the full gate on the release commit with the pinned toolchain. At the Kindle
+Scribe's sizes every screen the fixes touch was compared byte for byte before and after; the differences are the
+CHANGELOG's "On the Kindle Scribe too". Not yet on a Kindle.
+
 ## 2.3.0
 
 The first stable release of 2.3, from `release/2.3.0`: 2.3.0-beta.2 (tag `v2.3.0-beta.2` on c2f5de1b, the owner's
