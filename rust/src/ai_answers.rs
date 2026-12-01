@@ -6,7 +6,9 @@
 //! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, section 7.
 
 use crate::canvas::*;
+use crate::cformat;
 use crate::font::*;
+use crate::i18n::tr;
 use crate::util::{mm_to_px, Rect};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,7 +194,10 @@ const SMALL_MM: f32 = 3.1;
 /// leading: a line's pitch is its text size times this
 const LEADING: f32 = 1.32;
 const INK: u8 = 0;
-const SOFT: u8 = 70;
+/// secondary text and rules: dark enough to read on e-ink (never thin light grey)
+const SOFT: u8 = 55;
+/// the footer, a little lighter
+const FOOT: u8 = 80;
 
 /// One block, ready to wrap: what it is drawn in and how, and the space around it.
 struct Item {
@@ -287,7 +292,9 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
                     continue;
                 }
                 let mut it = text(Fam::Body, small, None, 0, "", gap, gap / 2);
-                it.runs = vec![("Searched:".into(), true), (format!(" {}", qs.join("; ")), false)];
+                // TRANSLATORS: label of the line of search queries under a typeset answer page; one short word
+                // and a colon, bold at 37 px, in a 1500 px line shared with the queries (about 300 px at most).
+                it.runs = vec![(tr("Searched:").to_string(), true), (format!(" {}", qs.join("; ")), false)];
                 it.gray = SOFT;
                 items.push(it);
             }
@@ -478,11 +485,13 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
     }
     // the footer, centred in the column under the text
     in_fam(Fam::Head, || {
-        let label = format!("Answers \u{b7} {n}/{total}");
+        // TRANSLATORS: footer of a typeset answer page, centred at 37 px in a 1500 px line: the page
+        // number and the page count (the first %d is the page, the second the count), e.g. "Answers · 2/3".
+        let label = cformat!(tr("Answers · %d/%d"), n as i32, total as i32);
         let w = font_measure(FontFace::Regular, g.footer_px, &label);
         let desc = font_descent(FontFace::Regular, g.footer_px);
         let base = g.h - g.margin - desc - (g.footer_px * 0.1) as i32;
-        font_draw(&mut c, FontFace::Regular, g.footer_px, g.margin + (g.inner_w - w) / 2, base, &label, SOFT);
+        font_draw(&mut c, FontFace::Regular, g.footer_px, g.margin + (g.inner_w - w) / 2, base, &label, FOOT);
     });
     std::mem::take(&mut c.px)
 }
