@@ -9,7 +9,10 @@ use crate::canvas::*;
 use crate::cformat;
 use crate::font::*;
 use crate::i18n::tr;
+use crate::page::Page;
 use crate::util::{mm_to_px, Rect};
+use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -591,4 +594,230 @@ pub fn encode_png_gray(px: &[u8], w: i32, h: i32) -> Vec<u8> {
         out.clear();
     }
     out
+}
+
+// ---- answer state ----
+//
+// Kept per notebook in `<ai_dir>/answers/<notebook id>.ini`, outside the notebook folder so the on-disk
+// format is untouched. Strokes have no ids or times, so what was answered is remembered per page: a hash
+// of its ink as of the last run that covered it, and the boxes (0-1000 page units) of the marks answered.
+
+/// One answered mark: its badge number, the page it is on, its box and the answer page that holds the reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkItem {
+    pub n: u32,
+    pub page_id: u32,
+    /// x0, y0, x1, y1 in 0..=1000 page units (x scaled by 1000/w, y by 1000/h)
+    pub box_k: [u16; 4],
+    pub answer_page_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookAnswers {
+    /// page id -> `ink_fingerprint` of the page at the last run that covered it (a page where the model
+    /// found nothing is recorded too, so it is not sent again until its ink changes)
+    pub fingerprints: HashMap<u32, u64>,
+    pub items: Vec<MarkItem>,
+    /// answer page id -> the page it answers
+    pub answer_pages: HashMap<u32, u32>,
+    /// the badge number the next answered mark gets
+    pub next_n: u32,
+}
+
+impl Default for NotebookAnswers {
+    fn default() -> Self {
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1 }
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// What `ink_fingerprint` gives a page with no strokes. Such a page has nothing to answer.
+pub const EMPTY_INK_FINGERPRINT: u64 = FNV_OFFSET;
+
+fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+}
+
+/// FNV-1a over each stroke's tool, colour (its spare record bytes), width and points, in draw order: the
+/// same ink gives the same value, and adding, removing or moving a stroke changes it.
+pub fn ink_fingerprint(p: &Page) -> u64 {
+    let mut h = EMPTY_INK_FINGERPRINT;
+    for s in &p.strokes {
+        fnv(&mut h, &s.tool.0.to_le_bytes());
+        fnv(&mut h, &s.ext);
+        fnv(&mut h, &s.params.size_min_mm.to_bits().to_le_bytes());
+        fnv(&mut h, &s.params.size_max_mm.to_bits().to_le_bytes());
+        // (the count keeps one stroke's points apart from the next stroke's)
+        fnv(&mut h, &(s.pts.len() as u32).to_le_bytes());
+        for q in &s.pts {
+            fnv(&mut h, &q.x.to_bits().to_le_bytes());
+            fnv(&mut h, &q.y.to_bits().to_le_bytes());
+        }
+    }
+    h
+}
+
+/// A page-px rectangle (a stroke's `bbox`) as a box in 0..=1000 page units.
+pub fn stroke_box_k(r: Rect, w: i32, h: i32) -> [u16; 4] {
+    let (w, h) = (w.max(1) as i64, h.max(1) as i64);
+    let sx = |x: i32| (x as i64 * 1000 / w).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let sy = |y: i32| (y as i64 * 1000 / h).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    clamp_box([sx(r.x), sy(r.y), sx(r.x.saturating_add(r.w)), sy(r.y.saturating_add(r.h))])
+}
+
+/// Orders a box's corners (x0, y0, x1, y1) and clamps each to 0..=1000. A model can name a box outside the
+/// page or with its corners swapped.
+pub fn clamp_box(b: [i32; 4]) -> [u16; 4] {
+    let c = |v: i32| v.clamp(0, 1000) as u16;
+    let (x0, x1) = (b[0].min(b[2]), b[0].max(b[2]));
+    let (y0, y1) = (b[1].min(b[3]), b[1].max(b[3]));
+    [c(x0), c(y0), c(x1), c(y1)]
+}
+
+/// The pages worth sending: those whose ink differs from the recorded fingerprint (or has none recorded),
+/// in the order given. Answer pages and pages without ink are never candidates.
+pub fn pages_with_new_marks(a: &NotebookAnswers, pages: &[(u32, u64)]) -> Vec<u32> {
+    pages
+        .iter()
+        .filter(|(id, fp)| *fp != EMPTY_INK_FINGERPRINT && !a.answer_pages.contains_key(id) && a.fingerprints.get(id) != Some(fp))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+const ANSWERED_GROW_K: i32 = 15;
+
+/// True when at least 60% of the stroke's box lies inside some answered mark's box on `page_id`, that box
+/// grown by 15 units. A stroke with no width or height (a straight line) counts as one unit thick.
+pub fn stroke_is_answered(a: &NotebookAnswers, page_id: u32, stroke_bounds_k: [u16; 4]) -> bool {
+    let s = stroke_bounds_k.map(|v| v as i64);
+    let (sw, sh) = ((s[2] - s[0]).max(1), (s[3] - s[1]).max(1));
+    a.items.iter().filter(|it| it.page_id == page_id).any(|it| {
+        let g = it.box_k.map(|v| v as i64);
+        let grow = ANSWERED_GROW_K as i64;
+        let (gx0, gy0, gx1, gy1) = (g[0] - grow, g[1] - grow, g[2] + grow, g[3] + grow);
+        let iw = (s[0] + sw).min(gx1) - s[0].max(gx0);
+        let ih = (s[1] + sh).min(gy1) - s[1].max(gy0);
+        iw > 0 && ih > 0 && iw * ih * 10 >= sw * sh * 6
+    })
+}
+
+const BADGE_MM: f32 = 6.0;
+const BADGE_GAP_MM: f32 = 0.8;
+
+/// Where each answered mark's numbered badge goes on a page of `w` x `h` px: a 6 mm circle's square just
+/// outside the box's top-right corner (up and to the right), moved inside the page where it would fall off.
+pub fn badge_rects(a: &NotebookAnswers, page_id: u32, w: i32, h: i32, dpi: f32) -> Vec<(u32, Rect)> {
+    let d = (mm_to_px(BADGE_MM, dpi).round() as i32).max(1);
+    let gap = mm_to_px(BADGE_GAP_MM, dpi).round() as i32;
+    a.items
+        .iter()
+        .filter(|it| it.page_id == page_id)
+        .map(|it| {
+            let cx = (it.box_k[2] as i64 * w as i64 / 1000) as i32;
+            let cy = (it.box_k[1] as i64 * h as i64 / 1000) as i32;
+            // (max(0) last: on a page smaller than the badge, the top-left stays on it)
+            let x = (cx + gap).min(w - d).max(0);
+            let y = (cy - gap - d).min(h - d).max(0);
+            (it.n, Rect::new(x, y, d, d))
+        })
+        .collect()
+}
+
+const ANSWERS_FILE_MAX: usize = 4 << 20;
+
+/// `<ai_dir>/answers/<nb_id>.ini`, or None for an id that could point outside that dir.
+fn answers_path(ai_dir: &Path, nb_id: &str) -> Option<std::path::PathBuf> {
+    if nb_id.is_empty() || nb_id.contains('/') || nb_id.contains('\\') || nb_id.contains("..") || nb_id.contains('\0') {
+        return None;
+    }
+    Some(ai_dir.join("answers").join(format!("{nb_id}.ini")))
+}
+
+/// Reads a notebook's answer state. A missing or unreadable file, or a bad id, is the empty state; a damaged
+/// line is skipped. `next_n` is never left at or below a number already used.
+pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
+    let mut a = NotebookAnswers::default();
+    let Some(path) = answers_path(ai_dir, nb_id) else { return a };
+    let Some(bytes) = crate::util::read_file_max(&path.to_string_lossy(), ANSWERS_FILE_MAX) else { return a };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut next_n = 1u32;
+    let mut section = "";
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = match name {
+                "fingerprints" | "items" | "answer_pages" => name,
+                _ => "",
+            };
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match section {
+            "" if k == "next_n" => next_n = v.parse().unwrap_or(1),
+            "fingerprints" => {
+                if let (Ok(id), Ok(fp)) = (k.parse::<u32>(), u64::from_str_radix(v, 16)) {
+                    a.fingerprints.insert(id, fp);
+                }
+            }
+            "answer_pages" => {
+                if let (Ok(id), Ok(of)) = (k.parse::<u32>(), v.parse::<u32>()) {
+                    a.answer_pages.insert(id, of);
+                }
+            }
+            "items" if k == "item" => {
+                let f: Vec<&str> = v.split(',').map(str::trim).collect();
+                let num = |i: usize| f.get(i).and_then(|x| x.parse::<u32>().ok());
+                if f.len() == 7 {
+                    if let (Some(n), Some(page_id), Some(x0), Some(y0), Some(x1), Some(y1), Some(answer_page_id)) =
+                        (num(0), num(1), num(2), num(3), num(4), num(5), num(6))
+                    {
+                        let box_k = clamp_box([x0.min(1000) as i32, y0.min(1000) as i32, x1.min(1000) as i32, y1.min(1000) as i32]);
+                        a.items.push(MarkItem { n, page_id, box_k, answer_page_id });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let used = a.items.iter().map(|it| it.n).max().unwrap_or(0);
+    a.next_n = next_n.max(used.saturating_add(1)).max(1);
+    a
+}
+
+/// Writes a notebook's answer state (the `answers/` dir is made if missing), atomically. 0 on success, -1
+/// on a bad id or a failed write.
+pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
+    let Some(path) = answers_path(ai_dir, nb_id) else { return -1 };
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return -1;
+        }
+    }
+    let mut out = format!("next_n={}\n\n[fingerprints]\n", a.next_n);
+    let mut fps: Vec<(&u32, &u64)> = a.fingerprints.iter().collect();
+    fps.sort();
+    for (id, fp) in fps {
+        out.push_str(&format!("{id}={fp:x}\n"));
+    }
+    out.push_str("\n[items]\n");
+    for it in &a.items {
+        let b = it.box_k;
+        out.push_str(&format!("item={},{},{},{},{},{},{}\n", it.n, it.page_id, b[0], b[1], b[2], b[3], it.answer_page_id));
+    }
+    out.push_str("\n[answer_pages]\n");
+    let mut aps: Vec<(&u32, &u32)> = a.answer_pages.iter().collect();
+    aps.sort();
+    for (id, of) in aps {
+        out.push_str(&format!("{id}={of}\n"));
+    }
+    crate::util::write_file_atomic(&path.to_string_lossy(), out.as_bytes())
 }

@@ -3,7 +3,10 @@
 mod testlib;
 use grimoire::ai_answers::*;
 use grimoire::bgimage::*;
+use grimoire::brush::*;
 use grimoire::font::font_init;
+use grimoire::page::*;
+use grimoire::paper::*;
 use grimoire::util::mm_to_px;
 use testlib::*;
 
@@ -147,6 +150,149 @@ fn png_roundtrip() {
     check!(pic.px == px);
 }
 
+// ---- answer state ----
+
+fn item(n: u32, page_id: u32, box_k: [u16; 4], answer_page_id: u32) -> MarkItem {
+    MarkItem { n, page_id, box_k, answer_page_id }
+}
+
+fn sample_state() -> NotebookAnswers {
+    let mut a = NotebookAnswers::default();
+    a.fingerprints.insert(3, 0xdead_beef_0123_4567);
+    a.fingerprints.insert(7, 42);
+    a.items.push(item(2, 3, [100, 200, 300, 400], 9));
+    a.items.push(item(1, 3, [0, 0, 1000, 1000], 9));
+    a.items.push(item(3, 7, [5, 6, 7, 8], 10));
+    a.answer_pages.insert(9, 3);
+    a.answer_pages.insert(10, 7);
+    a.next_n = 4;
+    a
+}
+
+fn stroke_at(pts: &[(f32, f32)], tool: ToolKind) -> Box<Stroke> {
+    let mut tp = ToolParams::default();
+    tool_params_default(tool, &mut tp);
+    let mut s = stroke_new(tool, &tp, 7);
+    for (i, (x, y)) in pts.iter().enumerate() {
+        let q = PenSample { x: *x, y: *y, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, t_ms: i as u32 * 4 };
+        stroke_append(&mut s, &q, DPI);
+    }
+    s
+}
+
+fn state_roundtrip() {
+    let dir = tl_tmp();
+    let ai = std::path::Path::new(&dir);
+    let a = sample_state();
+    check!(answers_save(ai, "20261201-131649-23fe", &a) == 0);
+    check!(ai.join("answers/20261201-131649-23fe.ini").is_file());
+    check!(answers_load(ai, "20261201-131649-23fe") == a);
+    // no file: an empty state whose first badge is 1
+    let none = answers_load(ai, "20261201-000000-0000");
+    check!(none.items.is_empty() && none.fingerprints.is_empty() && none.answer_pages.is_empty() && none.next_n == 1);
+    // an id that could leave the dir is refused, and loads as empty
+    check!(answers_save(ai, "../evil", &a) == -1);
+    check!(answers_save(ai, "a/b", &a) == -1);
+    check!(answers_save(ai, "", &a) == -1);
+    check!(!ai.join("evil.ini").exists() && !ai.parent().unwrap().join("evil.ini").exists());
+    check!(answers_load(ai, "../evil") == NotebookAnswers::default());
+    // damaged lines are skipped, and next_n never lets a number repeat
+    std::fs::write(ai.join("answers/20261201-131649-bad0.ini"), "next_n=1\n[items]\nitem=5,1,1,2,3,4,8\nitem=junk\n[fingerprints]\nx=y\n").unwrap();
+    let b = answers_load(ai, "20261201-131649-bad0");
+    check!(b.items == vec![item(5, 1, [1, 2, 3, 4], 8)] && b.next_n == 6 && b.fingerprints.is_empty());
+}
+
+fn new_marks_by_fingerprint() {
+    let mut a = NotebookAnswers::default();
+    a.fingerprints.insert(1, 111);
+    a.fingerprints.insert(2, 222);
+    a.answer_pages.insert(50, 1);
+    let pages = [(1, 111), (2, 999), (3, 333), (50, 777)];
+    // page 1 matches, 2 changed, 3 never seen, 50 is an answer page
+    check!(pages_with_new_marks(&a, &pages) == vec![2, 3]);
+    // an empty page is never a candidate, seen or not
+    check!(pages_with_new_marks(&a, &[(4, EMPTY_INK_FINGERPRINT)]).is_empty());
+    let p = page_new(W, H, PAPER_MEDIUM);
+    check!(ink_fingerprint(&p) == EMPTY_INK_FINGERPRINT);
+}
+
+fn nothing_found_still_recorded() {
+    let mut a = NotebookAnswers::default();
+    check!(pages_with_new_marks(&a, &[(5, 1234)]) == vec![5]);
+    a.fingerprints.insert(5, 1234);
+    check!(a.items.is_empty());
+    check!(pages_with_new_marks(&a, &[(5, 1234)]).is_empty());
+    // the ink changing makes it a candidate again
+    check!(pages_with_new_marks(&a, &[(5, 1235)]) == vec![5]);
+}
+
+fn fingerprint_follows_ink() {
+    let mut p = page_new(W, H, PAPER_MEDIUM);
+    page_add(&mut p, stroke_at(&[(100.0, 100.0), (200.0, 150.0), (300.0, 160.0)], TOOL_PENCIL));
+    let f1 = ink_fingerprint(&p);
+    check!(f1 != EMPTY_INK_FINGERPRINT && f1 == ink_fingerprint(&p));
+    // the same ink drawn again hashes the same; a moved point, another tool, or another stroke does not
+    let mut q = page_new(W, H, PAPER_MEDIUM);
+    page_add(&mut q, stroke_at(&[(100.0, 100.0), (200.0, 150.0), (300.0, 160.0)], TOOL_PENCIL));
+    check!(ink_fingerprint(&q) == f1);
+    let mut moved = page_new(W, H, PAPER_MEDIUM);
+    page_add(&mut moved, stroke_at(&[(100.0, 100.0), (200.0, 150.0), (301.0, 160.0)], TOOL_PENCIL));
+    check!(ink_fingerprint(&moved) != f1);
+    let mut other = page_new(W, H, PAPER_MEDIUM);
+    page_add(&mut other, stroke_at(&[(100.0, 100.0), (200.0, 150.0), (300.0, 160.0)], TOOL_BALLPOINT));
+    check!(ink_fingerprint(&other) != f1);
+    page_add(&mut q, stroke_at(&[(500.0, 500.0), (510.0, 520.0)], TOOL_PENCIL));
+    check!(ink_fingerprint(&q) != f1);
+    // where a stroke's box lands in page units
+    let bx = stroke_box_k(p.strokes[0].bbox, W, H);
+    check!(bx[0] <= 53 && bx[2] >= 161 && bx[1] <= 41 && bx[3] >= 64);
+}
+
+fn answered_stroke_rule() {
+    let mut a = NotebookAnswers::default();
+    a.items.push(item(1, 4, [400, 400, 600, 500], 9));
+    // grown by 15, the box covers x 385..615, y 385..515
+    check!(stroke_is_answered(&a, 4, [450, 420, 550, 480])); // fully inside
+    check!(stroke_is_answered(&a, 4, [535, 420, 635, 480])); // 80 of 100 across inside
+    check!(!stroke_is_answered(&a, 4, [585, 420, 685, 480])); // 30 of 100 across inside
+    check!(!stroke_is_answered(&a, 5, [450, 420, 550, 480])); // the same box on another page
+    check!(!stroke_is_answered(&a, 4, [800, 800, 900, 900]));
+    // a straight pen line (no height) inside counts; one outside does not
+    check!(stroke_is_answered(&a, 4, [450, 450, 550, 450]));
+    check!(!stroke_is_answered(&a, 4, [450, 700, 550, 700]));
+}
+
+fn items_out_of_range_are_clamped() {
+    check!(clamp_box([1200, -5, 300, 100]) == [300, 0, 1000, 100]);
+    check!(clamp_box([10, 20, 30, 40]) == [10, 20, 30, 40]);
+    check!(clamp_box([900, 900, 100, 100]) == [100, 100, 900, 900]);
+    check!(clamp_box([-100, -100, 5000, 5000]) == [0, 0, 1000, 1000]);
+    check!(clamp_box([i32::MIN, i32::MAX, i32::MAX, i32::MIN]) == [0, 0, 1000, 1000]);
+}
+
+fn badge_stays_on_page() {
+    let d = mm_to_px(6.0, DPI).round() as i32;
+    let mut a = NotebookAnswers::default();
+    a.items.push(item(1, 2, [400, 400, 600, 500], 9));
+    a.items.push(item(2, 2, [900, 0, 1000, 100], 9)); // at the top-right corner of the page
+    a.items.push(item(3, 3, [100, 100, 200, 200], 10)); // another page
+    let r = badge_rects(&a, 2, W, H, DPI);
+    check!(r.len() == 2 && r[0].0 == 1 && r[1].0 == 2);
+    // the first sits just outside the box's top-right corner: right of x=600/1000, above y=400/1000
+    let (cx, cy) = (W * 600 / 1000, H * 400 / 1000);
+    check!(r[0].1.w == d && r[0].1.h == d);
+    check!(r[0].1.x >= cx && r[0].1.x - cx <= d / 2 && r[0].1.y + r[0].1.h <= cy && cy - (r[0].1.y + r[0].1.h) <= d / 2);
+    for (_, b) in &r {
+        check!(b.x >= 0 && b.y >= 0 && b.x + b.w <= W && b.y + b.h <= H);
+    }
+    check!(badge_rects(&a, 3, W, H, DPI).len() == 1);
+    check!(badge_rects(&a, 99, W, H, DPI).is_empty());
+    // a tiny page still keeps the badge as far inside as it can
+    for (_, b) in badge_rects(&a, 2, 20, 20, DPI) {
+        check!(b.x >= 0 && b.y >= 0);
+    }
+}
+
 #[test]
 fn test_ask_answers() {
     run!(md_blocks);
@@ -155,6 +301,13 @@ fn test_ask_answers() {
     run!(bold_then_punctuation_has_no_gap);
     run!(sources_domain_lines);
     run!(png_roundtrip);
+    run!(state_roundtrip);
+    run!(new_marks_by_fingerprint);
+    run!(nothing_found_still_recorded);
+    run!(fingerprint_follows_ink);
+    run!(answered_stroke_rule);
+    run!(items_out_of_range_are_clamped);
+    run!(badge_stays_on_page);
     if let Ok(dir) = std::env::var("ASK_SAMPLE_DIR") {
         write_sample(&dir);
     }
