@@ -71,9 +71,16 @@ fn pashto_preset() {
     check!(t.contains("the transliteration of the marked Pashto, not Arabic script"));
     // the one fixed transliteration scheme, with its key (the prompt wraps its lines)
     check!(flat.contains("use this one scheme every time"));
-    for k in ["ā ē ī ō ū", "schwa ə", "retroflex ṭ ḍ ṛ ṇ", "ts and dz", "ښ as x̌", "ږ as ǵ", "ṛ vs r", "ṭ vs t"] {
+    for k in ["ā ē ī ō ū", "schwa ə", "retroflex ṭ ḍ ř ṇ", "ts and dz", "ښ as ĥ (northern speakers say kh)", "ږ as ǵ (northern speakers say g)", "ř vs r", "ṭ vs t"] {
         check!(flat.contains(k));
     }
+    // only single-codepoint letters (the typesetter cannot attach combining marks): ṭ ḍ ř ṇ ĥ ǵ precomposed (the fonts have no ṛ or ẍ), no U+0300..U+036F
+    for cp in [0x1E6Du32, 0x1E0D, 0x0159, 0x1E47, 0x0125, 0x01F5] {
+        check!(flat.contains(char::from_u32(cp).unwrap()));
+    }
+    check!(!x.prompt.chars().any(|c| ('\u{300}'..='\u{36F}').contains(&c)));
+    check!(flat.contains("Use only the letters in this key; never combining accents."));
+    check!(flat.contains("Only answer marks the reader made with the pen; printed headings and printed text are not marks."));
     // the dialect the pronunciation follows, and the variants
     check!(flat.contains("standard central written Pashto") && flat.contains("northern (Peshawari, Yusufzai)") && flat.contains("southern (Kandahari)"));
     // verbs, nouns and adjectives
