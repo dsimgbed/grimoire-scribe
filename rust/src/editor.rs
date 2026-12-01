@@ -1823,10 +1823,11 @@ fn draw_paper_sheet(a: &mut App) {
     let s = ed.as_deref_mut().unwrap();
     hits_clear(&mut s.modal_hits);
     s.paper_rect = paper_rect;
-    let gap_ = ui_px(30.0);
-    let gridw = g.cols * g.tw + (g.cols - 1) * gap_;
     // TRANSLATORS: the title of the editor's paper sheet, which changes the open page's paper.
     let in_ = ui_sheet(c, s.paper_rect, tr("Paper for this page"));
+    // (30 px apart, or wider where the tiles are narrower than their labels need: sideways on a small screen)
+    let gap_ = crate::tplsheet::paper_label_gap(g.cols, g.tw, in_.w);
+    let gridw = g.cols * g.tw + (g.cols - 1) * gap_;
     let page_k = s.open_page().map(|p| p.paper);
     let page_custom = page_k.is_some_and(|k| paper_is_known(k) && paper_is_custom(k));
     let page_picture = page_k.is_some_and(paper_is_image);
