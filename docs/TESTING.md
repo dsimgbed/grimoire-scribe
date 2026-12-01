@@ -3672,6 +3672,15 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.3.0
+
+The first stable release of 2.3, from `release/2.3.0`: 2.3.0-beta.2 (tag `v2.3.0-beta.2` on c2f5de1b, the owner's
+device test below) with main's opening of the 2.3.0 section, then the bump, after the owner chose (2026-11-30) to make
+2.3 stable ("bump this to 2.3 stable everywhere"), with the Supernote build left on its beta until Nomad support is
+confirmed. The code is 2.3.0-beta.2's; the build differs in `VERSION` and What's new (docs/whatsnew/2.3.0.md, the
+owner's text: the betas' notes in one list for a 2.2.0 install). Polish and Japanese still show 54 of the 1,276 texts
+in English each. Automated: the full gate on the release commit with the pinned toolchain. Not yet on a Kindle.
+
 ## 2.3.0-beta.2
 
 The second beta of 2.3, from `release/2.3.0` on top of 2.3.0-beta.1, after the owner chose (2026-11-30) a beta.2 with
