@@ -3672,6 +3672,23 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.3.0
+
+The first stable release of 2.3, from `release/2.3.0`: 2.3.0-beta.2 (tag `v2.3.0-beta.2` on c2f5de1b, the owner's
+device test below) with main's opening of the 2.3.0 section, then the bump, after the owner chose (2026-11-30) to make
+2.3 stable ("bump this to 2.3 stable everywhere"), with the Supernote build left on its beta until Nomad support is
+confirmed. The code is 2.3.0-beta.2's; the build differs in `VERSION` and What's new (docs/whatsnew/2.3.0.md, the
+owner's text: the betas' notes in one list for a 2.2.0 install). Polish and Japanese still show 54 of the 1,276 texts
+in English each. Automated: the full gate on the release commit with the pinned toolchain. Crate ages: no crate
+changed since 2.3.0-beta.1; wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3 (2026-11-24) are still younger
+than two weeks at the tag, the same versions 2.2.0 and the 2.3 betas shipped under the owner's waiver of 2026-11-25
+(2.0.0 to 2.0.2 are yanked; 2.0.3 is two weeks old on 2026-12-08). The bump commit's build
+(`7ef00554`, build `6d21a3f38184`) was installed on the owner's Scribe (firmware 5.20.1.0.2) on 2026-11-30 after a
+backup, with the notebooks unchanged and KOReader left alone, over 2.3.0-beta.2's test build and with the Scribe on
+the stable feed, which the install put back. Asked to look at What's new opening by itself on 2.3.0 (the stable text,
+signed, on one page) and 2.3.0 at the top of its list above the betas, the owner said: "good". The tagged commit is
+that tree with this TESTING text added; its binary is byte for byte the one the owner tested (the release gate's cmp).
+
 ## 2.3.0-beta.2
 
 The second beta of 2.3, from `release/2.3.0` on top of 2.3.0-beta.1, after the owner chose (2026-11-30) a beta.2 with
