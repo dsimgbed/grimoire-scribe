@@ -383,11 +383,14 @@ fn heading_text(question: &str, quote: &str) -> String {
 /// they are not shown (and an answer's `[n]` markers are not printed). No grounding, no such blocks.
 pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[String]) -> Vec<Block> {
     let mut blocks = Vec::new();
+    // fork: Ask: text the fonts cannot draw (Arabic script, stray combining marks) never reaches the typesetter
+    let queries: Vec<String> = queries.iter().map(|q| strip_undrawable(q)).collect();
+    let queries = &queries;
     for it in items {
-        blocks.push(Block::Heading(format!("{}. {}", it.n, heading_text(&it.question, &it.quote))));
+        blocks.push(Block::Heading(format!("{}. {}", it.n, heading_text(&strip_undrawable(&it.question), &strip_undrawable(&it.quote)))));
         // An answer labelled "web" from a response that ran no search was not checked against the web (the
         // model can claim it did): say so on the page.
-        let mut answer = it.answer.trim_end().to_string();
+        let mut answer = strip_undrawable(it.answer.trim_end());
         if it.source_kind.trim().eq_ignore_ascii_case("web") && queries.is_empty() {
             // TRANSLATORS: added at the end of an answer on an answer page, after a space: the model labelled the answer as from the web, but it ran no Google search, so the answer may be out of date.
             answer.push(' ');
@@ -405,7 +408,7 @@ pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[Stri
         blocks.push(Block::Searched(queries.to_vec()));
     }
     if !sources.is_empty() {
-        blocks.push(Block::Sources(sources.iter().enumerate().map(|(k, s)| (k as u32 + 1, s.title.clone(), s.uri.clone())).collect()));
+        blocks.push(Block::Sources(sources.iter().enumerate().map(|(k, s)| (k as u32 + 1, strip_undrawable(&s.title), s.uri.clone())).collect()));
     }
     blocks
 }
@@ -866,7 +869,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             let mut marks_here = Vec::new();
             for it in its {
                 shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone(), source_kind: it.source_kind.clone() });
-                marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0, quote: it.quote.clone() });
+                marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0, quote: strip_undrawable(&it.quote) });
                 n += 1;
             }
             let blocks = ai_marks_blocks(&shown, &answer.sources, &answer.queries);
@@ -875,15 +878,15 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);
         }
     } else {
-        let mut blocks = parse_light_markdown(&answer.text);
+        let mut blocks = parse_light_markdown(&strip_undrawable(&answer.text));
         if answer.text.trim().is_empty() || blocks.is_empty() {
             return Err(fail("bad_answer", "the answer page is empty"));
         }
         if !answer.queries.is_empty() {
-            blocks.push(Block::Searched(answer.queries.clone()));
+            blocks.push(Block::Searched(answer.queries.iter().map(|q| strip_undrawable(q)).collect()));
         }
         if !answer.sources.is_empty() {
-            blocks.push(Block::Sources(answer.sources.iter().enumerate().map(|(i, s)| (i as u32 + 1, s.title.clone(), s.uri.clone())).collect()));
+            blocks.push(Block::Sources(answer.sources.iter().enumerate().map(|(i, s)| (i as u32 + 1, strip_undrawable(&s.title), s.uri.clone())).collect()));
         }
         let label = cut_chars(&preset.label, 60);
         let (after, name) = match preset.placement {

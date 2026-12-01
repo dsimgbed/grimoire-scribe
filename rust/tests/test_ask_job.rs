@@ -564,6 +564,22 @@ fn marks_blocks_note_unsearched_web_answers() {
     check!(web.len() == 2 && text.len() == 2 && web[0] != text[0] && web[1] == text[1]);
 }
 
+/// Arabic script and combining marks are stripped from every field before it becomes a block (R21).
+fn marks_blocks_strip_undrawable() {
+    let ar = "\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}";
+    let it = item(1, &format!("What does '{ar}' mean?"), &format!("'{ar}' (mafk\u{16b}ra)"), &format!("It is '{ar}' (x\u{30c}abar). Next\n\n- '{ar}' (g\u{301}ar)"), "text");
+    let src = Source { title: format!("Page {ar} title"), uri: "https://example.org/".into() };
+    let b = ai_marks_blocks(&[it], &[src], &[format!("search {ar} term")]);
+    check!(b[0] == Block::Heading("1. What does mean?".into()));
+    check!(b[1] == Block::Para("It is (\u{125}abar). Next".into()));
+    check!(b[2] == Block::Bullet("(\u{1f5}ar)".into()));
+    check!(b[3] == Block::Searched(vec!["search term".into()]));
+    check!(matches!(&b[4], Block::Sources(l) if l[0].1 == "Page title"));
+    // a generic question shows the cut quote, stripped
+    let it = item(2, "Explain", &format!("'{ar}' (mafk\u{16b}ra)"), "A.", "text");
+    check!(ai_marks_blocks(&[it], &[], &[])[0] == Block::Heading("2. (mafk\u{16b}ra)".into()));
+}
+
 /// "<n>. <quote>" for a generic or repeated question, "<n>. <question>" otherwise; a long quote is cut.
 fn marks_blocks_headings() {
     let head = |q: &str, quote: &str| {
@@ -1174,6 +1190,7 @@ fn test_ask_job() {
     run!(marks_blocks_list_only_grounding_sources);
     run!(marks_blocks_note_unsearched_web_answers);
     run!(marks_blocks_headings);
+    run!(marks_blocks_strip_undrawable);
     run!(marks_blocks_from_real_answers);
     run!(cap_blocks);
     run!(no_key_unavailable);

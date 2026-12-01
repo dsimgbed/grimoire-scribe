@@ -27,6 +27,179 @@ pub enum Block {
     Searched(Vec<String>),
 }
 
+// ---- text Grimoire cannot draw ----
+
+/// Combining mark + base letter -> the one precomposed letter, for the few the Pashto tutor's key uses
+/// (macron vowels, ṭ ḍ ṇ, ǵ) and their capitals. The answer fonts have no ṛ or ẍ (they would draw as
+/// boxes), so the key's ړ is ř and its ښ is ĥ, and r + dot below, x + diaeresis and x + caron (the old
+/// key's ښ) compose to those.
+fn compose_pair(base: char, mark: char) -> Option<char> {
+    Some(match (base, mark) {
+        ('a', '\u{304}') => 'ā',
+        ('e', '\u{304}') => 'ē',
+        ('i', '\u{304}') => 'ī',
+        ('o', '\u{304}') => 'ō',
+        ('u', '\u{304}') => 'ū',
+        ('A', '\u{304}') => 'Ā',
+        ('E', '\u{304}') => 'Ē',
+        ('I', '\u{304}') => 'Ī',
+        ('O', '\u{304}') => 'Ō',
+        ('U', '\u{304}') => 'Ū',
+        ('t', '\u{323}') => 'ṭ',
+        ('d', '\u{323}') => 'ḍ',
+        ('r', '\u{323}') => 'ř',
+        ('n', '\u{323}') => 'ṇ',
+        ('T', '\u{323}') => 'Ṭ',
+        ('D', '\u{323}') => 'Ḍ',
+        ('R', '\u{323}') => 'Ř',
+        ('N', '\u{323}') => 'Ṇ',
+        ('g', '\u{301}') => 'ǵ',
+        ('G', '\u{301}') => 'Ǵ',
+        ('x', '\u{308}') | ('x', '\u{30C}') => 'ĥ',
+        ('X', '\u{308}') | ('X', '\u{30C}') => 'Ĥ',
+        _ => return None,
+    })
+}
+
+/// A precomposed letter the answer fonts lack, as the one they have (see `compose_pair`).
+fn drawable_letter(c: char) -> char {
+    match c {
+        'ṛ' => 'ř',
+        'Ṛ' => 'Ř',
+        'ẍ' | 'ẋ' => 'ĥ',
+        'Ẍ' | 'Ẋ' => 'Ĥ',
+        other => other,
+    }
+}
+
+/// Characters of the Arabic script blocks (Arabic, Supplement, Extended-A, Presentation Forms A and B) and
+/// the joiners and direction marks that go with them.
+fn is_arabic_script(c: char) -> bool {
+    matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF | 0x200C..=0x200F)
+}
+
+fn is_open_mark(c: char) -> bool {
+    matches!(c, '\'' | '"' | '\u{2018}' | '\u{201C}' | '\u{AB}' | '\u{2039}' | '(' | '[' | '{')
+}
+
+fn close_of(open: char) -> char {
+    match open {
+        '\u{2018}' => '\u{2019}',
+        '\u{201C}' => '\u{201D}',
+        '\u{AB}' => '\u{BB}',
+        '\u{2039}' => '\u{203A}',
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        other => other,
+    }
+}
+
+/// One line with its Arabic-script characters already gone: drops quote and bracket pairs (and empty `**`
+/// bold) that hold only spaces and punctuation, then trims the spaces that leaves.
+fn tidy_line(line: &str) -> String {
+    let mut cs: Vec<char> = line.chars().collect();
+    loop {
+        let mut cut: Option<(usize, usize)> = None;
+        'scan: for i in 0..cs.len() {
+            if cs[i] == '*' && cs.get(i + 1) == Some(&'*') {
+                let mut j = i + 2;
+                while j < cs.len() && cs[j] == ' ' {
+                    j += 1;
+                }
+                if cs.get(j) == Some(&'*') && cs.get(j + 1) == Some(&'*') {
+                    cut = Some((i, j + 2));
+                    break 'scan;
+                }
+                continue;
+            }
+            if !is_open_mark(cs[i]) {
+                continue;
+            }
+            // a straight quote closes at the next one; an apostrophe inside a word is not an opener
+            if matches!(cs[i], '\'' | '"') && i > 0 && cs[i - 1].is_alphanumeric() {
+                continue;
+            }
+            let close = close_of(cs[i]);
+            let mut j = i + 1;
+            while j < cs.len() && cs[j] != close && !is_open_mark(cs[j]) && !cs[j].is_alphanumeric() && !(cs[j] == '*') {
+                j += 1;
+            }
+            if cs.get(j) == Some(&close) {
+                cut = Some((i, j + 1));
+                break 'scan;
+            }
+        }
+        match cut {
+            Some((a, b)) => {
+                cs.drain(a..b);
+            }
+            None => break,
+        }
+    }
+    let mut out = String::new();
+    for &c in &cs {
+        let space_before = out.ends_with(' ');
+        // (a quote that opens: at the start, or after a space or an opening bracket)
+        let opening_quote = {
+            let mut r = out.chars().rev();
+            matches!(r.next(), Some('\'' | '"' | '\u{2018}' | '\u{201C}' | '\u{AB}' | '\u{2039}')) && matches!(r.next(), None | Some(' ' | '(' | '[' | '{'))
+        };
+        if c == ' ' && (out.is_empty() || space_before || opening_quote || out.ends_with(['(', '[', '{'])) {
+            continue;
+        }
+        if space_before && matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+            out.pop();
+        }
+        out.push(c);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Text as the answer pages can draw it. Grimoire's fonts have no Arabic script, and the typesetter has no
+/// shaping and does not attach combining marks, so: composes the combining marks it can (macron, dot below,
+/// acute, diaeresis, `x` + caron), swaps the ṛ and ẍ the fonts lack for ř and ĥ, removes the ones it cannot
+/// (U+0300..U+036F) and all Arabic-script characters, and, on a line where something was removed, drops the quote and bracket pairs that held only
+/// those, collapses doubled spaces and trims the spaces before punctuation and inside an opening bracket or quote. Other text, and the line breaks
+/// and indents of Markdown, are untouched.
+/// Delete this when real Arabic-script rendering lands: see the workspace's docs/future-ideas.md, "Pashto
+/// (Arabic-script) text on answer pages".
+pub fn strip_undrawable(s: &str) -> String {
+    s.split('\n')
+        .map(|line| {
+            let mut kept = String::with_capacity(line.len());
+            let mut removed = false;
+            for c in line.chars() {
+                if is_arabic_script(c) {
+                    removed = true;
+                } else if ('\u{300}'..='\u{36F}').contains(&c) {
+                    match kept.pop() {
+                        Some(base) => match compose_pair(base, c) {
+                            Some(one) => kept.push(one),
+                            None => {
+                                kept.push(base);
+                                removed = true;
+                            }
+                        },
+                        None => removed = true,
+                    }
+                } else {
+                    kept.push(drawable_letter(c));
+                }
+            }
+            if !removed {
+                return kept;
+            }
+            let indent = kept.len() - kept.trim_start().len();
+            format!("{}{}", &kept[..indent], tidy_line(&kept[indent..]))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // ---- Markdown ----
 
 /// The few Markdown shapes an answer uses: `#`..`###` headings, `-`/`*`/`+` bullets, `1.` numbered items,
@@ -190,7 +363,8 @@ enum Fam {
     Head,
 }
 
-const MARGIN_MM: f32 = 14.0;
+/// 18 mm: clears the editor's left-docked panel (about 15 mm) so a heading's first characters stay visible
+const MARGIN_MM: f32 = 18.0;
 const BODY_MM: f32 = 3.6;
 const HEAD_MM: f32 = 5.0;
 const SMALL_MM: f32 = 3.1;
@@ -521,7 +695,7 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
     std::mem::take(&mut c.px)
 }
 
-/// The answer as pages of `w` x `h` 8-bit grey pixels (white paper): blocks flow down a column with 14 mm
+/// The answer as pages of `w` x `h` 8-bit grey pixels (white paper): blocks flow down a column with 18 mm
 /// margins and continue on the next page when one runs out; each page has a footer "Answers · n/total".
 /// Always at least one page.
 pub fn typeset_pages(blocks: &[Block], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>> {

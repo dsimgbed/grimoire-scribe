@@ -4,7 +4,7 @@ mod testlib;
 use grimoire::ai_answers::*;
 use grimoire::bgimage::*;
 use grimoire::brush::*;
-use grimoire::font::font_init;
+use grimoire::font::{font_family_find, font_has_glyph, font_init, font_with_family, FontFace};
 use grimoire::page::*;
 use grimoire::paper::*;
 use grimoire::util::mm_to_px;
@@ -34,6 +34,60 @@ fn md_blocks() {
     check!(parse_light_markdown("  \n\n").is_empty());
 }
 
+/// Arabic-script characters and stray combining marks never reach the page (R21): live strings from the
+/// first Pashto tutor run.
+fn strip_undrawable_cases() {
+    // the live strings: Arabic script beside its transliteration, empty quotes left behind, x + caron -> ĥ
+    check!(strip_undrawable("'\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso x\u{30c}ab\u{259}re)") == "(yaw tso \u{125}ab\u{259}re)");
+    check!(strip_undrawable("'\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra)") == "(mafk\u{16b}ra)");
+    check!(strip_undrawable("1. What does '\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra) mean?") == "1. What does (mafk\u{16b}ra) mean?");
+    // every empty-pair shape, with or without spaces, and bold left empty
+    check!(strip_undrawable("a \u{627} '' b") == "a b");
+    check!(strip_undrawable("a \u{201c}\u{627}\u{201d} b \u{2018}\u{628}\u{2019} c \u{ab}\u{627}\u{bb} d") == "a b c d");
+    check!(strip_undrawable("see (\u{627}) and [ \u{627} ] and {\u{627}}.") == "see and and.");
+    check!(strip_undrawable("word **\u{627}\u{628}** more") == "word more");
+    check!(strip_undrawable("\"\u{627}\u{60c}\" end") == "end");
+    // a pair that still holds text stays, with its spaces trimmed
+    check!(strip_undrawable("the word '\u{627} water' here") == "the word 'water' here");
+    check!(strip_undrawable("(\u{627} maf\u{16b}) x") == "(maf\u{16b}) x");
+    check!(strip_undrawable("water \u{627}, rain") == "water, rain");
+    // a line made only of Arabic script is empty; Markdown line structure and indents stay
+    check!(strip_undrawable("\u{627}\u{628}\u{62a}") == "");
+    check!(strip_undrawable("- one '\u{627}' two\n  more  here \u{628}\n\nlast") == "- one two\n  more here\n\nlast");
+    // every Arabic block is removed: Arabic, Supplement, Extended-A, Presentation Forms A and B
+    check!(strip_undrawable("a\u{600}\u{6ff}\u{750}\u{77f}\u{8a0}\u{8ff}\u{fb50}\u{fdff}\u{fe70}\u{feff}b") == "ab");
+    // Latin text, other scripts and a mixed English sentence are untouched (even doubled spaces and empty
+    // quotes when nothing was removed on the line)
+    for t in ["Plain English, with 'quotes' and (brackets).", "It's a dog's life: \"fine\".", "x  y ''", "\u{4e2d}\u{6587} and \u{3b1}\u{3b2}", "\u{101}\u{113}\u{12b}\u{14d}\u{16b} \u{259} \u{1e6d} \u{1e0d} \u{159} \u{1e47} \u{125} \u{1f5}", "ts dz", ""] {
+        check!(strip_undrawable(t) == t);
+    }
+    check!(strip_undrawable("He said \"hi\" to \u{627} Ali (age 5).") == "He said \"hi\" to Ali (age 5).");
+    // combining marks: composed where a letter exists, removed where not
+    check!(strip_undrawable("a\u{304}e\u{304}i\u{304}o\u{304}u\u{304} t\u{323}d\u{323}r\u{323}n\u{323} g\u{301} x\u{308}") == "\u{101}\u{113}\u{12b}\u{14d}\u{16b} \u{1e6d}\u{1e0d}\u{159}\u{1e47} \u{1f5} \u{125}");
+    // the ṛ and ẍ the fonts lack (precomposed, or as the old key's x + caron) become ř and ĥ
+    check!(strip_undrawable("\u{1e5b}\u{1e5a} \u{1e8d}\u{1e8c} x\u{30c}X\u{30c}") == "\u{159}\u{158} \u{125}\u{124} \u{125}\u{124}");
+    check!(strip_undrawable("A\u{304} T\u{323}") == "\u{100} \u{1e6c}");
+    check!(strip_undrawable("k\u{30c}ar z\u{301} \u{301}") == "kar z");
+    check!(!strip_undrawable("q\u{30c} \u{300}\u{36f}").chars().any(|c| ('\u{300}'..='\u{36F}').contains(&c)));
+}
+
+/// The key letters of the Pashto tutor's transliteration scheme are drawn by the answer fonts (not boxes).
+fn key_letters_have_glyphs() {
+    font_init();
+    for fam in [&b"literata"[..], &b"atkinson"[..]] {
+        let ix = font_family_find(fam).unwrap_or(0);
+        for cp in [0x101u32, 0x113, 0x12b, 0x14d, 0x16b, 0x259, 0x1e6d, 0x1e0d, 0x159, 0x158, 0x1e47, 0x125, 0x1f5] {
+            for f in [FontFace::Regular, FontFace::Bold] {
+                let has = font_with_family(ix, || font_has_glyph(f, cp));
+                if !has {
+                    eprintln!("MISSING {cp:x} {} bold={}", String::from_utf8_lossy(fam), f == FontFace::Bold);
+                }
+                check!(has);
+            }
+        }
+    }
+}
+
 /// The darkest pixel in a rectangle of a page.
 fn min_in(px: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> u8 {
     let mut m = 255u8;
@@ -46,7 +100,7 @@ fn min_in(px: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> u8 {
 }
 
 fn margins_white(px: &[u8]) -> bool {
-    let m = mm_to_px(14.0, DPI) as i32;
+    let m = mm_to_px(18.0, DPI) as i32;
     min_in(px, 0, 0, W, m) == 255 && min_in(px, 0, H - m, W, H) == 255 && min_in(px, 0, 0, m, H) == 255 && min_in(px, W - m, 0, W, H) == 255
 }
 
@@ -85,7 +139,7 @@ fn typeset_long_and_unbreakable() {
     let blocks = parse_light_markdown(&md);
     let pages = typeset_pages(&blocks, W, H, DPI);
     check!(pages.len() >= 2);
-    let m = mm_to_px(14.0, DPI) as i32;
+    let m = mm_to_px(18.0, DPI) as i32;
     for p in &pages {
         check!(p.len() == (W * H) as usize);
         // no dark pixel anywhere in the right margin
@@ -108,7 +162,7 @@ fn bold_then_punctuation_has_no_gap() {
     let gap = |md: &str| {
         let p = &typeset_pages(&parse_light_markdown(md), W, H, DPI)[0];
         // ink columns of the first text row band
-        let m = mm_to_px(14.0, DPI) as i32;
+        let m = mm_to_px(18.0, DPI) as i32;
         let mut cols = Vec::new();
         for x in m..W - m {
             if (m..m + 120).any(|y| p[(y * W + x) as usize] < 128) {
@@ -343,6 +397,8 @@ fn badge_stays_on_page() {
 #[test]
 fn test_ask_answers() {
     run!(md_blocks);
+    run!(strip_undrawable_cases);
+    run!(key_letters_have_glyphs);
     run!(typeset_one_page);
     run!(typeset_long_and_unbreakable);
     run!(bold_then_punctuation_has_no_gap);
@@ -380,6 +436,13 @@ fn write_sample(dir: &str) {
     let pages = typeset_pages(&b, W, H, DPI);
     let _ = std::fs::create_dir_all(dir);
     std::fs::write(format!("{dir}/ask_answer_sample.png"), encode_png_gray(&pages[0], W, H)).unwrap();
+    // a mixed Pashto/English answer as the Pashto tutor writes it, after the job strips what cannot be drawn
+    let pashto = "# 1. What does '\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra) mean?\n\n**Meaning:** idea, thought. \
+        'mafk\u{16b}ra' is a feminine noun; the plural is mafk\u{16b}re.\n\nExample: '\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso x\u{30c}ab\u{259}re) means 'a few words'.\n\n\
+        Key letters: \u{101} \u{113} \u{12b} \u{14d} \u{16b} \u{259}; \u{1e6d} \u{1e0d} \u{1e5b} \u{1e47}; ts dz; \u{685} = x\u{30c} \u{6d6} = \u{1f5}.\n\n\
+        1. Corrections: you wrote '\u{62a}' where '\u{679}' is needed.\n2. Standard version: ' ' (\u{1e6d}ol).";
+    let pb = parse_light_markdown(&strip_undrawable(pashto));
+    std::fs::write(format!("{dir}/ask_answer_sample_pashto.png"), encode_png_gray(&typeset_pages(&pb, W, H, DPI)[0], W, H)).unwrap();
     let mut long = String::new();
     for i in 0..400 {
         long.push_str(&format!("Sentence {i} of the long answer with a **bold** word. "));
