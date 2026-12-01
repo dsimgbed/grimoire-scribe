@@ -26,7 +26,7 @@ fn defaults_parse_clean() {
     check!(p[2].placement == Placement::BeforeDocument && p[2].web);
     check!(!p[3].web && p[3].placement == Placement::After);
     for x in &p {
-        check!(!x.prompt.is_empty() && x.prompt.len() < 1900);
+        check!(!x.prompt.is_empty() && x.prompt.len() < 3000);
         check!(x.prompt.contains("not sure"));
         // the language rule (the prompt wraps its lines): the reader's language, English by default; never Arabic script
         let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -55,7 +55,9 @@ fn pashto_preset() {
     check!(x.id == "pashto" && x.label == "Pashto tutor");
     check!(x.output == OutputKind::Marks && x.pages == PagesSel::NewMarks && x.context == ContextLevel::Nearby);
     check!(!x.web && x.thinking.as_deref() == Some("medium") && x.placement == Placement::After && x.model.is_none());
-    let t = &x.prompt;
+    // (the prompt wraps its lines)
+    let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = &flat;
     // both kinds of mark, and what the answer holds
     for k in ["Pashto", "bare circle counts", "pronunciation", "dictionary form", "part of speech", "ergative", "example", "wrote by hand", "corrected version", "oblique", "handwritten instruction", "Skip a mark you cannot read", "light grey"] {
         check!(t.contains(k));
@@ -67,10 +69,27 @@ fn pashto_preset() {
     check!(t.contains("[ymin, xmin, ymax, xmax]") && t.contains("0 to 1000") && t.contains("WHOLE mark"));
     check!(t.contains("circle, bracket or \"?\"") && t.contains("handwritten words"));
     check!(t.contains("the transliteration of the marked Pashto, not Arabic script"));
-    // no Arabic-script character anywhere in any default prompt
-    for x in &p {
-        check!(!x.prompt.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+    // the one fixed transliteration scheme, with its key (the prompt wraps its lines)
+    check!(flat.contains("use this one scheme every time"));
+    for k in ["ā ē ī ō ū", "schwa ə", "retroflex ṭ ḍ ṛ ṇ", "ts and dz", "ښ as x̌", "ږ as ǵ", "ṛ vs r", "ṭ vs t"] {
+        check!(flat.contains(k));
     }
+    // the dialect the pronunciation follows, and the variants
+    check!(flat.contains("standard central written Pashto") && flat.contains("northern (Peshawari, Yusufzai)") && flat.contains("southern (Kandahari)"));
+    // verbs, nouns and adjectives
+    check!(flat.contains("the infinitive") && flat.contains("imperfective (present) and perfective stems") && flat.contains("light verb (kawəl, kedəl)"));
+    check!(flat.contains("plural and oblique forms together") && flat.contains("mark the stress when it changes the meaning"));
+    // handwriting: say how it is read first, and name letter-level slips in words
+    check!(flat.contains("if the handwriting is ambiguous, first state how you read it, then say whether it is correct"));
+    check!(flat.contains("Describe letter-level spelling mistakes in words") && flat.contains("wrote ر where ړ is needed"));
+    // Arabic-script letters appear only in the Pashto prompt's scheme key and example (to name letters), never elsewhere
+    let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    check!(arabic(t));
+    for x in p.iter().filter(|x| x.id != "pashto") {
+        check!(!arabic(&x.prompt));
+    }
+    // and Pashto is still to be written in Latin only
+    check!(flat.contains("always write Pashto in Latin transliteration, never in Arabic script"));
 }
 
 fn explain_prompt_counts_bare_circles() {
