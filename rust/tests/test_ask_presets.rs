@@ -1,0 +1,168 @@
+//! Ask (Gemini from the Kindle): the query presets and settings files, ai_presets.rs. Pure text handling.
+
+mod testlib;
+use grimoire::ai_presets::*;
+use grimoire::json_min::*;
+use testlib::*;
+
+fn tmp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::path::PathBuf::from(tl_tmp()).join(format!("ask-presets-{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn defaults_parse_clean() {
+    let (p, w) = parse_queries(DEFAULT_QUERIES);
+    check!(w.is_empty());
+    let ids: Vec<&str> = p.iter().map(|x| x.id.as_str()).collect();
+    check!(ids == ["explain-marks", "check-notes", "background-brief", "quiz-me"]);
+    check!(p.len() == 4);
+    let e = &p[0];
+    check!(e.label == "Explain my marks");
+    check!(e.output == OutputKind::Marks && e.pages == PagesSel::NewMarks && e.context == ContextLevel::Nearby);
+    check!(e.web && e.placement == Placement::After && e.model.is_none());
+    check!(p[1].output == OutputKind::Page && p[1].pages == PagesSel::ThisPage && !p[1].web);
+    check!(p[2].placement == Placement::BeforeDocument && p[2].web);
+    check!(!p[3].web && p[3].placement == Placement::After);
+    for x in &p {
+        check!(!x.prompt.is_empty() && x.prompt.len() < 1400);
+        check!(x.prompt.contains("English"));
+        check!(x.prompt.contains("not sure"));
+    }
+}
+
+fn explain_prompt_counts_bare_circles() {
+    let (p, _) = parse_queries(DEFAULT_QUERIES);
+    let t = p[0].prompt.to_lowercase();
+    check!(t.contains("circle"));
+    check!(t.contains("need explanation"));
+    check!(t.contains("grey"));
+    // the JSON shape it describes is the schema's
+    for k in ["items", "sources", "page", "box", "quote", "question", "answer", "source_kind"] {
+        check!(p[0].prompt.contains(k));
+    }
+}
+
+fn bad_values_warn_and_skip() {
+    let (p, w) = parse_queries("[a]\noutput = poem\nprompt = x\n[b]\nlabel = No prompt\n[c]\nprompt = fine\n");
+    check!(p.len() == 1 && p[0].id == "c");
+    check!(w.len() == 2);
+    check!(w.iter().any(|s| s.contains("[a]") && s.contains("poem")));
+    check!(w.iter().any(|s| s.contains("[b]") && s.contains("prompt")));
+    let (p, w) = parse_queries("[a]\nprompt = x\npages = everywhere\n[b]\nprompt = x\nweb = maybe\n[c]\nprompt = x\nzzz = 1\n");
+    check!(p.len() == 1 && p[0].id == "c");
+    check!(w.len() == 3);
+    // a duplicate id and a page-output preset that wants new marks
+    let (p, w) = parse_queries("[a]\nprompt = x\n[a]\nprompt = y\n[b]\nprompt = x\noutput = page\npages = new-marks\n");
+    check!(p.len() == 1 && p[0].prompt == "x" && w.len() == 2);
+}
+
+fn multiline_prompt() {
+    let (p, w) = parse_queries("[a]\nlabel = A\nprompt = first line\n  second line\n\n  third after a blank\n# a comment\n  fourth\nweb = on\n");
+    check!(w.is_empty());
+    check!(p.len() == 1);
+    check!(p[0].prompt == "first line\nsecond line\n\nthird after a blank\nfourth");
+    check!(p[0].web);
+    // an empty first line, and ';' and '#' kept inside a prompt
+    let (p, _) = parse_queries("[a]\nprompt =\n  Use this; then that # not a comment\n  - bullet\n");
+    check!(p.len() == 1 && p[0].prompt == "Use this; then that # not a comment\n- bullet");
+}
+
+fn query_defaults_and_overrides() {
+    let (p, w) = parse_queries("\u{feff}; top\n[q]\nprompt = x\n");
+    check!(w.is_empty() && p.len() == 1);
+    check!(p[0].label == "q" && p[0].output == OutputKind::Page && p[0].pages == PagesSel::ThisPage);
+    check!(p[0].context == ContextLevel::Nearby && !p[0].web && p[0].placement == Placement::After);
+    let (p, w) = parse_queries(
+        "[q]\nlabel = Q  ; shown\noutput = marks\npages = section\ncontext = whole-book\nweb = off\nplacement = before-document\nmodel = gemini-3.5-flash-lite\nprompt = x\n",
+    );
+    check!(w.is_empty() && p.len() == 1);
+    check!(p[0].label == "Q" && p[0].output == OutputKind::Marks && p[0].pages == PagesSel::Section);
+    check!(p[0].context == ContextLevel::WholeBook && !p[0].web && p[0].placement == Placement::BeforeDocument);
+    check!(p[0].model.as_deref() == Some("gemini-3.5-flash-lite"));
+    let (p, w) = parse_queries("");
+    check!(p.is_empty() && w.is_empty());
+}
+
+fn settings_defaults() {
+    let (s, w) = parse_settings(DEFAULT_SETTINGS);
+    check!(w.is_empty());
+    check!(s.model == "gemini-3.8-flash" && s.monthly_cap == 8.0 && s.nearby_radius == 1);
+    let pr = &s.prices["gemini-3.8-flash"];
+    check!(pr.input_per_m == 0.75 && pr.output_per_m == 3.75 && pr.search_per_k == 14.0 && pr.free_searches == 5000);
+    let (e, w) = parse_settings("");
+    check!(w.is_empty() && e.monthly_cap == 8.0 && e.prices.contains_key("gemini-3.8-flash"));
+}
+
+fn settings_overrides_and_warnings() {
+    let (s, w) = parse_settings("model = m1\nmonthly_cap = 5.5\nnearby_radius = 2\n[price m1]\ninput_per_m = 1.5\noutput_per_m = 7.5\n[price m2]\ninput_per_m = x\noutput_per_m = 1\n");
+    check!(s.model == "m1" && s.monthly_cap == 5.5 && s.nearby_radius == 2);
+    check!(s.prices["m1"].input_per_m == 1.5 && s.prices["m1"].search_per_k == 14.0 && s.prices["m1"].free_searches == 5000);
+    check!(!s.prices.contains_key("m2"));
+    check!(w.len() == 2);
+    let (s, w) = parse_settings("monthly_cap = -3\nnearby_radius = 99\nfoo = 1\n[other]\nx = 1\n");
+    check!(s.monthly_cap == 8.0 && s.nearby_radius == 5);
+    check!(w.len() == 4);
+}
+
+fn init_writes_defaults() {
+    let d = tmp_dir("init");
+    let (p, s, w) = ai_load_or_init(&d.join("ai"));
+    check!(p.len() == 4 && w.is_empty() && s.monthly_cap == 8.0);
+    check!(std::fs::read_to_string(d.join("ai/queries.ini")).unwrap() == DEFAULT_QUERIES);
+    check!(std::fs::read_to_string(d.join("ai/settings.ini")).unwrap() == DEFAULT_SETTINGS);
+}
+
+fn init_never_overwrites() {
+    let d = tmp_dir("keep");
+    std::fs::create_dir_all(&d).unwrap();
+    let mine = "[mine]\nlabel = Mine\nprompt = my prompt\n";
+    std::fs::write(d.join("queries.ini"), mine).unwrap();
+    std::fs::write(d.join("settings.ini"), "monthly_cap = 3\n").unwrap();
+    let (p, s, w) = ai_load_or_init(&d);
+    check!(p.len() == 1 && p[0].id == "mine" && p[0].prompt == "my prompt");
+    check!(s.monthly_cap == 3.0 && w.is_empty());
+    check!(std::fs::read_to_string(d.join("queries.ini")).unwrap() == mine);
+    check!(std::fs::read_to_string(d.join("settings.ini")).unwrap() == "monthly_cap = 3\n");
+    // an emptied queries.ini stays empty: the owner's choice, not a missing file
+    std::fs::write(d.join("queries.ini"), "").unwrap();
+    let (p, _, _) = ai_load_or_init(&d);
+    check!(p.is_empty());
+    check!(std::fs::read_to_string(d.join("queries.ini")).unwrap().is_empty());
+}
+
+fn marks_schema_is_valid_json() {
+    let text = MARKS_SCHEMA.as_bytes();
+    let mut toks = vec![JsonTok::default(); 512];
+    let n = json_parse(text, &mut toks);
+    check!(n > 0);
+    toks.truncate(n.max(0) as usize);
+    let props = json_get(text, &toks, 0, "properties");
+    check!(props > 0);
+    let items = json_get(text, &toks, props, "items");
+    let sources = json_get(text, &toks, props, "sources");
+    check!(items > 0 && sources > 0);
+    check!(toks[items as usize].type_ == JsonType::Object);
+    let item = json_get(text, &toks, items, "items");
+    let ip = json_get(text, &toks, item, "properties");
+    for k in ["page", "box", "quote", "question", "answer", "source_kind", "sources"] {
+        check!(json_get(text, &toks, ip, k) > 0);
+    }
+    let req = json_get(text, &toks, 0, "required");
+    check!(req > 0 && toks[req as usize].size == 2);
+}
+
+#[test]
+fn test_ask_presets() {
+    run!(defaults_parse_clean);
+    run!(explain_prompt_counts_bare_circles);
+    run!(bad_values_warn_and_skip);
+    run!(multiline_prompt);
+    run!(query_defaults_and_overrides);
+    run!(settings_defaults);
+    run!(settings_overrides_and_warnings);
+    run!(init_writes_defaults);
+    run!(init_never_overwrites);
+    run!(marks_schema_is_valid_json);
+    done();
+}

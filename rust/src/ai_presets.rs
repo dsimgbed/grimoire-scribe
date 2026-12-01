@@ -1,0 +1,595 @@
+//! Ask (Gemini from the Kindle): the query presets (`ai/queries.ini`) and settings (`ai/settings.ini`),
+//! their defaults, and the JSON Schema for the `marks` output. Pure text handling, no network.
+//! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, sections 3, 4 and 6.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const AI_QUERIES_FILE: &str = "queries.ini";
+pub const AI_SETTINGS_FILE: &str = "settings.ini";
+
+/// Cap on either file, far above any real one.
+const AI_CONFIG_MAX: usize = 64 * 1024;
+/// A nearby radius above this is cut back to it (each page is an image, and is billed).
+const NEARBY_RADIUS_MAX: u32 = 5;
+const DEFAULT_MODEL: &str = "gemini-3.8-flash";
+const DEFAULT_MONTHLY_CAP: f64 = 8.0;
+const DEFAULT_SEARCH_PER_K: f64 = 14.0;
+const DEFAULT_FREE_SEARCHES: u32 = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    /// One item per mark: an answer page after each marked page, and badges.
+    Marks,
+    /// One typeset page.
+    Page,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagesSel {
+    ThisPage,
+    NewMarks,
+    Section,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLevel {
+    Nearby,
+    Section,
+    WholeBook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    After,
+    BeforeDocument,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preset {
+    pub id: String,
+    pub label: String,
+    pub output: OutputKind,
+    pub pages: PagesSel,
+    pub context: ContextLevel,
+    pub web: bool,
+    pub placement: Placement,
+    /// None: the settings' model.
+    pub model: Option<String>,
+    pub prompt: String,
+}
+
+/// US dollars: tokens per million, searches per thousand after the free ones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prices {
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    pub search_per_k: f64,
+    pub free_searches: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiSettings {
+    pub model: String,
+    pub monthly_cap: f64,
+    pub prices: HashMap<String, Prices>,
+    pub nearby_radius: u32,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        let mut prices = HashMap::new();
+        prices.insert(
+            DEFAULT_MODEL.to_string(),
+            Prices { input_per_m: 0.75, output_per_m: 3.75, search_per_k: DEFAULT_SEARCH_PER_K, free_searches: DEFAULT_FREE_SEARCHES },
+        );
+        AiSettings { model: DEFAULT_MODEL.to_string(), monthly_cap: DEFAULT_MONTHLY_CAP, prices, nearby_radius: 1 }
+    }
+}
+
+/// A line without its inline comment (whitespace, then `;` or `#`), trimmed.
+fn strip_inline(line: &str) -> &str {
+    let b = line.as_bytes();
+    for i in 1..b.len() {
+        if (b[i] == b';' || b[i] == b'#') && b[i - 1].is_ascii_whitespace() {
+            return line[..i].trim();
+        }
+    }
+    line.trim()
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_output(v: &str) -> Option<OutputKind> {
+    match v {
+        "marks" => Some(OutputKind::Marks),
+        "page" => Some(OutputKind::Page),
+        _ => None,
+    }
+}
+
+fn parse_pages(v: &str) -> Option<PagesSel> {
+    match v {
+        "this-page" => Some(PagesSel::ThisPage),
+        "new-marks" => Some(PagesSel::NewMarks),
+        "section" => Some(PagesSel::Section),
+        _ => None,
+    }
+}
+
+fn parse_context(v: &str) -> Option<ContextLevel> {
+    match v {
+        "nearby" => Some(ContextLevel::Nearby),
+        "section" => Some(ContextLevel::Section),
+        "whole-book" => Some(ContextLevel::WholeBook),
+        _ => None,
+    }
+}
+
+fn parse_placement(v: &str) -> Option<Placement> {
+    match v {
+        "after" => Some(Placement::After),
+        "before-document" => Some(Placement::BeforeDocument),
+        _ => None,
+    }
+}
+
+/// One `[section]` of queries.ini as read, before it is judged.
+struct RawPreset {
+    p: Preset,
+    prompt_lines: Vec<String>,
+    has_prompt: bool,
+    /// The first problem with a value; the section is dropped for it.
+    problem: Option<String>,
+    dup: bool,
+}
+
+/// Parses queries.ini text: the valid presets in file order, and a warning for each problem.
+/// A prompt may continue over indented lines (joined with `\n`; a blank line between them is kept).
+pub fn parse_queries(text: &str) -> (Vec<Preset>, Vec<String>) {
+    let mut warns: Vec<String> = Vec::new();
+    let mut secs: Vec<RawPreset> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut in_prompt = false;
+    let mut blanks = 0usize;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for raw in text.lines() {
+        let raw = raw.trim_end();
+        let indented = raw.starts_with(|c: char| c.is_ascii_whitespace());
+        let line = raw.trim();
+        if line.is_empty() {
+            blanks += 1;
+            continue;
+        }
+        if !indented && (line.starts_with(';') || line.starts_with('#')) {
+            continue;
+        }
+        if in_prompt && indented {
+            if let Some(sec) = secs.last_mut() {
+                for _ in 0..blanks {
+                    sec.prompt_lines.push(String::new());
+                }
+                sec.prompt_lines.push(line.to_string());
+            }
+            blanks = 0;
+            continue;
+        }
+        in_prompt = false;
+        blanks = 0;
+        if let Some(rest) = line.strip_prefix('[') {
+            let id = rest.split(']').next().unwrap_or("").trim().to_string();
+            let dup = id.is_empty() || seen.contains(&id);
+            if id.is_empty() {
+                warns.push("queries: empty section header [] ignored".to_string());
+            } else if dup {
+                warns.push(format!("queries: duplicate section [{id}] ignored"));
+            } else {
+                seen.push(id.clone());
+            }
+            secs.push(RawPreset {
+                p: Preset {
+                    label: id.clone(),
+                    id,
+                    output: OutputKind::Page,
+                    pages: PagesSel::ThisPage,
+                    context: ContextLevel::Nearby,
+                    web: false,
+                    placement: Placement::After,
+                    model: None,
+                    prompt: String::new(),
+                },
+                prompt_lines: Vec::new(),
+                has_prompt: false,
+                problem: None,
+                dup,
+            });
+            continue;
+        }
+        let Some(sec) = secs.last_mut() else {
+            warns.push("queries: line before any section ignored".to_string());
+            continue;
+        };
+        if sec.dup {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            warns.push(format!("queries: [{}] line without '=' ignored", sec.p.id));
+            continue;
+        };
+        let k = k.trim();
+        if k == "prompt" {
+            // (No inline comments in a prompt: it is prose, and uses ';' and '#'.)
+            sec.has_prompt = true;
+            sec.prompt_lines.clear();
+            sec.prompt_lines.push(v.trim().to_string());
+            in_prompt = true;
+            continue;
+        }
+        let v = strip_inline(v);
+        let id = sec.p.id.clone();
+        let mut bad = |what: &str| {
+            if sec.problem.is_none() {
+                sec.problem = Some(format!("queries: [{id}] dropped: bad {what} value '{v}'"));
+            }
+        };
+        match k {
+            "label" => {
+                if !v.is_empty() {
+                    sec.p.label = v.to_string();
+                }
+            }
+            "output" => match parse_output(v) {
+                Some(x) => sec.p.output = x,
+                None => bad("output"),
+            },
+            "pages" => match parse_pages(v) {
+                Some(x) => sec.p.pages = x,
+                None => bad("pages"),
+            },
+            "context" => match parse_context(v) {
+                Some(x) => sec.p.context = x,
+                None => bad("context"),
+            },
+            "web" => match parse_bool(v) {
+                Some(x) => sec.p.web = x,
+                None => bad("web"),
+            },
+            "placement" => match parse_placement(v) {
+                Some(x) => sec.p.placement = x,
+                None => bad("placement"),
+            },
+            "model" => sec.p.model = if v.is_empty() { None } else { Some(v.to_string()) },
+            _ => warns.push(format!("queries: [{id}] unknown key '{k}'")),
+        }
+    }
+    let mut out = Vec::new();
+    for mut s in secs {
+        if s.dup {
+            continue;
+        }
+        s.p.prompt = s.prompt_lines.join("\n").trim().to_string();
+        if let Some(why) = s.problem {
+            warns.push(why);
+        } else if !s.has_prompt || s.p.prompt.is_empty() {
+            warns.push(format!("queries: [{}] dropped: no prompt", s.p.id));
+        } else if s.p.output == OutputKind::Page && s.p.pages == PagesSel::NewMarks {
+            warns.push(format!("queries: [{}] dropped: pages = new-marks needs output = marks", s.p.id));
+        } else {
+            out.push(s.p);
+        }
+    }
+    (out, warns)
+}
+
+/// settings.ini: `model`, `monthly_cap`, `nearby_radius` before any section (or in `[settings]`), and one
+/// `[price <model>]` section per model. Missing keys keep the defaults; a bad value is warned about and ignored.
+pub fn parse_settings(text: &str) -> (AiSettings, Vec<String>) {
+    #[derive(PartialEq)]
+    enum Sec {
+        Top,
+        Price(String),
+        Other,
+    }
+    #[derive(Default)]
+    struct RawPrice {
+        input: Option<f64>,
+        output: Option<f64>,
+        search: Option<f64>,
+        free: Option<u32>,
+        bad: bool,
+    }
+    let mut warns: Vec<String> = Vec::new();
+    let mut s = AiSettings::default();
+    let mut raw: Vec<(String, RawPrice)> = Vec::new();
+    let mut sec = Sec::Top;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let money = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let head = rest.split(']').next().unwrap_or("").trim();
+            if head == "settings" {
+                sec = Sec::Top;
+            } else if let Some(m) = head.strip_prefix("price").filter(|m| m.starts_with(|c: char| c.is_ascii_whitespace())) {
+                let m = m.trim().to_string();
+                if m.is_empty() || raw.iter().any(|(n, _)| *n == m) {
+                    warns.push(format!("settings: bad or duplicate section [{head}] ignored"));
+                    sec = Sec::Other;
+                } else {
+                    raw.push((m.clone(), RawPrice::default()));
+                    sec = Sec::Price(m);
+                }
+            } else {
+                warns.push(format!("settings: unknown section [{head}] ignored"));
+                sec = Sec::Other;
+            }
+            continue;
+        }
+        if sec == Sec::Other {
+            continue;
+        }
+        let line = strip_inline(line);
+        let Some((k, v)) = line.split_once('=') else {
+            warns.push("settings: line without '=' ignored".to_string());
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        match &sec {
+            Sec::Top => match k {
+                "model" if !v.is_empty() => s.model = v.to_string(),
+                "monthly_cap" => match money(v) {
+                    Some(x) => s.monthly_cap = x,
+                    None => warns.push(format!("settings: bad monthly_cap '{v}'")),
+                },
+                "nearby_radius" => match v.parse::<u32>() {
+                    Ok(n) if n <= NEARBY_RADIUS_MAX => s.nearby_radius = n,
+                    Ok(_) => {
+                        s.nearby_radius = NEARBY_RADIUS_MAX;
+                        warns.push(format!("settings: nearby_radius '{v}' cut to {NEARBY_RADIUS_MAX}"));
+                    }
+                    Err(_) => warns.push(format!("settings: bad nearby_radius '{v}'")),
+                },
+                _ => warns.push(format!("settings: unknown key '{k}'")),
+            },
+            Sec::Price(m) => {
+                let Some((_, p)) = raw.iter_mut().find(|(n, _)| n == m) else { continue };
+                let mut note = |what: &str| {
+                    p.bad = true;
+                    warns.push(format!("settings: [price {m}] bad {what} '{v}'"));
+                };
+                match k {
+                    "input_per_m" => match money(v) {
+                        Some(x) => p.input = Some(x),
+                        None => note(k),
+                    },
+                    "output_per_m" => match money(v) {
+                        Some(x) => p.output = Some(x),
+                        None => note(k),
+                    },
+                    "search_per_k" => match money(v) {
+                        Some(x) => p.search = Some(x),
+                        None => note(k),
+                    },
+                    "free_searches" => match v.parse::<u32>() {
+                        Ok(x) => p.free = Some(x),
+                        Err(_) => note(k),
+                    },
+                    _ => warns.push(format!("settings: [price {m}] unknown key '{k}'")),
+                }
+            }
+            Sec::Other => {}
+        }
+    }
+    for (m, p) in raw {
+        if p.bad {
+            warns.push(format!("settings: [price {m}] dropped"));
+            continue;
+        }
+        let (Some(input_per_m), Some(output_per_m)) = (p.input, p.output) else {
+            warns.push(format!("settings: [price {m}] dropped: needs input_per_m and output_per_m"));
+            continue;
+        };
+        s.prices.insert(
+            m,
+            Prices {
+                input_per_m,
+                output_per_m,
+                search_per_k: p.search.unwrap_or(DEFAULT_SEARCH_PER_K),
+                free_searches: p.free.unwrap_or(DEFAULT_FREE_SEARCHES),
+            },
+        );
+    }
+    (s, warns)
+}
+
+/// Reads `<ai_dir>/queries.ini` and `settings.ini`, writing the defaults first for a file that is missing
+/// (never over an existing one, an emptied one included). A file that cannot be written or read is the
+/// defaults, with a warning. The warnings are for the caller to log.
+pub fn ai_load_or_init(ai_dir: &Path) -> (Vec<Preset>, AiSettings, Vec<String>) {
+    let mut warns: Vec<String> = Vec::new();
+    let mut load = |name: &str, default: &str| -> String {
+        let path = ai_dir.join(name);
+        let _ = std::fs::create_dir_all(ai_dir);
+        {
+            use std::io::Write;
+            // (create_new: a file that is there is never opened for writing)
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                if f.write_all(default.as_bytes()).is_err() {
+                    warns.push(format!("ai: could not write {name}"));
+                }
+            }
+        }
+        match crate::util::read_file_max(&path.to_string_lossy(), AI_CONFIG_MAX) {
+            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+            None => {
+                warns.push(format!("ai: could not read {name}, using the defaults"));
+                default.to_string()
+            }
+        }
+    };
+    let q = load(AI_QUERIES_FILE, DEFAULT_QUERIES);
+    let s = load(AI_SETTINGS_FILE, DEFAULT_SETTINGS);
+    let (presets, w1) = parse_queries(&q);
+    let (settings, w2) = parse_settings(&s);
+    warns.extend(w1);
+    warns.extend(w2);
+    (presets, settings, warns)
+}
+
+/// The JSON Schema (as JSON text) for the `marks` output: `GeminiRequest.json_schema`, sent as
+/// `responseJsonSchema`. `source_kind` and `sources` (indexes into the top-level `sources`, from 0) say where
+/// an answer's facts come from. Keep the Explain prompt's description of the JSON in step with it.
+pub const MARKS_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "page": {"type": "integer"},
+          "box": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
+          "quote": {"type": "string"},
+          "question": {"type": "string"},
+          "answer": {"type": "string"},
+          "source_kind": {"type": "string", "enum": ["text", "web", "background"]},
+          "sources": {"type": "array", "items": {"type": "integer"}}
+        },
+        "required": ["page", "box", "quote", "question", "answer", "source_kind", "sources"]
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": {"type": "string"},
+          "url": {"type": "string"}
+        },
+        "required": ["title", "url"]
+      }
+    }
+  },
+  "required": ["items", "sources"]
+}"#;
+
+/// Written to `ai/settings.ini` when it is missing. Prices are US dollars; edit them when Google's change.
+pub const DEFAULT_SETTINGS: &str = "\
+; Grimoire Ask settings.
+; model: used by every query that has no model of its own in queries.ini.
+model = gemini-3.8-flash
+; monthly_cap: a soft limit in US dollars; Ask refuses new runs once the month's estimate reaches it.
+monthly_cap = 8.00
+; nearby_radius: how many pages on each side of a page the \"nearby\" context adds (0 to 5).
+nearby_radius = 1
+
+; Prices per model: input_per_m and output_per_m are dollars per million tokens (thinking counts as output);
+; search_per_k is dollars per thousand web searches after the free_searches of each month.
+; gemini-3.8-flash doubles on 2027-01-01 (1.50 and 7.50): change them then.
+[price gemini-3.8-flash]
+input_per_m = 0.75
+output_per_m = 3.75
+search_per_k = 14
+free_searches = 5000
+";
+
+/// Written to `ai/queries.ini` when it is missing. A prompt continues over the indented lines below it.
+pub const DEFAULT_QUERIES: &str = "\
+; Grimoire Ask queries. Edit the prompts, or add a [section] of your own.
+; label     what the Ask sheet shows
+; output    marks (one answer per mark, with badges) | page (one typeset page)
+; pages     this-page | new-marks (marks output only) | section
+; context   nearby | section | whole-book
+; web       on | off (Google search)
+; placement after (right after the page asked about) | before-document
+; model     optional; defaults to the model in settings.ini
+; prompt    the instructions; continue it over indented lines
+
+[explain-marks]
+label = Explain my marks
+output = marks
+pages = new-marks
+context = nearby
+web = on
+prompt = You are helping a student who reads news and history PDFs on an e-ink tablet and marks
+  what they do not understand. The page images show the PDF with the reader's pen marks on top.
+  Marks in light grey are already answered: skip them. Pages without new marks are context only.
+
+  Answer every unanswered mark. A mark is a question about the text it touches: a \"?\", a handwritten
+  question, \"explain\" or \"need explanation\" (also bracketing several lines), or a bare circle with
+  no words. A bare circle counts as a question: explain the circled text. Underlines and highlights
+  alone are emphasis, not questions. Skip a mark you cannot read.
+
+  Write every answer in English. Prefer what the text itself explains, then the web, then general
+  knowledge, and say which in source_kind (text, web or background). Keep each answer short: a
+  definition, then why it matters here. Never invent a source. On recent events, say
+  \"not sure\" rather than guess.
+
+  Reply with JSON only: {\"items\": [...], \"sources\": [...]}. Each item has page (the page number
+  given for that image), box ([x0, y0, x1, y1] around the mark, in 0 to 1000 page units from the top
+  left), quote (the marked text), question (what the reader asked, in a few words), answer,
+  source_kind and sources (positions, from 0, in the top-level sources list, whose entries have a
+  title and a url). If there is nothing to answer, items and sources are empty.
+
+[check-notes]
+label = Check my notes
+output = page
+pages = this-page
+context = nearby
+web = off
+placement = after
+prompt = You are helping a student who reads news and history PDFs and writes handwritten notes
+  about them. The first image is the reader's notes page; the pages around it are the source.
+
+  Compare the notes with the source and list what is wrong, unclear or missing. Quote the note or
+  say which item it is, then give the correction or the missing point and where the source says so.
+  Start with what is right, in one line. Mark bracketed or \"?\" items for a fuller explanation.
+
+  Write in English, for this reader. Prefer the source text, then general knowledge, and say which.
+  Be brief and plain. Never invent a source. Say \"not sure\" rather than guess on recent events.
+  Use light Markdown only: short headings, bullets, bold and numbered lists. No tables.
+
+[background-brief]
+label = Background brief
+output = page
+pages = this-page
+context = nearby
+web = on
+placement = before-document
+prompt = You are helping a student who is about to read the pages shown, from a news or history PDF.
+  Write a short brief to read before the text, with these headings: Who's who (people, parties and
+  places, one line each), Timeline (the dates that matter, oldest first) and Key terms (a plain
+  definition and why it matters here).
+
+  Write in English, for this reader. Say what the text assumes the reader knows. Prefer the text,
+  then the web, then general knowledge, and say which for each fact. Never invent a source. On
+  recent events, say \"not sure\" rather than guess. Keep it to one page.
+  Use light Markdown only: short headings, bullets, bold and numbered lists. No tables.
+
+[quiz-me]
+label = Quiz me
+output = page
+pages = this-page
+context = nearby
+web = off
+placement = after
+prompt = You are helping a student who reads news and history PDFs and wants to check they
+  remember what they read. Write 5 to 8 recall questions about the pages shown, in the order the text
+  gives its points. Ask for facts, causes and meanings the reader can answer in a sentence.
+
+  Then a line with only three dashes (---), then the answers, numbered the same, each in a line or two
+  and naming where the text says it.
+
+  Write in English, for this reader. Use only what the text says or well-known background, and say
+  \"not sure\" rather than guess on recent events. Never invent a source.
+  Use light Markdown only: bold and numbered lists. No tables.
+";
