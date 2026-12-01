@@ -462,6 +462,7 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
     toks.truncate(n as usize);
     let d = Jd { text: b, toks: &toks };
     let list = d.items(d.get(0, "items")).ok_or("the reply has no items list")?;
+    let listed = list.len();
     let mut items = Vec::new();
     for it in list {
         if !d.is_object(it) {
@@ -482,6 +483,9 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
             answer,
             cites: ints("sources").into_iter().filter(|&c| c >= 0).map(|c| c as usize).collect(),
         });
+    }
+    if listed > 0 && items.is_empty() {
+        return Err("every item has an empty answer".into());
     }
     let mut sources = Vec::new();
     for s in d.items(d.get(0, "sources")).unwrap_or_default() {
@@ -521,8 +525,10 @@ enum Stop {
     Fail(String),
 }
 
+/// (Not cut here: `ai_run` scrubs the API key out of the whole message first and cuts it after, so a cut can
+/// never leave the front of the key behind.)
 fn fail(key: &str, detail: impl AsRef<str>) -> Stop {
-    let d = cut_chars(&one_line(detail.as_ref()), DETAIL_MAX);
+    let d = one_line(detail.as_ref());
     Stop::Fail(if d.trim().is_empty() { key.to_string() } else { format!("{key}: {}", d.trim()) })
 }
 
@@ -575,10 +581,20 @@ impl Drop for Work {
     }
 }
 
+/// The size of `n` bytes as base64 text (what an inline picture or PDF takes in the request body).
+fn b64_len(n: u64) -> u64 {
+    n.div_ceil(3).saturating_mul(4)
+}
+
+/// The most raw picture bytes a request may carry inline: the 20 MB limit is on the request body, where
+/// base64 makes them 4/3 as big, with a little left for the text and the JSON around them.
+const INLINE_RAW_MAX: u64 = INLINE_MAX_BYTES / 4 * 3 - (64 << 10);
+
 /// Whether a PDF part has to go through the Files API: a whole book always, any other PDF when it would push
-/// the inline request over its limit (`inline_bytes` is what the pictures and the PDFs before it take).
+/// the inline request over its limit. Both sizes are raw file bytes (`inline_bytes` is what the pictures and
+/// the PDFs before it take); the limit is checked on their base64 size.
 pub fn pdf_needs_upload(inline_bytes: u64, pdf_len: u64, whole_book: bool) -> bool {
-    whole_book || inline_bytes.saturating_add(pdf_len) > INLINE_MAX_BYTES
+    whole_book || b64_len(inline_bytes).saturating_add(b64_len(pdf_len)) > INLINE_MAX_BYTES
 }
 
 fn upload_big_pdfs(net: &AiNet, parts: Vec<Part>, whole_book: Option<&Path>) -> Result<Vec<Part>, GeminiError> {
@@ -631,7 +647,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let mut plan = plan_ask(&nb, at, preset, req.pages, req.context, &settings, &answers);
     resolve_source_pdf(&nb, &mut plan, &docs_dir());
     work.fresh()?;
-    let built = build_parts_report(&nb, &plan, preset, &answers, &work.dir, &InlineBudget::default()).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
+    let built = build_parts_report(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0 });
     }
@@ -692,6 +708,9 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         }
     } else {
         let mut blocks = parse_light_markdown(&answer.text);
+        if answer.text.trim().is_empty() || blocks.is_empty() {
+            return Err(fail("bad_answer", "the answer page is empty"));
+        }
         if !answer.queries.is_empty() {
             blocks.push(Block::Searched(answer.queries.clone()));
         }
@@ -802,8 +821,8 @@ pub fn ai_run(env: &AiEnv, nb_id: &str, now: i64) -> AskOutcome {
             AskOutcome::Done { inserts: r.inserts, pages: r.pages }
         }
         Err(Stop::Retry) => AskOutcome::Queued,
-        // (every text that can reach the result, the log or a toast is scrubbed of the key)
-        Err(Stop::Fail(m)) => AskOutcome::Failed(scrub(&m, &key)),
+        // (every text that can reach the result, the log or a toast is scrubbed of the key, then cut)
+        Err(Stop::Fail(m)) => AskOutcome::Failed(cut_chars(&scrub(&m, &key), DETAIL_MAX + 16)),
     };
     if write_result(env, nb_id, &outcome, sent) != 0 {
         qlog!("ask: cannot write the result for %s", nb_id);
@@ -828,28 +847,27 @@ pub fn ai_job_run(id: &str, ai_dir: &str) -> i32 {
     }
 }
 
-/// The finished run's result, taken: its file and (unless another run is pending) its request go. A queued
-/// run is only reported: its request and result stay for `ai_retry_queued`. The answer pictures stay too,
-/// for whoever applies the result; `ai_clear_work` removes them.
+/// The result of the last run of `nb_id`, read and left where it is: the result file, the request and the
+/// answer pictures all stay, so an answer that was paid for survives a crash before it is in the notebook
+/// (and a new `ai_queue` is refused meanwhile). Whoever has dealt with it calls `ai_clear_work`.
 pub fn ai_take_result(env: &AiEnv, nb_id: &str) -> Option<AskOutcome> {
     if !id_ok(nb_id) {
         return None;
     }
-    let r = read_result(env, nb_id);
-    if matches!(r, Some((AskOutcome::Queued, _))) {
-        return Some(AskOutcome::Queued);
+    read_result(env, nb_id).map(|r| r.0)
+}
+
+/// Ends the job of `nb_id` once its result is dealt with (a Done one applied and recorded, a failed one
+/// told): removes the answer pictures, the result file and (unless a job is pending) the request. Never for
+/// a Queued result, which is the retry's.
+pub fn ai_clear_work(env: &AiEnv, nb_id: &str) {
+    if !id_ok(nb_id) {
+        return;
     }
+    let _ = std::fs::remove_dir_all(work_dir(env, nb_id));
     let _ = std::fs::remove_file(job_file(env, nb_id, "result"));
     if !bg_pending(BgKind::AiQuery, nb_id) {
         let _ = std::fs::remove_file(job_file(env, nb_id, "req"));
-    }
-    r.map(|r| r.0)
-}
-
-/// Removes the job's work dir (the answer pictures a result named), once they are in the notebook.
-pub fn ai_clear_work(env: &AiEnv, nb_id: &str) {
-    if id_ok(nb_id) {
-        let _ = std::fs::remove_dir_all(work_dir(env, nb_id));
     }
 }
 
@@ -890,19 +908,19 @@ pub fn ai_result_message(o: &AskOutcome, sent: u32) -> String {
     }
 }
 
-/// The toast for a finished job of `nb_id`. A failed run's result is taken with it (nothing is left to do); an
+/// The toast for a finished job of `nb_id`. A failed run's files go with it (nothing is left to do); an
 /// answer waits for the UI to apply it, and a queued request for its retry.
 pub fn ai_finished_message(env: &AiEnv, nb_id: &str) -> String {
     match read_result(env, nb_id) {
         Some((o, sent)) => {
             let msg = ai_result_message(&o, sent);
             if matches!(o, AskOutcome::Failed(_)) {
-                ai_take_result(env, nb_id);
+                ai_clear_work(env, nb_id);
             }
             msg
         }
         None => {
-            ai_take_result(env, nb_id);
+            ai_clear_work(env, nb_id);
             // TRANSLATORS: a toast (about 1700 px at 44 px in bold): a question to Gemini ended without saying how; grimoire.log (a file name) has the reason.
             tr("Ask failed: see grimoire.log").to_string()
         }

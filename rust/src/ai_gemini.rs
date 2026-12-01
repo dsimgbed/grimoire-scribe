@@ -5,7 +5,7 @@
 
 use crate::json_min::{json_get, json_int, json_parse, json_string, JsonTok, JsonType};
 use crate::net_curl::{base64_encode_to, NetError};
-use crate::net_curl::{curl_run, CurlCall};
+use crate::net_curl::{curl_run, scrub, CurlCall};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -450,7 +450,8 @@ fn exec(
             let headers = if want_headers { String::from_utf8_lossy(&read_capped(&s.hdr)).into_owned() } else { String::new() };
             Ok(Reply { status: r.status, body: read_capped(&s.resp), headers })
         }
-        Err(NetError::Http(status, _)) => Err(parse_error(status, &read_capped(&s.resp))),
+        // (the key is taken out of the body before parse_error cuts the message: a cut must not leave its front)
+        Err(NetError::Http(status, _)) => Err(parse_error(status, scrub(&String::from_utf8_lossy(&read_capped(&s.resp)), &n.key).as_bytes())),
         Err(e) => Err(GeminiError::Net(e)),
     }
 }

@@ -204,9 +204,11 @@ fn job_explain_done() {
     check!(pages[1].page_id == 3 && pages[1].fingerprint == ink_of(&f.nb, 2));
     let nb_dir = f.base.join("root/notebooks/spain");
     check!(Some((pages[1].len, pages[1].mtime)) == file_stat(&nb_dir.join("p3.qpg")));
-    // the result file says the same, and nothing but the answer pictures is left in the work dir
+    // the result file says the same; taking it deletes nothing (a crash before the answer is in the notebook
+    // must not lose it), and nothing but the answer pictures is left in the work dir
     check!(ai_take_result(&f.env, "spain") == Some(out.clone()));
-    check!(!f.jobs().join("spain.result").exists() && !f.jobs().join("spain.req").exists());
+    check!(ai_take_result(&f.env, "spain") == Some(out.clone()));
+    check!(f.jobs().join("spain.result").exists() && f.jobs().join("spain.req").exists());
     let mut left: Vec<String> = std::fs::read_dir(f.work()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
     check!(left == vec!["answer-1.png".to_string(), "answer-2.png".to_string()]);
@@ -227,6 +229,11 @@ fn job_explain_done() {
     check!(!log_field(&calls[0], "argv").contains(KEY) && log_field(&calls[0], "headers").contains(KEY));
     check!(log_field(&calls[0], "url").ends_with("/models/gemini-3.8-flash:generateContent"));
     check!(!f.work().join("curl.cfg").exists());
+    // a new run is refused while the answer waits; clearing it ends the job
+    check!(!ai_queue(&f.env, &explain()));
+    ai_clear_work(&f.env, "spain");
+    check!(!f.work().exists() && !f.jobs().join("spain.result").exists() && !f.jobs().join("spain.req").exists());
+    check!(ai_take_result(&f.env, "spain").is_none());
 }
 
 fn job_offline_keeps_request() {
@@ -294,8 +301,18 @@ fn job_bad_json_inserts_nothing() {
         // (the tokens were spent: the ledger has the row)
         check!(f.usage().lines().count() == 1);
         check!(ai_take_result(&f.env, "spain") == Some(out));
-        check!(!f.jobs().join("spain.req").exists());
+        ai_clear_work(&f.env, "spain");
+        check!(!f.jobs().join("spain.req").exists() && !f.jobs().join("spain.result").exists());
     }
+    // items that are all empty answers are no answer either: nothing is recorded as answered
+    let empties = "{\"items\":[{\"page\":2,\"box\":[0,0,1,1],\"quote\":\"q\",\"question\":\"q\",\"answer\":\"  \",\"source_kind\":\"text\",\"sources\":[]}],\"sources\":[]}";
+    let f = fx("badjson-empties", true, &[(&reply(empties), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("bad_answer") && !f.work().exists());
+    // a page answer with no text is an error, not an empty page
+    let f = fx("badjson-blankpage", true, &[(&reply("  \n "), "200", "", "")]);
+    check!(ai_write_request(&f.env, &req("check-notes", 2, PagesSel::ThisPage, ContextLevel::Nearby)) == 0);
+    check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("bad_answer") && !f.work().exists());
     // a cut-off answer is an error too
     let cut = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"items\\\":[{\\\"pa\"}]},\"finishReason\":\"MAX_TOKENS\"}]}";
     let f = fx("badjson-cut", true, &[(cut, "200", "", "")]);
@@ -468,7 +485,10 @@ fn job_whole_book_uploads_pdf() {
     check!(pdf_needs_upload(0, 10, true));
     check!(!pdf_needs_upload(1 << 20, 1 << 20, false));
     check!(pdf_needs_upload(19 << 20, 2 << 20, false));
-    check!(!pdf_needs_upload(10 << 20, 10 << 20, false));
+    // the limit is on the base64 body: 16 MB of files is 21.3 MB inline
+    check!(!pdf_needs_upload(7 << 20, 7 << 20, false));
+    check!(pdf_needs_upload(10 << 20, 6 << 20, false));
+    check!(pdf_needs_upload(10 << 20, 10 << 20, false));
 }
 
 fn job_error_text_is_scrubbed() {
@@ -480,6 +500,24 @@ fn job_error_text_is_scrubbed() {
     check!(m.starts_with("http") && m.contains("bad request") && !m.contains(KEY) && !m.contains("TESTKEY"));
     check!(!f.result().contains(KEY));
     check!(!ai_finished_message(&f.env, "spain").contains(KEY));
+    check!(!f.jobs().join("spain.result").exists() && !f.jobs().join("spain.req").exists());
+    // a key that straddles the cut of the message (a block reason, which nothing upstream scrubs: "blocked: "
+    // and 202 more characters, then the key; the cut at 216 leaves "AIzaT" of it unless it is taken out first)
+    let body = format!("{{\"promptFeedback\":{{\"blockReason\":\"{}{KEY} tail\"}}}}", "x".repeat(202));
+    let f = fx("scrub-straddle", true, &[(&body, "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let m = failed_message(&ai_run(&f.env, "spain", NOW));
+    check!(m.starts_with("blocked: xxx") && m.contains("***") && !m.contains("AIz"));
+    check!(!f.result().contains("AIz") && !ai_finished_message(&f.env, "spain").contains("AIz"));
+    // the API's own message is cut at 300 characters: the key is taken out of the reply before that
+    let body = format!("{{\"error\":{{\"message\":\"{}{KEY} tail\",\"status\":\"INVALID_ARGUMENT\"}}}}", "x".repeat(297));
+    let f = fx("scrub-straddle-300", true, &[(&body, "400", "", "")]);
+    let net = grimoire::ai_gemini::AiNet { curl: fake_curl(), key: KEY.into(), work_dir: f.work() };
+    let r = grimoire::ai_gemini::GeminiRequest { model: "m".into(), system: String::new(), parts: vec![grimoire::ai_gemini::Part::Text("t".into())], web_search: false, json_schema: None, thinking: None, max_output_tokens: 10 };
+    match grimoire::ai_gemini::gemini_generate(&net, &r) {
+        Err(grimoire::ai_gemini::GeminiError::Net(grimoire::net_curl::NetError::Http(400, m))) => check!(m.starts_with("xxx") && !m.contains("AIz")),
+        _ => check!(false),
+    }
     // a rejected key, a blocked prompt and a missing preset each have their own message
     for (tag, rep, want) in [("403", ("{}", "403", "", ""), "key"), ("blocked", ("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}", "200", "", ""), "blocked")] {
         let f = fx(&format!("scrub-{tag}"), true, &[rep]);
@@ -515,6 +553,7 @@ fn queue_refuses_unapplied_result() {
         ms += 5;
     }
     check!(matches!(ai_take_result(&f.env, "spain"), Some(AskOutcome::Done { .. })));
+    ai_clear_work(&f.env, "spain");
     // a bad id is no request
     check!(!ai_queue(&f.env, &AskRequest { nb_id: "../x".into(), ..explain() }));
 }
