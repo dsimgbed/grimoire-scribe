@@ -13217,6 +13217,8 @@ mod tests {
     // with no sheet up.
     #[test]
     fn the_homes_sheets_start_under_the_status_bar() {
+        // (the bar shows the minute: held, or a minute turning between two draws below tells them apart, #371)
+        crate::light::test_wall_clock(Some(1_700_000_000));
         let root = std::env::temp_dir().join(format!("grimoire-sheets-bar-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(store_init(root.to_str().unwrap()), 0);
@@ -13261,6 +13263,7 @@ mod tests {
             }
         }
         crate::globalui::gui_status_style(1, false);
+        crate::light::test_wall_clock(None);
         library_free(&mut a);
         canvas_free(&mut a.screen);
         let _ = std::fs::remove_dir_all(&root);
