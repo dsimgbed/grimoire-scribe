@@ -243,6 +243,20 @@ pub fn musicbuild_draw(b: &mut MusicBuild, a: &mut App) -> Rect {
     // add (962 px at 44 px).
     font_draw_left(c, FontFace::Bold, ts, Rect { x: in_.x, y, w: lw, h: ui_px(70.0) }, tr("Each system, top to bottom"), 0);
     y += ui_px(70.0);
+    // The parts' names up to their buttons, at one size: the smallest any of them needs to stay clear of its
+    // buttons (a longer translation, in a narrower card), down to the small one, rather than running under them. As
+    // in the Add grid, a list of sizes would read as parts of different weight.
+    let label = |i: i32| {
+        let mut lab = String::new();
+        csnprintf!(&mut lab, 96, "%d  %s", i + 1, part_label(b.m.part[i as usize]));
+        lab
+    };
+    let label_w = lw - ui_px(24.0) - 3 * (rh - 3 * pad + pad) - pad;
+    let mut lpx = ts;
+    for i in 0..b.m.n.min(MUSIC_MAX_PARTS as i32) {
+        let s = font_fit_px(FontFace::Regular, ts, ui_small_size(), &label(i), label_w);
+        lpx = lpx.min(if s > 0.0 { s } else { ui_small_size() });
+    }
     for i in 0..MUSIC_MAX_PARTS as i32 {
         let row = Rect { x: in_.x, y: y + pad / 2, w: lw, h: rh - pad };
         if i >= b.m.n {
@@ -253,14 +267,8 @@ pub fn musicbuild_draw(b: &mut MusicBuild, a: &mut App) -> Rect {
             continue;
         }
         ui_frame(c, row, ui_px(12.0), 0, false, ui_px(3.0));
-        let mut lab = String::new();
-        csnprintf!(&mut lab, 96, "%d  %s", i + 1, part_label(b.m.part[i as usize]));
         let bs = row.h - 2 * pad;
-        // The name up to its buttons: a longer one (a translation, in a narrower card) takes a smaller size, down to
-        // the small one, rather than running under them.
-        let lr = Rect { x: row.x + ui_px(24.0), y: row.y, w: row.w - ui_px(24.0) - 3 * (bs + pad) - pad, h: row.h };
-        let lpx = font_fit_px(FontFace::Regular, ts, ui_small_size(), &lab, lr.w);
-        font_draw_left(c, FontFace::Regular, if lpx > 0.0 { lpx } else { ui_small_size() }, lr, &lab, 0);
+        font_draw_left(c, FontFace::Regular, lpx, Rect { x: row.x + ui_px(24.0), y: row.y, w: label_w, h: row.h }, &label(i), 0);
         let mut bx = row.x + row.w - pad - bs;
         let btn = [(B_REMOVE, IconKind::Close, b.m.n > 1), (B_DOWN, IconKind::Down, i + 1 < b.m.n), (B_UP, IconKind::Up, i > 0)];
         for (id, ic, ok) in btn {
