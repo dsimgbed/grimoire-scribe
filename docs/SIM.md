@@ -872,7 +872,9 @@ so is `make l10n-check`'s run of tests/scenarios/y_all_screens.qs, which visits 
 ### Making links
 
 Add a link (`key 38 0`, the Index's Add a link, or the Links bar's New link) shows the strip along the bottom
-(upright at y 2330 to 2460, its Cancel 260 x 100 at x 1565, centre 1695 2395), and the next pen contact on the page
+(upright at y 2330 to 2460, its Cancel 260 x 100 at x 1565, centre 1695 2395; where the toolbar comes down to it,
+sideways or on a screen shorter than the Scribe's, it ends 20 px short of the toolbar, on its side with more room,
+its Cancel at its right end: z_small364_3_link_strip), and the next pen contact on the page
 draws the dashed lasso around the link's area: a `pen line` (or `pen down`, `pen move` lines and `pen up`) is that
 lasso, never ink, whatever the tool. Its box is the area (`editor.link_area`), unless it is under 5 mm both ways (a
 `pentap`): then the strip stays and says so. At the lift Link to... opens: "Where does the link go?" with the chips
