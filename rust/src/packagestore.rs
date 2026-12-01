@@ -2579,11 +2579,16 @@ fn draw_package_card(c: &mut Canvas, r: Rect, p: &StorePackage, featured: bool, 
     let tw = (r.x + r.w - pad - tx).max(0);
     let title_h = ui_px(58.0);
     ui_text(c, FontFace::Bold, ui_text_size(), ui_small_size(), Rect::new(tx, r.y + pad, tw, title_h), &p.name, 1, false, 0);
-    let sub = if p.category.is_empty() {
+    let mut sub = if p.category.is_empty() {
         format!("{} · {}", kind_word(p), p.version)
     } else {
         format!("{} · {} · {}", kind_word(p), p.category, p.version)
     };
+    if font_measure(FontFace::Regular, ui_small_size(), &sub) > tw && !p.category.is_empty() {
+        // (a card too narrow for the line, a narrower screen's or a translation's, #365, leaves out the category,
+        // which the package page says)
+        sub = format!("{} · {}", kind_word(p), p.version);
+    }
     font_draw_left(c, FontFace::Regular, ui_small_size(), Rect::new(tx, r.y + pad + title_h, tw, ui_px(34.0)), &sub, 90);
     let body_y = icon_box.y + icon_box.h + ui_px(18.0);
     let body_h = (r.y + r.h - pad - body_y).max(ui_px(40.0));
@@ -2774,10 +2779,10 @@ fn draw_meta(c: &mut Canvas, r: Rect, p: &StorePackage) {
         row(&format!("{} {}", tr("License:"), p.license), 70);
     }
     if !p.repository.is_empty() {
-        row(&format!("{} {}", tr("GitHub:"), p.repository), 70);
+        row(&address_row(tr("GitHub:"), &p.repository, r.w, true), 70);
     }
     if !p.homepage.is_empty() {
-        row(&format!("{} {}", tr("Homepage:"), p.homepage), 70);
+        row(&address_row(tr("Homepage:"), &p.homepage, r.w, false), 70);
     }
     if !p.tags.is_empty() {
         row(&format!("{} {}", tr("Tags:"), p.tags.join(" · ")), 70);
@@ -2787,10 +2792,47 @@ fn draw_meta(c: &mut Canvas, r: Rect, p: &StorePackage) {
     }
 }
 
+/// A spec row of an address ("GitHub: https://github.com/owner/name"), as draw_meta shows it `w` px wide: whole
+/// where it fits; else, as a narrower screen's column needs (#365), without its scheme ("https://"), then (`repo`, the
+/// GitHub row) without GitHub's own host ("owner/name", as GitHub names a repository), the first of them that fits
+/// (else the shortest, cut short). The Repository URL button shows the whole address.
+fn address_row(label: &str, url: &str, w: i32, repo: bool) -> String {
+    let whole = format!("{label} {url}");
+    let fits = |t: &str| font_measure(FontFace::Regular, ui_small_size(), t) <= w;
+    if fits(&whole) {
+        return whole;
+    }
+    let bare = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let short = format!("{label} {bare}");
+    if fits(&short) {
+        return short;
+    }
+    match bare.strip_prefix("github.com/") {
+        Some(name) if repo && !name.is_empty() => format!("{label} {name}"),
+        _ => short,
+    }
+}
+
+/// The package page's description's line height (draw_description's).
+fn description_line_h() -> i32 {
+    let px = ui_text_size();
+    (font_ascent(FontFace::Regular, px) + font_descent(FontFace::Regular, px)).max(1) + ui_px(4.0)
+}
+
+/// The lines draw_description shows in a room h px high.
+fn description_room(h: i32) -> i32 {
+    (h / description_line_h()).max(1)
+}
+
+/// The lines a description takes w px wide (draw_description's wrap).
+fn description_lines(text: &str, w: i32) -> i32 {
+    font_wrap_lines(FontFace::Regular, ui_text_size(), text, w, None)
+}
+
 fn draw_description(c: &mut Canvas, r: Rect, p: &StorePackage) {
     let px = ui_text_size();
-    let lh = (font_ascent(FontFace::Regular, px) + font_descent(FontFace::Regular, px)).max(1) + ui_px(4.0);
-    let lines = (r.h / lh).max(1);
+    let lh = description_line_h();
+    let lines = description_room(r.h);
     font_draw_wrapped(c, FontFace::Regular, px, r, &p.description, lines, lh, false, 0);
 }
 
@@ -2901,21 +2943,37 @@ fn draw_detail(c: &mut Canvas, ui: &mut PackageStoreUi, aw: i32, ah: i32) {
     font_draw_left(c, FontFace::Regular, ui_small_size(), Rect::new(tx, info.y + ui_px(76.0), tw, ui_px(36.0)), &sub, 90);
     let y = info.y + header_h + ui_px(18.0);
     // The description stops short of the spec rows and of the line above the actions, so a long one
-    // pushes neither off the page: past DESC_WORDS words it is cut and offers Read more.
+    // pushes neither off the page: past DESC_WORDS words, or past the lines its room holds (a narrow
+    // screen's, #365), it is cut and offers Read more.
     let ay = info.y + info.h - actions_h;
     let below = (ay - status_h - ui_px(8.0)).max(y);
     let desc_h = (below - meta_h - ui_px(8.0) - y).clamp(0, ui_px(760.0));
     let words: Vec<&str> = p.description.split_whitespace().collect();
-    let cut = words.len() > DESC_WORDS;
+    let long = words.len() > DESC_WORDS;
+    let cut = long || description_lines(&p.description, info.w) > description_room(desc_h);
     let btn_h = if cut && desc_h >= ui_px(120.0) { ui_px(46.0) } else { 0 };
-    let body = if cut && !ui.desc_more {
+    let text_h = (desc_h - btn_h - if btn_h > 0 { ui_px(6.0) } else { 0 }).max(0);
+    let body = if long && !ui.desc_more {
         let mut t = words[..DESC_WORDS].join(" ");
         t.push_str("...");
+        t
+    } else if cut && !ui.desc_more {
+        // (one under DESC_WORDS words that its lines do not hold ends with "..." after the last word they hold)
+        let room = description_room(text_h);
+        let mut n = words.len();
+        let mut t = String::new();
+        while n > 0 {
+            t = words[..n].join(" ");
+            t.push_str("...");
+            if n == 1 || description_lines(&t, info.w) <= room {
+                break;
+            }
+            n -= 1;
+        }
         t
     } else {
         p.description.clone()
     };
-    let text_h = (desc_h - btn_h - if btn_h > 0 { ui_px(6.0) } else { 0 }).max(0);
     draw_description(c, Rect::new(info.x, y, info.w, text_h), &StorePackage { description: body, ..p.clone() });
     if btn_h > 0 {
         let label = if ui.desc_more { tr("Show less") } else { tr("Read more") };

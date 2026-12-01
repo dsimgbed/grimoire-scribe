@@ -6515,16 +6515,29 @@ fn draw_record_card(a: &mut App) {
     );
     let by = card.y + card.h - ui_px(150.0);
     let gap = ui_px(20.0);
-    let bw = (in_.w - 3 * gap) / 4;
-    let use_r = Rect::new(in_.x, by, bw, ui_px(110.0));
-    let retry_r = Rect::new(in_.x + bw + gap, by, bw, ui_px(110.0));
-    let disable_r = Rect::new(retry_r.x + bw + gap, by, bw, ui_px(110.0));
-    let cancel_r = Rect::new(
-        disable_r.x + bw + gap,
-        by,
-        in_.w - 3 * bw - 3 * gap,
-        ui_px(110.0),
-    );
+    let use_style = if phase == RecordPhase::Ready { ButtonStyle::Primary } else { ButtonStyle::Disabled };
+    // Four of a width; where a label would be cut in its quarter (a narrower screen's, #365), each as wide as its
+    // label needs and the rest shared, as long as the row holds them all (Use measured as it is once it lights up,
+    // so the row stays put then).
+    let mut bws = [(in_.w - 3 * gap) / 4; 4];
+    bws[3] = in_.w - 3 * bws[0] - 3 * gap;
+    let needs = [
+        ui_button_need_w(ui_px(110.0), IconKind::Check, tr("Use"), ButtonStyle::Primary),
+        ui_button_need_w(ui_px(110.0), IconKind::Undo, tr("Try again"), ButtonStyle::Plain),
+        ui_button_need_w(ui_px(110.0), IconKind::Ban, tr("Disable"), ButtonStyle::Plain),
+        ui_button_need_w(ui_px(110.0), IconKind::Close, tr("Cancel"), ButtonStyle::Plain),
+    ];
+    let spare = in_.w - 3 * gap - needs.iter().sum::<i32>();
+    if needs.iter().zip(bws.iter()).any(|(n, w)| n > w) && spare >= 0 {
+        for (w, n) in bws.iter_mut().zip(needs) {
+            *w = n + spare / 4;
+        }
+        bws[3] = in_.w - 3 * gap - bws[0] - bws[1] - bws[2];
+    }
+    let use_r = Rect::new(in_.x, by, bws[0], ui_px(110.0));
+    let retry_r = Rect::new(use_r.x + bws[0] + gap, by, bws[1], ui_px(110.0));
+    let disable_r = Rect::new(retry_r.x + bws[1] + gap, by, bws[2], ui_px(110.0));
+    let cancel_r = Rect::new(disable_r.x + bws[2] + gap, by, bws[3], ui_px(110.0));
     // TRANSLATORS: the record card's buttons; Use saves the recording, Try again clears this
     // attempt, Disable saves "no gesture" for the action, and Cancel returns to the Gestures sheet.
     ui_button(
@@ -6532,11 +6545,7 @@ fn draw_record_card(a: &mut App) {
         use_r,
         IconKind::Check,
         tr("Use"),
-        if phase == RecordPhase::Ready {
-            ButtonStyle::Primary
-        } else {
-            ButtonStyle::Disabled
-        },
+        use_style,
     );
     ui_button(
         screen,
@@ -11861,6 +11870,16 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
     ];
     if a.lib.is_none() {
         return -1;
+    }
+    // The last screen title drawn (gui_page_title): whole or cut, and its size in whole px.
+    if key == "title" || key == "title.px" {
+        let (whole, px) = crate::globalui::gui_title_drawn();
+        if key == "title" {
+            csnprintf!(out, cap, "%s", if whole { "whole" } else { "cut" });
+        } else {
+            csnprintf!(out, cap, "%d", px.round() as i32);
+        }
+        return 0;
     }
     // Settings > Updates' package half: the catalog's updates, their versions and install state.
     if key == "update.packages" {

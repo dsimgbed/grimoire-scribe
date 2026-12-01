@@ -217,14 +217,29 @@ pub fn gui_page_title_px() -> f32 {
 }
 
 /// A screen's title in the modern header's type: the same size and position on the home, Apps,
-/// Files and every Settings page.
+/// Files and every Settings page. One too long for its room (a narrower screen's, #365) takes the
+/// blackletter's smaller steps, down to the title size, before it is cut short (as a name is: a folder's
+/// or a notebook's can be the title); Classic's takes the smaller sizes of ui_text.
 pub fn gui_page_title(c: &mut Canvas, r: Rect, title: &str) {
     let px = gui_page_title_px();
+    let min = if gui_gothic() { ui_title_size() } else { ui_small_size() };
+    let fit = font_fit_px(FontFace::Title, px, min, title, r.w);
+    TITLE_DRAWN.with(|d| d.set((fit > 0.0, if fit > 0.0 { fit } else { min })));
     if gui_gothic() {
-        font_draw_left_name(c, FontFace::Title, px, r, title, 0);
+        font_draw_left_name(c, FontFace::Title, if fit > 0.0 { fit } else { min }, r, title, 0);
     } else {
-        ui_text(c, FontFace::Title, px, ui_small_size(), r, title, 1, false, 0);
+        ui_text(c, FontFace::Title, px, min, r, title, 1, false, 0);
     }
+}
+
+thread_local! {
+    /// How gui_page_title last drew a title: whole or cut short, and at what size.
+    static TITLE_DRAWN: Cell<(bool, f32)> = const { Cell::new((true, 0.0)) };
+}
+
+/// Whether the last title gui_page_title drew was whole (else cut short), and its size in px (`library.title`).
+pub fn gui_title_drawn() -> (bool, f32) {
+    TITLE_DRAWN.with(|d| d.get())
 }
 
 /// A surface the kit's rows and cards sit on. `filled` is the black of a chosen element; the outline

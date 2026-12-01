@@ -1151,9 +1151,9 @@ fn with_find<R>(a: &mut App, f: impl FnOnce(&mut FindSheet, &mut App, &NotebookI
 // ---- layout ----
 
 // Panel metrics shrink (g_fit, panel.h) when the screen is too short for the full panel: the
-// Kindle turned sideways, with pens pinned.
+// Kindle turned sideways, with pens pinned; on a shorter screen still the buttons stand in two columns.
 thread_local! {
-    static G_FIT: Cell<PanelFit> = const { Cell::new(PanelFit { scale: 1.0, space: 1.0 }) };
+    static G_FIT: Cell<PanelFit> = const { Cell::new(PanelFit { scale: 1.0, space: 1.0, cols: 1 }) };
 }
 fn g_fit() -> PanelFit {
     G_FIT.with(|f| f.get())
@@ -1161,9 +1161,9 @@ fn g_fit() -> PanelFit {
 fn sc(v: f32) -> i32 {
     ui_px(v * g_fit().scale)
 }
-/// expanded width (icons only)
+/// expanded width (icons only): one column's, or two columns' (panel_width)
 fn pw() -> i32 {
-    panel_w()
+    panel_width(g_fit())
 }
 fn btn_h() -> i32 {
     panel_btn_h(g_fit())
@@ -1392,8 +1392,9 @@ fn draw_panel(a: &mut App) {
     ui_frame(c, p, ui_px(22.0), 255, true, 0);
     // (the floating clock's outline: the toolbar and the clock match, issue #194)
     ui_frame(c, p, ui_px(22.0), 0, false, ui_px(2.0));
-    let x = p.x + ui_px(14.0);
-    let w = p.w - ui_px(28.0);
+    let mut x = p.x + ui_px(14.0);
+    // (a column's width: the one column's panel less 14 px each side; two columns stand 14 px apart)
+    let w = panel_w() - ui_px(28.0);
     // Header: grip (drag) + collapse.
     let grip = Rect { x: p.x, y: p.y, w: p.w - ui_px(62.0), h: head_h() ,
     };
@@ -1410,6 +1411,7 @@ fn draw_panel(a: &mut App) {
     canvas_hline(c, p.x + ui_px(6.0), p.x + p.w - ui_px(6.0), y - ui_px(4.0), ui_px(3.0), 0,
     );
     y += gap();
+    let top = y; // (the second column's, with two)
     // The drawing tool (tap: the picker), the pens pinned under it, and the eraser. When the
     // drawing tool is one of the pins, its pin shows it: the tool button shows a grid instead.
     let dt = button_tool(st);
@@ -1507,8 +1509,14 @@ fn draw_panel(a: &mut App) {
     }
     s.panel_cells.push(rc);
     y += btn_h() + gap();
-    canvas_hline(c, x, x + w, y + div_h() / 2 - ui_px(6.0), ui_px(3.0), 160);
-    y += div_h();
+    if g_fit().cols == 2 {
+        // The pages and the rest head the second column, beside the pens (panel_fit).
+        x = p.x + panel_col2_dx();
+        y = top;
+    } else {
+        canvas_hline(c, x, x + w, y + div_h() / 2 - ui_px(6.0), ui_px(3.0), 160);
+        y += div_h();
+    }
     let rp = Rect { x, y, w, h: btn_h() ,
     };
     ui_button(c, rp, IconKind::Prev, "", if s.index > 0 { ButtonStyle::Plain } else { ButtonStyle::Disabled },
@@ -19084,6 +19092,7 @@ mod tests {
     #[test]
     fn the_panel_is_as_tall_as_panel_h_says() {
         for (w, h, pins) in [(1860, 2480, 0), (2480, 1860, 0), (2480, 1860, 3), (1860, 2480, 3),
+            (1404, 1872, 3), (1872, 1404, 0), (1872, 1404, 3),
         ] {
             let mut a = app(w, h, 1860, 2480);
             for i in 0..pins {
@@ -19107,8 +19116,23 @@ mod tests {
             want.extend(std::iter::repeat_n(P_TOOL, pins));
             want.extend([P_TOOL, P_SHAPES, P_PENSET, P_PAGES, P_NEXT, P_LINKS, P_WIDGETS, P_PAPER, P_SETTINGS, P_LIBRARY]);
             assert_eq!(ids, want);
-            let last = s.hits.h.last().unwrap().r;
-            assert_eq!(last.y + last.h + gap(), p.y + p.h - ui_px(6.0));
+            // (the lowest button: the library, or in two columns the taller column's last, clear with pins)
+            let low = s.panel_cells.iter().map(|r| r.y + r.h).max().unwrap();
+            assert_eq!(low + gap(), p.y + p.h - ui_px(6.0), "{w}x{h}, {pins} pins");
+            if g_fit().cols == 2 {
+                // Sideways on a 1404x1872 screen: two columns at full size, Previous heading the second beside the
+                // tool button, the library last in it.
+                assert_eq!((h, p.w, btn_h()), (1404, ui_px(242.0), ui_px(100.0)));
+                let at = |id: i32| s.hits.h.iter().find(|h| h.id == id).unwrap().r;
+                let (tool, next) = (at(P_TOOLPICK), at(P_NEXT));
+                let prev = s.panel_cells[s.panel_cells.len() - 8];
+                assert_eq!((prev.x, prev.y), (p.x + panel_w(), tool.y));
+                assert_eq!((tool.x, next.x, at(P_LIBRARY).x), (p.x + ui_px(14.0), prev.x, prev.x));
+                assert!(s.panel_cells.iter().all(|r| r.x >= p.x && r.x + r.w <= p.x + p.w));
+            } else {
+                let last = s.hits.h.last().unwrap().r;
+                assert_eq!(last.y + last.h + gap(), p.y + p.h - ui_px(6.0));
+            }
             assert_eq!(s.tool_button_shows, TOOL_PENCIL.0);
             assert!(!s.white_mark);
         }
