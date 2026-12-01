@@ -58,6 +58,30 @@ pub struct AskPlan {
     /// The context asked for is the whole book. While no PDF is known, `context_pages` holds the nearby
     /// pages that stand in for it.
     pub want_whole_book: bool,
+    /// The targets are candidates for new marks, found by stat alone: `build_parts` reads each and drops
+    /// the ones whose ink is what was recorded. (Set when the pages asked for are "pages with new marks".)
+    pub confirm_new: bool,
+}
+
+/// What `build_parts` says when no page is left to send: every candidate turned out to have the ink that
+/// was already answered.
+pub const ERR_NOTHING_NEW: &str = "nothing new to answer";
+
+/// A target page that was sent: what to record for it once the answer is in (`record_page`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentPage {
+    pub page_id: u32,
+    pub fingerprint: u64,
+    /// the page file's stat from before it was read
+    pub len: u64,
+    pub mtime: i64,
+}
+
+/// The parts of a request, and the pages that were really sent as targets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltParts {
+    pub parts: Vec<Part>,
+    pub sent: Vec<SentPage>,
 }
 
 // ---- sections ----
@@ -170,6 +194,42 @@ pub fn page_fingerprints(nb: &NotebookInfo, a: &NotebookAnswers) -> Vec<(u32, u6
                 out.push((pid, ink_fingerprint(&p)));
             }
         }
+    }
+    out
+}
+
+/// The size of a page file that holds no strokes: what the store writes for an empty page, on the paper
+/// with the longest header (an image paper). A file this small has no ink.
+pub fn empty_page_file_len() -> u64 {
+    let mut longest = 0;
+    for paper in [PAPER_BLANK, paper_image(PAPER_ROLE_DOCUMENT, 1)] {
+        let p = page_new(1, 1, paper);
+        let mut out = Vec::new();
+        if page_serialize(&p, &mut out) == 0 {
+            longest = longest.max(out.len() as u64);
+        }
+    }
+    longest
+}
+
+/// The page ids that may hold new marks, by a stat of each page file alone (nothing is opened, so this is
+/// safe on the UI thread): a page is left out when it is an answer page, when its file is not there or no
+/// bigger than an empty page's, or when its file still has the length and time recorded with its fingerprint.
+fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
+    let empty = empty_page_file_len();
+    let mut out = HashSet::new();
+    for &pid in &nb.page_ids {
+        if a.answer_pages.contains_key(&pid) {
+            continue;
+        }
+        let Some((len, mtime)) = file_stat(Path::new(&store_page_file_path(nb, pid))) else { continue };
+        if len <= empty {
+            continue;
+        }
+        if a.fingerprints.contains_key(&pid) && a.stats.get(&pid) == Some(&(len, mtime)) {
+            continue;
+        }
+        out.insert(pid);
     }
     out
 }
@@ -297,8 +357,9 @@ pub fn estimate_cost(images: u32, p: &Preset, s: &AiSettings) -> f64 {
     (images as f64 * TOKENS_PER_IMAGE + TOKENS_FIXED) * pr.input_per_m / 1e6 + TOKENS_OUT * pr.output_per_m / 1e6
 }
 
-/// What a query reads and what it takes along. Cheap: it reads the page files (for new marks) and a few
-/// small ini files, never a picture, so the sheet can call it for its cost line.
+/// What a query reads and what it takes along. Cheap: it stats the page files (for new marks) and reads a few
+/// small ini files, never a page file or a picture, so the sheet can call it for its cost line. The pages
+/// with new marks are candidates here; `build_parts` confirms them.
 pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: ContextLevel, s: &AiSettings, a: &NotebookAnswers) -> AskPlan {
     let book = Book::load(nb, a);
     let n = book.n();
@@ -309,8 +370,7 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
             PagesSel::ThisPage => vec![at],
             PagesSel::Section => book.section(at).map_or(vec![at], |(lo, hi)| book.plain_in(lo, hi)),
             PagesSel::NewMarks => {
-                let fps = page_fingerprints(nb, a);
-                let new: HashSet<u32> = pages_with_new_marks(a, &fps).into_iter().collect();
+                let new = new_mark_candidates(nb, a);
                 (0..n).filter(|&i| new.contains(&book.ids[i as usize])).collect()
             }
         };
@@ -349,6 +409,7 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
         est_cost: estimate_cost(est_images, p, s),
         source_pdf,
         want_whole_book,
+        confirm_new: pages == PagesSel::NewMarks,
     }
 }
 
@@ -368,9 +429,9 @@ pub fn resolve_source_pdf(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir: &Path
 
 // ---- pictures ----
 
-/// A page as the owner sees it, 8-bit grey, with the strokes the answers record cover drawn at grey 170.
+/// A page as the owner sees it (and the ink fingerprint of the page as read), 8-bit grey, with the strokes the answers record cover drawn at grey 170.
 /// Erase strokes go to both passes, so they cut whichever ink they cut on the page.
-fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> Result<(Vec<u8>, i32, i32), String> {
+fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> Result<(Vec<u8>, i32, i32, u64), String> {
     let mut p: Option<Box<Page>> = None;
     if store_read_page(nb, index, &mut p) != 0 {
         return Err(format!("page {} cannot be read", index + 1));
@@ -380,6 +441,7 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
         return Err(format!("page {} has an unusable size", index + 1));
     }
     let pid = nb.page_ids[index as usize];
+    let fp = ink_fingerprint(&p);
     let (w, h) = (p.w, p.h);
     let whole = Rect { x: 0, y: 0, w, h };
     let answered: Vec<bool> = p.strokes.iter().map(|s| !stroke_is_erase(s) && stroke_is_answered(a, pid, stroke_box_k(s.bbox, w, h))).collect();
@@ -390,7 +452,7 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
     if !answered.contains(&true) {
         page_render_layers(&mut c, &p, whole, dpi, PAGE_LAYER_ALL);
         let px = std::mem::take(&mut c.px);
-        return Ok((px, w, h));
+        return Ok((px, w, h, fp));
     }
     // paper and unanswered ink, then the answered ink alone on white, laid over as grey
     let all = std::mem::take(&mut p.strokes);
@@ -416,7 +478,7 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
         let grey = 255 - cover * (255 - ANSWERED_GREY) / 255;
         *o = (*o).min(grey as u8);
     }
-    Ok((px, w, h))
+    Ok((px, w, h, fp))
 }
 
 /// `src` (sw x sh) averaged down to dw x dh: each pixel the mean of the box of source pixels it covers.
@@ -506,26 +568,65 @@ pub fn build_parts(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAn
     build_parts_with(nb, plan, p, a, work, &InlineBudget::default())
 }
 
-/// `build_parts` with another size limit (the tests'). While the pictures are over `max_bytes` it takes
-/// these steps in turn, logging each: it makes every picture narrower (down to `min_width`); it replaces
-/// the context pictures with the source PDF, when one is known; it drops the context pages farthest from a
-/// page to answer, one at a time. A `Part::Pdf` counts as 0 bytes here: the job uploads a PDF that would
-/// push the inline total over the limit (a whole book always) and swaps it for a `Part::FileUri`.
+/// `build_parts` with another size limit (the tests').
 pub fn build_parts_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<Vec<Part>, String> {
+    build_parts_report(nb, plan, p, a, work, budget).map(|b| b.parts)
+}
+
+/// The ink fingerprint of a page as the file has it now.
+fn read_fingerprint(nb: &NotebookInfo, index: i32) -> Result<u64, String> {
+    let mut p: Option<Box<Page>> = None;
+    if store_read_page(nb, index, &mut p) != 0 {
+        return Err(format!("page {} cannot be read", index + 1));
+    }
+    p.map(|p| ink_fingerprint(&p)).ok_or_else(|| format!("page {} cannot be read", index + 1))
+}
+
+/// `build_parts`, and which target pages were sent. For a plan of pages with new marks (`confirm_new`),
+/// each candidate is read first and dropped when its ink is what was recorded: only its file's stat had
+/// changed (compaction, say). When none is left, the error is `ERR_NOTHING_NEW`. The caller records the
+/// `sent` pages (`record_page`) once the answer is in.
+///
+/// While the pictures are over `budget.max_bytes` it takes these steps in turn, logging each: it makes
+/// every picture narrower (down to `min_width`); it replaces the context pictures with the source PDF,
+/// when one is known; it drops the context pages farthest from a page to answer, one at a time. A
+/// `Part::Pdf` counts as 0 bytes here: the job uploads a PDF that would push the inline total over the
+/// limit (a whole book always) and swaps it for a `Part::FileUri`.
+pub fn build_parts_report(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<BuiltParts, String> {
     let _ = p;
     std::fs::create_dir_all(work).map_err(|e| format!("cannot make the work folder: {e}"))?;
     let dpi = store_dpi();
     let mut imgs: Vec<Img> = Vec::new();
+    let mut sent: Vec<SentPage> = Vec::new();
+    let mut targets: Vec<&PageRef> = Vec::new();
     let all = plan.targets.iter().map(|r| (r, true)).chain(plan.context_pages.iter().map(|r| (r, false)));
-    for (k, (r, target)) in all.enumerate() {
-        let (px, w, h) = render_grey(nb, r.index, a, dpi)?;
+    for (r, target) in all {
+        let page_file = nb.page_ids.get(r.index.max(0) as usize).map(|&pid| PathBuf::from(store_page_file_path(nb, pid)));
+        // (stat before the read: a page that changes meanwhile then differs from this stat next time)
+        let stat = if target { page_file.as_deref().and_then(file_stat) } else { None };
+        if let (true, Some(&recorded)) = (target && plan.confirm_new, a.fingerprints.get(&r.page_id)) {
+            if recorded == read_fingerprint(nb, r.index)? {
+                qlog!("ask: page %d has the ink already answered; left out", r.index + 1);
+                continue;
+            }
+        }
+        let (px, w, h, fp) = render_grey(nb, r.index, a, dpi)?;
         let png = encode_png_gray(&px, w, h);
         if png.is_empty() {
             return Err("cannot encode a page picture".to_string());
         }
+        let k = imgs.len();
         let path = work.join(format!("ask-{}.png", k + 1));
         std::fs::write(&path, &png).map_err(|e| format!("cannot write a page picture: {e}"))?;
         imgs.push(Img { r: r.clone(), target, full: path.clone(), cur: path, bytes: png.len() as u64, w, h });
+        if target {
+            let (len, mtime) = stat.unwrap_or((0, 0));
+            sent.push(SentPage { page_id: r.page_id, fingerprint: fp, len, mtime });
+            targets.push(r);
+        }
+    }
+    if targets.is_empty() {
+        return Err(ERR_NOTHING_NEW.to_string());
     }
     let total = |v: &[Img]| v.iter().map(|i| i.bytes).sum::<u64>();
     let mut pdf_for_context: Option<PathBuf> = None;
@@ -563,7 +664,7 @@ pub fn build_parts_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &Noteb
     }
     // 3. fewer context pages, the farthest first
     while total(&imgs) > budget.max_bytes {
-        let near = |i: &Img| plan.targets.iter().map(|t| (t.index - i.r.index).abs()).min().unwrap_or(0);
+        let near = |i: &Img| targets.iter().map(|t| (t.index - i.r.index).abs()).min().unwrap_or(0);
         let Some(at) = imgs.iter().enumerate().filter(|(_, i)| !i.target).max_by_key(|(_, i)| near(i)).map(|(k, _)| k) else {
             return Err("the pages are too big to send in one request".to_string());
         };
@@ -610,5 +711,5 @@ pub fn build_parts_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &Noteb
             let _ = std::fs::remove_file(&i.full);
         }
     }
-    Ok(parts)
+    Ok(BuiltParts { parts, sent })
 }

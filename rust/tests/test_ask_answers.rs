@@ -202,6 +202,28 @@ fn state_roundtrip() {
     check!(b.items == vec![item(5, 1, [1, 2, 3, 4], 8)] && b.next_n == 6 && b.fingerprints.is_empty());
 }
 
+fn stats_roundtrip() {
+    let dir = tl_tmp();
+    let ai = std::path::Path::new(&dir);
+    let mut a = sample_state();
+    record_page(&mut a, 3, 0xabc, 1234, 1_796_000_000_123_456_789);
+    record_page(&mut a, 11, 7, 24, 0);
+    check!(a.fingerprints[&3] == 0xabc && a.stats[&3] == (1234, 1_796_000_000_123_456_789));
+    check!(answers_save(ai, "20261201-131649-5747", &a) == 0);
+    check!(answers_load(ai, "20261201-131649-5747") == a);
+    // a state file from before stats loads with none; a damaged stat line is skipped
+    std::fs::write(ai.join("answers/20261201-131649-0ld0.ini"), "next_n=1\n[fingerprints]\n3=ff\n").unwrap();
+    let old = answers_load(ai, "20261201-131649-0ld0");
+    check!(old.fingerprints[&3] == 0xff && old.stats.is_empty());
+    std::fs::write(ai.join("answers/20261201-131649-bad1.ini"), "[stats]\n3=12\n4=a,b\n5=1,2,3\n6=10,20\n").unwrap();
+    check!(answers_load(ai, "20261201-131649-bad1").stats == [(6, (10, 20))].into_iter().collect());
+    // file_stat: length and time of a plain file, nothing for a missing file or a folder
+    let f = ai.join("stat.txt");
+    std::fs::write(&f, "12345").unwrap();
+    check!(file_stat(&f).is_some_and(|(l, _)| l == 5));
+    check!(file_stat(&ai.join("nope")).is_none() && file_stat(ai).is_none());
+}
+
 fn new_marks_by_fingerprint() {
     let mut a = NotebookAnswers::default();
     a.fingerprints.insert(1, 111);
@@ -302,6 +324,7 @@ fn test_ask_answers() {
     run!(sources_domain_lines);
     run!(png_roundtrip);
     run!(state_roundtrip);
+    run!(stats_roundtrip);
     run!(new_marks_by_fingerprint);
     run!(nothing_found_still_recorded);
     run!(fingerprint_follows_ink);

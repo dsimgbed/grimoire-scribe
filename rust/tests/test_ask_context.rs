@@ -173,14 +173,133 @@ fn new_marks_targets() {
     let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
     check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![1, 2]);
     check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 3]);
-    // once recorded, a page is not new until its ink changes
-    for (pid, fp) in page_fingerprints(&nb, &a) {
-        if pid == 2 {
-            a.fingerprints.insert(pid, fp);
-        }
-    }
+    // once recorded (fingerprint and file stat), a page is not new until its file changes
+    let nb_dir = Path::new(&store_root()).join("notebooks").join("spain");
+    let (len, mt) = file_stat(&nb_dir.join("p2.qpg")).unwrap();
+    record_page(&mut a, 2, ink_of(&nb, 1), len, mt);
     let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
     check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![2]);
+    // a state with the fingerprint but no stat (written before stats) leaves the page a candidate
+    a.stats.clear();
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![1, 2] && plan.confirm_new);
+}
+
+fn ink_of(nb: &NotebookInfo, index: i32) -> u64 {
+    let mut p: Option<Box<Page>> = None;
+    assert_eq!(store_read_page(nb, index, &mut p), 0);
+    ink_fingerprint(&p.unwrap())
+}
+
+fn draw_line(nb: &NotebookInfo, index: i32, y: f32) {
+    let mut p: Option<Box<Page>> = None;
+    assert_eq!(store_read_page(nb, index, &mut p), 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(100.0, y), (200.0, y + 10.0), (300.0, y)], TOOL_BALLPOINT, 1.0));
+    assert_eq!(store_save_page(nb, index, &p), 0);
+}
+
+fn set_mtime(path: &Path, secs_later: u64) {
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(secs_later)).unwrap();
+}
+
+fn new_marks_plan_is_stat_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (nb, root) = open_fixture("statonly");
+    let s = AiSettings::default();
+    draw_line(&nb, 1, 200.0);
+    let file = root.join("notebooks/spain/p2.qpg");
+    let mut a = NotebookAnswers::default();
+    let (len, mt) = file_stat(&file).unwrap();
+    record_page(&mut a, 2, ink_of(&nb, 1), len, mt);
+    // the file is garbled (same length, same time) and made unreadable: the plan still calls it unchanged,
+    // because it never opens it
+    let keep = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, vec![0xAAu8; len as usize]).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(keep).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    check!(file_stat(&file) == Some((len, mt)));
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty() && plan.est_images == 0);
+    // the control: a changed time makes the same unreadable page a candidate, so the check is by stat
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    set_mtime(&file, 5);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.page_id).collect::<Vec<_>>() == vec![2]);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn stat_changed_same_ink_dropped_in_child() {
+    let (nb, root) = open_fixture("samelink");
+    let s = AiSettings::default();
+    draw_line(&nb, 1, 200.0);
+    let f2 = root.join("notebooks/spain/p2.qpg");
+    let mut a = NotebookAnswers::default();
+    let (len, mt) = file_stat(&f2).unwrap();
+    record_page(&mut a, 2, ink_of(&nb, 1), len, mt);
+    // the file's time changes with its ink as it was (a compaction); page 3 gets new ink
+    set_mtime(&f2, 7);
+    draw_line(&nb, 2, 300.0);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.page_id).collect::<Vec<_>>() == vec![2, 3]);
+    let built = build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w"), &InlineBudget::default()).unwrap();
+    check!(built.sent.len() == 1 && built.sent[0].page_id == 3);
+    let f3 = root.join("notebooks/spain/p3.qpg");
+    check!(built.sent[0].fingerprint == ink_of(&nb, 2));
+    check!((built.sent[0].len, built.sent[0].mtime) == file_stat(&f3).unwrap());
+    // image 1 is page 3; the page left out is not a target (the context was planned around both)
+    let Part::Text(t) = &built.parts[0] else { panic!("first part is text") };
+    check!(t.contains("Image 1 is p.3.") && !t.contains("Image 1 is p.2"));
+    // recording what was sent makes the next plan empty
+    for sp in &built.sent {
+        record_page(&mut a, sp.page_id, sp.fingerprint, sp.len, sp.mtime);
+    }
+    let (len, mt) = file_stat(&f2).unwrap();
+    record_page(&mut a, 2, ink_of(&nb, 1), len, mt);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty());
+    // every candidate is a false alarm: nothing to answer
+    set_mtime(&f2, 9);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.len() == 1);
+    check!(build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w2"), &InlineBudget::default()) == Err(ERR_NOTHING_NEW.to_string()));
+    // asked for by name, a page is sent whatever was recorded
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    let built = build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w3"), &InlineBudget::default()).unwrap();
+    check!(built.sent.len() == 1 && built.sent[0].page_id == 2);
+}
+
+fn empty_page_file_skipped() {
+    let (nb, root) = open_fixture("emptyfile");
+    let s = AiSettings::default();
+    let a = NotebookAnswers::default();
+    let empty = empty_page_file_len();
+    // what the store wrote for the fixture's empty pages (a document page is the longer, 24 bytes)
+    for f in ["p1.qpg", "p2.qpg", "p3.qpg", "p4.qpg"] {
+        check!(std::fs::metadata(root.join("notebooks/spain").join(f)).unwrap().len() <= empty);
+    }
+    check!(empty >= 20 && empty <= 32);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty());
+    // one stroke makes the file bigger than an empty page's
+    draw_line(&nb, 0, 200.0);
+    check!(std::fs::metadata(root.join("notebooks/spain/p1.qpg")).unwrap().len() > empty);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.page_id).collect::<Vec<_>>() == vec![1]);
+    // a page whose file is missing (a blank page has none) is skipped too
+    std::fs::remove_file(root.join("notebooks/spain/p4.qpg")).unwrap();
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.page_id).collect::<Vec<_>>() == vec![1]);
+    // ink erased again: the file is back to an empty page's, and it is skipped
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 0, &mut p) == 0);
+    let mut p = p.unwrap();
+    p.strokes.clear();
+    check!(store_save_page(&nb, 0, &p) == 0);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty());
 }
 
 fn whole_book_needs_known_pdf() {
@@ -469,6 +588,9 @@ fn test_ask_context() {
     run!(nearby_includes_notes_page);
     run!(section_pages_and_context);
     run!(new_marks_targets);
+    run!(new_marks_plan_is_stat_only);
+    run!(stat_changed_same_ink_dropped_in_child);
+    run!(empty_page_file_skipped);
     run!(whole_book_needs_known_pdf);
     run!(find_pdf_by_hash);
     run!(resolve_finds_hash_for_whole_book);

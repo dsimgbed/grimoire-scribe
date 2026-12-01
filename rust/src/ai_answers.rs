@@ -622,12 +622,33 @@ pub struct NotebookAnswers {
     pub answer_pages: HashMap<u32, u32>,
     /// the badge number the next answered mark gets
     pub next_n: u32,
+    /// page id -> (file length, modified time in ns) of the page file when its fingerprint was recorded. A
+    /// page whose file still has this length and time is unchanged, found without opening it (the UI
+    /// thread never reads page files). Written by `record_page`; a state file without it loads empty.
+    pub stats: HashMap<u32, (u64, i64)>,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1 }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new() }
     }
+}
+
+/// Length and modified time (ns since the epoch, 0 when the system gives none) of a plain file, by a stat.
+/// None for a file that is not there or is no plain file (a link is not followed).
+pub fn file_stat(path: &Path) -> Option<(u64, i64)> {
+    let md = std::fs::symlink_metadata(path).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let ns = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    Some((md.len(), ns))
+}
+
+/// Records that a page was covered by a run: its ink fingerprint and the stat of its file at that time.
+pub fn record_page(a: &mut NotebookAnswers, page_id: u32, fp: u64, len: u64, mtime: i64) {
+    a.fingerprints.insert(page_id, fp);
+    a.stats.insert(page_id, (len, mtime));
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -754,7 +775,7 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = match name {
-                "fingerprints" | "items" | "answer_pages" => name,
+                "fingerprints" | "items" | "answer_pages" | "stats" => name,
                 _ => "",
             };
             continue;
@@ -766,6 +787,14 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
             "fingerprints" => {
                 if let (Ok(id), Ok(fp)) = (k.parse::<u32>(), u64::from_str_radix(v, 16)) {
                     a.fingerprints.insert(id, fp);
+                }
+            }
+            "stats" => {
+                let f: Vec<&str> = v.split(',').map(str::trim).collect();
+                if let (Ok(id), Some(Ok(len)), Some(Ok(mt))) = (k.parse::<u32>(), f.first().map(|x| x.parse::<u64>()), f.get(1).map(|x| x.parse::<i64>())) {
+                    if f.len() == 2 {
+                        a.stats.insert(id, (len, mt));
+                    }
                 }
             }
             "answer_pages" => {
@@ -812,6 +841,12 @@ pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     for it in &a.items {
         let b = it.box_k;
         out.push_str(&format!("item={},{},{},{},{},{},{}\n", it.n, it.page_id, b[0], b[1], b[2], b[3], it.answer_page_id));
+    }
+    out.push_str("\n[stats]\n");
+    let mut sts: Vec<(&u32, &(u64, i64))> = a.stats.iter().collect();
+    sts.sort();
+    for (id, (len, mt)) in sts {
+        out.push_str(&format!("{id}={len},{mt}\n"));
     }
     out.push_str("\n[answer_pages]\n");
     let mut aps: Vec<(&u32, &u32)> = a.answer_pages.iter().collect();
