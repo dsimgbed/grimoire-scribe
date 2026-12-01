@@ -2,7 +2,7 @@
 //! coordinates, so a badly wrong current mapping cannot get in the way. Buttons are full-width
 //! bars that accept the other input (finger while calibrating the pen, pen for touch).
 
-use crate::globalui::gui_status_bar;
+use crate::globalui::{gui_status_bar, gui_status_h};
 use crate::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,10 +48,43 @@ fn s(a: &mut App) -> &mut CalibState {
     a.cal.as_deref_mut().unwrap()
 }
 
+/// A target's radius, and how far the cross of a target centred `cy` down the screen reaches from its centre:
+/// 1.6 radii, less for a top target too near the status bar for that (sideways on a screen smaller than the
+/// Scribe's), whose cross stops at the bar's foot rather than run into its date (never inside the ring).
+fn target_r() -> i32 {
+    ui_px(80.0)
+}
+fn cross_reach(cy: f32) -> f32 {
+    let r = target_r() as f32;
+    (r * 1.6).min((cy - gui_status_h() as f32).max(r))
+}
+
 fn bar(a: &App, slot: i32) -> Rect {
-    let h = ui_px(170.0);
     let m = ui_px(60.0);
-    Rect { x: m, y: a.h / 2 + ui_px(260.0) + slot * (h + ui_px(30.0)), w: a.w - 2 * m, h }
+    let gap = ui_px(30.0);
+    let top = a.h / 2 + ui_px(260.0);
+    // 170 px tall, shorter on a screen too short for that (sideways on one smaller than the Scribe's): the
+    // bars end above the lower targets' crosses, and the check's three above the screen's foot.
+    let low = K_TY[2] * a.h as f32;
+    let clear = (low - cross_reach(low)) as i32 - ui_px(20.0) - top;
+    let fit = (a.h - m - top - 2 * gap) / 3;
+    let h = ui_px(170.0).min(clear).min(fit).max(ui_px(90.0));
+    Rect { x: m, y: top + slot * (h + gap), w: a.w - 2 * m, h }
+}
+
+/// Whether a line of text drawn centred in `band` would cross a target of the top row (its circle or
+/// either arm of its cross; the row's two are mirror images, so the left one tells).
+fn crosses_top_targets(aw: i32, ah: i32, band: Rect, text_w: i32) -> bool {
+    let (cx, cy) = (K_TX[0] * aw as f32, K_TY[0] * ah as f32);
+    let (r, reach, arm) = (target_r() as f32, cross_reach(cy), ui_px(2.0) as f32);
+    let w = text_w.min(band.w);
+    let line = Rect::new(band.x + (band.w - w) / 2, band.y, w, band.h);
+    let shape = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        rect_overlaps(line, Rect::new(x0 as i32, y0 as i32, (x1 - x0).ceil() as i32 + 1, (y1 - y0).ceil() as i32 + 1))
+    };
+    shape(cx - r, cy - r, cx + r, cy + r)
+        || shape(cx - reach, cy - arm, cx + reach, cy + arm)
+        || shape(cx - arm, cy - reach, cx + arm, cy + reach)
 }
 
 /// A calibration bar without a button frame: Save (primary) is filled, rounded; Skip and Start over
@@ -113,22 +146,41 @@ fn draw(a: &mut App) {
             csnprintf!(&mut sub, 256, tr("Tap with a finger on the center of the target (%d of %d)."), st.target + 1, NT);
         }
         let mut tr_ = Rect { x: m, y: ui_px(110.0), w: aw - 2 * m, h: ui_px(110.0) };
-        font_draw_centered(c, FontFace::Regular, ui_text_size(), tr_, &sub, 0);
+        let note = Rect { y: tr_.y + ui_px(100.0), ..tr_ };
+        // What to do and the note under it sit between the top row's targets; where a line would cross one
+        // (a screen narrower than the Scribe's, a longer language's note), both go under that row instead,
+        // for every target of the step.
+        if st.phase != Phase::Verify
+            && (crosses_top_targets(aw, ah, tr_, font_measure(FontFace::Regular, ui_text_size(), &sub))
+                || (!st.msg.is_empty()
+                    && crosses_top_targets(aw, ah, note, font_measure(FontFace::Bold, ui_text_size(), st.msg.as_str()))))
+        {
+            let cy = K_TY[0] * ah as f32;
+            tr_.y = (cy + cross_reach(cy)) as i32 + ui_px(20.0);
+        }
+        // (a line too long for the screen takes a smaller size, then two lines, as the app's labels do)
+        ui_text(c, FontFace::Regular, ui_text_size(), ui_small_size(), tr_, &sub, 2, true, 0);
         if !st.msg.is_empty() {
             tr_.y += ui_px(100.0);
-            font_draw_centered(c, FontFace::Bold, ui_text_size(), tr_, st.msg.as_str(), 0);
+            ui_text(c, FontFace::Bold, ui_text_size(), ui_small_size(), tr_, st.msg.as_str(), 2, true, 0);
         }
         if st.phase != Phase::Verify {
             let cx = K_TX[st.target as usize] * aw as f32;
             let cy = K_TY[st.target as usize] * ah as f32;
-            let r = ui_px(80.0);
+            let r = target_r();
             let rf = r as f32;
             canvas_disc_aa(c, cx, cy, rf, 0, 1.0);
             canvas_disc_aa(c, cx, cy, rf - ui_px(8.0) as f32, 255, 1.0);
             canvas_disc_aa(c, cx, cy, ui_px(14.0) as f32, 0, 1.0);
             // (cx - r * 1.6f and cx + r * 1.6f: contracted, as clang makes them)
-            canvas_line_aa(c, fmla(-rf, 1.6, cx), cy, fmla(rf, 1.6, cx), cy, ui_px(4.0) as f32, 0);
-            canvas_line_aa(c, cx, fmla(-rf, 1.6, cy), cx, fmla(rf, 1.6, cy), ui_px(4.0) as f32, 0);
+            let reach = cross_reach(cy);
+            if reach < rf * 1.6 {
+                canvas_line_aa(c, cx - reach, cy, cx + reach, cy, ui_px(4.0) as f32, 0);
+                canvas_line_aa(c, cx, cy - reach, cx, cy + reach, ui_px(4.0) as f32, 0);
+            } else {
+                canvas_line_aa(c, fmla(-rf, 1.6, cx), cy, fmla(rf, 1.6, cx), cy, ui_px(4.0) as f32, 0);
+                canvas_line_aa(c, cx, fmla(-rf, 1.6, cy), cx, fmla(rf, 1.6, cy), ui_px(4.0) as f32, 0);
+            }
             let cancel = bars[0];
             // TRANSLATORS: calibration's buttons, bars across the screen (1708 px at 44 px). While the
             // pen is calibrated, a finger works them, and the pen while touch is.
