@@ -2797,18 +2797,63 @@ pub(crate) fn sheet_room(ah: i32) -> i32 {
 /// New notebook's card, and the place its paper tiles start (draw_new's): the Templates sheet over it takes the
 /// same card and rows (issue #195: More layouts... opens the paper picker's grid with the templates in it).
 pub fn new_notebook_paper_place(aw: i32, ah: i32, g: &mut PaperGrid) -> (Rect, i32) {
+    let l = new_notebook_layout(aw, ah);
+    *g = l.g;
+    (l.card, l.ty)
+}
+
+/// The narrowest paper tile New notebook keeps under its name rows (at 300 dpi): about what its two-line labels
+/// were made for ("Narrow," over "no margin" in bold, 148 px).
+const NEW_TILE_MIN: f32 = 150.0;
+/// The least room New notebook's name rows keep beside the tiles (at 300 dpi): Rename's 300 px and some.
+const NEW_SIDE_MIN: f32 = 400.0;
+
+/// New notebook's layout (new_notebook_layout).
+struct NewLayout {
+    card: Rect,
+    /// the paper tiles: their grid, the top of their rows, the gap between them
+    g: PaperGrid,
+    ty: i32,
+    gap: i32,
+    /// the column the name rows take beside the tiles, or None for under them
+    side: Option<Rect>,
+}
+
+/// New notebook's layout on a screen aw x ah. The name rows go under the tiles (420 px for them and the buttons),
+/// unless that leaves tiles narrower than NEW_TILE_MIN where the rows beside them leave wider ones (#361: sideways at
+/// 1404 x 1872 the tiles were 65 px, every label cut short). Then the tiles take the height from the top of the card's
+/// inside to the buttons, at its left, with no Paper heading over them (its 80 px make room for the longer words of
+/// the labels), wider apart where they are narrower than their labels need (paper_label_gap), and the name rows take
+/// the width right of them; the buttons go along the bottom as before.
+fn new_notebook_layout(aw: i32, ah: i32) -> NewLayout {
     let card = sheet_rect(aw, ah, ui_px(2300.0));
     let in_ = ui_sheet_inner(card, true);
-    *g = paper_grid_cols(
+    let gap = ui_px(30.0);
+    let ty = in_.y + ui_px(80.0);
+    let g = paper_grid_cols(
         PAPER_SHEET_TILES,
         in_.w,
         in_.h - ui_px(80.0) - ui_px(420.0),
-        ui_px(30.0),
+        gap,
         ui_px(100.0),
         ui_px(300.0),
         PAPER_PICKER_COLS,
     );
-    (card, in_.y + ui_px(80.0))
+    let under = NewLayout { card, g, ty, gap, side: None };
+    if g.tw >= ui_px(NEW_TILE_MIN) {
+        return under;
+    }
+    // (beside: the tiles down to the buttons' row and a gap above it, the name rows two gaps right of the tiles)
+    let bottom = in_.y + in_.h - ui_px(140.0) - ui_px(20.0);
+    let room = in_.w - ui_px(NEW_SIDE_MIN) - 2 * gap;
+    let sg = paper_grid_cols(PAPER_SHEET_TILES, room, bottom - in_.y, gap, ui_px(100.0), ui_px(300.0), PAPER_PICKER_COLS);
+    let sgap = crate::tplsheet::paper_label_gap(sg.cols, sg.tw, room);
+    let gridw = sg.cols * sg.tw + (sg.cols - 1) * sgap;
+    if sg.tw <= g.tw {
+        return under;
+    }
+    let x = in_.x + gridw + 2 * gap;
+    NewLayout { card, g: sg, ty: in_.y, gap: sgap, side: Some(Rect::new(x, in_.y, in_.x + in_.w - x, bottom - in_.y)) }
 }
 
 fn draw_new(a: &mut App) {
@@ -2820,31 +2865,23 @@ fn draw_new(a: &mut App) {
         ..
     } = a;
     let s = lib.as_deref_mut().unwrap();
-    let card = sheet_rect(aw, ah, ui_px(2300.0));
+    let NewLayout { card, g, ty, gap, side } = new_notebook_layout(aw, ah);
     // TRANSLATORS: the title of the sheet that makes a notebook, and its heading over the papers.
     let in_ = ui_sheet(c, card, tr("New notebook"));
-    font_draw_left(
-        c,
-        FontFace::Bold,
-        ui_text_size(),
-        Rect::new(in_.x, in_.y, in_.w, ui_px(70.0)),
-        tr("Paper"),
-        0,
-    );
-    // The tiles over the name rows and the buttons (420 px), under the heading (80): upright in 6
-    // columns, sideways in 7 (tplsheet.h).
-    let gap = ui_px(30.0);
-    let g = paper_grid_cols(
-        PAPER_SHEET_TILES,
-        in_.w,
-        in_.h - ui_px(80.0) - ui_px(420.0),
-        gap,
-        ui_px(100.0),
-        ui_px(300.0),
-        PAPER_PICKER_COLS,
-    );
+    if side.is_none() {
+        font_draw_left(
+            c,
+            FontFace::Bold,
+            ui_text_size(),
+            Rect::new(in_.x, in_.y, in_.w, ui_px(70.0)),
+            tr("Paper"),
+            0,
+        );
+    }
+    // The tiles over the name rows and the buttons (420 px), under the heading (80), in the pickers' 6
+    // columns (tplsheet.h); or at the card's left, with the name rows beside them (new_notebook_layout).
     let gridw = g.cols * g.tw + (g.cols - 1) * gap;
-    let ty = in_.y + ui_px(80.0);
+    let gx = if side.is_some() { in_.x } else { in_.x + (in_.w - gridw) / 2 };
     let tpl = !s.new_tpl.is_empty() || s.new_tpl_page.is_some();
     let new_custom = !tpl && paper_is_custom(s.new_paper);
     for i in 0..PAPER_SHEET_TILES {
@@ -2862,7 +2899,7 @@ fn draw_new(a: &mut App) {
             paper_at(i)
         };
         let tr_ = Rect::new(
-            in_.x + (in_.w - gridw) / 2 + (i % g.cols) * (g.tw + gap),
+            gx + (i % g.cols) * (g.tw + gap),
             ty + (i / g.cols) * g.cell_h,
             g.tw,
             g.th,
@@ -2897,23 +2934,39 @@ fn draw_new(a: &mut App) {
             k.0 as i32,
         );
     }
-    let mut y = ty + g.rows * g.cell_h + ui_px(20.0);
+    // Under the tiles: the name with Rename at its right, the folder under them. Beside the tiles: the name, Rename
+    // under it, then the folder, down the column's left edge, the name and the folder on two lines where one does not
+    // hold them.
+    let (name_r, rn, in_y, in_w) = match side {
+        None => {
+            let y = ty + g.rows * g.cell_h + ui_px(20.0);
+            let rn = Rect::new(in_.x + in_.w - ui_px(300.0), y, ui_px(300.0), ui_px(120.0));
+            (Rect::new(in_.x, y, in_.w - ui_px(330.0), ui_px(120.0)), rn, y + ui_px(140.0), in_.w)
+        }
+        Some(sd) => {
+            let rn = Rect::new(sd.x, sd.y + ui_px(140.0), ui_px(300.0), ui_px(120.0));
+            (Rect::new(sd.x, sd.y, sd.w, ui_px(120.0)), rn, rn.y + ui_px(140.0), sd.w)
+        }
+    };
+    let in_x = name_r.x;
     let mut line = String::new();
     // TRANSLATORS: the new notebook's name, then its Rename button (268 px at 29 px, under its
     // icon, inside Gothic's carved line), then the folder it goes in, or the Library itself.
     csnprintf!(&mut line, 320, tr("Name: %s"), &s.new_name);
-    let rn = Rect::new(in_.x + in_.w - ui_px(300.0), y, ui_px(300.0), ui_px(120.0));
-    font_draw_left(
-        c,
-        FontFace::Bold,
-        ui_text_size(),
-        Rect::new(in_.x, y, in_.w - ui_px(330.0), ui_px(120.0)),
-        &line,
-        0,
-    );
+    if side.is_some() {
+        font_draw_wrapped(c, FontFace::Bold, ui_text_size(), name_r, &line, 2, 0, false, 0);
+    } else {
+        font_draw_left(
+            c,
+            FontFace::Bold,
+            ui_text_size(),
+            name_r,
+            &line,
+            0,
+        );
+    }
     ui_button(c, rn, IconKind::Rename, tr("Rename"), ButtonStyle::Plain);
     hits_add(&mut s.hits, rn, H_NEW_RENAME, 0);
-    y += ui_px(140.0);
     csnprintf!(
         &mut line,
         320,
@@ -2924,25 +2977,49 @@ fn draw_new(a: &mut App) {
             tr("Library (top level)")
         }
     );
-    font_draw_left(
-        c,
-        FontFace::Regular,
-        ui_text_size(),
-        Rect::new(in_.x, y, in_.w, ui_px(80.0)),
-        &line,
-        60,
-    );
+    if side.is_some() {
+        font_draw_wrapped(c, FontFace::Regular, ui_text_size(), Rect::new(in_x, in_y, in_w, ui_px(120.0)), &line, 2, 0, false, 60);
+    } else {
+        font_draw_left(
+            c,
+            FontFace::Regular,
+            ui_text_size(),
+            Rect::new(in_x, in_y, in_w, ui_px(80.0)),
+            &line,
+            60,
+        );
+    }
+    // The four buttons along the bottom, 380 px each. Where the row has not that room (upright at 1404 x 1872, #361:
+    // Create was drawn under From a file...) they share it, as the record card's four do, every label at the size the
+    // one that needs it most takes in them (ui_button's smaller size, then two lines of it).
     let bh = ui_px(140.0);
-    let bw = ui_px(380.0);
+    let more_st = if tpl { ButtonStyle::Selected } else { ButtonStyle::Plain };
+    let shared = 4 * ui_px(380.0) + 3 * ui_px(30.0) > in_.w;
+    let bw = if shared { (in_.w - 3 * ui_px(30.0)) / 4 } else { ui_px(380.0) };
+    let px = if shared {
+        let r = Rect::new(0, 0, bw, bh);
+        [(tr("Cancel"), ButtonStyle::Plain), (tr("Create"), ButtonStyle::Primary), (tr("More layouts..."), more_st), (tr("From a file..."), ButtonStyle::Plain)]
+            .iter()
+            .map(|&(l, st)| ui_button_text_px(r, l, st))
+            .fold(f32::MAX, f32::min)
+    } else {
+        0.0
+    };
+    let button = |c: &mut Canvas, r: Rect, label: &str, st: ButtonStyle| {
+        if shared {
+            ui_button_text_at(c, r, label, st, px);
+        } else {
+            ui_button(c, r, IconKind::None, label, st);
+        }
+    };
     let cancel = Rect::new(in_.x, in_.y + in_.h - bh, bw, bh);
     let create = Rect::new(in_.x + in_.w - bw, in_.y + in_.h - bh, bw, bh);
     // TRANSLATORS: the sheets' buttons: 348 px at 44 px inside Gothic's carved line (342 for Create,
     // the main one), or at 34 px, or two lines of that.
-    ui_button(c, cancel, IconKind::None, tr("Cancel"), ButtonStyle::Plain);
-    ui_button(
+    button(c, cancel, tr("Cancel"), ButtonStyle::Plain);
+    button(
         c,
         create,
-        IconKind::None,
         tr("Create"),
         ButtonStyle::Primary,
     );
@@ -2950,13 +3027,13 @@ fn draw_new(a: &mut App) {
     hits_add(&mut s.hits, create, H_NEW_CREATE, 0);
     // More layouts... (the Templates sheet) beside Cancel, selected while a template is chosen.
     let more = Rect::new(cancel.x + bw + ui_px(30.0), cancel.y, bw, bh);
-    ui_button(c, more, IconKind::None, tr("More layouts..."), if tpl { ButtonStyle::Selected } else { ButtonStyle::Plain });
+    button(c, more, tr("More layouts..."), more_st);
     hits_add(&mut s.hits, more, H_PAPER_MORE, PAPER_BLANK.0 as i32);
     // From a file... (the file picker) beside it: a PDF or a folder of pictures becomes a notebook.
     let file = Rect::new(more.x + bw + ui_px(30.0), cancel.y, bw, bh);
     // TRANSLATORS: New notebook's button (348 px at 44 px, or 34 px, or two lines of that): it opens the file picker
     // to make a notebook of a PDF or a folder of pictures anywhere on the Kindle.
-    ui_button(c, file, IconKind::None, tr("From a file..."), ButtonStyle::Plain);
+    button(c, file, tr("From a file..."), ButtonStyle::Plain);
     hits_add(&mut s.hits, file, H_NEW_FILE, 0);
 }
 
