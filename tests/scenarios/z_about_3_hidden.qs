@@ -13,8 +13,8 @@ expect screen is library
 expect library.sheet is about
 expect library.about.view is browser
 expect library.about.full is 1
-expect library.about.rows is 8
-expect library.about.note is 2.3.0-beta.2
+expect library.about.rows is 9
+expect library.about.note is 2.3.0
 expect library.about.marked is 1
 expect settings.whatsnew_hide is 1
 shot 01-after-update

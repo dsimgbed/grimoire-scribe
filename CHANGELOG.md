@@ -1,8 +1,13 @@
 # Changelog
 
-## 2.3.0 (unreleased)
+## 2.3.0 (2026-11-30)
 
-<!-- RELEASE-PLACEHOLDER (2.3.0): what 2.3.0 brings after 2.3.0-beta.2 (nebuff's Polish and Japanese texts, fixes), one entry each in plain words, then delete this line. -->
+- The first stable release of 2.3: 2.3.0-beta.2, now on the stable channel too (KPM 2.3.9999; a preview
+  subscriber is offered it as well). A 2.2.0 install gets everything in the 2.3.0-beta.1 and 2.3.0-beta.2 sections
+  with it. Fixes come as 2.3.1, 2.3.2 and so on, new features as 2.4.
+- What's new for 2.3.0 is written for a 2.2.0 install: the 2.3 betas' notes in one list, the Ink pen first.
+- Polish and Japanese still show 54 of the 1,276 texts in English each (Empty trash's, the Ink pen's name and most of
+  the Package Store's newest steps among them); they come in a later update.
 
 ## 2.3.0-beta.2 (2026-11-30)
 
