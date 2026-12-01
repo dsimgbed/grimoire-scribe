@@ -352,38 +352,19 @@ pub struct AnswerItem {
     pub question: String,
     pub quote: String,
     pub answer: String,
-    /// indexes (from 0) into the answer's sources
-    pub cites: Vec<usize>,
 }
 
 /// The blocks of the answer page for these items: per item a heading `<n>. <question or quote>` and the answer
-/// as paragraphs, ending with its citations as `[1][2]`; then the searches, if any, and the sources the items
-/// cite (and only those), numbered from 1 in order of first citation. A citation outside `sources` is dropped.
+/// as paragraphs; then the searches the model ran, if any, and every web source the search found, numbered
+/// from 1. Both come from the API's grounding metadata (`GeminiAnswer.queries` and `.sources`), never from
+/// the model's own JSON: without a search, the model's `sources` and per-item citations can be invented, so
+/// they are not shown (and an answer's `[n]` markers are not printed). No grounding, no such blocks.
 pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[String]) -> Vec<Block> {
-    let mut order: Vec<usize> = Vec::new();
     let mut blocks = Vec::new();
     for it in items {
         let head = if it.question.trim().is_empty() { it.quote.trim() } else { it.question.trim() };
         blocks.push(Block::Heading(format!("{}. {}", it.n, cut_chars(head, HEADING_MAX))));
-        let mut marks = String::new();
-        let mut seen: Vec<usize> = Vec::new();
-        for &c in &it.cites {
-            if c >= sources.len() || seen.contains(&c) {
-                continue;
-            }
-            seen.push(c);
-            let pos = order.iter().position(|&o| o == c).unwrap_or_else(|| {
-                order.push(c);
-                order.len() - 1
-            });
-            marks.push_str(&format!("[{}]", pos + 1));
-        }
-        let mut md = it.answer.trim_end().to_string();
-        if !marks.is_empty() {
-            md.push(' ');
-            md.push_str(&marks);
-        }
-        for b in parse_light_markdown(&md) {
+        for b in parse_light_markdown(it.answer.trim_end()) {
             // (a heading inside an answer is only text: the item's own heading is the page's)
             blocks.push(match b {
                 Block::Heading(h) => Block::Para(h),
@@ -394,8 +375,8 @@ pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[Stri
     if !queries.is_empty() {
         blocks.push(Block::Searched(queries.to_vec()));
     }
-    if !order.is_empty() {
-        blocks.push(Block::Sources(order.iter().enumerate().map(|(k, &i)| (k as u32 + 1, sources[i].title.clone(), sources[i].uri.clone())).collect()));
+    if !sources.is_empty() {
+        blocks.push(Block::Sources(sources.iter().enumerate().map(|(k, s)| (k as u32 + 1, s.title.clone(), s.uri.clone())).collect()));
     }
     blocks
 }
@@ -407,12 +388,10 @@ struct RawItem {
     quote: String,
     question: String,
     answer: String,
-    cites: Vec<usize>,
 }
 
 struct Marks {
     items: Vec<RawItem>,
-    sources: Vec<Source>,
 }
 
 struct Jd<'a> {
@@ -455,7 +434,8 @@ impl Jd<'_> {
     }
 }
 
-/// Reads the model's `{"items": [...], "sources": [...]}`. Anything that is not a whole answer of that shape
+/// Reads the model's `{"items": [...], "sources": [...]}`. Its `sources` (and each item's) are accepted but
+/// not read: what the answer page lists comes from the grounding metadata. Anything that is not a whole answer of that shape
 /// is an error, never half of one: a non-JSON text, no `items` list, an item that is not an object or has
 /// no answer text. An item with an empty answer is skipped (nothing to show).
 fn parse_marks(text: &str) -> Result<Marks, String> {
@@ -488,19 +468,12 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
             quote: d.string(d.get(it, "quote")).unwrap_or_default(),
             question: d.string(d.get(it, "question")).unwrap_or_default(),
             answer,
-            cites: ints("sources").into_iter().filter(|&c| c >= 0).map(|c| c as usize).collect(),
         });
     }
     if listed > 0 && items.is_empty() {
         return Err("every item has an empty answer".into());
     }
-    let mut sources = Vec::new();
-    for s in d.items(d.get(0, "sources")).unwrap_or_default() {
-        if d.is_object(s) {
-            sources.push(Source { title: d.string(d.get(s, "title")).unwrap_or_default(), uri: d.string(d.get(s, "url")).unwrap_or_default() });
-        }
-    }
-    Ok(Marks { items, sources })
+    Ok(Marks { items })
 }
 
 /// `bgimage_key` of a PNG as the editor will decode it (None when it does not decode).
@@ -855,11 +828,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             let mut shown = Vec::new();
             let mut marks_here = Vec::new();
             for it in its {
-                shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone(), cites: it.cites.clone() });
+                shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone() });
                 marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0 });
                 n += 1;
             }
-            let blocks = ai_marks_blocks(&shown, &found.sources, &answer.queries);
+            let blocks = ai_marks_blocks(&shown, &answer.sources, &answer.queries);
             // TRANSLATORS: the name of the page an answer is put on, in the page list; %d is the page it answers (a number)
             let name = tr("Answers · p.%d").replacen("%d", &page_token(page.index + 1), 1);
             inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);

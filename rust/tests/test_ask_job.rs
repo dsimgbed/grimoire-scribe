@@ -373,6 +373,16 @@ fn job_real_boxes_are_ymin_first() {
     check!(snap.n == 3 && snap.page_id == 3 && snap.box_k == [313, 6, 464, 80]);
     // "Migrant surge in Ceuta" on page 2: [655, 34, 690, 79]
     check!(inserts[0].items[1].box_k == [34, 655, 79, 690]);
+    // the default-thinking answer (searched, with grounding metadata) goes through the same way
+    let f = fx("realbox2", true, &[(&real_fixture("resp_real_default.json"), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let AskOutcome::Done { inserts, .. } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 2 && inserts[1].items[0].box_k == [305, 6, 465, 75]);
+    // (one searched query was recorded for the ledger)
+    check!(f.usage().lines().next().unwrap().split('\t').nth(7) == Some("1"));
 }
 
 /// The thinking level and the time limit as they go out in the generateContent call.
@@ -446,24 +456,59 @@ fn job_page_output_placement() {
     check!(inserts.len() == 1 && inserts[0].after_page_id == 0 && inserts[0].name == "Background brief");
 }
 
-fn marks_blocks_number_sources() {
+fn marks_blocks_list_only_grounding_sources() {
     let items = vec![
-        AnswerItem { n: 4, question: "What?".into(), quote: "q".into(), answer: "First.\n\nSecond.".into(), cites: vec![2, 0] },
-        AnswerItem { n: 5, question: String::new(), quote: "the quote".into(), answer: "- bullet".into(), cites: vec![0, 9] },
+        AnswerItem { n: 4, question: "What?".into(), quote: "q".into(), answer: "First.\n\nSecond.".into() },
+        AnswerItem { n: 5, question: String::new(), quote: "the quote".into(), answer: "- bullet".into() },
     ];
     let src = |t: &str| Source { title: t.into(), uri: format!("https://example.com/{t}") };
     let sources = vec![src("A"), src("B"), src("C")];
     let blocks = ai_marks_blocks(&items, &sources, &["q one".to_string()]);
+    // no [n] markers on the answers
     check!(blocks[0] == Block::Heading("4. What?".into()));
-    check!(blocks[1] == Block::Para("First.".into()) && blocks[2] == Block::Para("Second. [1][2]".into()));
-    check!(blocks[3] == Block::Heading("5. the quote".into()) && blocks[4] == Block::Bullet("bullet [2]".into()));
+    check!(blocks[1] == Block::Para("First.".into()) && blocks[2] == Block::Para("Second.".into()));
+    check!(blocks[3] == Block::Heading("5. the quote".into()) && blocks[4] == Block::Bullet("bullet".into()));
     check!(blocks[5] == Block::Searched(vec!["q one".into()]));
-    // only the cited sources, numbered from 1 in order of first citation; an index out of range is dropped
-    check!(blocks[6] == Block::Sources(vec![(1, "C".into(), "https://example.com/C".into()), (2, "A".into(), "https://example.com/A".into())]));
+    // every grounding source once at the end, numbered from 1
+    check!(blocks[6] == Block::Sources(vec![(1, "A".into(), "https://example.com/A".into()), (2, "B".into(), "https://example.com/B".into()), (3, "C".into(), "https://example.com/C".into())]));
     check!(blocks.len() == 7);
-    // nothing searched, nothing cited: neither block
-    let plain = vec![AnswerItem { n: 1, question: "Q".into(), quote: String::new(), answer: "A".into(), cites: vec![] }];
-    check!(ai_marks_blocks(&plain, &sources, &[]) == vec![Block::Heading("1. Q".into()), Block::Para("A".into())]);
+    // no grounding: neither block
+    check!(ai_marks_blocks(&items, &[], &[]) == vec![
+        Block::Heading("4. What?".into()),
+        Block::Para("First.".into()),
+        Block::Para("Second.".into()),
+        Block::Heading("5. the quote".into()),
+        Block::Bullet("bullet".into()),
+    ]);
+}
+
+/// The two real answers, as the transport reads them: the default-thinking run searched and has grounding
+/// metadata; the thinking-low run did not search (its JSON `sources` are the model's own, and shown nowhere).
+fn marks_blocks_from_real_answers() {
+    use grimoire::ai_gemini::parse_response;
+    let items = vec![
+        AnswerItem { n: 1, question: "What is a snap election?".into(), quote: "snap elections".into(), answer: "An election called earlier than scheduled.".into() },
+        AnswerItem { n: 2, question: "Which ones?".into(), quote: "three center-left governments".into(), answer: "Denmark, Lithuania and Malta.".into() },
+    ];
+    let searched = parse_response(200, real_fixture("resp_real_default.json").as_bytes()).unwrap();
+    check!(searched.sources.len() == 2 && searched.queries.len() == 1);
+    let blocks = ai_marks_blocks(&items, &searched.sources, &searched.queries);
+    check!(blocks.len() == 6);
+    check!(blocks[4] == Block::Searched(vec!["center-left governments in the EU 2024 Germany Malta Denmark".into()]));
+    let Block::Sources(list) = &blocks[5] else {
+        check!(false);
+        return;
+    };
+    check!(list.len() == 2 && list[0].0 == 1 && list[1].0 == 2);
+    check!(list[0].1 == "arabnews.com" && list[0].2.starts_with("https://vertexaisearch.cloud.google.com/grounding-api-redirect/"));
+    check!(list[1].1 == "vreme.com");
+    check!(list.iter().map(|s| (s.1.clone(), s.2.clone())).collect::<Vec<_>>() == searched.sources.iter().map(|s| (s.title.clone(), s.uri.clone())).collect::<Vec<_>>());
+    // no search ran: no Searched line and no Sources block, though the model's JSON lists a source
+    let plain = parse_response(200, real_fixture("resp_real_low.json").as_bytes()).unwrap();
+    check!(plain.sources.is_empty() && plain.queries.is_empty() && plain.text.contains("\"sources\""));
+    let blocks = ai_marks_blocks(&items, &plain.sources, &plain.queries);
+    check!(blocks.len() == 4);
+    check!(!blocks.iter().any(|b| matches!(b, Block::Sources(_) | Block::Searched(_))));
 }
 
 fn cap_blocks() {
@@ -1015,7 +1060,8 @@ fn test_ask_job() {
     run!(job_thinking_and_timeout);
     run!(job_nothing_new_makes_no_call);
     run!(job_page_output_placement);
-    run!(marks_blocks_number_sources);
+    run!(marks_blocks_list_only_grounding_sources);
+    run!(marks_blocks_from_real_answers);
     run!(cap_blocks);
     run!(no_key_unavailable);
     run!(job_whole_book_uploads_pdf);
