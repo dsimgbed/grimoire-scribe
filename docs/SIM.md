@@ -1014,6 +1014,19 @@ hold, move away from the track, select 0.30, catch up and track directly within 
 band, resume fine control on either side, release without a jump and check the saved value.
 `penset.tab` is the tab shown (`pencil`, `eraser`, ... as `editor.tool` names them).
 
+Where a drawing tool's thirteen sliders would get less than 72 px each (sideways on a Scribe, either way
+at 1404x1872), Pen feel keeps its rows at 90 px or more and pages them (#362): upright under a smaller
+curve and pad, sideways in a column right of them, the page arrows at the foot's right. `penset.fit` is
+`roomy` (the layout it always had), `stacked` or `columns`; `penset.rows` the slider rows shown,
+`penset.row_h` the height each is given, `penset.page` the page shown of how many (`1/2`);
+`penset.ui_at.X.Y` names the control at a point (`back`, `close`, `tab.TOOL`, `reset`, `pad`, `clear`,
+`slider.PARAM` by its settings.ini key, `eraser.N`, `prev`, `next`; empty for none: check a tap there
+first); `penset.clash` lists the controls, the curve, the readout and the Eraser row's note that overlap
+one another or leave the screen, as `a/b` or `a/screen` (empty for none); `penset.title_cut` is 1 while
+the title as drawn is cut short (in Gothic a long one takes a smaller step, as Classic's does).
+z_penfeel_small_1 to _6 check them at 1404x1872, upright, sideways, from a notebook and in Spanish,
+Polish and Japanese.
+
 ### Smart-shape probes
 
 `settings.shapes` and `settings.shape_hold_ms` report the saved controls. `editor.shape_preview` reports the lowercase kind while
