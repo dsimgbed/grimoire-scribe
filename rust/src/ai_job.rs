@@ -829,7 +829,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             let mut marks_here = Vec::new();
             for it in its {
                 shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone() });
-                marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0 });
+                marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0, quote: it.quote.clone() });
                 n += 1;
             }
             let blocks = ai_marks_blocks(&shown, &answer.sources, &answer.queries);
@@ -863,15 +863,32 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
 
 // ---- the result file ----
 
+/// `n,page,x0,y0,x1,y1[,hex of the quote]` joined by `;` (the quote in hex so no separator can break the line).
 fn items_text(items: &[MarkItem]) -> String {
-    items.iter().map(|i| format!("{},{},{},{},{},{}", i.n, i.page_id, i.box_k[0], i.box_k[1], i.box_k[2], i.box_k[3])).collect::<Vec<_>>().join(";")
+    items
+        .iter()
+        .map(|i| {
+            let mut t = format!("{},{},{},{},{},{}", i.n, i.page_id, i.box_k[0], i.box_k[1], i.box_k[2], i.box_k[3]);
+            if !i.quote.is_empty() {
+                t.push(',');
+                t.push_str(&hex_encode(&i.quote));
+            }
+            t
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn items_parse(s: &str) -> Vec<MarkItem> {
     s.split(';')
         .filter_map(|t| {
-            let f: Vec<u32> = t.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<u32>>>()?;
-            (f.len() == 6).then(|| MarkItem { n: f[0], page_id: f[1], box_k: clamp_box([f[2].min(1000) as i32, f[3].min(1000) as i32, f[4].min(1000) as i32, f[5].min(1000) as i32]), answer_page_id: 0 })
+            let all: Vec<&str> = t.split(',').map(str::trim).collect();
+            if all.len() != 6 && all.len() != 7 {
+                return None;
+            }
+            let f: Vec<u32> = all[..6].iter().map(|x| x.parse().ok()).collect::<Option<Vec<u32>>>()?;
+            let quote = all.get(6).and_then(|h| hex_decode(h)).unwrap_or_default();
+            Some(MarkItem { n: f[0], page_id: f[1], box_k: clamp_box([f[2].min(1000) as i32, f[3].min(1000) as i32, f[4].min(1000) as i32, f[5].min(1000) as i32]), answer_page_id: 0, quote })
         })
         .collect()
 }
@@ -1165,7 +1182,7 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
                 state.answer_pages.insert(pid, ins.after_page_id);
                 for it in &ins.items {
                     state.items.retain(|o| o.n != it.n);
-                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid });
+                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
                     state.next_n = state.next_n.max(it.n.saturating_add(1));
                 }
             }

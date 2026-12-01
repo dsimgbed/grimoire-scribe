@@ -610,6 +610,8 @@ pub struct MarkItem {
     /// x0, y0, x1, y1 in 0..=1000 page units (x scaled by 1000/w, y by 1000/h)
     pub box_k: [u16; 4],
     pub answer_page_id: u32,
+    /// the marked text as the model quoted it (empty when unknown: a state written before quotes were kept)
+    pub quote: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -713,10 +715,12 @@ pub fn pages_with_new_marks(a: &NotebookAnswers, pages: &[(u32, u64)]) -> Vec<u3
         .collect()
 }
 
-const ANSWERED_GROW_K: i32 = 15;
+const ANSWERED_GROW_K: i32 = 25;
 
-/// True when at least 60% of the stroke's box lies inside some answered mark's box on `page_id`, that box
-/// grown by 15 units. A stroke with no width or height (a straight line) counts as one unit thick.
+/// True when the stroke's box touches some answered mark's box on `page_id`, that box grown by 25 units. A
+/// model's box often covers only part of a mark (the "?" and not the circle round the text), so a stroke that
+/// merely reaches the box counts: the rest of the mark stays black otherwise and reads as new. A stroke with no
+/// width or height (a straight line) counts as one unit thick.
 pub fn stroke_is_answered(a: &NotebookAnswers, page_id: u32, stroke_bounds_k: [u16; 4]) -> bool {
     let s = stroke_bounds_k.map(|v| v as i64);
     let (sw, sh) = ((s[2] - s[0]).max(1), (s[3] - s[1]).max(1));
@@ -726,7 +730,7 @@ pub fn stroke_is_answered(a: &NotebookAnswers, page_id: u32, stroke_bounds_k: [u
         let (gx0, gy0, gx1, gy1) = (g[0] - grow, g[1] - grow, g[2] + grow, g[3] + grow);
         let iw = (s[0] + sw).min(gx1) - s[0].max(gx0);
         let ih = (s[1] + sh).min(gy1) - s[1].max(gy0);
-        iw > 0 && ih > 0 && iw * ih * 10 >= sw * sh * 6
+        iw > 0 && ih > 0
     })
 }
 
@@ -750,6 +754,20 @@ pub fn badge_rects(a: &NotebookAnswers, page_id: u32, w: i32, h: i32, dpi: f32) 
             (it.n, Rect::new(x, y, d, d))
         })
         .collect()
+}
+
+/// A quote as lower-case hex of its UTF-8 bytes: no comma, newline or `=` can break the item line.
+pub fn hex_encode(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text `hex_encode` made; None for anything else.
+pub fn hex_decode(h: &str) -> Option<String> {
+    if h.len() % 2 != 0 || !h.is_ascii() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect();
+    String::from_utf8(bytes?).ok()
 }
 
 const ANSWERS_FILE_MAX: usize = 4 << 20;
@@ -813,12 +831,12 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
             "items" if k == "item" => {
                 let f: Vec<&str> = v.split(',').map(str::trim).collect();
                 let num = |i: usize| f.get(i).and_then(|x| x.parse::<u32>().ok());
-                if f.len() == 7 {
+                if f.len() == 7 || f.len() == 8 {
                     if let (Some(n), Some(page_id), Some(x0), Some(y0), Some(x1), Some(y1), Some(answer_page_id)) =
                         (num(0), num(1), num(2), num(3), num(4), num(5), num(6))
                     {
                         let box_k = clamp_box([x0.min(1000) as i32, y0.min(1000) as i32, x1.min(1000) as i32, y1.min(1000) as i32]);
-                        a.items.push(MarkItem { n, page_id, box_k, answer_page_id });
+                        a.items.push(MarkItem { n, page_id, box_k, answer_page_id, quote: f.get(7).and_then(|h| hex_decode(h)).unwrap_or_default() });
                     }
                 }
             }
@@ -848,7 +866,12 @@ pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     out.push_str("\n[items]\n");
     for it in &a.items {
         let b = it.box_k;
-        out.push_str(&format!("item={},{},{},{},{},{},{}\n", it.n, it.page_id, b[0], b[1], b[2], b[3], it.answer_page_id));
+        out.push_str(&format!("item={},{},{},{},{},{},{}", it.n, it.page_id, b[0], b[1], b[2], b[3], it.answer_page_id));
+        if !it.quote.is_empty() {
+            out.push(',');
+            out.push_str(&hex_encode(&it.quote));
+        }
+        out.push('\n');
     }
     out.push_str("\n[stats]\n");
     let mut sts: Vec<(&u32, &(u64, i64))> = a.stats.iter().collect();

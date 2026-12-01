@@ -153,7 +153,7 @@ fn png_roundtrip() {
 // ---- answer state ----
 
 fn item(n: u32, page_id: u32, box_k: [u16; 4], answer_page_id: u32) -> MarkItem {
-    MarkItem { n, page_id, box_k, answer_page_id }
+    MarkItem { n, page_id, box_k, answer_page_id, quote: String::new() }
 }
 
 fn sample_state() -> NotebookAnswers {
@@ -163,6 +163,7 @@ fn sample_state() -> NotebookAnswers {
     a.items.push(item(2, 3, [100, 200, 300, 400], 9));
     a.items.push(item(1, 3, [0, 0, 1000, 1000], 9));
     a.items.push(item(3, 7, [5, 6, 7, 8], 10));
+    a.items[0].quote = "snap, elections\nsecond line = \"x\"; ünï 日本".into();
     a.answer_pages.insert(9, 3);
     a.answer_pages.insert(10, 7);
     a.pictures.insert(0x1234);
@@ -202,6 +203,25 @@ fn state_roundtrip() {
     std::fs::write(ai.join("answers/20261201-131649-bad0.ini"), "next_n=1\n[items]\nitem=5,1,1,2,3,4,8\nitem=junk\n[fingerprints]\nx=y\n").unwrap();
     let b = answers_load(ai, "20261201-131649-bad0");
     check!(b.items == vec![item(5, 1, [1, 2, 3, 4], 8)] && b.next_n == 6 && b.fingerprints.is_empty());
+}
+
+fn quote_roundtrip() {
+    let dir = tl_tmp();
+    let ai = std::path::Path::new(&dir);
+    // with a quote full of line-format characters, and without one
+    let a = sample_state();
+    check!(a.items[0].quote.contains(',') && a.items[0].quote.contains('\n') && a.items[1].quote.is_empty());
+    check!(answers_save(ai, "20261201-131649-q001", &a) == 0);
+    let text = std::fs::read_to_string(ai.join("answers/20261201-131649-q001.ini")).unwrap();
+    // (an item without a quote is the old 7-field line; with one, one more field that is hex)
+    check!(text.lines().filter(|l| l.starts_with("item=")).all(|l| l.split(',').count() <= 8) && text.contains("item=1,3,0,0,1000,1000,9\n"));
+    let b = answers_load(ai, "20261201-131649-q001");
+    check!(b == a && b.items[0].quote == a.items[0].quote && b.items[1].quote.is_empty());
+    // a state file from before quotes load with empty quotes; a damaged quote field is dropped, the item kept
+    std::fs::write(ai.join("answers/20261201-131649-q002.ini"), "next_n=1\n[items]\nitem=5,1,1,2,3,4,8\nitem=6,1,1,2,3,4,8,zz\nitem=7,1,1,2,3,4,8,6162\n").unwrap();
+    let c = answers_load(ai, "20261201-131649-q002");
+    check!(c.items.len() == 3 && c.items[0].quote.is_empty() && c.items[1].quote.is_empty() && c.items[2].quote == "ab");
+    check!(hex_decode(&hex_encode("é, \n")) == Some("é, \n".to_string()) && hex_decode("abc").is_none() && hex_decode("ff").is_none());
 }
 
 fn stats_roundtrip() {
@@ -275,12 +295,15 @@ fn fingerprint_follows_ink() {
 fn answered_stroke_rule() {
     let mut a = NotebookAnswers::default();
     a.items.push(item(1, 4, [400, 400, 600, 500], 9));
-    // grown by 15, the box covers x 385..615, y 385..515
+    // grown by 25, the box covers x 375..625, y 375..525; a stroke counts when its box touches that
     check!(stroke_is_answered(&a, 4, [450, 420, 550, 480])); // fully inside
-    check!(stroke_is_answered(&a, 4, [535, 420, 635, 480])); // 80 of 100 across inside
-    check!(!stroke_is_answered(&a, 4, [585, 420, 685, 480])); // 30 of 100 across inside
+    check!(stroke_is_answered(&a, 4, [535, 420, 635, 480])); // partly inside
+    check!(stroke_is_answered(&a, 4, [620, 420, 720, 480])); // only 5 units across inside: a circle's edge
+    check!(stroke_is_answered(&a, 4, [380, 300, 420, 380])); // the "?" above a circle that reaches into the margin
+    check!(!stroke_is_answered(&a, 4, [630, 420, 730, 480])); // clear of the grown box
+    check!(!stroke_is_answered(&a, 4, [450, 530, 550, 600])); // clear below it
     check!(!stroke_is_answered(&a, 5, [450, 420, 550, 480])); // the same box on another page
-    check!(!stroke_is_answered(&a, 4, [800, 800, 900, 900]));
+    check!(!stroke_is_answered(&a, 4, [800, 800, 900, 900])); // far away stays black
     // a straight pen line (no height) inside counts; one outside does not
     check!(stroke_is_answered(&a, 4, [450, 450, 550, 450]));
     check!(!stroke_is_answered(&a, 4, [450, 700, 550, 700]));
@@ -330,6 +353,7 @@ fn test_ask_answers() {
     run!(new_marks_by_fingerprint);
     run!(nothing_found_still_recorded);
     run!(fingerprint_follows_ink);
+    run!(quote_roundtrip);
     run!(answered_stroke_rule);
     run!(items_out_of_range_are_clamped);
     run!(badge_stays_on_page);

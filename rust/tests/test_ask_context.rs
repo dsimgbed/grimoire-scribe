@@ -514,7 +514,7 @@ fn parts_grey_answered() {
     check!(store_save_page(&nb, 1, &p) == 0);
     let mut a = NotebookAnswers::default();
     let bx = stroke_box_k(p.strokes[0].bbox, W, H);
-    a.items.push(MarkItem { n: 1, page_id: NOTES_PID, box_k: bx, answer_page_id: 9 });
+    a.items.push(MarkItem { n: 1, page_id: NOTES_PID, box_k: bx, answer_page_id: 9, quote: String::new() });
     check!(stroke_is_answered(&a, NOTES_PID, bx) && !stroke_is_answered(&a, NOTES_PID, stroke_box_k(p.strokes[1].bbox, W, H)));
     let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
     let work = root.join("work");
