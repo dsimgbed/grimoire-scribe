@@ -473,7 +473,7 @@ pub const MARKS_SCHEMA: &str = r#"{
         "type": "object",
         "properties": {
           "page": {"type": "integer"},
-          "box": {"type": "array", "description": "[ymin, xmin, ymax, xmax] around the mark, each 0 to 1000, from the top left of the page", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
+          "box": {"type": "array", "description": "[ymin, xmin, ymax, xmax] around the whole mark (its circle or bracket and any handwritten words), each 0 to 1000, from the top left of the page", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
           "quote": {"type": "string"},
           "question": {"type": "string"},
           "answer": {"type": "string"},
@@ -540,8 +540,8 @@ pages = new-marks
 context = nearby
 web = on
 prompt = You are helping a student who reads news and history PDFs on an e-ink tablet and marks
-  what they do not understand. The page images show the PDF with the reader's pen marks on top.
-  Marks in light grey are already answered: skip them. Pages without new marks are context only.
+  what they do not understand. The images show the PDF with the reader's pen marks on top.
+  Marks in light grey are already answered: skip them.
 
   Answer every unanswered mark. A mark is a question about the text it touches: a \"?\", a handwritten
   question, \"explain\" or \"need explanation\" (also bracketing several lines), or a bare circle with
@@ -554,8 +554,9 @@ prompt = You are helping a student who reads news and history PDFs on an e-ink t
   \"not sure\" rather than guess.
 
   Reply with JSON only: {\"items\": [...], \"sources\": [...]}. Each item has page (the page number
-  given for that image), box ([ymin, xmin, ymax, xmax] around the mark, each 0 to 1000, from the
-  top left), quote (the marked text), question (what was asked, in a few words), answer,
+  given for that image), box ([ymin, xmin, ymax, xmax], each 0 to 1000, around
+  the WHOLE mark: the circle, bracket or \"?\" and any handwritten words that belong to it), quote
+  (the marked text), question (what was asked), answer,
   source_kind and sources (positions, from 0, in the top-level sources list, whose entries have a
   title and a url). If there is nothing to answer, items and sources are empty.
 

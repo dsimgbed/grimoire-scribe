@@ -43,6 +43,11 @@ fn explain_prompt_counts_bare_circles() {
     }
     // the box order is Gemini's native one, said outright
     check!(p[0].prompt.contains("[ymin, xmin, ymax, xmax]") && p[0].prompt.contains("0 to 1000"));
+    // the box must enclose the whole mark: its circle, bracket or "?" and the words that belong to it
+    check!(p[0].prompt.contains("WHOLE mark") && p[0].prompt.contains("circle, bracket or \"?\"") && p[0].prompt.contains("handwritten words"));
+    // the rules around it are intact
+    check!(p[0].prompt.contains("Skip a mark you cannot read") && p[0].prompt.contains("are already answered: skip them"));
+    check!(p[0].prompt.contains("Never invent a source") && p[0].prompt.contains("source_kind (text, web or background)"));
 }
 
 fn bad_values_warn_and_skip() {
