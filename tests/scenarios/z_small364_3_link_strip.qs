@@ -28,7 +28,8 @@ wait 500
 action add-link
 wait 300
 expect editor.strip is new
-expect editor.ui_at.1300.1319 is strip.cancel
+# (where the strip's Cancel lands sideways depends on the toolbar's shape: the check is that it stays off it)
+expect editor.strip_clear is 1
 shot 02-strip-sideways
 tap panel library
 wait 600

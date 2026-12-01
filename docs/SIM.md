@@ -674,6 +674,7 @@ shows what the app holds.
 | `editor.picking` | `new` while the Pages view picks where a new link goes (Link to...'s Choose from the pages...), else empty (it no longer reads `had`: a link held on opens the long-press card) |
 | `editor.link_mode` | `1` while the link-making strip is up (after Add a link: armed, or drawing the lasso), else `0` |
 | `editor.strip` | `new` while the strip is up for a new link (armed or drawing the lasso), `redraw` while it is up for the card's Redraw the area, else `0` |
+| `editor.strip_clear` | while the strip is up: `1` when it stays off the toolbar, `0` when it is over it (whatever shape the toolbar takes: one column or two); empty with no strip (#364) |
 | `editor.lasso` | how many points the lasso being drawn holds (at most 4096), `0` otherwise |
 | `editor.link_area` | the area a new link waits to be given a target for (from the lasso's lift to the pick), `x y w h` in page px; empty otherwise |
 | `editor.undo_kind`, `editor.redo_kind` | the kind of step an undo (a redo) of the open page would apply: `add`, `erase`, `paper`, `clear` or `link`; empty for none |

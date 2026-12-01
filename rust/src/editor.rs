@@ -14410,6 +14410,12 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // The strip: 0, or new while it is up for a new link, redraw for the card's Redraw the area.
         let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
         csnprintf!(out, cap, "%s", if !on { "0" } else if s.lm.redraw.is_some() { "redraw" } else { "new" });
+    } else if key == "strip_clear" {
+        // While the strip is up: 1 when it stays off the toolbar (strip_rect), 0 when it is over it; empty
+        // with no strip. A script's check that holds whatever shape the toolbar takes (#364).
+        let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
+        let clear = rect_is_empty(s.panel) || !rect_overlaps(s.lm.strip, s.panel);
+        csnprintf!(out, cap, "%s", if !on { "" } else if clear { "1" } else { "0" });
     } else if key == "quicksize" {
         // The quick sizes card: the tool's name while it is up, 0 closed.
         if s.open && s.qs.open {
