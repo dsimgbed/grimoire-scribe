@@ -182,6 +182,14 @@ fn parse_errors() {
     );
     check!(err_of(400, &e(400, "Something else is wrong", "INVALID_ARGUMENT")) == GeminiError::Net(NetError::Http(400, "Something else is wrong".into())));
     check!(matches!(err_of(503, "not json at all"), GeminiError::Net(NetError::Http(503, _))));
+    // a deleted upload: a 403 or 404 that names the file is that, and no refused key
+    let gone = err_of(403, &e(403, "You do not have permission to access the File abc or it may not exist.", "PERMISSION_DENIED"));
+    check!(matches!(gone, GeminiError::Net(NetError::Http(403, _))) && gemini_file_gone(&gone) && !gemini_retryable(&gone));
+    check!(gemini_file_gone(&err_of(404, &e(404, "File files/abc not found", "NOT_FOUND"))));
+    check!(!gemini_file_gone(&err_of(400, &e(400, "Something else is wrong", "INVALID_ARGUMENT"))));
+    check!(!gemini_file_gone(&err_of(403, &e(403, "API key rejected", "PERMISSION_DENIED"))));
+    check!(!gemini_file_gone(&err_of(429, &e(429, "Resource has been exhausted: the file quota", "RESOURCE_EXHAUSTED"))));
+    check!(!gemini_file_gone(&err_of(503, &e(503, "file service unavailable", "UNAVAILABLE"))));
     match parse_response(200, &fixture("resp_blocked.json")) {
         Err(GeminiError::Blocked(why)) => check!(why == "PROHIBITED_CONTENT"),
         _ => check!(false),

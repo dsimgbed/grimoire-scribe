@@ -45,7 +45,13 @@ pub struct AskRequest {
 pub struct PendingInsert {
     pub after_page_id: u32,
     pub png: PathBuf,
+    /// The page's name. A page number that depends on where the notebook stands when the page goes in is
+    /// written `{p:N}` (N: the number the answered page had when the job ran): `ai_apply_pending` puts the
+    /// answered page's number at that moment there (`resolve_page_name`).
     pub name: String,
+    /// `bgimage_key` of the picture, worked out in the child so the UI thread need not decode it; None
+    /// (a result written by hand, or an older one): the apply decodes the picture itself.
+    pub bg_key: Option<u64>,
     /// the marks this page answers, with `answer_page_id` 0 (the page does not exist yet)
     pub items: Vec<MarkItem>,
 }
@@ -496,6 +502,42 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
     Ok(Marks { items, sources })
 }
 
+/// `bgimage_key` of a PNG as the editor will decode it (None when it does not decode).
+fn png_bg_key(png: &[u8]) -> Option<u64> {
+    let mut pic = BgPicture::default();
+    let mut why = "";
+    (bgimage_decode(png, &mut pic, &mut why) == 0).then(|| bgimage_key(&pic))
+}
+
+/// Marks a page number in a page's name that is only known as the page goes in (`PendingInsert::name`).
+fn page_token(n: i32) -> String {
+    format!("{{p:{n}}}")
+}
+
+/// `name` with each `{p:N}` replaced by the number (1-based) of page `after` in `nb` as it stands now; N when
+/// the page is gone.
+fn resolve_page_name(name: &str, nb: &NotebookInfo, after: u32) -> String {
+    let now = nb.page_ids.iter().position(|&p| p == after).map(|i| i as i64 + 1);
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(i) = rest.find("{p:") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 3..];
+        match tail.find('}').and_then(|j| tail[..j].parse::<i64>().ok().map(|n| (j, n))) {
+            Some((j, was)) => {
+                out.push_str(&now.unwrap_or(was).to_string());
+                rest = &tail[j + 1..];
+            }
+            None => {
+                out.push_str("{p:");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Typesets `blocks` into pictures in the work dir and lists them as inserts after `after`. `k` numbers the
 /// picture files across the whole run.
 fn make_inserts(work: &Path, blocks: &[Block], size: (i32, i32), dpi: f32, k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, Stop> {
@@ -511,7 +553,7 @@ fn make_inserts(work: &Path, blocks: &[Block], size: (i32, i32), dpi: f32, k: &m
         let path = work.join(format!("answer-{k}.png"));
         std::fs::write(&path, &png).map_err(|e| fail("setup", format!("cannot write an answer picture: {e}")))?;
         let name = if i == 0 { name.to_string() } else { format!("{name} ({})", i + 1) };
-        out.push(PendingInsert { after_page_id: after, png: path, name, items: items.take().unwrap_or_default() });
+        out.push(PendingInsert { after_page_id: after, png: path, name, bg_key: png_bg_key(&png), items: items.take().unwrap_or_default() });
     }
     Ok(out)
 }
@@ -590,24 +632,123 @@ fn b64_len(n: u64) -> u64 {
 /// base64 makes them 4/3 as big, with a little left for the text and the JSON around them.
 const INLINE_RAW_MAX: u64 = INLINE_MAX_BYTES / 4 * 3 - (64 << 10);
 
+/// Room kept in the 20 MB body for the text parts, the JSON around the parts and the generation settings.
+const BODY_HEADROOM: u64 = 256 << 10;
+
 /// Whether a PDF part has to go through the Files API: a whole book always, any other PDF when it would push
 /// the inline request over its limit. Both sizes are raw file bytes (`inline_bytes` is what the pictures and
-/// the PDFs before it take); the limit is checked on their base64 size.
+/// the PDFs before it take); the limit is checked on their base64 size, with `BODY_HEADROOM` left for the rest.
 pub fn pdf_needs_upload(inline_bytes: u64, pdf_len: u64, whole_book: bool) -> bool {
-    whole_book || b64_len(inline_bytes).saturating_add(b64_len(pdf_len)) > INLINE_MAX_BYTES
+    whole_book || b64_len(inline_bytes).saturating_add(b64_len(pdf_len)).saturating_add(BODY_HEADROOM) > INLINE_MAX_BYTES
 }
 
-fn upload_big_pdfs(net: &AiNet, parts: Vec<Part>, whole_book: Option<&Path>) -> Result<Vec<Part>, GeminiError> {
+// ---- uploaded files, kept for reuse ----
+
+/// `<ai_dir>/files.tsv`: the PDFs already in the Files API. One row per file: identity, upload time (unix
+/// seconds), uri, mime type.
+const FILE_CACHE: &str = "files.tsv";
+/// A file is reused while younger than this; the API deletes files after 48 h, and an upload that is nearly
+/// that old might go before the request that names it reaches the model.
+const FILE_REUSE_S: i64 = 46 * 3600;
+const FILE_KEEP_S: i64 = 48 * 3600;
+const FILE_ROWS_MAX: usize = 16;
+
+struct CachedFile {
+    id: String,
+    at: i64,
+    file: FileRef,
+}
+
+struct FileCache {
+    path: PathBuf,
+    rows: Vec<CachedFile>,
+}
+
+/// What names a PDF: its path, size and modification time (a book edited or replaced is another file).
+fn file_identity(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Some(tsv_cell(&format!("{}|{}|{}", p.display(), m.len(), mtime)))
+}
+
+impl FileCache {
+    /// Reads the cache, leaving out what the API has deleted by `now`.
+    fn load(env: &AiEnv, now: i64) -> FileCache {
+        let path = env.ai_dir.join(FILE_CACHE);
+        let mut rows = Vec::new();
+        if let Some(b) = read_file_max(&path.to_string_lossy(), 1 << 20) {
+            for l in String::from_utf8_lossy(&b).lines() {
+                let c: Vec<&str> = l.split('\t').collect();
+                let (Some(&id), Some(&at), Some(&uri), Some(&mime)) = (c.first(), c.get(1), c.get(2), c.get(3)) else { continue };
+                let Ok(at) = at.parse::<i64>() else { continue };
+                if uri.is_empty() || now.saturating_sub(at) >= FILE_KEEP_S {
+                    continue;
+                }
+                rows.push(CachedFile { id: id.to_string(), at, file: FileRef { uri: uri.to_string(), mime: mime.to_string() } });
+            }
+        }
+        FileCache { path, rows }
+    }
+
+    fn save(&self) {
+        let mut t = String::new();
+        for r in &self.rows {
+            t.push_str(&format!("{}\t{}\t{}\t{}\n", r.id, r.at, tsv_cell(&r.file.uri), tsv_cell(&r.file.mime)));
+        }
+        if write_file_atomic(&self.path.to_string_lossy(), t.as_bytes()) != 0 {
+            qlog!("ask: cannot write %s", FILE_CACHE);
+        }
+    }
+
+    /// The upload of the file `id`, when it is young enough to use.
+    fn find(&self, id: &str, now: i64) -> Option<FileRef> {
+        self.rows.iter().find(|r| r.id == id && (0..FILE_REUSE_S).contains(&now.saturating_sub(r.at))).map(|r| r.file.clone())
+    }
+
+    fn put(&mut self, id: &str, now: i64, file: &FileRef) {
+        self.rows.retain(|r| r.id != id);
+        self.rows.push(CachedFile { id: id.to_string(), at: now, file: file.clone() });
+        let extra = self.rows.len().saturating_sub(FILE_ROWS_MAX);
+        self.rows.drain(..extra);
+        self.save();
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.rows.retain(|r| r.id != id);
+        self.save();
+    }
+}
+
+/// The PDF parts that go through the Files API are uploaded, unless the cache holds the same file young
+/// enough (`fresh`: upload them all again). The ids of the files that were taken from the cache are returned
+/// too: when the API rejects one of those, the caller forgets them and tries again with `fresh`.
+fn upload_big_pdfs(net: &AiNet, cache: &mut FileCache, parts: Vec<Part>, whole_book: Option<&Path>, now: i64, fresh: bool) -> Result<(Vec<Part>, Vec<String>), GeminiError> {
     let len_of = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let mut inline: u64 = parts.iter().map(|p| if let Part::Png(f) = p { len_of(f) } else { 0 }).sum();
     let mut out = Vec::with_capacity(parts.len());
+    let mut reused = Vec::new();
     for part in parts {
         match part {
             Part::Pdf(path) => {
                 let len = len_of(&path);
                 if pdf_needs_upload(inline, len, whole_book == Some(path.as_path())) {
-                    qlog!("ask: uploading the source PDF (%u bytes)", len as u32);
-                    let f = gemini_upload_file(net, &path, "application/pdf", "grimoire-ask.pdf")?;
+                    let id = file_identity(&path);
+                    let cached = id.as_deref().filter(|_| !fresh).and_then(|i| cache.find(i, now).map(|f| (i.to_string(), f)));
+                    let f = match cached {
+                        Some((i, f)) => {
+                            qlog!("ask: the source PDF is already uploaded (%u bytes)", len as u32);
+                            reused.push(i);
+                            f
+                        }
+                        None => {
+                            qlog!("ask: uploading the source PDF (%u bytes)", len as u32);
+                            let f = gemini_upload_file(net, &path, "application/pdf", "grimoire-ask.pdf")?;
+                            if let Some(i) = &id {
+                                cache.put(i, now, &f);
+                            }
+                            f
+                        }
+                    };
                     out.push(Part::FileUri { uri: f.uri, mime: f.mime });
                 } else {
                     inline += len;
@@ -617,7 +758,7 @@ fn upload_big_pdfs(net: &AiNet, parts: Vec<Part>, whole_book: Option<&Path>) -> 
             other => out.push(other),
         }
     }
-    Ok(out)
+    Ok((out, reused))
 }
 
 struct Ran {
@@ -645,9 +786,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let answers = answers_load(&env.ai_dir, nb_id);
     let at = nb.page_ids.iter().position(|&p| p == req.at_page_id).unwrap_or(0) as i32;
     let mut plan = plan_ask(&nb, at, preset, req.pages, req.context, &settings, &answers);
-    resolve_source_pdf(&nb, &mut plan, &docs_dir());
+    // (the source PDF is looked for only for a whole book, or when the context pictures turn out too big)
+    let pdf_path_file = env.ai_dir.join("sources").join(format!("{nb_id}.path"));
+    resolve_source_pdf_cached(&nb, &mut plan, &docs_dir(), Some(&pdf_path_file));
     work.fresh()?;
-    let built = build_parts_report(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
+    let built = build_parts_report_with(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }, &|| source_pdf_of(&nb, &docs_dir(), Some(&pdf_path_file))).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0 });
     }
@@ -655,10 +798,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         return Err(fail("cap", ""));
     }
     let net = AiNet { curl: env.curl.clone(), key: key.clone(), work_dir: work.dir.clone() };
-    let parts = upload_big_pdfs(&net, built.parts, plan.whole_book.as_deref()).map_err(gem_stop)?;
+    let mut files = FileCache::load(env, now);
+    let (parts, reused) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
     let model = model_for(preset, &settings).to_string();
     let marks = preset.output == OutputKind::Marks;
-    let greq = GeminiRequest {
+    let mut greq = GeminiRequest {
         model: model.clone(),
         system: preset.prompt.clone(),
         parts,
@@ -667,7 +811,20 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         thinking: None,
         max_output_tokens: MAX_OUT_TOKENS,
     };
-    let answer = gemini_generate(&net, &greq).map_err(gem_stop)?;
+    let mut result = gemini_generate(&net, &greq);
+    // A file taken from the cache that the API no longer has (deleted early, or never kept): uploaded again, once.
+    if let (Err(e), false) = (&result, reused.is_empty()) {
+        if gemini_file_gone(e) {
+            qlog!("ask: the API no longer has the uploaded PDF; uploading it again");
+            for id in &reused {
+                files.forget(id);
+            }
+            let (parts, _) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, true).map_err(gem_stop)?;
+            greq.parts = parts;
+            result = gemini_generate(&net, &greq);
+        }
+    }
+    let answer = result.map_err(gem_stop)?;
     // The tokens are spent, whatever the answer turns out to be. (When the search-then-schema fallback runs
     // and its second call fails, gemini_generate returns the error alone: the first call's tokens are not
     // known here and the row is missing. Accepted undercount.)
@@ -703,7 +860,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             }
             let blocks = ai_marks_blocks(&shown, &found.sources, &answer.queries);
             // TRANSLATORS: the name of the page an answer is put on, in the page list; %d is the page it answers (a number)
-            let name = cformat!(tr("Answers · p.%d"), page.index + 1);
+            let name = tr("Answers · p.%d").replacen("%d", &page_token(page.index + 1), 1);
             inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);
         }
     } else {
@@ -719,7 +876,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         }
         let label = cut_chars(&preset.label, 60);
         let (after, name) = match preset.placement {
-            Placement::After => (nb.page_ids.get(at as usize).copied().unwrap_or(0), format!("{label} · p.{}", at + 1)),
+            Placement::After => (nb.page_ids.get(at as usize).copied().unwrap_or(0), format!("{label} · p.{}", page_token(at + 1))),
             Placement::BeforeDocument => (0, label),
         };
         inserts = make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, after, &name, Vec::new())?;
@@ -757,6 +914,9 @@ fn write_result(env: &AiEnv, nb_id: &str, o: &AskOutcome, sent: u32) -> i32 {
                 v.push(kv(&format!("insert.{i}.png"), ins.png.to_string_lossy()));
                 v.push(kv(&format!("insert.{i}.name"), ins.name.clone()));
                 v.push(kv(&format!("insert.{i}.items"), items_text(&ins.items)));
+                if let Some(k) = ins.bg_key {
+                    v.push(kv(&format!("insert.{i}.key"), format!("{k:x}")));
+                }
             }
             v.push(kv("pages", pages.len().to_string()));
             for (i, p) in pages.iter().enumerate() {
@@ -785,7 +945,8 @@ fn read_result(env: &AiEnv, nb_id: &str) -> Option<(AskOutcome, u32)> {
                 if png.is_empty() {
                     continue;
                 }
-                inserts.push(PendingInsert { after_page_id: after, png: PathBuf::from(png), name: get(&format!("insert.{i}.name")).to_string(), items: items_parse(get(&format!("insert.{i}.items"))) });
+                let bg_key = u64::from_str_radix(get(&format!("insert.{i}.key")), 16).ok();
+                inserts.push(PendingInsert { after_page_id: after, png: PathBuf::from(png), name: get(&format!("insert.{i}.name")).to_string(), bg_key, items: items_parse(get(&format!("insert.{i}.items"))) });
             }
             let mut pages = Vec::new();
             for i in 0..num("pages").min(100_000) {
@@ -884,6 +1045,15 @@ pub fn ai_is_answer_paper(nb: &NotebookInfo, paper: PaperKind) -> bool {
     env.ai_dir.is_dir() && answers_load(&env.ai_dir, nb.id.as_str()).pictures.contains(&paper_image_id(paper))
 }
 
+/// Whether `bytes` start like a PNG with a header of a sane size (a cheap check, no decoding).
+fn png_looks_made(b: &[u8]) -> bool {
+    if b.len() < 33 || !b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) || &b[12..16] != b"IHDR" {
+        return false;
+    }
+    let dim = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    (1..=8192).contains(&dim(16)) && (1..=8192).contains(&dim(20))
+}
+
 /// The largest answer picture taken (a typeset page is some 100 KB).
 const PNG_MAX: u64 = 32 << 20;
 
@@ -920,18 +1090,23 @@ fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, in
         }
         Err(e) => return Err(name(&e)),
     };
-    let mut pic = BgPicture::default();
-    let mut why = "";
-    match bgimage_decode(&bytes, &mut pic, &mut why) {
-        0 => {}
-        -2 => return Err(format!("{}: out of memory", ins.png.display())),
-        _ => {
-            qlog!("ask: answer picture %s does not decode (%s); left out", ins.png.to_string_lossy().as_ref(), why);
-            return Ok(Applied::Skipped);
+    // (the child worked the key out; a picture with no key, or one that no longer looks like the PNG it made, is decoded here)
+    let key = match ins.bg_key.filter(|_| png_looks_made(&bytes)) {
+        Some(k) => k,
+        None => {
+            let mut pic = BgPicture::default();
+            let mut why = "";
+            match bgimage_decode(&bytes, &mut pic, &mut why) {
+                0 => {}
+                -2 => return Err(format!("{}: out of memory", ins.png.display())),
+                _ => {
+                    qlog!("ask: answer picture %s does not decode (%s); left out", ins.png.to_string_lossy().as_ref(), why);
+                    return Ok(Applied::Skipped);
+                }
+            }
+            bgimage_key(&pic)
         }
-    }
-    let key = bgimage_key(&pic);
-    drop(pic);
+    };
     let mut ix = BgIndex::default();
     let (mut id, mut added) = (0u32, false);
     if mkdir_p(bgdir) != 0 || bgindex_load(bgdir, &mut ix) != 0 || bgindex_claim(&mut ix, bgdir, key, &mut id, &mut added) != 0 {
@@ -1009,7 +1184,8 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
                 added += new as u32;
                 prev = Some((ins.after_page_id, at));
                 if nav_name(&nav, pid).is_empty() {
-                    let _ = nav_set_name(&mut nav, pid, &ins.name);
+                    // (the number is the answered page's now, with the answers before this one already in)
+                    let _ = nav_set_name(&mut nav, pid, &resolve_page_name(&ins.name, nb, ins.after_page_id));
                 }
                 state.pictures.insert(paper_image_id(paper));
                 state.answer_pages.insert(pid, ins.after_page_id);

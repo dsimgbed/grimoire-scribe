@@ -268,7 +268,11 @@ fn parse_error(status: u16, body: &[u8]) -> GeminiError {
         String::from_utf8_lossy(head).into_owned()
     });
     let low = msg.to_lowercase();
-    if status == 401 || status == 403 || low.contains("api key not valid") || low.contains("api_key_invalid") {
+    // (a 403 that is about a file, as a deleted upload gets, is not a refused key)
+    let about_file = low.contains("file") && !low.contains("api key") && !low.contains("api_key");
+    if (status == 401 || status == 403) && about_file {
+        GeminiError::Net(NetError::Http(status, cut(msg.trim())))
+    } else if status == 401 || status == 403 || low.contains("api key not valid") || low.contains("api_key_invalid") {
         GeminiError::KeyRejected
     } else if status == 429 {
         GeminiError::Quota
@@ -629,6 +633,13 @@ pub fn gemini_upload_file_with_poll(
 
 /// Whether trying the same call again later can help: the network is down or slow, the quota is
 /// spent for now, or the server failed (5xx).
+/// Whether the API refused a request because a file it names (an uploaded PDF) is gone or no longer usable: a
+/// 4xx whose message mentions the file. (A 403 about a file that "may not exist" is how a deleted file is
+/// reported; `parse_error` keeps such a reply apart from a refused key.)
+pub fn gemini_file_gone(e: &GeminiError) -> bool {
+    matches!(e, GeminiError::Net(NetError::Http(status, msg)) if (400..500).contains(status) && *status != 429 && msg.to_lowercase().contains("file"))
+}
+
 pub fn gemini_retryable(e: &GeminiError) -> bool {
     match e {
         GeminiError::Net(NetError::NoNetwork) | GeminiError::Net(NetError::Timeout) | GeminiError::Quota => true,

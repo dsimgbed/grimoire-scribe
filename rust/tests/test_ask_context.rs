@@ -426,6 +426,41 @@ fn resolve_finds_hash_for_whole_book() {
     check!(matches!(&parts[0], Part::Text(t) if t.contains("whole source book")));
 }
 
+fn source_pdf_search_is_lazy_and_remembered() {
+    let (nb, root) = open_fixture("lazy");
+    let dir = root.join("notebooks").join("spain");
+    set_pdf_path(&dir, "/nonexistent/book.pdf");
+    let docs = root.join("docs");
+    write_sized(&docs.join("Spain.pdf"), 3000, 9);
+    let data = std::fs::read(docs.join("Spain.pdf")).unwrap();
+    std::fs::write(dir.join("source.ini"), record_line(&data)).unwrap();
+    let a = NotebookAnswers::default();
+    let s = AiSettings { nearby_radius: 2, ..AiSettings::default() };
+    // a question that does not need the book never searches for it
+    let mut plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+    resolve_source_pdf(&nb, &mut plan, &docs);
+    check!(plan.source_pdf.is_none() && plan.whole_book.is_none());
+    let looked = std::cell::Cell::new(0);
+    let find = || {
+        looked.set(looked.get() + 1);
+        source_pdf_of(&nb, &docs, None)
+    };
+    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w0"), &InlineBudget { max_bytes: u64::MAX, min_width: W }, &find).unwrap();
+    check!(looked.get() == 0 && !built.parts.iter().any(|p| matches!(p, Part::Pdf(_))));
+    // it does, when the context pictures do not fit and the PDF can take their place
+    let total: u64 = built.parts.iter().filter_map(|p| if let Part::Png(f) = p { std::fs::metadata(f).ok().map(|m| m.len()) } else { None }).sum();
+    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w1"), &InlineBudget { max_bytes: total - 1, min_width: W }, &find).unwrap();
+    check!(looked.get() == 1 && built.parts.iter().any(|p| matches!(p, Part::Pdf(f) if *f == docs.join("Spain.pdf"))));
+    // a path the search found is remembered: later asks use it with no search at all
+    let mem = root.join("ai/sources/spain.path");
+    check!(find_source_pdf_cached(&dir, &root, &docs, Some(&mem)) == Some(docs.join("Spain.pdf")));
+    check!(std::fs::read_to_string(&mem).unwrap().trim() == docs.join("Spain.pdf").to_string_lossy());
+    check!(find_source_pdf_cached(&dir, &root, &root.join("nowhere"), Some(&mem)) == Some(docs.join("Spain.pdf")));
+    // not once the file changed size or went
+    write_sized(&docs.join("Spain.pdf"), 3001, 9);
+    check!(find_source_pdf_cached(&dir, &root, &root.join("nowhere"), Some(&mem)).is_none());
+}
+
 fn stroke_at(pts: &[(f32, f32)], tool: ToolKind, mm: f32) -> Box<Stroke> {
     let mut tp = ToolParams::default();
     tool_params_default(tool, &mut tp);
@@ -621,6 +656,7 @@ fn test_ask_context() {
     run!(whole_book_needs_known_pdf);
     run!(find_pdf_by_hash);
     run!(resolve_finds_hash_for_whole_book);
+    run!(source_pdf_search_is_lazy_and_remembered);
     run!(parts_grey_answered);
     run!(estimate_matches_formula);
     run!(inline_limit_steps);

@@ -200,7 +200,9 @@ fn job_explain_done() {
     check!(inserts[0].items[0].box_k == [100, 200, 300, 260] && inserts[1].items[0].box_k == [10, 20, 30, 40]);
     check!(inserts[0].items[0].answer_page_id == 0);
     check!(inserts.iter().all(|i| is_png(&i.png) && i.png.starts_with(f.work())));
-    check!(inserts[0].name.contains("p.2") && inserts[1].name.contains("p.3"));
+    // (the page number is only known as the page goes in: the apply writes it)
+    check!(inserts[0].name.contains("p.{p:2}") && inserts[1].name.contains("p.{p:3}"));
+    check!(inserts.iter().all(|i| i.bg_key.is_some()));
     // every page that was sent is reported, with the ink it had
     check!(pages.len() == 2);
     check!(pages[0].page_id == 2 && pages[0].fingerprint == ink_of(&f.nb, 1));
@@ -377,7 +379,7 @@ fn job_page_output_placement() {
         return;
     };
     check!(inserts.len() == 1 && inserts[0].after_page_id == 2 && inserts[0].items.is_empty() && is_png(&inserts[0].png));
-    check!(inserts[0].name.starts_with("Check my notes") && inserts[0].name.contains("p.2"));
+    check!(inserts[0].name.starts_with("Check my notes") && inserts[0].name.contains("p.{p:2}"));
     check!(pages.iter().map(|p| p.page_id).collect::<Vec<_>>() == vec![2]);
     check!(f.usage().lines().next().unwrap().split('\t').nth(1) == Some("check-notes"));
     // before the first document page
@@ -464,16 +466,27 @@ fn no_key_unavailable() {
     check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("key") && f.calls().is_empty());
 }
 
-fn job_whole_book_uploads_pdf() {
-    let start = "HTTP/2 200\r\nx-goog-upload-url: https://up/1\r\n\r\n";
-    let file = "{\"file\":{\"name\":\"files/abc\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\",\"mimeType\":\"application/pdf\",\"state\":\"ACTIVE\"}}";
-    let f = fx("book", true, &[("", "200", "", start), (file, "200", "", ""), (&reply("{\"items\":[],\"sources\":[]}"), "200", "", "")]);
+const UPLOAD_START: &str = "HTTP/2 200\r\nx-goog-upload-url: https://up/1\r\n\r\n";
+const UPLOADED: &str = "{\"file\":{\"name\":\"files/abc\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\",\"mimeType\":\"application/pdf\",\"state\":\"ACTIVE\"}}";
+
+/// A fixture whose Zotero source is the tiny PDF, with a whole-book request written.
+fn book_fx(tag: &str, replies: &[(&str, &str, &str, &str)]) -> Fx {
+    let f = fx(tag, true, replies);
     let nbf = f.base.join("root/notebooks/spain/zotero_source.json");
     let t = std::fs::read_to_string(&nbf).unwrap();
     let from = t.find("\"pdf_local_path\":\"").unwrap() + "\"pdf_local_path\":\"".len();
     let to = from + t[from..].find('"').unwrap();
     std::fs::write(&nbf, format!("{}{}{}", &t[..from], tiny_pdf().display(), &t[to..])).unwrap();
     check!(ai_write_request(&f.env, &req("explain-marks", 1, PagesSel::ThisPage, ContextLevel::WholeBook)) == 0);
+    f
+}
+
+fn is_upload(call: &str) -> bool {
+    log_field(call, "url").contains("/upload/v1beta/files")
+}
+
+fn job_whole_book_uploads_pdf() {
+    let f = book_fx("book", &[("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&reply("{\"items\":[],\"sources\":[]}"), "200", "", "")]);
     let out = ai_run(&f.env, "spain", NOW);
     check!(matches!(out, AskOutcome::Done { .. }));
     let calls = f.calls();
@@ -492,6 +505,54 @@ fn job_whole_book_uploads_pdf() {
     check!(!pdf_needs_upload(7 << 20, 7 << 20, false));
     check!(pdf_needs_upload(10 << 20, 6 << 20, false));
     check!(pdf_needs_upload(10 << 20, 10 << 20, false));
+    // room is kept for the text and JSON: a PDF whose base64 alone is just under 20 MB goes through the Files API
+    let just_under = |left: u64| (20u64 << 20).saturating_sub(left) / 4 * 3;
+    check!(pdf_needs_upload(0, just_under(100 << 10), false));
+    check!(!pdf_needs_upload(0, just_under(300 << 10), false));
+}
+
+fn job_whole_book_reuses_upload() {
+    let ok = reply("{\"items\":[],\"sources\":[]}");
+    let f = book_fx("book-reuse", &[("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", ""), (&ok, "200", "", "")]);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(f.calls().len() == 3 && is_upload(&f.calls()[0]));
+    check!(std::fs::read_to_string(f.env.ai_dir.join("files.tsv")).unwrap_or_default().contains("files/abc"));
+    // the next question about the book, an hour on: one call, the same file
+    check!(matches!(ai_run(&f.env, "spain", NOW + 3600), AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 4 && !is_upload(&calls[3]));
+    check!(log_field(&calls[3], "body").contains("\"file_uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\""));
+}
+
+fn job_whole_book_expired_upload_is_sent_again() {
+    let ok = reply("{\"items\":[],\"sources\":[]}");
+    let f = book_fx("book-expired", &[("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", ""), ("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", ""), (&ok, "200", "", "")]);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    // 47 hours on: too old to trust (files go after 48), so it is uploaded again
+    check!(matches!(ai_run(&f.env, "spain", NOW + 47 * 3600), AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 6 && is_upload(&calls[3]) && !is_upload(&calls[5]));
+    // and the new upload is the one kept: an hour after that it is reused
+    check!(matches!(ai_run(&f.env, "spain", NOW + 48 * 3600), AskOutcome::Done { .. }));
+    check!(f.calls().len() == 6 + 1);
+}
+
+fn job_whole_book_rejected_reuse_uploads_again_once() {
+    let ok = reply("{\"items\":[],\"sources\":[]}");
+    let gone = "{\"error\":{\"code\":403,\"message\":\"You do not have permission to access the File abc or it may not exist.\",\"status\":\"PERMISSION_DENIED\"}}";
+    let f = book_fx(
+        "book-rejected",
+        &[("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", ""), (gone, "403", "", ""), ("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", "")],
+    );
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    // the API no longer has the file: one new upload, one more try, and the answer comes
+    check!(matches!(ai_run(&f.env, "spain", NOW + 3600), AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 7 && !is_upload(&calls[3]) && is_upload(&calls[4]) && !is_upload(&calls[6]));
+    // a refused key is not that: no second upload
+    let f = book_fx("book-key", &[("", "200", "", UPLOAD_START), (UPLOADED, "200", "", ""), (&ok, "200", "", ""), ("{\"error\":{\"message\":\"API key not valid.\"}}", "400", "", "")]);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(failed_message(&ai_run(&f.env, "spain", NOW + 3600)).starts_with("key") && f.calls().len() == 4);
 }
 
 fn job_error_text_is_scrubbed() {
@@ -654,7 +715,8 @@ fn apply_inserts_after_page() {
     check!(paper_is_image(papers[2]) && !paper_is_document(papers[2]) && paper_image(PAPER_ROLE_TEMPLATE, paper_image_id(papers[2])) == papers[2]);
     check!(paper_is_image(papers[4]) && !paper_is_document(papers[4]));
     check!(papers[2] != papers[4]);
-    check!(page_name(&nb, a) == "Answers · p.2" && page_name(&nb, b) == "Answers · p.3");
+    // each named for its answered page as it stands once the answers before it are in: page 3 is p.4 now
+    check!(page_name(&nb, a) == "Answers · p.2" && page_name(&nb, b) == "Answers · p.4");
     // the picture is the job's, kept in the notebook's bg/ and listed in its two ini files
     check!(std::fs::read(bg_file(&nb, papers[2])).unwrap() == png0);
     let bg = Path::new(&store_root()).join("notebooks/spain/bg");
@@ -672,6 +734,30 @@ fn apply_inserts_after_page() {
     check!(ai_take_result(&f.env, "spain").is_none() && !f.work().exists() && !f.jobs().join("spain.req").exists());
     // the notebook was left open at the same page
     check!(nb.last_page == 0 && reload("spain").page_ids == nb.page_ids);
+}
+
+fn apply_picture_key_matches_decoding() {
+    let f = answered("apply-key");
+    let Some(AskOutcome::Done { inserts, .. }) = ai_take_result(&f.env, "spain") else {
+        check!(false);
+        return;
+    };
+    check!(inserts.iter().all(|i| i.bg_key.is_some()));
+    // copies of the pictures, to put in a result with no key (applied by decoding) once the first apply is over
+    let keep = f.base.join("keep");
+    std::fs::create_dir_all(&keep).unwrap();
+    let copies: Vec<PathBuf> = inserts.iter().enumerate().map(|(i, ins)| {
+        let c = keep.join(format!("{i}.png"));
+        std::fs::copy(&ins.png, &c).unwrap();
+        c
+    }).collect();
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    let before = nb.page_ids.clone();
+    put_result(&f, &[(2, &copies[0], "Answers · p.2", ""), (3, &copies[1], "Answers · p.3", "")], &[2, 3]);
+    // the same pictures claim the same ids either way: the pages that are on them are reused, none added
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0));
+    check!(nb.page_ids == before);
 }
 
 fn apply_keeps_zotero_mapping() {
@@ -877,6 +963,10 @@ fn test_ask_job() {
     run!(cap_blocks);
     run!(no_key_unavailable);
     run!(job_whole_book_uploads_pdf);
+    run!(job_whole_book_reuses_upload);
+    run!(job_whole_book_expired_upload_is_sent_again);
+    run!(job_whole_book_rejected_reuse_uploads_again_once);
+    run!(apply_picture_key_matches_decoding);
     run!(job_error_text_is_scrubbed);
     run!(queue_refuses_unapplied_result);
     run!(apply_inserts_after_page);

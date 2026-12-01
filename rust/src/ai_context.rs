@@ -331,6 +331,12 @@ fn file_sha256_hex(path: &Path) -> Option<String> {
 /// `source.ini`'s `file=sha256:<hash>:<size>:<key>` record, found by size and then SHA-256 under
 /// `<store_root>/import/done/` and `docs_dir`. Reads whole files: call it from the job child only.
 pub fn find_source_pdf(nb_dir: &Path, store_root: &Path, docs_dir: &Path) -> Option<PathBuf> {
+    find_source_pdf_cached(nb_dir, store_root, docs_dir, None)
+}
+
+/// `find_source_pdf`, remembering the path the hash search found in `cache_file` (one line): a remembered
+/// path is used again, with no search, while that file is still there with the recorded size.
+pub fn find_source_pdf_cached(nb_dir: &Path, store_root: &Path, docs_dir: &Path, cache_file: Option<&Path>) -> Option<PathBuf> {
     if let Some(m) = read_zotero_meta(nb_dir) {
         let p = PathBuf::from(&m.pdf_local_path);
         if !m.pdf_local_path.is_empty() && p.is_file() {
@@ -338,12 +344,25 @@ pub fn find_source_pdf(nb_dir: &Path, store_root: &Path, docs_dir: &Path) -> Opt
         }
     }
     let rec = source_record(nb_dir)?;
+    if let Some(f) = cache_file {
+        let held = std::fs::read_to_string(f).ok().map(|t| PathBuf::from(t.trim())).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == rec.size));
+        if held.is_some() {
+            return held;
+        }
+    }
     let mut left = FIND_ENTRIES;
     let mut cands = Vec::new();
     for root in [store_root.join("import").join("done"), docs_dir.to_path_buf()] {
         files_of_size(&root, rec.size, 0, &mut left, &mut cands);
     }
-    cands.into_iter().find(|c| file_sha256_hex(c).is_some_and(|h| h == rec.sha256))
+    let found = cands.into_iter().find(|c| file_sha256_hex(c).is_some_and(|h| h == rec.sha256));
+    if let (Some(f), Some(p)) = (cache_file, &found) {
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(f, p.to_string_lossy().as_bytes());
+    }
+    found
 }
 
 // ---- the plan ----
@@ -442,18 +461,28 @@ pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers) -> AskOption
     AskOptions { section: book.section(at), whole_book }
 }
 
-/// In the child, before `build_parts`: finds the source PDF by hash when the Zotero path did not give it,
-/// and for a whole-book plan sends the book instead of the nearby pages that stood in for it.
+/// In the child, before `build_parts`: for a whole-book plan, finds the source PDF by hash when the Zotero
+/// path did not give it, and sends the book instead of the nearby pages that stood in for it. Any other plan
+/// is left alone (the search reads files): `build_parts_report_with` asks for the PDF only if the context
+/// pictures turn out too big.
 pub fn resolve_source_pdf(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir: &Path) {
-    if plan.source_pdf.is_none() {
-        if let Some(dir) = nb_dir_of(nb) {
-            plan.source_pdf = find_source_pdf(&dir, Path::new(&store_root()), docs_dir);
-        }
+    resolve_source_pdf_cached(nb, plan, docs_dir, None)
+}
+
+/// `resolve_source_pdf` with `find_source_pdf_cached`'s path memory.
+pub fn resolve_source_pdf_cached(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir: &Path, cache_file: Option<&Path>) {
+    if plan.source_pdf.is_none() && plan.want_whole_book {
+        plan.source_pdf = source_pdf_of(nb, docs_dir, cache_file);
     }
     if plan.want_whole_book && plan.whole_book.is_none() && plan.source_pdf.is_some() {
         plan.whole_book = plan.source_pdf.clone();
         plan.context_pages.clear();
     }
+}
+
+/// The source PDF of `nb` (Zotero's path, or the hash search under the import folder and `docs_dir`).
+pub fn source_pdf_of(nb: &NotebookInfo, docs_dir: &Path, cache_file: Option<&Path>) -> Option<PathBuf> {
+    find_source_pdf_cached(&nb_dir_of(nb)?, Path::new(&store_root()), docs_dir, cache_file)
 }
 
 // ---- pictures ----
@@ -623,7 +652,13 @@ fn read_fingerprint(nb: &NotebookInfo, index: i32) -> Result<u64, String> {
 /// when one is known; it drops the context pages farthest from a page to answer, one at a time. A
 /// `Part::Pdf` counts as 0 bytes here: the job uploads a PDF that would push the inline total over the
 /// limit (a whole book always) and swaps it for a `Part::FileUri`.
-pub fn build_parts_report(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<BuiltParts, String> {
+pub fn build_parts_report(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<BuiltParts, String> {
+    build_parts_report_with(nb, plan, p, a, work, budget, &|| None)
+}
+
+/// `build_parts_report`, with `find_pdf` asked for the source PDF when the plan has none and the context
+/// pictures do not fit (step 2), so a search that reads files runs only then.
+pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget, find_pdf: &dyn Fn() -> Option<PathBuf>) -> Result<BuiltParts, String> {
     let stat_of = |r: &PageRef| nb.page_ids.get(r.index.max(0) as usize).and_then(|&pid| file_stat(Path::new(&store_page_file_path(nb, pid))));
     // the targets that are really new (stat before the read: a page that changes meanwhile then differs
     // from this stat next time)
@@ -693,12 +728,12 @@ pub fn build_parts_report(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &No
     }
     // 2. the context as the source PDF
     if total(&imgs) > budget.max_bytes && plan.whole_book.is_none() && imgs.iter().any(|i| !i.target) {
-        if let Some(pdf) = &plan.source_pdf {
+        if let Some(pdf) = plan.source_pdf.clone().or_else(find_pdf) {
             for gone in imgs.iter().filter(|i| !i.target) {
                 remove_files(gone);
             }
             imgs.retain(|i| i.target);
-            pdf_for_context = Some(pdf.clone());
+            pdf_for_context = Some(pdf);
             qlog!("ask: context pages replaced by the source PDF (%u bytes inline)", total(&imgs) as u32);
         }
     }
