@@ -26,7 +26,7 @@ fn defaults_parse_clean() {
     check!(p[2].placement == Placement::BeforeDocument && p[2].web);
     check!(!p[3].web && p[3].placement == Placement::After);
     for x in &p {
-        check!(!x.prompt.is_empty() && x.prompt.len() < 3000);
+        check!(!x.prompt.is_empty() && x.prompt.len() < 3600);
         check!(x.prompt.contains("not sure"));
         // the language rule (the prompt wraps its lines): the reader's language, English by default; never Arabic script
         let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -59,7 +59,7 @@ fn pashto_preset() {
     let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let t = &flat;
     // both kinds of mark, and what the answer holds
-    for k in ["Pashto", "bare circle counts", "pronunciation", "dictionary form", "part of speech", "ergative", "example", "wrote by hand", "corrected version", "oblique", "handwritten instruction", "Skip a mark you cannot read", "light grey"] {
+    for k in ["Pashto", "bare circle counts", "pronunciation", "dictionary form", "part of speech", "ergative", "example", "wrote by hand", "oblique", "handwritten instruction", "Skip a mark you cannot read", "light grey"] {
         check!(t.contains(k));
     }
     // the same JSON and box instructions as Explain's, with the quote in transliteration
@@ -80,8 +80,16 @@ fn pashto_preset() {
     check!(flat.contains("the infinitive") && flat.contains("imperfective (present) and perfective stems") && flat.contains("light verb (kawəl, kedəl)"));
     check!(flat.contains("plural and oblique forms together") && flat.contains("mark the stress when it changes the meaning"));
     // handwriting: say how it is read first, and name letter-level slips in words
-    check!(flat.contains("if the handwriting is ambiguous, first state how you read it, then say whether it is correct"));
-    check!(flat.contains("Describe letter-level spelling mistakes in words") && flat.contains("wrote ر where ړ is needed"));
+    check!(flat.contains("if the handwriting is ambiguous, first state how you read it."));
+    check!(flat.contains("Describe letter-level spelling mistakes in words") && flat.contains("wrote ت where ټ is needed"));
+    // the tutor's three labelled parts for handwritten Pashto, in order, and what is left out for a printed word
+    let at = |k: &str| flat.find(k).unwrap_or(usize::MAX);
+    check!(at("\"Corrections:\"") < at("\"Standard version:\"") && at("\"Standard version:\"") < at("\"Answer:\"") && at("\"Answer:\"") != usize::MAX);
+    check!(flat.contains("add its simple meaning in brackets so they need no dictionary"));
+    check!(flat.contains("their whole message rewritten in correct, standard literary Pashto"));
+    check!(flat.contains("leave out Corrections and Standard version"));
+    check!(flat.contains("in Corrections and Standard version too, in Latin transliteration"));
+    check!(flat.contains("professional, encouraging Pashto guide") && flat.contains("kind, patient and encouraging"));
     // Arabic-script letters appear only in the Pashto prompt's scheme key and example (to name letters), never elsewhere
     let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
     check!(arabic(t));
@@ -89,7 +97,7 @@ fn pashto_preset() {
         check!(!arabic(&x.prompt));
     }
     // and Pashto is still to be written in Latin only
-    check!(flat.contains("always write Pashto in Latin transliteration, never in Arabic script"));
+    check!(flat.contains("always write Pashto, in Corrections and Standard version too, in Latin transliteration, never in Arabic script"));
 }
 
 fn explain_prompt_counts_bare_circles() {
