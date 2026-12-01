@@ -171,8 +171,14 @@ pub fn paper_tile_label(c: &mut Canvas, tile: Rect, gap: i32, label: &str, selec
 }
 /// Whether a tile's label in face f at px goes on two lines w wide at most without breaking a word, as
 /// font_draw_wrapped breaks it. Japanese breaks between its characters by rule: of a word with them, only the part
-/// after its last one must stay whole.
+/// after its last one must stay whole, and a closing mark must not go alone on the second line ("中罫（余白なし" over
+/// "）", which the lines break between any two of its characters).
 fn label_wraps_whole(f: FontFace, px: f32, label: &str, w: i32) -> bool {
+    if let Some(last) = label.chars().last().filter(|&ch| "）」』】〕〉》、。".contains(ch)) {
+        if font_measure(f, px, &label[..label.len() - last.len_utf8()]) <= w {
+            return false;
+        }
+    }
     font_wrap_lines(f, px, label, w, None) <= 2
         && label.split(' ').all(|word| {
             let tail = word.char_indices().filter(|&(_, ch)| crate::font::cjk(ch as u32)).last().map_or(word, |(i, ch)| &word[i + ch.len_utf8()..]);
