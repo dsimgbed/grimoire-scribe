@@ -446,11 +446,13 @@ fn source_pdf_search_is_lazy_and_remembered() {
         looked.set(looked.get() + 1);
         source_pdf_of(&nb, &docs, None)
     };
-    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w0"), &InlineBudget { max_bytes: u64::MAX, min_width: W }, &find).unwrap();
+    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w0"), &InlineBudget { max_bytes: u64::MAX, min_width: W }, &find, "2026-12-01").unwrap();
+    // the text part opens with the date it was given (the model has no clock)
+    check!(matches!(&built.parts[0], Part::Text(t) if t.starts_with("Today's date is 2026-12-01.\nNotebook: ")));
     check!(looked.get() == 0 && !built.parts.iter().any(|p| matches!(p, Part::Pdf(_))));
     // it does, when the context pictures do not fit and the PDF can take their place
     let total: u64 = built.parts.iter().filter_map(|p| if let Part::Png(f) = p { std::fs::metadata(f).ok().map(|m| m.len()) } else { None }).sum();
-    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w1"), &InlineBudget { max_bytes: total - 1, min_width: W }, &find).unwrap();
+    let built = build_parts_report_with(&nb, &plan, &preset(None), &a, &root.join("w1"), &InlineBudget { max_bytes: total - 1, min_width: W }, &find, "2026-12-01").unwrap();
     check!(looked.get() == 1 && built.parts.iter().any(|p| matches!(p, Part::Pdf(f) if *f == docs.join("Spain.pdf"))));
     // a path the search found is remembered: later asks use it with no search at all
     let mem = root.join("ai/sources/spain.path");
@@ -645,6 +647,22 @@ fn fingerprint_stable_across_reload() {
     check!(ink_fingerprint(&r2.unwrap()) == after_read);
 }
 
+fn todays_date_opens_the_text() {
+    // 2026-12-15 12:00:00 UTC, and the edges of a UTC day
+    check!(today_utc(1_797_336_000) == "2026-12-15");
+    check!(today_utc(1_796_083_199) == "2026-11-30" && today_utc(1_796_083_200) == "2026-12-01");
+    check!(today_utc(0) == "1970-01-01");
+    // the clock-reading entry point says today's date too, in the same shape
+    let (nb, root) = open_fixture("date");
+    let a = NotebookAnswers::default();
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("work")).unwrap();
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    let line = t.lines().next().unwrap_or("");
+    let digits = line.strip_prefix("Today's date is ").and_then(|r| r.strip_suffix('.')).unwrap_or("");
+    check!(digits.len() == 10 && digits.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }));
+}
+
 #[test]
 fn test_ask_context() {
     run!(section_from_names);
@@ -662,5 +680,6 @@ fn test_ask_context() {
     run!(estimate_matches_formula);
     run!(inline_limit_steps);
     run!(fingerprint_stable_across_reload);
+    run!(todays_date_opens_the_text);
     done();
 }

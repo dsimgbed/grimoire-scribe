@@ -791,7 +791,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let pdf_path_file = env.ai_dir.join("sources").join(format!("{nb_id}.path"));
     resolve_source_pdf_cached(&nb, &mut plan, &docs_dir(), Some(&pdf_path_file));
     work.fresh()?;
-    let built = build_parts_report_with(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }, &|| source_pdf_of(&nb, &docs_dir(), Some(&pdf_path_file))).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
+    let built = build_parts_report_with(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }, &|| source_pdf_of(&nb, &docs_dir(), Some(&pdf_path_file)), &today_utc(now)).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0 });
     }

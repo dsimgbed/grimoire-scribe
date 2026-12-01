@@ -390,6 +390,8 @@ fn job_thinking_and_timeout() {
     let (lv, argv) = level_of(&f);
     check!(lv.as_deref() == Some("low"));
     check!(argv.contains("--max-time 480"));
+    // the text part carries the job's date (NOW is 2026-12-15, UTC)
+    check!(log_field(&f.calls()[0], "body").contains("{\"text\":\"Today's date is 2026-12-15.\\nNotebook: "));
     // settings.ini says high
     let f = fx("think-setting", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
     std::fs::write(f.env.ai_dir.join("settings.ini"), "thinking = high\n").unwrap();

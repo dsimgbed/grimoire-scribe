@@ -8,6 +8,7 @@ use crate::ai_answers::*;
 use crate::ai_gemini::Part;
 use crate::ai_presets::*;
 use crate::prelude::*;
+use crate::send_record::send_utc_iso;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -653,12 +654,19 @@ fn read_fingerprint(nb: &NotebookInfo, index: i32) -> Result<u64, String> {
 /// `Part::Pdf` counts as 0 bytes here: the job uploads a PDF that would push the inline total over the
 /// limit (a whole book always) and swaps it for a `Part::FileUri`.
 pub fn build_parts_report(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget) -> Result<BuiltParts, String> {
-    build_parts_report_with(nb, plan, p, a, work, budget, &|| None)
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    build_parts_report_with(nb, plan, p, a, work, budget, &|| None, &today_utc(now))
+}
+
+/// `YYYY-MM-DD` (UTC) of a Unix time.
+pub fn today_utc(now: i64) -> String {
+    send_utc_iso(now).chars().take(10).collect()
 }
 
 /// `build_parts_report`, with `find_pdf` asked for the source PDF when the plan has none and the context
-/// pictures do not fit (step 2), so a search that reads files runs only then.
-pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget, find_pdf: &dyn Fn() -> Option<PathBuf>) -> Result<BuiltParts, String> {
+/// pictures do not fit (step 2), so a search that reads files runs only then. `today` (`YYYY-MM-DD`, UTC) is
+/// the date the text part opens with: the model has no clock, and "recent" depends on it.
+pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget, find_pdf: &dyn Fn() -> Option<PathBuf>, today: &str) -> Result<BuiltParts, String> {
     let stat_of = |r: &PageRef| nb.page_ids.get(r.index.max(0) as usize).and_then(|&pid| file_stat(Path::new(&store_page_file_path(nb, pid))));
     // the targets that are really new (stat before the read: a page that changes meanwhile then differs
     // from this stat next time)
@@ -749,7 +757,7 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a
     }
 
     // the text part, now that it is known what goes along
-    let mut text = String::new();
+    let mut text = format!("Today's date is {today}.\n");
     text.push_str(&format!("Notebook: \"{}\".", nb.name.as_str()));
     if let Some(m) = nb_dir_of(nb).and_then(|d| read_zotero_meta(&d)) {
         if !m.title.is_empty() {
