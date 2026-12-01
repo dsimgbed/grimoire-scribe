@@ -430,7 +430,11 @@ Use `library.ui_at.X.Y` to check a candidate hit before depending on it. Its
 values include `pair-menu` (Settings' Pair), `gestures`, `updates`, `done`, `settings.back`, `gestures.master`,
 `gestures.group.NAME`, `gestures.row.N`, `gestures.reset`, `gestures.reset.confirm`,
 `gestures.reset.cancel`, `record.use`, `record.retry`, `record.disable` and `record.cancel`. This is a hit-test
-probe, not a coordinate locator; existing unrelated coordinates above remain as documented.
+probe, not a coordinate locator; existing unrelated coordinates above remain as documented. A group whose rows
+do not all fit the page at 90 px (Tools sideways on a screen smaller than the Scribe's, #364) is paged as
+Settings' submenus are: its arrows are `gestures.page.prev` and `gestures.page.next` (`buttons.page.prev` and
+`buttons.page.next` on the Buttons sheet), a row keeps its number N on every page, and an arrow stops a Buttons
+row learning (z_small364_2_tools).
 
 **Recording a gesture in a scenario.** Open Settings > Controls > Gestures and a group; verify each
 candidate tap with `library.ui_at.X.Y`. Tap an action, expect `library.gestures.learning`
