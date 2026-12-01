@@ -809,7 +809,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         parts,
         web_search: req.web,
         json_schema: marks.then(|| MARKS_SCHEMA.to_string()),
-        thinking: None,
+        thinking: Some(preset.thinking.clone().unwrap_or_else(|| settings.thinking.clone())),
         max_output_tokens: MAX_OUT_TOKENS,
     };
     let mut result = gemini_generate(&net, &greq);

@@ -375,6 +375,37 @@ fn job_real_boxes_are_ymin_first() {
     check!(inserts[0].items[1].box_k == [34, 655, 79, 690]);
 }
 
+/// The thinking level and the time limit as they go out in the generateContent call.
+fn job_thinking_and_timeout() {
+    let level_of = |f: &Fx| {
+        let log = f.calls();
+        let body = log_field(&log[0], "body");
+        let head = "\"thinkingConfig\":{\"thinkingLevel\":\"";
+        (body.find(head).map(|i| body[i + head.len()..].split('"').next().unwrap_or("").to_string()), log_field(&log[0], "argv"))
+    };
+    // no setting: low, and the call may take 480 s
+    let f = fx("think-default", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    let (lv, argv) = level_of(&f);
+    check!(lv.as_deref() == Some("low"));
+    check!(argv.contains("--max-time 480"));
+    // settings.ini says high
+    let f = fx("think-setting", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "thinking = high\n").unwrap();
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(level_of(&f).0.as_deref() == Some("high"));
+    // the preset's own value wins over settings.ini
+    let f = fx("think-preset", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "thinking = high\n").unwrap();
+    let q = DEFAULT_QUERIES.replacen("label = Explain my marks\n", "label = Explain my marks\nthinking = minimal\n", 1);
+    std::fs::write(f.env.ai_dir.join("queries.ini"), q).unwrap();
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(level_of(&f).0.as_deref() == Some("minimal"));
+}
+
 fn job_nothing_new_makes_no_call() {
     let f = fx("nothing", false, &[]);
     check!(ai_write_request(&f.env, &explain()) == 0);
@@ -979,6 +1010,7 @@ fn test_ask_job() {
     run!(job_empty_items_records_fingerprints);
     run!(job_unknown_page_goes_to_first_sent);
     run!(job_real_boxes_are_ymin_first);
+    run!(job_thinking_and_timeout);
     run!(job_nothing_new_makes_no_call);
     run!(job_page_output_placement);
     run!(marks_blocks_number_sources);

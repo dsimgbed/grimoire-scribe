@@ -353,7 +353,7 @@ pub fn parse_response(status: u16, body: &[u8]) -> Result<GeminiAnswer, GeminiEr
 
 const API: &str = "https://generativelanguage.googleapis.com";
 /// A model call can think and search for a while.
-const GENERATE_TIMEOUT_S: u32 = 240;
+const GENERATE_TIMEOUT_S: u32 = 480;
 const UPLOAD_START_TIMEOUT_S: u32 = 60;
 /// The bytes of a big PDF over a slow link.
 const UPLOAD_BYTES_TIMEOUT_S: u32 = 900;

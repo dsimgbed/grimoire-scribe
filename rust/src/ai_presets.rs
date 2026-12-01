@@ -16,6 +16,9 @@ const DEFAULT_MODEL: &str = "gemini-3.8-flash";
 const DEFAULT_MONTHLY_CAP: f64 = 8.0;
 const DEFAULT_SEARCH_PER_K: f64 = 14.0;
 const DEFAULT_FREE_SEARCHES: u32 = 5000;
+const DEFAULT_THINKING: &str = "low";
+/// The values `thinking` may take (the API's `thinkingLevel`s).
+const THINKING_LEVELS: [&str; 4] = ["minimal", "low", "medium", "high"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
@@ -56,6 +59,8 @@ pub struct Preset {
     pub placement: Placement,
     /// None: the settings' model.
     pub model: Option<String>,
+    /// None: the settings' thinking level.
+    pub thinking: Option<String>,
     pub prompt: String,
 }
 
@@ -74,6 +79,8 @@ pub struct AiSettings {
     pub monthly_cap: f64,
     pub prices: HashMap<String, Prices>,
     pub nearby_radius: u32,
+    /// The default `thinkingLevel`: minimal, low, medium or high.
+    pub thinking: String,
 }
 
 impl Default for AiSettings {
@@ -83,7 +90,7 @@ impl Default for AiSettings {
             DEFAULT_MODEL.to_string(),
             Prices { input_per_m: 0.75, output_per_m: 3.75, search_per_k: DEFAULT_SEARCH_PER_K, free_searches: DEFAULT_FREE_SEARCHES },
         );
-        AiSettings { model: DEFAULT_MODEL.to_string(), monthly_cap: DEFAULT_MONTHLY_CAP, prices, nearby_radius: 1 }
+        AiSettings { model: DEFAULT_MODEL.to_string(), monthly_cap: DEFAULT_MONTHLY_CAP, prices, nearby_radius: 1, thinking: DEFAULT_THINKING.to_string() }
     }
 }
 
@@ -202,6 +209,7 @@ pub fn parse_queries(text: &str) -> (Vec<Preset>, Vec<String>) {
                     web: false,
                     placement: Placement::After,
                     model: None,
+                    thinking: None,
                     prompt: String::new(),
                 },
                 prompt_lines: Vec::new(),
@@ -265,6 +273,12 @@ pub fn parse_queries(text: &str) -> (Vec<Preset>, Vec<String>) {
                 None => bad("placement"),
             },
             "model" => sec.p.model = if v.is_empty() { None } else { Some(v.to_string()) },
+            "thinking" => match v {
+                "" => sec.p.thinking = None,
+                _ if THINKING_LEVELS.contains(&v) => sec.p.thinking = Some(v.to_string()),
+                // (a typo here costs the setting, not the whole query)
+                _ => warns.push(format!("queries: [{id}] bad thinking value '{v}' ignored (minimal, low, medium or high)")),
+            },
             _ => warns.push(format!("queries: [{id}] unknown key '{k}'")),
         }
     }
@@ -287,7 +301,7 @@ pub fn parse_queries(text: &str) -> (Vec<Preset>, Vec<String>) {
     (out, warns)
 }
 
-/// settings.ini: `model`, `monthly_cap`, `nearby_radius` before any section (or in `[settings]`), and one
+/// settings.ini: `model`, `monthly_cap`, `nearby_radius`, `thinking` before any section (or in `[settings]`), and one
 /// `[price <model>]` section per model. Missing keys keep the defaults; a bad value is warned about and ignored.
 pub fn parse_settings(text: &str) -> (AiSettings, Vec<String>) {
     #[derive(PartialEq)]
@@ -358,6 +372,8 @@ pub fn parse_settings(text: &str) -> (AiSettings, Vec<String>) {
                     }
                     Err(_) => warns.push(format!("settings: bad nearby_radius '{v}'")),
                 },
+                "thinking" if THINKING_LEVELS.contains(&v) => s.thinking = v.to_string(),
+                "thinking" => warns.push(format!("settings: bad thinking '{v}' (minimal, low, medium or high), using {DEFAULT_THINKING}")),
                 _ => warns.push(format!("settings: unknown key '{k}'")),
             },
             Sec::Price(m) => {
@@ -491,6 +507,8 @@ model = gemini-3.8-flash
 monthly_cap = 8.00
 ; nearby_radius: how many pages on each side of a page the \"nearby\" context adds (0 to 5).
 nearby_radius = 1
+; thinking: how hard the model thinks before it answers: minimal, low, medium or high (more is slower and dearer).
+thinking = low
 
 ; Prices per model: input_per_m and output_per_m are dollars per million tokens (thinking counts as output);
 ; search_per_k is dollars per thousand web searches after the free_searches of each month.
@@ -512,6 +530,7 @@ pub const DEFAULT_QUERIES: &str = "\
 ; web       on | off (Google search)
 ; placement after (right after the page asked about) | before-document
 ; model     optional; defaults to the model in settings.ini
+; thinking  optional; minimal | low | medium | high, defaults to settings.ini
 ; prompt    the instructions; continue it over indented lines
 
 [explain-marks]

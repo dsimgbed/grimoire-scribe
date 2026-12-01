@@ -20,7 +20,7 @@ fn defaults_parse_clean() {
     let e = &p[0];
     check!(e.label == "Explain my marks");
     check!(e.output == OutputKind::Marks && e.pages == PagesSel::NewMarks && e.context == ContextLevel::Nearby);
-    check!(e.web && e.placement == Placement::After && e.model.is_none());
+    check!(e.web && e.placement == Placement::After && e.model.is_none() && e.thinking.is_none());
     check!(p[1].output == OutputKind::Page && p[1].pages == PagesSel::ThisPage && !p[1].web);
     check!(p[2].placement == Placement::BeforeDocument && p[2].web);
     check!(!p[3].web && p[3].placement == Placement::After);
@@ -90,10 +90,25 @@ fn settings_defaults() {
     let (s, w) = parse_settings(DEFAULT_SETTINGS);
     check!(w.is_empty());
     check!(s.model == "gemini-3.8-flash" && s.monthly_cap == 8.0 && s.nearby_radius == 1);
+    check!(s.thinking == "low");
     let pr = &s.prices["gemini-3.8-flash"];
     check!(pr.input_per_m == 0.75 && pr.output_per_m == 3.75 && pr.search_per_k == 14.0 && pr.free_searches == 5000);
     let (e, w) = parse_settings("");
-    check!(w.is_empty() && e.monthly_cap == 8.0 && e.prices.contains_key("gemini-3.8-flash"));
+    check!(w.is_empty() && e.monthly_cap == 8.0 && e.prices.contains_key("gemini-3.8-flash") && e.thinking == "low");
+}
+
+fn thinking_setting_and_preset_override() {
+    let (s, w) = parse_settings("thinking = high ; slow\n");
+    check!(s.thinking == "high" && w.is_empty());
+    // a bad value warns and keeps the default
+    let (s, w) = parse_settings("thinking = deep\n");
+    check!(s.thinking == "low" && w.len() == 1 && w[0].contains("thinking") && w[0].contains("deep"));
+    // the default settings file says low, with a comment
+    check!(DEFAULT_SETTINGS.contains("\nthinking = low\n"));
+    // a preset's own value wins (the job reads it before the setting)
+    let (p, w) = parse_queries("[a]\nprompt = x\nthinking = minimal\n[b]\nprompt = y\n[c]\nprompt = z\nthinking = deep\n");
+    check!(p.len() == 3 && p[0].thinking.as_deref() == Some("minimal") && p[1].thinking.is_none() && p[2].thinking.is_none());
+    check!(w.len() == 1 && w[0].contains("[c]") && w[0].contains("deep"));
 }
 
 fn settings_overrides_and_warnings() {
@@ -168,6 +183,7 @@ fn test_ask_presets() {
     run!(query_defaults_and_overrides);
     run!(settings_defaults);
     run!(settings_overrides_and_warnings);
+    run!(thinking_setting_and_preset_override);
     run!(init_writes_defaults);
     run!(init_never_overwrites);
     run!(marks_schema_is_valid_json);

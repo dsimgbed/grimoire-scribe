@@ -77,6 +77,7 @@ fn preset(model: Option<&str>) -> Preset {
         web: false,
         placement: Placement::After,
         model: model.map(|m| m.to_string()),
+        thinking: None,
         prompt: "p".into(),
     }
 }
