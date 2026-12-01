@@ -34,34 +34,25 @@ fn md_blocks() {
     check!(parse_light_markdown("  \n\n").is_empty());
 }
 
-/// Arabic-script characters and stray combining marks never reach the page (R21): live strings from the
-/// first Pashto tutor run.
+/// Arabic script is kept (ai_script.rs draws it); stray combining marks never reach the page (R21): live strings from
+/// the first Pashto tutor run, now with the script left in.
 fn strip_undrawable_cases() {
-    // the live strings: Arabic script beside its transliteration, empty quotes left behind, x + caron -> ĥ
-    check!(strip_undrawable("'\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso x\u{30c}ab\u{259}re)") == "(yaw tso \u{125}ab\u{259}re)");
-    check!(strip_undrawable("'\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra)") == "(mafk\u{16b}ra)");
-    check!(strip_undrawable("1. What does '\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra) mean?") == "1. What does (mafk\u{16b}ra) mean?");
-    // every empty-pair shape, with or without spaces, and bold left empty
-    check!(strip_undrawable("a \u{627} '' b") == "a b");
-    check!(strip_undrawable("a \u{201c}\u{627}\u{201d} b \u{2018}\u{628}\u{2019} c \u{ab}\u{627}\u{bb} d") == "a b c d");
-    check!(strip_undrawable("see (\u{627}) and [ \u{627} ] and {\u{627}}.") == "see and and.");
-    check!(strip_undrawable("word **\u{627}\u{628}** more") == "word more");
-    check!(strip_undrawable("\"\u{627}\u{60c}\" end") == "end");
-    // a pair that still holds text stays, with its spaces trimmed
-    check!(strip_undrawable("the word '\u{627} water' here") == "the word 'water' here");
-    check!(strip_undrawable("(\u{627} maf\u{16b}) x") == "(maf\u{16b}) x");
-    check!(strip_undrawable("water \u{627}, rain") == "water, rain");
-    // a line made only of Arabic script is empty; Markdown line structure and indents stay
-    check!(strip_undrawable("\u{627}\u{628}\u{62a}") == "");
-    check!(strip_undrawable("- one '\u{627}' two\n  more  here \u{628}\n\nlast") == "- one two\n  more here\n\nlast");
-    // every Arabic block is removed: Arabic, Supplement, Extended-A, Presentation Forms A and B
-    check!(strip_undrawable("a\u{600}\u{6ff}\u{750}\u{77f}\u{8a0}\u{8ff}\u{fb50}\u{fdff}\u{fe70}\u{feff}b") == "ab");
+    let ar = "\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}";
+    // the live strings: Arabic script beside its transliteration is untouched, x + caron -> ĥ
+    check!(strip_undrawable("'\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso x\u{30c}ab\u{259}re)") == "'\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso \u{125}ab\u{259}re)");
+    check!(strip_undrawable(&format!("'{ar}' (mafk\u{16b}ra)")) == format!("'{ar}' (mafk\u{16b}ra)"));
+    check!(strip_undrawable(&format!("1. What does '{ar}' (mafk\u{16b}ra) mean?")) == format!("1. What does '{ar}' (mafk\u{16b}ra) mean?"));
+    // every Arabic block, the joiners and direction marks, the marks and punctuation, empty-looking pairs too
+    for t in ["a\u{600}\u{6ff}\u{750}\u{77f}\u{8a0}\u{8ff}\u{fb50}\u{fdff}\u{fe70}\u{feff}b", "\u{627}\u{628}\u{62a}", "\"\u{627}\u{60c}\" end", "a \u{627} '' b", "\u{628}\u{200c}\u{628}\u{200d}\u{628}\u{200f}", "\u{64e}\u{64b}", "(\u{627}) [ \u{627} ] {\u{627}} **\u{627}**", "\u{6f2}\u{6f0}\u{6f2}\u{6f6} \u{662}"] {
+        check!(strip_undrawable(t) == t);
+    }
+    // Markdown line structure and indents stay
+    check!(strip_undrawable(&format!("- one '{ar}' two\n  more  here\n\nlast")) == format!("- one '{ar}' two\n  more  here\n\nlast"));
     // Latin text, other scripts and a mixed English sentence are untouched (even doubled spaces and empty
     // quotes when nothing was removed on the line)
     for t in ["Plain English, with 'quotes' and (brackets).", "It's a dog's life: \"fine\".", "x  y ''", "\u{4e2d}\u{6587} and \u{3b1}\u{3b2}", "\u{101}\u{113}\u{12b}\u{14d}\u{16b} \u{259} \u{1e6d} \u{1e0d} \u{159} \u{1e47} \u{125} \u{1f5}", "ts dz", ""] {
         check!(strip_undrawable(t) == t);
     }
-    check!(strip_undrawable("He said \"hi\" to \u{627} Ali (age 5).") == "He said \"hi\" to Ali (age 5).");
     // combining marks: composed where a letter exists, removed where not
     check!(strip_undrawable("a\u{304}e\u{304}i\u{304}o\u{304}u\u{304} t\u{323}d\u{323}r\u{323}n\u{323} g\u{301} x\u{308}") == "\u{101}\u{113}\u{12b}\u{14d}\u{16b} \u{1e6d}\u{1e0d}\u{159}\u{1e47} \u{1f5} \u{125}");
     // the ṛ and ẍ the fonts lack (precomposed, or as the old key's x + caron) become ř and ĥ
@@ -69,6 +60,12 @@ fn strip_undrawable_cases() {
     check!(strip_undrawable("A\u{304} T\u{323}") == "\u{100} \u{1e6c}");
     check!(strip_undrawable("k\u{30c}ar z\u{301} \u{301}") == "kar z");
     check!(!strip_undrawable("q\u{30c} \u{300}\u{36f}").chars().any(|c| ('\u{300}'..='\u{36F}').contains(&c)));
+    // a stray mark that leaves an empty pair or a doubled space behind: tidied, on that line only
+    check!(strip_undrawable("a '\u{301}' b") == "a b");
+    check!(strip_undrawable("see (\u{301}) and [ \u{301} ].") == "see and.");
+    check!(strip_undrawable("water \u{301}, rain") == "water, rain");
+    // and an Arabic letter with a stray Latin mark keeps its letter
+    check!(strip_undrawable("\u{628}\u{301}") == "\u{628}");
 }
 
 /// The key letters of the Pashto tutor's transliteration scheme are drawn by the answer fonts (not boxes).
@@ -394,6 +391,377 @@ fn badge_stays_on_page() {
     }
 }
 
+/// FNV-1a over every page's bytes (and the page count): a fixed Latin sample's pictures, as the typesetter drew
+/// them before right-to-left text was added. Latin-only answers must stay byte for byte the same.
+fn page_hash(pages: &[Vec<u8>]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in (pages.len() as u32).to_le_bytes() {
+        eat(b);
+    }
+    for p in pages {
+        for &b in p {
+            eat(b);
+        }
+    }
+    h
+}
+
+fn latin_pages_unchanged() {
+    check!(font_init() == 0);
+    let mut md = String::from("# 1. What does 'mafk\u{16b}ra' mean?\n\nThe word **mafk\u{16b}ra** (idea, thought) is a feminine noun; in 2026 the plural is mafk\u{16b}re. \
+        Key letters: \u{101} \u{113} \u{12b} \u{14d} \u{16b} \u{259}; t\u{323} d\u{323} r\u{323} n\u{323} g\u{301} x\u{30c}; ts dz.\n\n- One bullet with **bold**, then plain.\n- Another, longer bullet that has to wrap over \
+        more than one line because it just keeps going and going on and on.\n1. First step.\n2. Second step.\n---\n## Small heading\n\n");
+    for i in 0..260 {
+        md.push_str(["alpha", "bravo", "**charlie**", "(delta)", "echo."][i % 5]);
+        md.push(' ');
+        if i % 37 == 36 {
+            md.push_str("\n\n");
+        }
+    }
+    md.push_str("\n\nhttps://example.org/");
+    md.push_str(&"abcdefghij0123456789".repeat(12));
+    let mut blocks = parse_light_markdown(&strip_undrawable(&md));
+    blocks.push(Block::Searched(vec!["what is a mark".into(), "second query".into()]));
+    blocks.push(Block::Sources(vec![
+        (1, "Example Page".into(), "https://www.example.org/a?b=1".into()),
+        (2, "nytimes.com".into(), "https://vertexaisearch.cloud.google.com/grounding-api-redirect/xyz".into()),
+    ]));
+    let pages = typeset_pages(&blocks, W, H, DPI);
+    check!(pages.len() >= 2);
+    // recorded from the typesetter as it was before Task 2 of the Pashto-script plan
+    const EXPECTED: u64 = 0x66664ff4556ecc16;
+    let got = page_hash(&pages);
+    if got != EXPECTED {
+        eprintln!("page hash {got:#018x} pages {}", pages.len());
+    }
+    check!(got == EXPECTED);
+}
+
+// ---- right-to-left text (Pashto) ----
+
+/// "مفکوره" (mafkūra, idea), "ښه" (good), "دا یوه ښه کیسه ده" (this is a good story)
+const MAFKURA: &str = "\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}";
+const GOOD: &str = "\u{69a}\u{647}";
+const SENTENCE: &str = "\u{62f}\u{627} \u{6cc}\u{648}\u{647} \u{69a}\u{647} \u{6a9}\u{6cc}\u{633}\u{647} \u{62f}\u{647}";
+
+fn margin() -> i32 {
+    mm_to_px(18.0, DPI) as i32
+}
+
+fn page_of(md: &str) -> Vec<u8> {
+    typeset_pages(&parse_light_markdown(md), W, H, DPI).remove(0)
+}
+
+/// Which columns of the page have ink in rows y0..y1.
+fn ink_cols(px: &[u8], y0: i32, y1: i32) -> Vec<bool> {
+    (0..W).map(|x| (y0.max(0)..y1.min(H)).any(|y| px[(y * W + x) as usize] < 128)).collect()
+}
+
+/// The ink profile of the first line of a one-paragraph page, from its first inked column to its last.
+fn profile(md: &str) -> Vec<bool> {
+    let cols = ink_cols(&page_of(md), 0, margin() + 260);
+    let a = cols.iter().position(|&b| b).unwrap_or(0);
+    let z = cols.iter().rposition(|&b| b).unwrap_or(0);
+    cols[a..=z].to_vec()
+}
+
+/// Where `needle` lies in `hay` as a whole stretch of columns, if it does.
+fn find_at(hay: &[bool], needle: &[bool]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The columns of `needle`'s ink, searched in `hay` from `from` on.
+fn find_from(hay: &[bool], needle: &[bool], from: usize) -> Option<usize> {
+    find_at(hay.get(from..)?, needle).map(|i| i + from)
+}
+
+/// The ink a missing glyph leaves (font.rs's box): its dark pixels from a page that draws U+E000, which no face has.
+fn box_template() -> (Vec<bool>, i32, i32) {
+    let p = page_of("\u{e000}");
+    let m = margin();
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in m..m + 200 {
+        for x in m..m + 200 {
+            if p[(y * W + x) as usize] < 128 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+    let mask = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| p[((y0 + y) * W + x0 + x) as usize] < 128).collect();
+    (mask, w, h)
+}
+
+/// Whether the page holds the missing-glyph box anywhere in its text area (its dark pixels exactly).
+fn has_missing_box(p: &[u8]) -> bool {
+    let (mask, bw, bh) = box_template();
+    assert!(bw > 8 && bh > 8 && mask.iter().filter(|b| **b).count() > 20);
+    let m = margin();
+    for y in m..H - m - bh {
+        for x in m..W - m - bw {
+            // (cheap first test: the box's top-left corner is ink)
+            if p[(y * W + x) as usize] >= 128 {
+                continue;
+            }
+            if (0..bh).all(|dy| (0..bw).all(|dx| (p[((y + dy) * W + x + dx) as usize] < 128) == mask[(dy * bw + dx) as usize])) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn missing_box_template_is_found() {
+    // the detector sees a box when there is one (a character no face has) and not on Latin or Arabic text
+    check!(has_missing_box(&page_of("a \u{e000} b")));
+    check!(!has_missing_box(&page_of("plain Latin text, (brackets) and 2026.")));
+    check!(!has_missing_box(&page_of(&format!("{SENTENCE} {MAFKURA}"))));
+}
+
+fn rtl_paragraph_right_aligned() {
+    let m = margin();
+    let inner = W - 2 * m;
+    // a short Pashto paragraph: its ink is at the right margin, none in the left 40% of the line
+    let p = page_of(SENTENCE);
+    let cols = ink_cols(&p, m, m + 200);
+    let (lo, hi) = (cols.iter().position(|&b| b).unwrap() as i32, cols.iter().rposition(|&b| b).unwrap() as i32);
+    check!(hi >= W - m - 20 && hi < W - m + 1);
+    check!(lo > m + inner * 4 / 10);
+    check!(!has_missing_box(&p));
+    // a long one: the first line starts at the right margin and the last, shorter, one does too
+    let long = vec![SENTENCE; 14].join(" ");
+    let p = page_of(&long);
+    let lines = layout_text(&parse_light_markdown(&long), W, DPI);
+    check!(lines.len() >= 3);
+    let band_end = ink_cols(&p, m, H - m);
+    check!(band_end.iter().rposition(|&b| b).unwrap() as i32 >= W - m - 20);
+    // each text row (a stretch of rows with ink) reaches the right margin; the rows are told apart by blank rows
+    let mut rows: Vec<(i32, i32)> = Vec::new();
+    let mut y = m;
+    while y < H - m {
+        let inked = (m..W - m).any(|x| p[(y * W + x) as usize] < 128);
+        if inked {
+            let y0 = y;
+            while y < H - m && (m..W - m).any(|x| p[(y * W + x) as usize] < 128) {
+                y += 1;
+            }
+            rows.push((y0, y));
+        }
+        y += 1;
+    }
+    check!(rows.len() >= 3);
+    for &(y0, y1) in rows.iter().take(lines.len()) {
+        let c = ink_cols(&p, y0, y1);
+        check!(*c.iter().rposition(|b| *b).iter().next().unwrap() as i32 >= W - m - 20);
+    }
+    // a heading in Pashto and a bullet are right-aligned too, the bullet on the right
+    let p = page_of(&format!("# {SENTENCE}"));
+    let c = ink_cols(&p, m, m + 200);
+    check!(c.iter().rposition(|&b| b).unwrap() as i32 >= W - m - 20);
+    check!(c.iter().position(|&b| b).unwrap() as i32 > m + inner * 3 / 10);
+    let p = page_of(&format!("- {MAFKURA}"));
+    let c = ink_cols(&p, m, m + 200);
+    check!(c.iter().rposition(|&b| b).unwrap() as i32 >= W - m - 20);
+    check!(c.iter().position(|&b| b).unwrap() as i32 > m + inner / 2);
+    // an English paragraph stays at the left
+    let c = ink_cols(&page_of("Plain English."), m, m + 200);
+    check!((c.iter().position(|&b| b).unwrap() as i32) < m + 20 && (c.iter().rposition(|&b| b).unwrap() as i32) < W / 2);
+}
+
+fn mixed_line_order() {
+    // English around a Pashto word in brackets: left to right as written, the word one stretch of ink between
+    let line = |a: &str, b: &str, c: &str| format!("{a}{b}{c}");
+    let head = profile("mmmmmm iiii (");
+    let tail = profile(") wwwwww llll");
+    let mid = profile(MAFKURA);
+    let mixed_md = line("mmmmmm iiii (", MAFKURA, ") wwwwww llll");
+    let mixed_p = page_of(&mixed_md);
+    check!(!has_missing_box(&mixed_p));
+    check!(layout_text(&parse_light_markdown(&mixed_md), W, DPI) == vec![mixed_md.clone()]);
+    let cols = ink_cols(&mixed_p, 0, margin() + 260);
+    let a = cols.iter().position(|&b| b).unwrap();
+    let mixed = &cols[a..=cols.iter().rposition(|&b| b).unwrap()];
+    // it starts at the left margin, with the English as it is alone
+    check!(a as i32 <= margin() + 4);
+    check!(mixed.starts_with(&head));
+    // and ends with the rest of the English, as alone
+    check!(mixed.ends_with(&tail));
+    // the Pashto word, as drawn alone, lies between the two, not reversed
+    let at = find_from(mixed, &mid, head.len());
+    check!(at.is_some_and(|i| i + mid.len() <= mixed.len() - tail.len() + 2));
+    let rev: Vec<bool> = mid.iter().rev().copied().collect();
+    check!(rev == mid || find_from(mixed, &rev, head.len()).is_none());
+    // a Pashto sentence with a Latin word and a number: the Latin keeps its own order, reading right to left
+    // overall: the first word is the rightmost
+    let md = format!("{MAFKURA} (PDF) {GOOD} 2026");
+    let p = page_of(&md);
+    check!(!has_missing_box(&p));
+    let cols = ink_cols(&p, 0, margin() + 260);
+    let a = cols.iter().position(|&b| b).unwrap();
+    let line = &cols[a..=cols.iter().rposition(|&b| b).unwrap()];
+    let (pdf, year, maf, good) = (profile("PDF"), profile("2026"), profile(MAFKURA), profile(GOOD));
+    let (i_year, i_pdf, i_good, i_maf) = (find_at(line, &year), find_at(line, &pdf), find_at(line, &good), find_at(line, &maf));
+    check!(i_year.is_some() && i_pdf.is_some() && i_good.is_some() && i_maf.is_some());
+    // seen from the left: 2026, ښه, (PDF), مفکوره
+    let (i_year, i_good, i_pdf, i_maf) = (i_year.unwrap_or(0), i_good.unwrap_or(0), i_pdf.unwrap_or(0), i_maf.unwrap_or(0));
+    check!(i_year < i_good && i_good < i_pdf && i_pdf < i_maf);
+    // the line is right-aligned and its words in the order written, right to left
+    check!(layout_text(&parse_light_markdown(&md), W, DPI) == vec![md]);
+    // an English line holding a word in Pashto and another English word after it keeps the English apart
+    let p = page_of(&format!("The word {MAFKURA} means idea."));
+    check!(!has_missing_box(&p));
+}
+
+fn punctuation_and_digits_in_rtl() {
+    // "کال ۲۰۲۶ او 2026، ښه؟" : Arabic-Indic digits, Latin digits, the Arabic comma and question mark
+    let md = "\u{6a9}\u{627}\u{644} \u{6f2}\u{6f0}\u{6f2}\u{6f6} \u{627}\u{648} 2026\u{60c} \u{69a}\u{647}\u{61f}";
+    let p = page_of(md);
+    check!(!has_missing_box(&p));
+    let cols = ink_cols(&p, 0, margin() + 260);
+    let line = &cols[cols.iter().position(|&b| b).unwrap()..=cols.iter().rposition(|&b| b).unwrap()];
+    // the Latin digits are the Latin face's, read left to right
+    check!(find_at(line, &profile("2026")).is_some());
+    // the Arabic-Indic digits too: the shaped run of the number, as it is alone, is whole in the line
+    check!(find_at(line, &profile("\u{6f2}\u{6f0}\u{6f2}\u{6f6}")).is_some());
+    // (and not as the reversed number)
+    let rev = profile("\u{6f6}\u{6f2}\u{6f0}\u{6f2}");
+    check!(find_at(line, &rev).is_none());
+    // the line is right-aligned, its text in the order written
+    let (m, w) = (margin(), W);
+    let c = ink_cols(&p, m, m + 200);
+    check!(c.iter().rposition(|&b| b).unwrap() as i32 >= w - m - 20);
+    check!(layout_text(&parse_light_markdown(md), W, DPI) == vec![md.to_string()]);
+    // a number mark inside a number keeps the number together: 3.14 and the Arabic decimal separator
+    let p = page_of(&format!("{MAFKURA} 3.14 {GOOD}"));
+    check!(find_at(&ink_cols(&p, 0, margin() + 260), &profile("3.14")).is_some());
+}
+
+/// Pashto words, joined into a long paragraph.
+fn long_pashto() -> String {
+    let words = [SENTENCE, MAFKURA, GOOD, "\u{6a9}\u{62a}\u{627}\u{628} \u{62f}\u{6d0}", "\u{685}\u{648}\u{6a9}\u{6d0} \u{6cc}\u{6d0}"];
+    let mut s = String::new();
+    let mut i = 0;
+    while s.chars().count() < 3000 {
+        s.push_str(words[i % words.len()]);
+        s.push(' ');
+        i += 1;
+    }
+    s
+}
+
+fn long_rtl_paragraph_wraps() {
+    let text = long_pashto();
+    let blocks = parse_light_markdown(&text);
+    let pages = typeset_pages(&blocks, W, H, DPI);
+    check!(pages.len() >= 2);
+    let m = margin();
+    for p in &pages {
+        check!(p.len() == (W * H) as usize);
+        check!(margins_white(p));
+        check!(!has_missing_box(p));
+    }
+    // lines break only at spaces: the words, joined again, are the text's words, and no line is empty
+    let lines = layout_text(&blocks, W, DPI);
+    check!(lines.len() > 20 && lines.iter().all(|l| !l.is_empty() && !l.starts_with(' ') && !l.ends_with(' ')));
+    let joined: Vec<&str> = lines.iter().flat_map(|l| l.split(' ')).collect();
+    check!(joined == text.split_whitespace().collect::<Vec<_>>());
+    // no line is wider than the text area: a line wider than it would be cut at the margin, with ink
+    // on the column against it
+    for p in &pages {
+        for y in m..H - m {
+            check!(p[(y * W + m) as usize] == 255);
+        }
+        // and every page's text starts at the top of its column, right-aligned
+        let c = ink_cols(p, m, m + 200);
+        check!(c.iter().rposition(|&b| b).unwrap() as i32 >= W - m - 20);
+    }
+    // a heading near the end keeps company with the line under it, in a long RTL page too
+    let lp = typeset_pages(&parse_light_markdown(&format!("{text}\n\n# {SENTENCE}\n\n{SENTENCE}")), W, H, DPI);
+    check!(lp.len() >= 2);
+}
+
+fn odd_input_never_panics() {
+    let mut inputs: Vec<String> = vec![
+        "\u{64e}".into(),
+        "\u{200d}".into(),
+        "\u{200c}\u{200c}\u{200d}".into(),
+        "\u{628}\u{200c}\u{628}\u{200d}\u{628}".into(),
+        "(((".into(),
+        ")))".into(),
+        "( \u{628} (".into(),
+        "[\u{628}".into(),
+        "\u{628})".into(),
+        "".into(),
+        " ".into(),
+        "\u{64e}\u{64b}\u{650}".into(),
+        "\u{200f}\u{200e}\u{61c}".into(),
+        "\u{628}\u{301}\u{628}".into(),
+        "\u{6f2}\u{6f0}.\u{6f2}\u{66b}\u{6f6},".into(),
+        "...".into(),
+        "\u{fe70}\u{fdf2}\u{fb50}\u{fefb}".into(),
+        "**\u{628}** ** \u{628}**".into(),
+        "- \u{628}\n1. \u{628}\n# \u{628}\n---\n\u{628}".into(),
+        "\u{1f600}\u{628}\u{4e2d}a".into(),
+    ];
+    // alternating scripts, one character each way
+    inputs.push((0..400).map(|i| if i % 2 == 0 { 'a' } else { '\u{628}' }).collect());
+    inputs.push((0..400).map(|i| if i % 2 == 0 { '(' } else { '\u{628}' }).collect());
+    inputs.push((0..300).map(|i| ['a', ' ', '\u{628}', ')', '2', '\u{6f2}'][i % 6]).collect());
+    // one word far wider than the line, in each script
+    inputs.push("\u{628}".repeat(900));
+    inputs.push("\u{200d}".repeat(900));
+    inputs.push(format!("{}{}", "a".repeat(100), "\u{628}".repeat(900)));
+    inputs.push("(".repeat(900));
+    inputs.push("\u{6f2}".repeat(900));
+    for t in &inputs {
+        for md in [t.clone(), format!("# {t}"), format!("- {t}"), format!("1. {t}"), format!("**{t}**"), format!("a **b {t}** c {t}")] {
+            let blocks = parse_light_markdown(&md);
+            let lines = layout_text(&blocks, W, DPI);
+            check!(lines.len() < 400);
+            let pages = typeset_pages(&blocks, W, H, DPI);
+            check!(!pages.is_empty() && pages.iter().all(|p| p.len() == (W * H) as usize) && margins_white(&pages[0]));
+        }
+    }
+    // a tiny page and a block of every kind
+    let b = [Block::Heading("\u{628}".into()), Block::Para(MAFKURA.into()), Block::Searched(vec![MAFKURA.into()]), Block::Sources(vec![(1, MAFKURA.into(), "https://example.org/".into())])];
+    check!(!typeset_pages(&b, 200, 300, DPI).is_empty());
+    check!(!typeset_pages(&b, 1, 1, DPI).is_empty());
+    // a very wide word is broken and drawn, not lost, not past the margin
+    let p = page_of(&"\u{628}".repeat(900));
+    check!(margins_white(&p) && p.iter().any(|v| *v < 100));
+}
+
+/// An Arabic-script line is taller than a Latin one (the Naskh face's line box).
+fn arabic_lines_are_taller() {
+    let latin = layout_pitch("one two three");
+    let ar = layout_pitch(SENTENCE);
+    check!(ar > latin);
+}
+
+/// The row where the second paragraph's ink starts when the first is one line of `text`.
+fn layout_pitch(text: &str) -> i32 {
+    let p = page_of(&format!("{text}\n\nSecond paragraph."));
+    let m = margin();
+    // the second paragraph is the last inked row band in the top half (the footer is far below)
+    let mut last_start = 0;
+    let mut in_band = false;
+    for y in m..H / 2 {
+        let inked = (m..W - m).any(|x| p[(y * W + x) as usize] < 128);
+        if inked && !in_band {
+            last_start = y;
+        }
+        in_band = inked;
+    }
+    last_start - m
+}
+
 #[test]
 fn test_ask_answers() {
     run!(md_blocks);
@@ -403,6 +771,14 @@ fn test_ask_answers() {
     run!(typeset_long_and_unbreakable);
     run!(bold_then_punctuation_has_no_gap);
     run!(sources_domain_lines);
+    run!(latin_pages_unchanged);
+    run!(missing_box_template_is_found);
+    run!(rtl_paragraph_right_aligned);
+    run!(mixed_line_order);
+    run!(punctuation_and_digits_in_rtl);
+    run!(long_rtl_paragraph_wraps);
+    run!(odd_input_never_panics);
+    run!(arabic_lines_are_taller);
     run!(png_roundtrip);
     run!(state_roundtrip);
     run!(stats_roundtrip);
@@ -436,13 +812,22 @@ fn write_sample(dir: &str) {
     let pages = typeset_pages(&b, W, H, DPI);
     let _ = std::fs::create_dir_all(dir);
     std::fs::write(format!("{dir}/ask_answer_sample.png"), encode_png_gray(&pages[0], W, H)).unwrap();
-    // a mixed Pashto/English answer as the Pashto tutor writes it, after the job strips what cannot be drawn
-    let pashto = "# 1. What does '\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}' (mafk\u{16b}ra) mean?\n\n**Meaning:** idea, thought. \
-        'mafk\u{16b}ra' is a feminine noun; the plural is mafk\u{16b}re.\n\nExample: '\u{6cc}\u{648} \u{685}\u{648} \u{62e}\u{628}\u{631}\u{6d0}' (yaw tso x\u{30c}ab\u{259}re) means 'a few words'.\n\n\
-        Key letters: \u{101} \u{113} \u{12b} \u{14d} \u{16b} \u{259}; \u{1e6d} \u{1e0d} \u{1e5b} \u{1e47}; ts dz; \u{685} = x\u{30c} \u{6d6} = \u{1f5}.\n\n\
-        1. Corrections: you wrote '\u{62a}' where '\u{679}' is needed.\n2. Standard version: ' ' (\u{1e6d}ol).";
-    let pb = parse_light_markdown(&strip_undrawable(pashto));
-    std::fs::write(format!("{dir}/ask_answer_sample_pashto.png"), encode_png_gray(&typeset_pages(&pb, W, H, DPI)[0], W, H)).unwrap();
+    // a mixed Pashto/English answer as the Pashto tutor writes it, Pashto in its own script
+    let pashto = format!(
+        "# 1. What does '{MAFKURA}' (mafk\u{16b}ra) mean?\n\n# {SENTENCE}\n\n**Meaning:** idea, thought. The word {MAFKURA} (mafk\u{16b}ra) is a feminine noun; the plural is mafk\u{16b}re.\n\n\
+        {SENTENCE} {MAFKURA} (PDF) {GOOD} 2026\u{60c} \u{6f2}\u{6f0}\u{6f2}\u{6f6} {SENTENCE}\u{61f}\n\n{}\n\n\
+        Example: {SENTENCE} means 'this is a good story'. The key letters: \u{101} \u{113} \u{12b} \u{14d} \u{16b} \u{259}; \u{1e6d} \u{1e0d} \u{159} \u{1e47}.\n\n\
+        1. Corrections: you wrote \u{62a} where \u{679} is needed ({MAFKURA}).\n2. Standard version: {SENTENCE}\n- {MAFKURA} (idea)",
+        [SENTENCE; 8].join(" ")
+    );
+    let mut pb = parse_light_markdown(&strip_undrawable(&pashto));
+    pb.push(Block::Searched(vec![MAFKURA.into(), "pashto word for idea".into()]));
+    pb.push(Block::Sources(vec![(1, format!("Pashto {MAFKURA} dictionary"), "https://example.org/dict".into()), (2, MAFKURA.into(), "https://example.org/x".into())]));
+    let pp = typeset_pages(&pb, W, H, DPI);
+    std::fs::write(format!("{dir}/ask_pashto_sample.png"), encode_png_gray(&pp[0], W, H)).unwrap();
+    if let Some(p2) = pp.get(1) {
+        std::fs::write(format!("{dir}/ask_pashto_sample2.png"), encode_png_gray(p2, W, H)).unwrap();
+    }
     let mut long = String::new();
     for i in 0..400 {
         long.push_str(&format!("Sentence {i} of the long answer with a **bold** word. "));

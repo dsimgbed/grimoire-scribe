@@ -156,12 +156,16 @@ pub fn shape_rtl(text: &str, px: f32) -> ShapedRun {
 
 /// Draws `run` (shaped at `px`) with its left edge at `x` and its baseline at `baseline`, as `gray` ink over what
 /// is there: the blend the Latin text uses, clipped to the canvas's clip. A glyph that does not pass the
-/// outline caps is left out; a size outside the range draws nothing.
+/// outline caps is left out, and so is glyph 0 (.notdef, the face's box for a letter it lacks): a stray character
+/// the face does not have is a gap, never a box. A size outside the range draws nothing.
 pub fn draw_run(c: &mut Canvas, run: &ShapedRun, px: f32, x: i32, baseline: i32, gray: u8) {
     if !size_ok(px) {
         return;
     }
     for g in &run.glyphs {
+        if g.gid == 0 {
+            continue;
+        }
         let Some(bm) = with_face(|f| f.bitmap(g.gid, px)).flatten() else { continue };
         if bm.w <= 0 || bm.h <= 0 {
             continue;

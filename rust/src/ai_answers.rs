@@ -3,8 +3,15 @@
 //! Body text is Literata and headings Atkinson Hyperlegible Next, whatever font the owner has set for the
 //! UI: the pictures are the same on every device and theme. Anything a face lacks is drawn by font.rs's
 //! normal chain (a box at worst), and a word wider than the line is broken where it stops fitting.
-//! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, section 7.
+//!
+//! Arabic script (Pashto) is drawn in Noto Naskh Arabic by ai_script.rs, never by font.rs: a paragraph is
+//! split into pieces ("atoms") of one face and one direction level, wrapped on logical order at spaces,
+//! and each line is then put in visual order and drawn, a right-to-left paragraph right-aligned. The bidi
+//! rules are a small subset of UAX #9 (no explicit embeddings or isolates): see `resolve_levels`.
+//! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, section 7, and
+//! docs/superpowers/specs/2026-12-01-ask-pashto-script-design.md.
 
+use crate::ai_script::{draw_run, is_arabic_script, line_metrics, shape_rtl, ShapedRun};
 use crate::canvas::*;
 use crate::cformat;
 use crate::font::*;
@@ -72,12 +79,6 @@ fn drawable_letter(c: char) -> char {
     }
 }
 
-/// Characters of the Arabic script blocks (Arabic, Supplement, Extended-A, Presentation Forms A and B) and
-/// the joiners and direction marks that go with them.
-fn is_arabic_script(c: char) -> bool {
-    matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF | 0x200C..=0x200F)
-}
-
 fn is_open_mark(c: char) -> bool {
     matches!(c, '\'' | '"' | '\u{2018}' | '\u{201C}' | '\u{AB}' | '\u{2039}' | '(' | '[' | '{')
 }
@@ -95,7 +96,7 @@ fn close_of(open: char) -> char {
     }
 }
 
-/// One line with its Arabic-script characters already gone: drops quote and bracket pairs (and empty `**`
+/// One line after undrawable marks were taken out of it: drops quote and bracket pairs (and empty `**`
 /// bold) that hold only spaces and punctuation, then trims the spaces that leaves.
 fn tidy_line(line: &str) -> String {
     let mut cs: Vec<char> = line.chars().collect();
@@ -159,23 +160,20 @@ fn tidy_line(line: &str) -> String {
     out
 }
 
-/// Text as the answer pages can draw it. Grimoire's fonts have no Arabic script, and the typesetter has no
-/// shaping and does not attach combining marks, so: composes the combining marks it can (macron, dot below,
-/// acute, diaeresis, `x` + caron), swaps the ṛ and ẍ the fonts lack for ř and ĥ, removes the ones it cannot
-/// (U+0300..U+036F) and all Arabic-script characters, and, on a line where something was removed, drops the quote and bracket pairs that held only
-/// those, collapses doubled spaces and trims the spaces before punctuation and inside an opening bracket or quote. Other text, and the line breaks
-/// and indents of Markdown, are untouched.
-/// Delete this when real Arabic-script rendering lands: see the workspace's docs/future-ideas.md, "Pashto
-/// (Arabic-script) text on answer pages".
+/// Text as the answer pages can draw it. Arabic script is kept: ai_script.rs shapes and draws it. What the
+/// Latin faces cannot draw is the combining marks, which the typesetter does not attach to a letter, so:
+/// composes the ones it can (macron, dot below, acute, diaeresis, `x` + caron), swaps the ṛ and ẍ the fonts
+/// lack for ř and ĥ, removes the combining marks it cannot compose (U+0300..U+036F), and, on a line where one
+/// was removed, drops the quote and bracket pairs that held only spaces and punctuation as a result,
+/// collapses doubled spaces and trims the spaces before punctuation and inside an opening bracket or quote.
+/// Other text, and the line breaks and indents of Markdown, are untouched.
 pub fn strip_undrawable(s: &str) -> String {
     s.split('\n')
         .map(|line| {
             let mut kept = String::with_capacity(line.len());
             let mut removed = false;
             for c in line.chars() {
-                if is_arabic_script(c) {
-                    removed = true;
-                } else if ('\u{300}'..='\u{36F}').contains(&c) {
+                if ('\u{300}'..='\u{36F}').contains(&c) {
                     match kept.pop() {
                         Some(base) => match compose_pair(base, c) {
                             Some(one) => kept.push(one),
@@ -397,12 +395,38 @@ struct Item {
     keep_next: bool,
 }
 
-/// A wrapped line: pieces to draw one after the other, each (text, bold, width, space before it). A piece
-/// with no space before it (the `.` in `**word**.`) is drawn flush against the one before.
+/// Which face draws an atom: the Latin family in force, Noto Naskh Arabic, or nothing (the space between words).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Latin,
+    Naskh,
+    Space,
+}
+
+/// A piece of a line drawn as one unit: text of one face, one bold setting (Latin only: the Naskh face has
+/// one weight) and one direction level (even: left to right, odd: right to left; see `resolve_levels`).
+/// `text` is the logical text; a Latin atom at an odd level is drawn mirrored and reversed (`latin_visual`)
+/// and a Naskh one is shaped as it reads (`naskh_run`).
+struct Atom {
+    text: String,
+    bold: bool,
+    kind: Kind,
+    level: u8,
+    width: i32,
+    /// the shaped glyphs of a Naskh atom
+    run: Option<ShapedRun>,
+}
+
+/// A wrapped line: atoms in logical order, a space atom between two words. Atoms joined without a space
+/// (the `.` in `**word**.`) are drawn flush against each other.
 struct Line {
     item: usize,
     first: bool,
-    words: Vec<(String, bool, i32, bool)>,
+    atoms: Vec<Atom>,
+    /// the paragraph runs right to left: the line is right-aligned, its starting side the right
+    rtl: bool,
+    /// the line's pitch (its height with the space under it): the item's, or more for Arabic script
+    pitch: i32,
 }
 
 fn face(bold: bool) -> FontFace {
@@ -491,26 +515,243 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
     items
 }
 
-/// The widest prefix of `w` (in whole characters, at least one) that fits `max` px.
-fn fit_prefix(f: FontFace, px: f32, w: &str, max: i32) -> usize {
-    let ends: Vec<usize> = w.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+// ---- bidi, the small subset ----
+
+/// The Naskh face is drawn at the item's text size times this (1: on the sample page it sits well beside
+/// Literata and Atkinson at the same size).
+const NASKH_SCALE: f32 = 1.0;
+
+/// The bidi class of a character, as far as the typesetter distinguishes: Latin-font letters (L), Arabic-script
+/// letters and marks (R), digits (D) and everything else (N: spaces, punctuation, the joiners and direction marks).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bidi {
+    L,
+    R,
+    D,
+    N,
+}
+
+/// Characters the Naskh face draws: Arabic script, and the joiners and direction marks that go with it.
+fn is_naskh(c: char) -> bool {
+    is_arabic_script(c) || matches!(c, '\u{200C}'..='\u{200F}')
+}
+
+fn classify(c: char) -> Bidi {
+    if is_naskh(c) {
+        match c as u32 {
+            // Arabic-Indic digits
+            0x660..=0x669 | 0x6F0..=0x6F9 => Bidi::D,
+            // joiners and direction marks, the Arabic comma, semicolon, question mark and percent sign, the decimal and
+            // thousands separators, the ornate parentheses
+            0x200C..=0x200F | 0x61C | 0x60C | 0x61B | 0x61F | 0x66A..=0x66C | 0xFD3E | 0xFD3F => Bidi::N,
+            _ => Bidi::R,
+        }
+    } else if c.is_ascii_digit() {
+        Bidi::D
+    } else if c.is_alphanumeric() {
+        Bidi::L
+    } else {
+        Bidi::N
+    }
+}
+
+/// A mark that stays inside a number between two digits (`3.14`, `1,000`, the Arabic decimal separator).
+fn is_number_mark(c: char) -> bool {
+    matches!(c, '.' | ',' | ':' | '/' | '\u{66B}' | '\u{66C}')
+}
+
+/// The paragraph reads right to left when its first letter is Arabic script; with no letter, left to right.
+fn paragraph_is_rtl(text: &[char]) -> bool {
+    text.iter().map(|&c| classify(c)).find(|b| matches!(b, Bidi::L | Bidi::R)) == Some(Bidi::R)
+}
+
+/// The embedding level of each character of one paragraph (`rtl`: its direction). A small subset of UAX #9:
+/// Arabic-script letters are at level 1; Latin letters at 0, or 2 in a right-to-left paragraph; digits after
+/// an Arabic letter stay left to right at level 2 (after a Latin letter, or in a left-to-right paragraph, they
+/// are Latin letters); a run of neutrals (spaces, punctuation) between two characters of one direction takes
+/// it, any other takes the paragraph's. No explicit embeddings, overrides or isolates. Never panics.
+fn resolve_levels(text: &[char], rtl: bool) -> Vec<u8> {
+    let n = text.len();
+    let mut cls: Vec<Bidi> = text.iter().map(|&c| classify(c)).collect();
+    let mut last = None;
+    for b in cls.iter_mut() {
+        match *b {
+            Bidi::L | Bidi::R => last = Some(*b),
+            Bidi::D => {
+                if !rtl || last == Some(Bidi::L) {
+                    *b = Bidi::L;
+                }
+            }
+            Bidi::N => {}
+        }
+    }
+    for i in 1..n.saturating_sub(1) {
+        if cls[i] == Bidi::N && is_number_mark(text[i]) && cls[i - 1] == Bidi::D && cls[i + 1] == Bidi::D {
+            cls[i] = Bidi::D;
+        }
+    }
+    let left_to_right_level = if rtl { 2 } else { 0 };
+    // (a neutral takes the direction of its neighbours, digits counting as right to left)
+    let reads_rtl = |b: Bidi| matches!(b, Bidi::R | Bidi::D);
+    let mut levels = vec![0u8; n];
+    let mut i = 0;
+    while i < n {
+        match cls[i] {
+            Bidi::R => levels[i] = 1,
+            Bidi::D => levels[i] = 2,
+            Bidi::L => levels[i] = left_to_right_level,
+            Bidi::N => {
+                let mut j = i;
+                while j < n && cls[j] == Bidi::N {
+                    j += 1;
+                }
+                let before = if i == 0 { rtl } else { reads_rtl(cls[i - 1]) };
+                let after = if j == n { rtl } else { reads_rtl(cls[j]) };
+                let level = if before == after && before { 1 } else if before == after { left_to_right_level } else if rtl { 1 } else { 0 };
+                levels[i..j].fill(level);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    levels
+}
+
+/// The order, left to right, in which a line's atoms are drawn: UAX #9's rule L2, on whole atoms (each
+/// atom is drawn in its own direction, so only the sequence needs reversing).
+fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    let (Some(&top), Some(low)) = (levels.iter().max(), levels.iter().copied().filter(|l| l % 2 == 1).min()) else {
+        return order;
+    };
+    for level in (low..=top).rev() {
+        let mut i = 0;
+        while i < order.len() {
+            if levels[order[i]] < level {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < order.len() && levels[order[j]] >= level {
+                j += 1;
+            }
+            order[i..j].reverse();
+            i = j;
+        }
+    }
+    order
+}
+
+/// The brackets that face the other way in a right-to-left run.
+fn mirror(c: char) -> char {
+    match c {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '\u{AB}' => '\u{BB}',
+        '\u{BB}' => '\u{AB}',
+        '\u{2039}' => '\u{203A}',
+        '\u{203A}' => '\u{2039}',
+        other => other,
+    }
+}
+
+/// Latin-face text as drawn at `level`: as written at an even level; reversed, brackets mirrored, at an odd one
+/// (only punctuation is ever at an odd level in a Latin atom).
+fn latin_visual(text: &str, level: u8) -> String {
+    if level.is_multiple_of(2) {
+        text.to_string()
+    } else {
+        text.chars().rev().map(mirror).collect()
+    }
+}
+
+fn naskh_px(px: f32) -> f32 {
+    px * NASKH_SCALE
+}
+
+/// Naskh-face text shaped for drawing at `level`: as it reads at an odd level; at an even one (a number, an Arabic
+/// punctuation mark in English text) its characters are reversed first so the shaped run, always right to left,
+/// comes out in reading order from the left.
+fn naskh_run(text: &str, level: u8, px: f32) -> ShapedRun {
+    if level % 2 == 1 {
+        shape_rtl(text, naskh_px(px))
+    } else {
+        shape_rtl(&text.chars().rev().collect::<String>(), naskh_px(px))
+    }
+}
+
+impl Atom {
+    /// An atom of `text`, measured in the face in force (call inside `in_fam`).
+    fn new(text: &str, bold: bool, kind: Kind, level: u8, px: f32) -> Atom {
+        let (width, run) = match kind {
+            Kind::Latin => (font_measure(face(bold), px, &latin_visual(text, level)), None),
+            Kind::Space => (font_measure(face(bold), px, " "), None),
+            Kind::Naskh => {
+                let run = naskh_run(text, level, px);
+                (run.width, Some(run))
+            }
+        };
+        Atom { text: text.to_string(), bold, kind, level, width, run }
+    }
+
+    fn space(bold: bool, level: u8, px: f32) -> Atom {
+        Atom { text: " ".into(), ..Atom::new(" ", bold, Kind::Space, level, px) }
+    }
+}
+
+/// The atoms of one piece of text (`levels`: one per character of it): maximal runs of one face and level.
+fn atoms_of(text: &str, bold: bool, levels: &[u8], px: f32) -> Vec<Atom> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut key: Option<(Kind, u8)> = None;
+    for ((at, c), &level) in text.char_indices().zip(levels) {
+        let k = (if is_naskh(c) { Kind::Naskh } else { Kind::Latin }, level);
+        if key != Some(k) {
+            if let Some((kind, lv)) = key {
+                out.push(Atom::new(&text[start..at], bold, kind, lv, px));
+            }
+            start = at;
+            key = Some(k);
+        }
+    }
+    if let Some((kind, lv)) = key {
+        out.push(Atom::new(&text[start..], bold, kind, lv, px));
+    }
+    out
+}
+
+/// `a` cut after its widest prefix (whole characters, at least one) that fits `max` px: the prefix, and what is
+/// left (None when nothing is).
+fn split_atom(a: Atom, px: f32, max: i32) -> (Atom, Option<Atom>) {
+    let ends: Vec<usize> = a.text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    let make = |end: usize| Atom::new(&a.text[..end], a.bold, a.kind, a.level, px);
     let (mut lo, mut hi) = (1usize, ends.len());
     // the largest k in lo..=hi whose prefix fits, or lo when even one does not
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if font_measure(f, px, &w[..ends[mid - 1]]) <= max {
+        if make(ends[mid - 1]).width <= max {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    ends[lo - 1]
+    let end = ends[lo - 1];
+    let head = make(end);
+    let tail = (end < a.text.len()).then(|| Atom::new(&a.text[end..], a.bold, a.kind, a.level, px));
+    (head, tail)
 }
 
-/// Greedy wrap of one item into lines no wider than `width`.
+/// Greedy wrap of one item into lines no wider than `width`, on logical order.
 fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
     if it.rule {
-        return vec![Line { item: ix, first: true, words: Vec::new() }];
+        return vec![Line { item: ix, first: true, atoms: Vec::new(), rtl: false, pitch: pitch(it) }];
     }
     // the pieces, each with whether a space comes before it; pieces with none between them (`word` and
     // the `.` after it) make one cluster, which is never split between lines
@@ -530,64 +771,109 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
         }
         pending = run.ends_with(char::is_whitespace) || (pending && run.trim().is_empty() && !run.is_empty());
     }
+    // the paragraph's text, a space between clusters, and the direction level of each of its characters
+    let mut flat: Vec<char> = Vec::new();
+    for (k, cl) in clusters.iter().enumerate() {
+        if k > 0 {
+            flat.push(' ');
+        }
+        for (w, _) in cl {
+            flat.extend(w.chars());
+        }
+    }
+    let rtl = paragraph_is_rtl(&flat);
+    let levels = resolve_levels(&flat, rtl);
     in_fam(it.fam, || {
+        // each cluster as atoms, and the level of the space before it
+        let mut at = 0;
+        let mut spaced: Vec<(u8, Vec<Atom>)> = Vec::new();
+        for (k, cl) in clusters.iter().enumerate() {
+            let space_level = if k > 0 {
+                at += 1;
+                levels[at - 1]
+            } else {
+                0
+            };
+            let mut atoms = Vec::new();
+            for (w, b) in cl {
+                let n = w.chars().count();
+                atoms.extend(atoms_of(w, *b, &levels[at..at + n], it.px));
+                at += n;
+            }
+            spaced.push((space_level, atoms));
+        }
         let avail = |first: bool| width - if first && it.hang { 0 } else { it.indent };
         let mut lines: Vec<Line> = Vec::new();
-        let mut cur: Vec<(String, bool, i32, bool)> = Vec::new();
+        let mut cur: Vec<Atom> = Vec::new();
         let mut used = 0i32;
         let mut first = true;
         macro_rules! flush {
             () => {{
-                lines.push(Line { item: ix, first, words: std::mem::take(&mut cur) });
+                lines.push(Line { item: ix, first, atoms: std::mem::take(&mut cur), rtl, pitch: 0 });
                 first = false;
                 used = 0;
             }};
         }
-        for cl in clusters {
-            let widths: Vec<i32> = cl.iter().map(|(w, b)| font_measure(face(*b), it.px, w)).collect();
-            let total: i32 = widths.iter().sum();
-            let gap = |b: bool| font_measure(face(b), it.px, " ");
+        for (space_level, atoms) in spaced {
+            let Some(head) = atoms.first() else { continue };
+            let total: i32 = atoms.iter().map(|a| a.width).sum();
+            let gap = Atom::space(head.bold, space_level, it.px);
             // fits after what is on the line (a space between), or alone on a fresh one
-            let lead = if cur.is_empty() { 0 } else { gap(cl[0].1) };
+            let lead = if cur.is_empty() { 0 } else { gap.width };
             if used + lead + total > avail(first) && !cur.is_empty() {
                 flush!();
             }
-            let lead = if cur.is_empty() { 0 } else { gap(cl[0].1) };
+            let lead = if cur.is_empty() { 0 } else { gap.width };
             if used + lead + total <= avail(first) {
-                for (k, ((w, b), ww)) in cl.iter().zip(&widths).enumerate() {
-                    cur.push((w.to_string(), *b, *ww, k == 0 && lead > 0));
+                if lead > 0 {
+                    cur.push(gap);
                 }
+                cur.extend(atoms);
                 used += lead + total;
                 continue;
             }
-            // alone on a line and still too wide: break its pieces where they stop fitting
-            for (w, b) in cl {
-                let f = face(b);
-                let mut rest = w;
-                while !rest.is_empty() {
-                    let ww = font_measure(f, it.px, rest);
-                    if used + ww <= avail(first) {
-                        used += ww;
-                        cur.push((rest.to_string(), b, ww, false));
+            // alone on a line and still too wide: break its atoms where they stop fitting
+            for a in atoms {
+                let mut rest = a;
+                loop {
+                    if used + rest.width <= avail(first) {
+                        used += rest.width;
+                        cur.push(rest);
                         break;
                     }
                     if !cur.is_empty() {
                         flush!();
                         continue;
                     }
-                    let cut = fit_prefix(f, it.px, rest, avail(first));
-                    let piece = &rest[..cut];
-                    cur.push((piece.to_string(), b, font_measure(f, it.px, piece), false));
-                    rest = &rest[cut..];
+                    let (head, tail) = split_atom(rest, it.px, avail(first));
+                    cur.push(head);
                     flush!();
+                    match tail {
+                        Some(t) => rest = t,
+                        None => break,
+                    }
                 }
             }
         }
         if !cur.is_empty() || lines.is_empty() {
-            lines.push(Line { item: ix, first, words: cur });
+            lines.push(Line { item: ix, first, atoms: cur, rtl, pitch: 0 });
+        }
+        for l in lines.iter_mut() {
+            l.pitch = line_pitch(it, &l.atoms);
         }
         lines
     })
+}
+
+/// A line's pitch: the item's, or, for a line with Arabic script, at least the Naskh face's own line box (its
+/// ascent and descent at the size it is drawn at), which is taller than Latin text's.
+fn line_pitch(it: &Item, atoms: &[Atom]) -> i32 {
+    if atoms.iter().any(|a| a.kind == Kind::Naskh) {
+        let (asc, desc) = line_metrics(naskh_px(it.px));
+        pitch(it).max(asc + desc)
+    } else {
+        pitch(it)
+    }
 }
 
 /// Where a line goes: its item, its top (px from the page's top) and the page it is on.
@@ -621,16 +907,17 @@ fn paginate(items: &[Item], lines: &[Line], g: &Geom) -> Vec<Vec<Placed>> {
         let l = &lines[i];
         let it = &items[l.item];
         let rule_h = if it.rule { 2.max((it.px / 14.0) as i32) } else { 0 };
-        let h = if it.rule { rule_h } else { pitch(it) };
+        let h = if it.rule { rule_h } else { l.pitch };
         let at_top = y == top;
         // the item's space before it, kept off the top of a page
         let before = if l.first && !at_top { it.before } else { 0 };
         // a heading keeps company with the line under it
         let mut need = before + h;
         if it.keep_next && l.first {
-            let run = lines[i..].iter().take_while(|x| x.item == l.item).count() as i32;
-            let next_h = lines.get(i + run as usize).map_or(0, |n| pitch(&items[n.item]));
-            need += (run - 1) * h + next_h;
+            let run = lines[i..].iter().take_while(|x| x.item == l.item).count();
+            let rest_h: i32 = lines[i + 1..i + run].iter().map(|x| x.pitch).sum();
+            let next_h = lines.get(i + run).map_or(0, |n| n.pitch);
+            need += rest_h + next_h;
         }
         if y + need > g.bottom && !at_top {
             pages.push(Vec::new());
@@ -664,21 +951,32 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
             continue;
         }
         in_fam(it.fam, || {
-            let text_x = g.margin + if l.first && it.hang { 0 } else { it.indent };
-            let line_h = pitch(it);
-            let (asc, desc) = (font_ascent(face(it.all_bold), it.px), font_descent(face(it.all_bold), it.px));
-            let base = p.y + (line_h - (asc + desc)) / 2 + asc;
-            if let (true, Some(lab)) = (l.first, &it.label) {
-                font_draw(&mut c, face(it.all_bold), it.px, g.margin, base, lab, it.gray);
+            // the column's edge on the paragraph's starting side, and the indent from it
+            let inset = if l.first && it.hang { 0 } else { it.indent };
+            let (mut asc, mut desc) = (font_ascent(face(it.all_bold), it.px), font_descent(face(it.all_bold), it.px));
+            if l.atoms.iter().any(|a| a.kind == Kind::Naskh) {
+                let (a, d) = line_metrics(naskh_px(it.px));
+                asc = asc.max(a);
+                desc = desc.max(d);
             }
-            let mut x = text_x;
-            for (k, (w, bold, width, spaced)) in l.words.iter().enumerate() {
-                // (the space before a word is the width of a space in its face, as wrap_item measured it)
-                if k > 0 && *spaced {
-                    x += font_measure(face(*bold), it.px, " ");
+            let base = p.y + (l.pitch - (asc + desc)) / 2 + asc;
+            if let (true, Some(lab)) = (l.first, &it.label) {
+                let lab_x = if l.rtl { g.margin + g.inner_w - font_measure(face(it.all_bold), it.px, lab) } else { g.margin };
+                font_draw(&mut c, face(it.all_bold), it.px, lab_x, base, lab, it.gray);
+            }
+            let levels: Vec<u8> = l.atoms.iter().map(|a| a.level).collect();
+            let total: i32 = l.atoms.iter().map(|a| a.width).sum();
+            let mut x = if l.rtl { g.margin + g.inner_w - inset - total } else { g.margin + inset };
+            for &k in &visual_order(&levels) {
+                let a = &l.atoms[k];
+                match (a.kind, &a.run) {
+                    (Kind::Latin, _) => {
+                        font_draw(&mut c, face(a.bold), it.px, x, base, &latin_visual(&a.text, a.level), it.gray);
+                    }
+                    (Kind::Naskh, Some(run)) => draw_run(&mut c, run, naskh_px(it.px), x, base, it.gray),
+                    _ => {}
                 }
-                font_draw(&mut c, face(*bold), it.px, x, base, w, it.gray);
-                x += width;
+                x += a.width;
             }
         });
     }
@@ -725,8 +1023,8 @@ pub fn typeset_pages(blocks: &[Block], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>>
     out
 }
 
-/// The text of each wrapped line, as laid out for a page `w` px wide (a space only where one is drawn):
-/// for tests of the line breaking.
+/// The text of each wrapped line, as laid out for a page `w` px wide (a space only where one is drawn), in
+/// logical order (the order it reads in, not the order it is drawn in): for tests of the line breaking.
 pub fn layout_text(blocks: &[Block], w: i32, dpi: f32) -> Vec<String> {
     font_init();
     let was_gothic = font_gothic();
@@ -736,13 +1034,7 @@ pub fn layout_text(blocks: &[Block], w: i32, dpi: f32) -> Vec<String> {
     let mut out = Vec::new();
     for (ix, it) in items.iter().enumerate() {
         for l in wrap_item(ix, it, w - 2 * margin) {
-            let mut t = String::new();
-            for (k, (word, _, _, spaced)) in l.words.iter().enumerate() {
-                if k > 0 && *spaced {
-                    t.push(' ');
-                }
-                t.push_str(word);
-            }
+            let t: String = l.atoms.iter().map(|a| a.text.as_str()).collect();
             out.push(t);
         }
     }

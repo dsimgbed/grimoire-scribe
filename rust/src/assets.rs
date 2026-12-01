@@ -22,7 +22,7 @@ pub static FONT_NOTO_SANS_BOLD: &[u8] = include_bytes!("../../assets/NotoSans-Bo
 pub static FONT_LITERATA_REGULAR: &[u8] = include_bytes!("../../assets/Literata-Regular.ttf");
 pub static FONT_LITERATA_BOLD: &[u8] = include_bytes!("../../assets/Literata-Bold.ttf");
 // Ask's answer pages (ai_script.rs): Noto Naskh Arabic Regular v2.021, the static unhinted TTF of the notofonts/arabic
-// release (SIL OFL 1.1, assets/NotoNaskhArabic-OFL-1.1.txt). Drawn only through ai_script.rs; not a font the Font sheet offers.
+// release (https://github.com/notofonts/arabic/releases, tag v2.021, unhinted/ttf; SIL OFL 1.1, assets/NotoNaskhArabic-OFL-1.1.txt). Drawn only through ai_script.rs; not a font the Font sheet offers.
 pub static FONT_NOTO_NASKH_ARABIC: &[u8] = include_bytes!("../../assets/NotoNaskhArabic-Regular.ttf");
 
 /// The licenses of the fonts the share pages use, the texts the release ships in app/licenses, one

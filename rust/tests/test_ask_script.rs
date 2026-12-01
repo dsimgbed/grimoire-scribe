@@ -137,6 +137,41 @@ fn run_is_visual_order() {
     check!(word.glyphs[3].gid != gids("\u{633}")[0]);
 }
 
+/// A mark's offset is in screen pixels, `y` down (as the doc of `ShapedGlyph` says): in "\u{641}" the dot is a glyph
+/// of its own, drawn above the letter, and the face's anchor moves it a little down onto the letter, so its `y`
+/// is positive here while the letter's own glyph has none. What is pinned: the dot's ink is above the letter's, and
+/// a positive `y` moves the ink down by exactly that many rows (the sign is not flipped).
+fn mark_offset_sign() {
+    let run = shape_rtl("\u{641}", PX);
+    check!(run.glyphs.len() == 2);
+    let dots: Vec<ShapedGlyph> = run.glyphs.iter().copied().filter(|g| g.y != 0).collect();
+    let base: Vec<ShapedGlyph> = run.glyphs.iter().copied().filter(|g| g.y == 0).collect();
+    check!(dots.len() == 1 && base.len() == 1 && dots[0].y > 0);
+    let top = |glyphs: Vec<ShapedGlyph>| {
+        let r = ShapedRun { glyphs, width: run.width };
+        let mut c = Canvas::default();
+        assert!(canvas_init(&mut c, 200, 200) == 0);
+        draw_run(&mut c, &r, PX, 50, 120, 0);
+        let t = (0..c.h).find(|&y| (0..c.w).any(|x| c.px[(y * c.stride + x) as usize] < 128)).unwrap_or(i32::MAX);
+        canvas_free(&mut c);
+        t
+    };
+    let (dot_top, base_top) = (top(dots.clone()), top(base));
+    check!(dot_top < base_top);
+    let unmoved = top(vec![ShapedGlyph { y: 0, ..dots[0] }]);
+    check!(dot_top == unmoved + dots[0].y);
+}
+
+/// Glyph 0 (.notdef) is never drawn: a run holding it leaves a gap, not the face's box.
+fn notdef_is_skipped() {
+    let mut c = Canvas::default();
+    check!(canvas_init(&mut c, 120, 120) == 0);
+    let run = ShapedRun { glyphs: vec![ShapedGlyph { gid: 0, x: 0, y: 0 }], width: 40 };
+    draw_run(&mut c, &run, PX, 20, 80, 0);
+    check!(c.px.iter().all(|p| *p == 255));
+    canvas_free(&mut c);
+}
+
 fn empty_and_odd_input() {
     let r = shape_rtl("", PX);
     check!(r.glyphs.is_empty() && r.width == 0);
@@ -161,6 +196,8 @@ fn test_ask_script() {
     run!(pashto_letters_have_glyphs);
     run!(draws_ink_no_box);
     run!(run_is_visual_order);
+    run!(mark_offset_sign);
+    run!(notdef_is_skipped);
     run!(empty_and_odd_input);
     done();
 }

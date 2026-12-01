@@ -383,7 +383,7 @@ fn heading_text(question: &str, quote: &str) -> String {
 /// they are not shown (and an answer's `[n]` markers are not printed). No grounding, no such blocks.
 pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[String]) -> Vec<Block> {
     let mut blocks = Vec::new();
-    // fork: Ask: text the fonts cannot draw (Arabic script, stray combining marks) never reaches the typesetter
+    // fork: Ask: text the fonts cannot draw (stray combining marks) never reaches the typesetter; Arabic script is kept
     let queries: Vec<String> = queries.iter().map(|q| strip_undrawable(q)).collect();
     let queries = &queries;
     for it in items {
