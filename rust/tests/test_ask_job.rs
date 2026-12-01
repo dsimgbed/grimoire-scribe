@@ -500,8 +500,8 @@ fn job_page_output_placement() {
 
 fn marks_blocks_list_only_grounding_sources() {
     let items = vec![
-        AnswerItem { n: 4, question: "What?".into(), quote: "q".into(), answer: "First.\n\nSecond.".into() },
-        AnswerItem { n: 5, question: String::new(), quote: "the quote".into(), answer: "- bullet".into() },
+        AnswerItem { n: 4, question: "What?".into(), quote: "q".into(), answer: "First.\n\nSecond.".into(), source_kind: "text".into() },
+        AnswerItem { n: 5, question: String::new(), quote: "the quote".into(), answer: "- bullet".into(), source_kind: "text".into() },
     ];
     let src = |t: &str| Source { title: t.into(), uri: format!("https://example.com/{t}") };
     let sources = vec![src("A"), src("B"), src("C")];
@@ -524,13 +524,80 @@ fn marks_blocks_list_only_grounding_sources() {
     ]);
 }
 
+fn item(n: u32, question: &str, quote: &str, answer: &str, kind: &str) -> AnswerItem {
+    AnswerItem { n, question: question.into(), quote: quote.into(), answer: answer.into(), source_kind: kind.into() }
+}
+
+/// A "web" answer from a response with no search is marked as unchecked; with searches, or labelled otherwise, it is not.
+fn marks_blocks_note_unsearched_web_answers() {
+    let note = "(not checked by a web search)";
+    let items = vec![
+        item(1, "Which ones?", "three governments", "Germany under Scholz.", "web"),
+        item(2, "Why?", "snap", "A snap election is early.\n\nIt follows a collapse.", "Web "),
+        item(3, "Who?", "the PM", "The prime minister.", "text"),
+        item(4, "When?", "in May", "In May 2024.", "background"),
+    ];
+    let blocks = ai_marks_blocks(&items, &[], &[]);
+    check!(blocks[0] == Block::Heading("1. Which ones?".into()));
+    check!(blocks[1] == Block::Para(format!("Germany under Scholz. {note}")));
+    // (the note ends the last paragraph of a longer answer)
+    check!(blocks[3] == Block::Para("A snap election is early.".into()) && blocks[4] == Block::Para(format!("It follows a collapse. {note}")));
+    check!(blocks[6] == Block::Para("The prime minister.".into()) && blocks[8] == Block::Para("In May 2024.".into()));
+    check!(blocks.len() == 9);
+    // a search ran: no note, whatever the labels
+    let blocks = ai_marks_blocks(&items, &[], &["q".to_string()]);
+    check!(blocks[1] == Block::Para("Germany under Scholz.".into()));
+    check!(!blocks.iter().any(|b| matches!(b, Block::Para(t) if t.contains(note))));
+    // end to end: the model's source_kind is read from its JSON, so the same answer labelled "text" draws a
+    // different page than one labelled "web" (TWO_ITEMS' first item) when no search ran; the second item is alike
+    let pngs = |name: &str, json: &str| -> Vec<Vec<u8>> {
+        let f = fx(name, true, &[(&reply(json), "200", "", "")]);
+        check!(ai_write_request(&f.env, &explain()) == 0);
+        let AskOutcome::Done { inserts, .. } = ai_run(&f.env, "spain", NOW) else {
+            check!(false);
+            return vec![];
+        };
+        inserts.iter().map(|i| std::fs::read(&i.png).unwrap_or_default()).collect()
+    };
+    let web = pngs("kind-web", TWO_ITEMS);
+    let text = pngs("kind-text", &TWO_ITEMS.replacen("\"source_kind\":\"web\"", "\"source_kind\":\"text\"", 1));
+    check!(web.len() == 2 && text.len() == 2 && web[0] != text[0] && web[1] == text[1]);
+}
+
+/// "<n>. <quote>" for a generic or repeated question, "<n>. <question>" otherwise; a long quote is cut.
+fn marks_blocks_headings() {
+    let head = |q: &str, quote: &str| {
+        let b = ai_marks_blocks(&[item(3, q, quote, "A.", "text")], &[], &[]);
+        match &b[0] {
+            Block::Heading(h) => h.clone(),
+            _ => String::new(),
+        }
+    };
+    for g in ["explain", "Explain", "  EXPLAIN  ", "?", "need explanation", "Need Explanation", "explanation", "What is this?", ""] {
+        check!(head(g, "snap elections") == "3. snap elections");
+    }
+    // the question is the quote again
+    check!(head("Snap Elections ", "snap elections") == "3. snap elections");
+    // a real question stays
+    check!(head("What is a snap election?", "snap elections") == "3. What is a snap election?");
+    check!(head("Which ones?", "three governments") == "3. Which ones?");
+    // no quote: the question, whatever it is
+    check!(head("explain", "") == "3. explain");
+    check!(head("", "") == "3. ");
+    // a long quote is cut at 70 characters and an ellipsis
+    let long = "x".repeat(100);
+    check!(head("explain", &long) == format!("3. {}\u{2026}", "x".repeat(70)));
+    let exact = "y".repeat(70);
+    check!(head("?", &exact) == format!("3. {exact}"));
+}
+
 /// The two real answers, as the transport reads them: the default-thinking run searched and has grounding
 /// metadata; the thinking-low run did not search (its JSON `sources` are the model's own, and shown nowhere).
 fn marks_blocks_from_real_answers() {
     use grimoire::ai_gemini::parse_response;
     let items = vec![
-        AnswerItem { n: 1, question: "What is a snap election?".into(), quote: "snap elections".into(), answer: "An election called earlier than scheduled.".into() },
-        AnswerItem { n: 2, question: "Which ones?".into(), quote: "three center-left governments".into(), answer: "Denmark, Lithuania and Malta.".into() },
+        AnswerItem { n: 1, question: "What is a snap election?".into(), quote: "snap elections".into(), answer: "An election called earlier than scheduled.".into(), source_kind: "web".into() },
+        AnswerItem { n: 2, question: "Which ones?".into(), quote: "three center-left governments".into(), answer: "Denmark, Lithuania and Malta.".into(), source_kind: "background".into() },
     ];
     let searched = parse_response(200, real_fixture("resp_real_default.json").as_bytes()).unwrap();
     check!(searched.sources.len() == 2 && searched.queries.len() == 1);
@@ -1105,6 +1172,8 @@ fn test_ask_job() {
     run!(job_nothing_new_makes_no_call);
     run!(job_page_output_placement);
     run!(marks_blocks_list_only_grounding_sources);
+    run!(marks_blocks_note_unsearched_web_answers);
+    run!(marks_blocks_headings);
     run!(marks_blocks_from_real_answers);
     run!(cap_blocks);
     run!(no_key_unavailable);

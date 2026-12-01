@@ -76,6 +76,10 @@ const MAX_OUT_TOKENS: u32 = 32768;
 /// JSON tokens a model's JSON answer may hold (ai_gemini's limit for a whole reply).
 const ANSWER_TOKENS: usize = 65_536;
 const HEADING_MAX: usize = 160;
+/// A quote used as a heading is cut to this many characters (then an ellipsis).
+const QUOTE_HEADING_MAX: usize = 70;
+/// A question that says nothing of its own (compared lower-case, trimmed): the heading shows the quote instead.
+const GENERIC_QUESTIONS: [&str; 6] = ["explain", "?", "need explanation", "explanation", "what is this?", ""];
 const DETAIL_MAX: usize = 200;
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -352,6 +356,24 @@ pub struct AnswerItem {
     pub question: String,
     pub quote: String,
     pub answer: String,
+    /// The model's own label: text, web or background.
+    pub source_kind: String,
+}
+
+/// The text of an item's heading after its number: the question, or the (cut) quote when the question is
+/// generic ("explain", "?", ...), empty or just the quote again.
+fn heading_text(question: &str, quote: &str) -> String {
+    let (q, quote) = (question.trim(), quote.trim());
+    let generic = GENERIC_QUESTIONS.contains(&q.to_lowercase().as_str()) || q.to_lowercase() == quote.to_lowercase();
+    if generic && !quote.is_empty() {
+        let mut t = cut_chars(quote, QUOTE_HEADING_MAX);
+        if quote.chars().count() > QUOTE_HEADING_MAX {
+            t.push('\u{2026}');
+        }
+        t
+    } else {
+        cut_chars(if q.is_empty() { quote } else { q }, HEADING_MAX)
+    }
 }
 
 /// The blocks of the answer page for these items: per item a heading `<n>. <question or quote>` and the answer
@@ -362,9 +384,16 @@ pub struct AnswerItem {
 pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[String]) -> Vec<Block> {
     let mut blocks = Vec::new();
     for it in items {
-        let head = if it.question.trim().is_empty() { it.quote.trim() } else { it.question.trim() };
-        blocks.push(Block::Heading(format!("{}. {}", it.n, cut_chars(head, HEADING_MAX))));
-        for b in parse_light_markdown(it.answer.trim_end()) {
+        blocks.push(Block::Heading(format!("{}. {}", it.n, heading_text(&it.question, &it.quote))));
+        // An answer labelled "web" from a response that ran no search was not checked against the web (the
+        // model can claim it did): say so on the page.
+        let mut answer = it.answer.trim_end().to_string();
+        if it.source_kind.trim().eq_ignore_ascii_case("web") && queries.is_empty() {
+            // TRANSLATORS: added at the end of an answer on an answer page, after a space: the model labelled the answer as from the web, but it ran no Google search, so the answer may be out of date.
+            answer.push(' ');
+            answer.push_str(tr("(not checked by a web search)"));
+        }
+        for b in parse_light_markdown(&answer) {
             // (a heading inside an answer is only text: the item's own heading is the page's)
             blocks.push(match b {
                 Block::Heading(h) => Block::Para(h),
@@ -388,6 +417,7 @@ struct RawItem {
     quote: String,
     question: String,
     answer: String,
+    source_kind: String,
 }
 
 struct Marks {
@@ -468,6 +498,7 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
             quote: d.string(d.get(it, "quote")).unwrap_or_default(),
             question: d.string(d.get(it, "question")).unwrap_or_default(),
             answer,
+            source_kind: d.string(d.get(it, "source_kind")).unwrap_or_default(),
         });
     }
     if listed > 0 && items.is_empty() {
@@ -834,7 +865,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             let mut shown = Vec::new();
             let mut marks_here = Vec::new();
             for it in its {
-                shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone() });
+                shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone(), source_kind: it.source_kind.clone() });
                 marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0, quote: it.quote.clone() });
                 n += 1;
             }
