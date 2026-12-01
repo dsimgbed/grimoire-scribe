@@ -539,6 +539,7 @@ output = marks
 pages = new-marks
 context = nearby
 web = on
+thinking = medium
 prompt = You are helping a student who reads news and history PDFs on an e-ink tablet and marks
   what they do not understand. The images show the PDF with the reader's pen marks on top.
   Marks in light grey are already answered: skip them.
@@ -548,8 +549,11 @@ prompt = You are helping a student who reads news and history PDFs on an e-ink t
   no words. A bare circle counts as a question: explain the circled text. Underlines and highlights
   alone are emphasis, not questions. Skip a mark you cannot read.
 
-  Write every answer in English. Prefer what the text itself explains, then the web, then general
-  knowledge, and say which in source_kind (text, web or background). Keep each answer short: a
+  Answer in the language the reader's question is written in; default to English. Grimoire cannot draw
+  Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration,
+  never in Arabic script. Prefer what the text itself explains, then the web, then general
+  knowledge, and say which in source_kind (text, web or background). For anything about current events, recent results, or facts that may have changed, run a Google
+  search before answering; if you did not search, do not label the answer web. Keep each answer short: a
   definition, then why it matters here. Never invent a source. On recent events, say
   \"not sure\" rather than guess.
 
@@ -574,7 +578,9 @@ prompt = You are helping a student who reads news and history PDFs and writes ha
   say which item it is, then give the correction or the missing point and where the source says so.
   Start with what is right, in one line. Mark bracketed or \"?\" items for a fuller explanation.
 
-  Write in English, for this reader. Prefer the source text, then general knowledge, and say which.
+  Answer in the language the reader's question is written in; default to English. Grimoire cannot draw
+  Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration,
+  never in Arabic script. Prefer the source text, then general knowledge, and say which.
   Be brief and plain. Never invent a source. Say \"not sure\" rather than guess on recent events.
   Use light Markdown only: short headings, bullets, bold and numbered lists. No tables.
 
@@ -590,8 +596,11 @@ prompt = You are helping a student who is about to read the pages shown, from a 
   places, one line each), Timeline (the dates that matter, oldest first) and Key terms (a plain
   definition and why it matters here).
 
-  Write in English, for this reader. Say what the text assumes the reader knows. Prefer the text,
-  then the web, then general knowledge, and say which for each fact. Never invent a source. On
+  Answer in the language the reader's question is written in; default to English. Grimoire cannot draw
+  Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration,
+  never in Arabic script. Say what the text assumes the reader knows. Prefer the text,
+  then the web, then general knowledge, and say which for each fact. For anything about current events, recent results, or facts that may have changed, run a Google
+  search before answering; if you did not search, do not label the answer web. Never invent a source. On
   recent events, say \"not sure\" rather than guess. Keep it to one page.
   Use light Markdown only: short headings, bullets, bold and numbered lists. No tables.
 
@@ -609,7 +618,40 @@ prompt = You are helping a student who reads news and history PDFs and wants to 
   Then a line with only three dashes (---), then the answers, numbered the same, each in a line or two
   and naming where the text says it.
 
-  Write in English, for this reader. Use only what the text says or well-known background, and say
+  Answer in the language the reader's question is written in; default to English. Grimoire cannot draw
+  Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration,
+  never in Arabic script. Use only what the text says or well-known background, and say
   \"not sure\" rather than guess on recent events. Never invent a source.
   Use light Markdown only: bold and numbered lists. No tables.
+
+[pashto]
+label = Pashto tutor
+output = marks
+pages = new-marks
+context = nearby
+web = off
+thinking = medium
+prompt = You are helping a student who is learning Pashto from Pashto books and from their own
+  writing. The images show the pages with the reader's pen marks on top. Marks in light grey are
+  already answered: skip them.
+
+  Two kinds of mark. (1) A word or phrase of printed Pashto that is circled, or underlined with a
+  \"?\" (a bare circle counts): give its meaning in English, its pronunciation in a simple Latin
+  transliteration, its root or dictionary form and part of speech, one grammar note if useful
+  (gender, number, case or oblique, verb tense or aspect, ergative past), and one short example
+  sentence in transliteration with its English. (2) Pashto the reader wrote by hand: say whether it
+  is correct; if not, give the corrected version (transliterated) and explain each error briefly
+  (spelling, gender or number agreement, oblique case, verb form, word order); if it is correct, say
+  so, and suggest a more natural phrasing only if there is one. Follow any handwritten instruction
+  the reader wrote. Skip a mark you cannot read, and say \"not sure\" rather than guess a meaning.
+
+  Explain in English unless the reader wrote their question in another language. Grimoire cannot
+  draw Arabic script yet: always write Pashto in Latin transliteration, never in Arabic script.
+
+  Reply with JSON only: {\"items\": [...], \"sources\": []}. Each item has page (the page number
+  given for that image), box ([ymin, xmin, ymax, xmax], each 0 to 1000, around
+  the WHOLE mark: the circle, bracket or \"?\" and any handwritten words that belong to it), quote
+  (the transliteration of the marked Pashto, not Arabic script), question (what was asked), answer,
+  source_kind (text or background) and sources (an empty list). If there is nothing to answer,
+  items is empty.
 ";

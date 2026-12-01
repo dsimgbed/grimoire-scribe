@@ -46,6 +46,15 @@ expect editor.ask.web is off
 tap panel ask.web
 expect editor.ask.web is on
 shot sheet-check-notes
+# The query row cycles through all five: check-notes, background-brief, quiz-me, pashto, back to explain-marks.
+tap panel ask.query
+expect editor.ask.query is background-brief
+tap panel ask.query
+expect editor.ask.query is quiz-me
+tap panel ask.query
+expect editor.ask.query is pashto
+expect editor.ask.pages is new-marks
+expect editor.ask.web is off
 tap panel ask.query
 expect editor.ask.query is explain-marks
 expect editor.ask.pages is new-marks

@@ -15,19 +15,61 @@ fn defaults_parse_clean() {
     let (p, w) = parse_queries(DEFAULT_QUERIES);
     check!(w.is_empty());
     let ids: Vec<&str> = p.iter().map(|x| x.id.as_str()).collect();
-    check!(ids == ["explain-marks", "check-notes", "background-brief", "quiz-me"]);
-    check!(p.len() == 4);
+    check!(ids == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto"]);
+    check!(p.len() == 5);
     let e = &p[0];
     check!(e.label == "Explain my marks");
     check!(e.output == OutputKind::Marks && e.pages == PagesSel::NewMarks && e.context == ContextLevel::Nearby);
-    check!(e.web && e.placement == Placement::After && e.model.is_none() && e.thinking.is_none());
-    check!(p[1].output == OutputKind::Page && p[1].pages == PagesSel::ThisPage && !p[1].web);
+    // Explain thinks harder than the settings' default: it must decide to run a search
+    check!(e.web && e.placement == Placement::After && e.model.is_none() && e.thinking.as_deref() == Some("medium"));
+    check!(p[1].output == OutputKind::Page && p[1].pages == PagesSel::ThisPage && !p[1].web && p[1].thinking.is_none());
     check!(p[2].placement == Placement::BeforeDocument && p[2].web);
     check!(!p[3].web && p[3].placement == Placement::After);
     for x in &p {
-        check!(!x.prompt.is_empty() && x.prompt.len() < 1400);
-        check!(x.prompt.contains("English"));
+        check!(!x.prompt.is_empty() && x.prompt.len() < 1900);
         check!(x.prompt.contains("not sure"));
+        // the language rule (the prompt wraps its lines): the reader's language, English by default; never Arabic script
+        let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if x.id != "pashto" {
+            check!(flat.contains("Answer in the language the reader's question is written in; default to English. Grimoire cannot draw Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration, never in Arabic script."));
+        }
+        check!(x.prompt.contains("transliteration") && flat.contains("never in Arabic script"));
+        check!(!x.prompt.contains("English-only") && !x.prompt.contains("Write every answer in English") && !x.prompt.contains("Write in English"));
+    }
+}
+
+fn web_prompts_demand_a_search_for_fresh_facts() {
+    let (p, _) = parse_queries(DEFAULT_QUERIES);
+    let rule = "For anything about current events, recent results, or facts that may have changed, run a Google search before answering; if you did not search, do not label the answer web.";
+    for x in &p {
+        let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        // the marks and brief prompts that may search carry it; the search-less ones do not
+        check!(flat.contains(rule) == (x.id == "explain-marks" || x.id == "background-brief"));
+    }
+}
+
+fn pashto_preset() {
+    let (p, w) = parse_queries(DEFAULT_QUERIES);
+    check!(w.is_empty());
+    let x = &p[4];
+    check!(x.id == "pashto" && x.label == "Pashto tutor");
+    check!(x.output == OutputKind::Marks && x.pages == PagesSel::NewMarks && x.context == ContextLevel::Nearby);
+    check!(!x.web && x.thinking.as_deref() == Some("medium") && x.placement == Placement::After && x.model.is_none());
+    let t = &x.prompt;
+    // both kinds of mark, and what the answer holds
+    for k in ["Pashto", "bare circle counts", "pronunciation", "dictionary form", "part of speech", "ergative", "example", "wrote by hand", "corrected version", "oblique", "handwritten instruction", "Skip a mark you cannot read", "light grey"] {
+        check!(t.contains(k));
+    }
+    // the same JSON and box instructions as Explain's, with the quote in transliteration
+    for k in ["items", "sources", "page", "box", "quote", "question", "answer", "source_kind"] {
+        check!(t.contains(k));
+    }
+    check!(t.contains("[ymin, xmin, ymax, xmax]") && t.contains("0 to 1000") && t.contains("WHOLE mark"));
+    check!(t.contains("circle, bracket or \"?\"") && t.contains("handwritten words"));
+    check!(t.contains("the transliteration of the marked Pashto, not Arabic script"));
+    // no Arabic-script character anywhere in any default prompt
+    for x in &p {
+        check!(!x.prompt.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
     }
 }
 
@@ -130,7 +172,7 @@ fn settings_overrides_and_warnings() {
 fn init_writes_defaults() {
     let d = tmp_dir("init");
     let (p, s, w) = ai_load_or_init(&d.join("ai"));
-    check!(p.len() == 4 && w.is_empty() && s.monthly_cap == 8.0);
+    check!(p.len() == 5 && w.is_empty() && s.monthly_cap == 8.0);
     check!(std::fs::read_to_string(d.join("ai/queries.ini")).unwrap() == DEFAULT_QUERIES);
     check!(std::fs::read_to_string(d.join("ai/settings.ini")).unwrap() == DEFAULT_SETTINGS);
 }
@@ -183,6 +225,8 @@ fn marks_schema_is_valid_json() {
 fn test_ask_presets() {
     run!(defaults_parse_clean);
     run!(explain_prompt_counts_bare_circles);
+    run!(web_prompts_demand_a_search_for_fresh_facts);
+    run!(pashto_preset);
     run!(bad_values_warn_and_skip);
     run!(multiline_prompt);
     run!(query_defaults_and_overrides);

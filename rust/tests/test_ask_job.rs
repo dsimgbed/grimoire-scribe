@@ -428,17 +428,24 @@ fn job_thinking_and_timeout() {
         let head = "\"thinkingConfig\":{\"thinkingLevel\":\"";
         (body.find(head).map(|i| body[i + head.len()..].split('"').next().unwrap_or("").to_string()), log_field(&log[0], "argv"))
     };
-    // no setting: low, and the call may take 480 s
+    // Explain's own thinking is medium (it must decide to run a search), and the call may take 480 s
     let f = fx("think-default", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
     check!(ai_write_request(&f.env, &explain()) == 0);
     check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
     let (lv, argv) = level_of(&f);
-    check!(lv.as_deref() == Some("low"));
+    check!(lv.as_deref() == Some("medium"));
     check!(argv.contains("--max-time 480"));
     // the text part carries the job's date (NOW is 2026-12-15, UTC)
     check!(log_field(&f.calls()[0], "body").contains("{\"text\":\"Today's date is 2026-12-15.\\nNotebook: "));
-    // settings.ini says high
+    // a query with no thinking of its own: low with no setting, and settings.ini's when it says
+    let no_think = DEFAULT_QUERIES.replacen("thinking = medium\n", "", 1);
+    let f = fx("think-none", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    std::fs::write(f.env.ai_dir.join("queries.ini"), &no_think).unwrap();
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(level_of(&f).0.as_deref() == Some("low"));
     let f = fx("think-setting", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    std::fs::write(f.env.ai_dir.join("queries.ini"), &no_think).unwrap();
     std::fs::write(f.env.ai_dir.join("settings.ini"), "thinking = high\n").unwrap();
     check!(ai_write_request(&f.env, &explain()) == 0);
     check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
@@ -446,7 +453,7 @@ fn job_thinking_and_timeout() {
     // the preset's own value wins over settings.ini
     let f = fx("think-preset", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
     std::fs::write(f.env.ai_dir.join("settings.ini"), "thinking = high\n").unwrap();
-    let q = DEFAULT_QUERIES.replacen("label = Explain my marks\n", "label = Explain my marks\nthinking = minimal\n", 1);
+    let q = DEFAULT_QUERIES.replacen("thinking = medium\n", "thinking = minimal\n", 1);
     std::fs::write(f.env.ai_dir.join("queries.ini"), q).unwrap();
     check!(ai_write_request(&f.env, &explain()) == 0);
     check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
