@@ -133,12 +133,16 @@ fn curl_maps_status() {
 
 fn curl_exit6_is_no_network() {
     let curl = fake_curl();
-    let e = env("exit", &[("", "", "6"), ("", "", "7"), ("", "", "28"), ("", "", "2")]);
+    let e = env("exit", &[("", "", "6"), ("", "", "7"), ("", "", "28"), ("", "", "2"), ("", "", "35"), ("", "", "52"), ("", "", "55"), ("", "", "56")]);
     let c = || call(&e, &curl, Some(("x-goog-api-key", "AIzaSECRET")));
     check!(curl_run(&c()) == Err(NetError::NoNetwork));
     check!(curl_run(&c()) == Err(NetError::NoNetwork));
     check!(curl_run(&c()) == Err(NetError::Timeout));
     check!(matches!(curl_run(&c()), Err(NetError::Setup(_))));
+    for _ in 0..4 {
+        // 35 (TLS), 52 (empty reply), 55 (send failed), 56 (receive failed): a flaky link, retryable
+        check!(curl_run(&c()) == Err(NetError::NoNetwork));
+    }
 }
 
 fn curl_rejects_bad_inputs() {

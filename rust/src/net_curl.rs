@@ -32,7 +32,7 @@ pub struct CurlResponse {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetError {
-    /// curl could not resolve or connect (exit 6, 7): the Wi-Fi is down.
+    /// The connection failed or dropped (curl exit 6, 7, 35, 52, 55, 56): the Wi-Fi is down or flaky.
     NoNetwork,
     /// curl ran out of time (exit 28).
     Timeout,
@@ -142,7 +142,9 @@ pub fn curl_run(c: &CurlCall) -> Result<CurlResponse, NetError> {
     drop(cfg);
     match out.status.code() {
         Some(0) => {}
-        Some(6) | Some(7) => return Err(NetError::NoNetwork),
+        // 6 resolve, 7 connect, 35 TLS handshake, 52 empty reply, 55 send failed, 56 receive failed:
+        // all what a dropping Wi-Fi looks like, so all retryable.
+        Some(6) | Some(7) | Some(35) | Some(52) | Some(55) | Some(56) => return Err(NetError::NoNetwork),
         Some(28) => return Err(NetError::Timeout),
         _ => {
             let err = String::from_utf8_lossy(&out.stderr);
