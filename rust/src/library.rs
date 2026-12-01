@@ -771,12 +771,16 @@ fn home_apps_of(s: &Settings, installed: &[crate::widgetpkg::WidgetInstall]) -> 
 }
 
 /// cols, rows, cw, ch for a screen aw x ah. The covers are portrait (4:3) and the labels sit under
-/// them, so a page shows fewer, taller cards than the old square grid.
+/// them, so a page shows fewer, taller cards than the old square grid. Upright the cards are two rows: on a
+/// screen too short for two rows of 4:3 covers (one smaller than the Scribe's) the covers are cut down to
+/// fit two, as sideways they are cut down to fit one, the cards ending a gap above the foot rule.
 fn grid_geom(aw: i32, ah: i32) -> (i32, i32, i32, i32) {
     let cols = if aw > ah { 5 } else { 4 };
     let cw = (aw - margin() * (cols + 1)) / cols;
     let avail = ah - grid_top() - bottom_h();
-    let max_cover = (avail - margin() - card_label_h()).max(ui_px(200.0));
+    let fit_rows = if aw > ah { 1 } else { 2 };
+    let room = foot_rule_y(aw, ah) - gui_gap() - grid_top();
+    let max_cover = ((room - (fit_rows - 1) * margin()) / fit_rows - card_label_h()).max(ui_px(200.0));
     let th = (cw * 4 / 3).min(max_cover);
     let ch = th + card_label_h();
     let mut rows = avail / (ch + margin());
@@ -2346,6 +2350,16 @@ fn draw_card(c: &mut Canvas, s: &mut LibraryState, dpi: f32, r: Rect, idx: usize
                 nb.npages(),
                 &day
             );
+            // Still too long (the narrower card of a screen smaller than the Scribe's): the smaller size, else
+            // the date alone.
+            if font_measure(FontFace::Regular, ls, &line2) > lr.w {
+                let fs = font_fit_px(FontFace::Regular, ls, ls * 0.8, &line2, lr.w);
+                if fs > 0.0 {
+                    ls = fs;
+                } else {
+                    line2 = day;
+                }
+            }
         }
     }
     font_draw_left(c, FontFace::Regular, ls, lr, &line2, 60);
