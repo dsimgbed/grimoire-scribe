@@ -32,6 +32,7 @@ const LINK_BOX_MIN_MM: f32 = 5.0;
 // needs doubles, so a long scribble around an area costs a bounded memory and compose.
 mod select;
 use select::*;
+mod ask; // fork: Ask
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -99,6 +100,8 @@ const P_WIDGET_SPAWN: i32 = 33;
 const P_WIDGET_MANAGE: i32 = 34;
 /// the tool picker's Select (Select mode, select.rs)
 const P_PICK_SELECT: i32 = 66;
+/// the Ask button under the toolbar's others (ask.rs)
+const P_ASK: i32 = 67; // fork: Ask
 
 /// Which input started the current gesture, and what it does.
 #[repr(i32)]
@@ -148,14 +151,16 @@ pub(crate) enum Owner {
     Zotero = 25,
     /// a contact that began on the floating Zotero PDF bar (Back to essay / Cite page)
     ZoteroBar = 26,
+    /// a contact that began on the Ask sheet (ask.rs)
+    Ask = 27, // fork: Ask
 }
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 27] = [
+    const K: [&str; 28] = [
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "zotero", "zotero-bar",
+        "widgets", "widget", "zotero", "zotero-bar", "ask",
     ];
     K[o as usize]
 }
@@ -578,6 +583,8 @@ pub struct EditorState {
     find: FindSheet,
     /// the Zotero reference picker and citation inbox, over the page while it is open
     zsheet: ZoteroSheet,
+    /// the Ask sheet (Gemini), over the page while it is open
+    asheet: crate::ai_sheet::AskSheet, // fork: Ask
     /// this notebook's Zotero citation badges (zoterolinks.ini)
     zl: ZoteroLinksState,
     /// Zotero PDF metadata (`zotero_source.json`) when the open notebook is a Zotero-bound PDF
@@ -2882,14 +2889,14 @@ fn npins(st: &Settings) -> i32 {
 }
 
 fn fit_panel_to(st: &Settings, screen_h: i32) {
-    let f = panel_fit(screen_h, npins(st));
+    let f = panel_fit(screen_h, npins(st) + ask::ask_button_extra()); // fork: Ask
     G_FIT.with(|g| g.set(f));
 }
 
 fn panel_rect_at(a: &App, x: i32, y: i32) -> Rect {
     let s = ed_ref(a);
     let w = if s.collapsed { box_() } else { pw() };
-    let h = if s.collapsed { box_() } else { panel_height(g_fit(), npins(&a.settings)) };
+    let h = if s.collapsed { box_() } else { panel_height(g_fit(), npins(&a.settings) + ask::ask_button_extra()) }; // fork: Ask
     // Anywhere on the screen, up to its very edges (fit_panel_to still sizes it with room to spare).
     let x = clampi(x, 0, a.w - w);
     let y = clampi(y, 0, a.h - h);
@@ -3253,6 +3260,7 @@ fn draw_panel(a: &mut App) {
         s.panel_cells.push(r);
         y += btn_h() + gap();
     }
+    ask::ask_panel_button(c, s, x, &mut y, w); // fork: Ask
 }
 
 /// The expanded panel's button at (x, y): the one there, or for a finger landing between buttons (a
@@ -3300,6 +3308,7 @@ fn panel_name(h: &Hit) -> String {
         P_PENSET => "pen-feel".into(),
         P_SETTINGS => "settings".into(),
         P_LIBRARY => "library".into(),
+        P_ASK => "ask".into(), // fork: Ask
         _ => String::new(),
     }
 }
@@ -3345,6 +3354,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     if let Some(control)=name.strip_prefix("select."){return sel_control_point(s,control);}
     if let Some(control)=name.strip_prefix("zotero.bar."){return editor_zotero_bar_point(a,control);}
     if let Some(control)=name.strip_prefix("zotero."){return zotero_sheet_control_point(&s.zsheet,control);}
+    if let Some(control)=name.strip_prefix("ask."){return crate::ai_sheet::ask_sheet_control_point(&s.asheet,control);} // fork: Ask
     if let Some(control)=name.strip_prefix("bar."){return linkbar_control_point(&s.lb,control);}
     if let Some(control)=name.strip_prefix("linkto."){return linkbar_control_point(&s.lt,control);}
     // The Widgets popup's rows: `tap panel widgets.com.example.widget` opens or raises one.
@@ -4716,6 +4726,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     }
     // Zotero citation badges live on the page and show whether or not the link areas are on.
     zotero_badges_draw(a, r);
+    ask::ai_badges_paint(a, r); // fork: Ask
     // Floating Back-to-essay / 1-tap Cite bar on Zotero-bound PDF notebooks.
     zotero_bar_draw(a, r);
     // The Find sheet's card of rows and keyboard, where r meets them.
@@ -4743,6 +4754,10 @@ fn draw_menus(a: &mut App, r: Rect) {
     let s = ed_ref(a);
     if s.zsheet.open {
         with_modal(a, |s| &mut s.zsheet, |z, a| { zotero_sheet_draw(z, a, r); });
+    }
+    // The Ask sheet, the same way.
+    if ed_ref(a).asheet.open { // fork: Ask
+        with_modal(a, |s| &mut s.asheet, |z, a| { crate::ai_sheet::ask_sheet_draw(z, a, r); }); // fork: Ask
     }
     // The link-making strip, where the bar draws (the bar is never up with it).
     let st = ed_ref(a).lm.state;
@@ -5776,6 +5791,7 @@ fn close_notebook(a: &mut App) {
     s.zbar_sync = RECT_EMPTY;
     s.zbar_pressed = 0;
     zotero_sheet_close(&mut s.zsheet);
+    crate::ai_sheet::ask_sheet_close(&mut s.asheet); // fork: Ask
     s.links_dirty = false; // (what a failed flush kept is left for this notebook's next open)
     s.migrate_done = Vec::new();
     s.open = false;
@@ -5785,6 +5801,11 @@ fn close_notebook(a: &mut App) {
 
 /// Whether notebook `id` is the one the editor has open (in front or behind another screen): its notebook.ini is
 /// the editor's to write then.
+/// A finished Ask for notebook `id`: its answer put into it when it is the one open (Some), else left for its next open.
+pub fn editor_ask_apply(a: &mut App, id: &str) -> Option<Result<u32, String>> { // fork: Ask
+    editor_has_open(a, id).then(|| ask::ask_apply_open(a)) // fork: Ask
+}
+
 pub fn editor_has_open(a: &App, id: &str) -> bool {
     a.ed.as_deref().is_some_and(|s| s.open && s.nb.id.as_str() == id)
 }
@@ -5868,6 +5889,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     app_switch(a, ScreenId::Editor);
     arrive_readonly(a);
     first_open_tip(a);
+    ask::ask_on_open(a); // fork: Ask
 }
 
 // The owner who updated from the build before is told once, as the first notebook comes up, what two
@@ -6603,6 +6625,7 @@ fn sheet_open(s: &EditorState) -> bool {
         || s.lb.open
         || s.find.open
         || s.zsheet.open
+        || s.asheet.open // fork: Ask
         || s.lt.open
         || s.card.open
         || s.qs.open
@@ -6621,6 +6644,7 @@ pub fn editor_pen_not_ink(a: &App) -> bool {
             || s.widgets_open
             || s.find.open
             || s.zsheet.open
+            || s.asheet.open // fork: Ask
             || s.card.open
             || s.qs.open
             || s.lm.state != LmState::Off
@@ -9252,6 +9276,9 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 // growth to a finger's 7 mm too), then a document link (a planner's tab, its growth too), then a web link (2.2: its
 // card): Grimoire's own links to pages win over a web link's area wherever they reach.
 fn link_follow(a: &mut App, x: f32, y: f32) {
+    if ask::ask_follow(a, x, y) { // fork: Ask
+        return; // fork: Ask
+    }
     if ed_ref(a).sel.state == crate::editor::select::SelState::Off {
         if let Some(z) = zotero_badge_under(a, x, y) {
             zotero_open_ref(a, &z);
@@ -11202,6 +11229,7 @@ fn panel_act(a: &mut App, h: Hit) {
         }
         P_SHAPES => open_shape_menu(a),
         P_WIDGETS => open_widgets(a),
+        P_ASK => ask::open_ask(a), // fork: Ask
         P_PAGES => pages_show(a),
         // The dedicated toolbar button creates a link; the upward swipe opens the Links bar.
         P_LINKS => {
@@ -12440,6 +12468,7 @@ fn close_sheets(a: &mut App) {
     bar_drop(s);
     find_drop(s);
     zotero_sheet_close(&mut s.zsheet);
+    crate::ai_sheet::ask_sheet_close(&mut s.asheet); // fork: Ask
     s.qs = QuickSize::default();
     s.paper_open = false;
     s.dm.open = false;
@@ -12829,6 +12858,7 @@ fn corner_sheet_open(s: &EditorState) -> bool {
         || s.ts.open
         || s.lb.open
         || s.zsheet.open
+        || s.asheet.open // fork: Ask
         || (s.find.open && s.find.mode != FindMode::Pick)
 }
 
@@ -12912,7 +12942,7 @@ fn fs_can_arm(a: &App, in_links_bar: bool) -> bool {
     if gesturemap_shapes(&a.gestures).is_empty() && !gesturemap_has_onefinger(&a.gestures) {
         return false;
     }
-    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.find.open || s.zsheet.open || s.lt.open || s.card.open || s.qs.open
+    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.find.open || s.zsheet.open || s.asheet.open /* fork: Ask */ || s.lt.open || s.card.open || s.qs.open
         || s.lm.state != LmState::Off || s.pv.kb.open || s.find.kb.open || s.zsheet.kb.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open
     {
         return false;
@@ -13613,6 +13643,11 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             }
             return;
         }
+        // The Ask sheet takes every contact while it is up, the same way.
+        if s.asheet.open { // fork: Ask
+            ask::ask_down(a, ev, pen); // fork: Ask
+            return; // fork: Ask
+        }
         // The Zotero sheet takes every contact while it is up, like Find: a contact outside it closes it
         // (a finger at the lift, a pen at its down).
         if s.zsheet.open {
@@ -14057,6 +14092,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             }
             find_result(a, r, d);
         }
+        Owner::Ask => ask::ask_move(a, ph, ev), // fork: Ask
         Owner::Zotero => {
             let mut d = RECT_EMPTY;
             let r = with_modal(a, |s| &mut s.zsheet, |z, a| zotero_sheet_pointer(z, a, ph, ev, &mut d));
@@ -14174,6 +14210,9 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
                     link_cancel(a);
                 }
                 return;
+            }
+            if ask::ask_dismiss(a) { // fork: Ask
+                return; // fork: Ask
             }
             if ed_ref(a).zsheet.open {
                 with_modal(a, |s| &mut s.zsheet, |z, _| zotero_sheet_close(z));
@@ -14796,6 +14835,9 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// The headless runner's "editor.*" keys, asked without the prefix (app_probe's contract);
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
+    if let Some(k) = key.strip_prefix("ask.") { // fork: Ask
+        return ask::ask_probe(a, k, out, cap); // fork: Ask
+    }
     if a.ed.is_some() {
         if let Some(v) = sel_probe(a, key) {
             csnprintf!(out, cap, "%s", v.as_str());

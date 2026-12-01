@@ -1104,8 +1104,24 @@ pub fn ai_finished_message(env: &AiEnv, nb_id: &str) -> String {
     }
 }
 
-/// poll_jobs's end of an Ask: its result as one toast.
+/// The toast for answer pages that were put into the open notebook.
+pub fn ai_added_message(pages: u32) -> String {
+    // TRANSLATORS: a toast (about 1700 px at 44 px in bold): Gemini's answers were added to the notebook as new pages (%d of them), each after the page it answers.
+    cformat!(ng_("%d answer page added", "%d answer pages added", pages as i64), pages as i32)
+}
+
+/// poll_jobs's end of an Ask: its result as one toast. When that notebook is the one open, its answer is put in
+/// at once (the pages, then the toast says how many); else it waits for the notebook's next open.
 pub fn ai_job_finished(a: &mut App, nb_id: &str) {
     let msg = ai_finished_message(&ai_env(), nb_id);
+    let msg = match crate::editor::editor_ask_apply(a, nb_id) {
+        Some(Ok(n)) if n > 0 => ai_added_message(n),
+        Some(Err(e)) => {
+            qlog!("ask: could not add the answers: %s", e.as_str());
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's answers came but could not be put into the notebook (the storage may be full); they are kept and tried again when the notebook is opened.
+            tr("Ask: couldn't add the answers, will retry").to_string()
+        }
+        _ => msg,
+    };
     app_toast(a, &msg, 6000);
 }

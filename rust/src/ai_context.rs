@@ -426,6 +426,22 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
     }
 }
 
+/// What the Ask sheet may offer for a notebook, found without opening a page file: the section the page
+/// `at` is in (first and last page index) and whether "Whole book" can work (a Zotero PDF that is there, or a
+/// `file=` record in source.ini that the job's search can look for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskOptions {
+    pub section: Option<(i32, i32)>,
+    pub whole_book: bool,
+}
+
+pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers) -> AskOptions {
+    let book = Book::load(nb, a);
+    let at = at.clamp(0, (book.n() - 1).max(0));
+    let whole_book = zotero_pdf(nb).is_some() || nb_dir_of(nb).and_then(|d| source_record(&d)).is_some();
+    AskOptions { section: book.section(at), whole_book }
+}
+
 /// In the child, before `build_parts`: finds the source PDF by hash when the Zotero path did not give it,
 /// and for a whole-book plan sends the book instead of the nearby pages that stood in for it.
 pub fn resolve_source_pdf(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir: &Path) {
