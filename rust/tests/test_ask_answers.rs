@@ -94,6 +94,37 @@ fn typeset_long_and_unbreakable() {
     check!(!typeset_pages(&blocks[..3], 200, 300, DPI).is_empty());
 }
 
+fn bold_then_punctuation_has_no_gap() {
+    check!(font_init() == 0);
+    let one = |md: &str| layout_text(&parse_light_markdown(md), W, DPI);
+    check!(one("**a**.") == vec!["a."]);
+    check!(one("a **b**.") == vec!["a b."]);
+    check!(one("(**x**) and **a**, **b** c") == vec!["(x) and a, b c"]);
+    check!(one("**bold** next") == vec!["bold next"]);
+    // pixels agree: "a" bold then "." sits where the same text drawn as one run puts it
+    let gap = |md: &str| {
+        let p = &typeset_pages(&parse_light_markdown(md), W, H, DPI)[0];
+        // ink columns of the first text row band
+        let m = mm_to_px(14.0, DPI) as i32;
+        let mut cols = Vec::new();
+        for x in m..W - m {
+            if (m..m + 120).any(|y| p[(y * W + x) as usize] < 128) {
+                cols.push(x);
+            }
+        }
+        cols
+    };
+    let tight = gap("**Wi**.");
+    let spaced = gap("**Wi** .");
+    check!(!tight.is_empty() && !spaced.is_empty());
+    check!(tight.last().unwrap() < spaced.last().unwrap());
+    // a trailing unspaced piece stays with its word when the line is full: no line starts with "."
+    let long = format!("{} **word**.", "wordy ".repeat(150));
+    let lines = layout_text(&parse_light_markdown(&long), W, DPI);
+    check!(lines.len() > 1 && lines.iter().all(|l| !l.starts_with('.')));
+    check!(lines.last().unwrap().ends_with("word."));
+}
+
 fn sources_domain_lines() {
     let b = [Block::Sources(vec![
         (1, "Example Page".into(), "https://www.example.org/a?b=1".into()),
@@ -121,6 +152,7 @@ fn test_ask_answers() {
     run!(md_blocks);
     run!(typeset_one_page);
     run!(typeset_long_and_unbreakable);
+    run!(bold_then_punctuation_has_no_gap);
     run!(sources_domain_lines);
     run!(png_roundtrip);
     if let Ok(dir) = std::env::var("ASK_SAMPLE_DIR") {

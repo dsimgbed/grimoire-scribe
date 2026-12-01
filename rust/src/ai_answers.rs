@@ -220,11 +220,12 @@ struct Item {
     keep_next: bool,
 }
 
-/// A wrapped line: pieces to draw one after the other at x, where each is (text, bold, width).
+/// A wrapped line: pieces to draw one after the other, each (text, bold, width, space before it). A piece
+/// with no space before it (the `.` in `**word**.`) is drawn flush against the one before.
 struct Line {
     item: usize,
     first: bool,
-    words: Vec<(String, bool, i32)>,
+    words: Vec<(String, bool, i32, bool)>,
 }
 
 fn face(bold: bool) -> FontFace {
@@ -334,8 +335,9 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
     if it.rule {
         return vec![Line { item: ix, first: true, words: Vec::new() }];
     }
-    // the words, each with whether a space comes before it
-    let mut toks: Vec<(&str, bool, bool)> = Vec::new();
+    // the pieces, each with whether a space comes before it; pieces with none between them (`word` and
+    // the `.` after it) make one cluster, which is never split between lines
+    let mut clusters: Vec<Vec<(&str, bool)>> = Vec::new();
     let mut pending = false;
     for (run, bold) in &it.runs {
         let bold = *bold || it.all_bold;
@@ -343,7 +345,10 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
             pending = true;
         }
         for word in run.split_whitespace() {
-            toks.push((word, bold, pending && !toks.is_empty()));
+            if pending || clusters.is_empty() {
+                clusters.push(Vec::new());
+            }
+            clusters.last_mut().unwrap().push((word, bold));
             pending = true;
         }
         pending = run.ends_with(char::is_whitespace) || (pending && run.trim().is_empty() && !run.is_empty());
@@ -351,37 +356,54 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
     in_fam(it.fam, || {
         let avail = |first: bool| width - if first && it.hang { 0 } else { it.indent };
         let mut lines: Vec<Line> = Vec::new();
-        let mut cur: Vec<(String, bool, i32)> = Vec::new();
+        let mut cur: Vec<(String, bool, i32, bool)> = Vec::new();
         let mut used = 0i32;
         let mut first = true;
-        for (word, bold, spaced) in toks {
-            let f = face(bold);
-            let mut rest = word;
-            let mut spaced = spaced;
-            while !rest.is_empty() {
-                let ww = font_measure(f, it.px, rest);
-                let gap = if spaced && !cur.is_empty() { font_measure(f, it.px, " ") } else { 0 };
-                if used + gap + ww <= avail(first) {
-                    used += gap + ww;
-                    cur.push((rest.to_string(), bold, ww));
-                    break;
-                }
-                if !cur.is_empty() {
-                    lines.push(Line { item: ix, first, words: std::mem::take(&mut cur) });
-                    first = false;
-                    used = 0;
-                    spaced = false;
-                    continue;
-                }
-                // alone on a line and still too wide: break it where it stops fitting
-                let cut = fit_prefix(f, it.px, rest, avail(first));
-                let piece = &rest[..cut];
-                cur.push((piece.to_string(), bold, font_measure(f, it.px, piece)));
-                rest = &rest[cut..];
+        macro_rules! flush {
+            () => {{
                 lines.push(Line { item: ix, first, words: std::mem::take(&mut cur) });
                 first = false;
                 used = 0;
-                spaced = false;
+            }};
+        }
+        for cl in clusters {
+            let widths: Vec<i32> = cl.iter().map(|(w, b)| font_measure(face(*b), it.px, w)).collect();
+            let total: i32 = widths.iter().sum();
+            let gap = |b: bool| font_measure(face(b), it.px, " ");
+            // fits after what is on the line (a space between), or alone on a fresh one
+            let lead = if cur.is_empty() { 0 } else { gap(cl[0].1) };
+            if used + lead + total > avail(first) && !cur.is_empty() {
+                flush!();
+            }
+            let lead = if cur.is_empty() { 0 } else { gap(cl[0].1) };
+            if used + lead + total <= avail(first) {
+                for (k, ((w, b), ww)) in cl.iter().zip(&widths).enumerate() {
+                    cur.push((w.to_string(), *b, *ww, k == 0 && lead > 0));
+                }
+                used += lead + total;
+                continue;
+            }
+            // alone on a line and still too wide: break its pieces where they stop fitting
+            for (w, b) in cl {
+                let f = face(b);
+                let mut rest = w;
+                while !rest.is_empty() {
+                    let ww = font_measure(f, it.px, rest);
+                    if used + ww <= avail(first) {
+                        used += ww;
+                        cur.push((rest.to_string(), b, ww, false));
+                        break;
+                    }
+                    if !cur.is_empty() {
+                        flush!();
+                        continue;
+                    }
+                    let cut = fit_prefix(f, it.px, rest, avail(first));
+                    let piece = &rest[..cut];
+                    cur.push((piece.to_string(), b, font_measure(f, it.px, piece), false));
+                    rest = &rest[cut..];
+                    flush!();
+                }
             }
         }
         if !cur.is_empty() || lines.is_empty() {
@@ -473,9 +495,9 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
                 font_draw(&mut c, face(it.all_bold), it.px, g.margin, base, lab, it.gray);
             }
             let mut x = text_x;
-            for (k, (w, bold, width)) in l.words.iter().enumerate() {
-                // (the space before a word is the width of a space in the face it follows)
-                if k > 0 && !w.is_empty() {
+            for (k, (w, bold, width, spaced)) in l.words.iter().enumerate() {
+                // (the space before a word is the width of a space in its face, as wrap_item measured it)
+                if k > 0 && *spaced {
                     x += font_measure(face(*bold), it.px, " ");
                 }
                 font_draw(&mut c, face(*bold), it.px, x, base, w, it.gray);
@@ -522,6 +544,31 @@ pub fn typeset_pages(blocks: &[Block], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>>
     let pages = paginate(&items, &lines, &g);
     let total = pages.len();
     let out = pages.iter().enumerate().map(|(i, p)| draw_page(&items, &lines, p, &g, i + 1, total)).collect();
+    font_set_gothic(was_gothic);
+    out
+}
+
+/// The text of each wrapped line, as laid out for a page `w` px wide (a space only where one is drawn):
+/// for tests of the line breaking.
+pub fn layout_text(blocks: &[Block], w: i32, dpi: f32) -> Vec<String> {
+    font_init();
+    let was_gothic = font_gothic();
+    font_set_gothic(false);
+    let margin = (mm_to_px(MARGIN_MM, dpi) as i32).min(w / 3);
+    let items = items_of(blocks, dpi);
+    let mut out = Vec::new();
+    for (ix, it) in items.iter().enumerate() {
+        for l in wrap_item(ix, it, w - 2 * margin) {
+            let mut t = String::new();
+            for (k, (word, _, _, spaced)) in l.words.iter().enumerate() {
+                if k > 0 && *spaced {
+                    t.push(' ');
+                }
+                t.push_str(word);
+            }
+            out.push(t);
+        }
+    }
     font_set_gothic(was_gothic);
     out
 }
