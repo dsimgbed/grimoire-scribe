@@ -222,6 +222,17 @@ fn new_marks_plan_is_stat_only() {
     check!(file_stat(&file) == Some((len, mt)));
     let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
     check!(plan.targets.is_empty() && plan.est_images == 0);
+    // with every page file unreadable the plan still knows which pages are document pages (from
+    // bg/pages.ini): the section of the notes page is pages 1 to 3, whatever the files hold
+    for f in ["p1.qpg", "p3.qpg", "p4.qpg"] {
+        std::fs::set_permissions(root.join("notebooks/spain").join(f), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::Section, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.iter().map(|r| r.index).collect::<Vec<_>>() == vec![0, 1, 2]);
+    check!(plan.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![3]);
+    for f in ["p1.qpg", "p3.qpg", "p4.qpg"] {
+        std::fs::set_permissions(root.join("notebooks/spain").join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     // the control: a changed time makes the same unreadable page a candidate, so the check is by stat
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     set_mtime(&file, 5);
@@ -245,30 +256,46 @@ fn stat_changed_same_ink_dropped_in_child() {
     let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
     check!(plan.targets.iter().map(|r| r.page_id).collect::<Vec<_>>() == vec![2, 3]);
     let built = build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w"), &InlineBudget::default()).unwrap();
-    check!(built.sent.len() == 1 && built.sent[0].page_id == 3);
+    check!(!built.nothing_new() && built.sent.len() == 1 && built.sent[0].page_id == 3);
     let f3 = root.join("notebooks/spain/p3.qpg");
     check!(built.sent[0].fingerprint == ink_of(&nb, 2));
     check!((built.sent[0].len, built.sent[0].mtime) == file_stat(&f3).unwrap());
-    // image 1 is page 3; the page left out is not a target (the context was planned around both)
+    // the page left out is reported, with its stat as it is now
+    check!(built.confirmed.len() == 1 && built.confirmed[0].page_id == 2);
+    check!(built.confirmed[0].fingerprint == ink_of(&nb, 1));
+    check!((built.confirmed[0].len, built.confirmed[0].mtime) == file_stat(&f2).unwrap());
+    // image 1 is page 3 (the context was planned around both)
     let Part::Text(t) = &built.parts[0] else { panic!("first part is text") };
     check!(t.contains("Image 1 is p.3.") && !t.contains("Image 1 is p.2"));
-    // recording what was sent makes the next plan empty
-    for sp in &built.sent {
+    // recording what the API returned (sent and confirmed) leaves nothing new in the next plan
+    for sp in built.sent.iter().chain(&built.confirmed) {
         record_page(&mut a, sp.page_id, sp.fingerprint, sp.len, sp.mtime);
     }
-    let (len, mt) = file_stat(&f2).unwrap();
-    record_page(&mut a, 2, ink_of(&nb, 1), len, mt);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.is_empty() && plan.est_images == 0);
+    // every candidate is a false alarm: Ok with nothing to send, and recording `confirmed` ends it
+    set_mtime(&f2, 9);
+    set_mtime(&f3, 9);
+    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
+    check!(plan.targets.len() == 2);
+    let work = root.join("w2");
+    let built = build_parts_report(&nb, &plan, &preset(None), &a, &work, &InlineBudget::default()).unwrap();
+    check!(built.nothing_new() && built.parts.is_empty() && built.sent.is_empty() && built.confirmed.len() == 2);
+    check!(!work.exists() || std::fs::read_dir(&work).unwrap().next().is_none());
+    check!(build_parts(&nb, &plan, &preset(None), &a, &root.join("w2b")).unwrap().is_empty());
+    for sp in &built.confirmed {
+        record_page(&mut a, sp.page_id, sp.fingerprint, sp.len, sp.mtime);
+    }
     let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
     check!(plan.targets.is_empty());
-    // every candidate is a false alarm: nothing to answer
-    set_mtime(&f2, 9);
-    let plan = plan_ask(&nb, 0, &preset(None), PagesSel::NewMarks, ContextLevel::Nearby, &s, &a);
-    check!(plan.targets.len() == 1);
-    check!(build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w2"), &InlineBudget::default()) == Err(ERR_NOTHING_NEW.to_string()));
     // asked for by name, a page is sent whatever was recorded
     let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
     let built = build_parts_report(&nb, &plan, &preset(None), &a, &root.join("w3"), &InlineBudget::default()).unwrap();
-    check!(built.sent.len() == 1 && built.sent[0].page_id == 2);
+    check!(built.sent.len() == 1 && built.sent[0].page_id == 2 && built.confirmed.is_empty());
+    // a plan that is not a search for new marks and has no page is an error (an empty notebook)
+    let mut none = plan.clone();
+    none.targets.clear();
+    check!(build_parts_report(&nb, &none, &preset(None), &a, &root.join("w4"), &InlineBudget::default()) == Err(ERR_NO_PAGES.to_string()));
 }
 
 fn empty_page_file_skipped() {
