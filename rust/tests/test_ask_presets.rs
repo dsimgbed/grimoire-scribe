@@ -41,6 +41,8 @@ fn explain_prompt_counts_bare_circles() {
     for k in ["items", "sources", "page", "box", "quote", "question", "answer", "source_kind"] {
         check!(p[0].prompt.contains(k));
     }
+    // the box order is Gemini's native one, said outright
+    check!(p[0].prompt.contains("[ymin, xmin, ymax, xmax]") && p[0].prompt.contains("0 to 1000"));
 }
 
 fn bad_values_warn_and_skip() {
@@ -148,6 +150,11 @@ fn marks_schema_is_valid_json() {
     for k in ["page", "box", "quote", "question", "answer", "source_kind", "sources"] {
         check!(json_get(text, &toks, ip, k) > 0);
     }
+    let bx = json_get(text, &toks, ip, "box");
+    let desc = json_get(text, &toks, bx, "description");
+    check!(desc > 0);
+    let mut d = Vec::new();
+    check!(json_string(text, &toks[desc as usize], &mut d, 1 << 12) && String::from_utf8_lossy(&d).contains("ymin, xmin, ymax, xmax"));
     let req = json_get(text, &toks, 0, "required");
     check!(req > 0 && toks[req as usize].size == 2);
 }

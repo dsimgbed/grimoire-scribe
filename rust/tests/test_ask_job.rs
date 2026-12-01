@@ -197,7 +197,8 @@ fn job_explain_done() {
     check!(inserts[0].after_page_id == 2 && inserts[1].after_page_id == 3);
     check!(inserts[0].items.len() == 1 && inserts[0].items[0].n == 1 && inserts[0].items[0].page_id == 2);
     check!(inserts[1].items.len() == 1 && inserts[1].items[0].n == 2 && inserts[1].items[0].page_id == 3);
-    check!(inserts[0].items[0].box_k == [100, 200, 300, 260] && inserts[1].items[0].box_k == [10, 20, 30, 40]);
+    // (the model's box is [ymin, xmin, ymax, xmax]; the items hold [x0, y0, x1, y1])
+    check!(inserts[0].items[0].box_k == [200, 100, 260, 300] && inserts[1].items[0].box_k == [20, 10, 40, 30]);
     check!(inserts[0].items[0].answer_page_id == 0);
     check!(inserts.iter().all(|i| is_png(&i.png) && i.png.starts_with(f.work())));
     // (the page number is only known as the page goes in: the apply writes it)
@@ -351,7 +352,27 @@ fn job_unknown_page_goes_to_first_sent() {
         return;
     };
     check!(inserts.len() == 1 && inserts[0].after_page_id == 2);
-    check!(inserts[0].items[0].page_id == 2 && inserts[0].items[0].box_k == clamp_box([-5, 2000, 10, 20]));
+    check!(inserts[0].items[0].page_id == 2 && inserts[0].items[0].box_k == clamp_box([2000, -5, 20, 10]));
+}
+
+fn real_fixture(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai").join(name)).unwrap()
+}
+
+/// A real gemini-3.8-flash answer (captured live): its boxes are [ymin, xmin, ymax, xmax].
+fn job_real_boxes_are_ymin_first() {
+    let f = fx("realbox", true, &[(&real_fixture("resp_real_low.json"), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let AskOutcome::Done { inserts, .. } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 2 && inserts[0].items.len() == 2 && inserts[1].items.len() == 4);
+    // "snap elections", the circle at the top of page 3: [6, 313, 80, 464] as the model sent it
+    let snap = &inserts[1].items[0];
+    check!(snap.n == 3 && snap.page_id == 3 && snap.box_k == [313, 6, 464, 80]);
+    // "Migrant surge in Ceuta" on page 2: [655, 34, 690, 79]
+    check!(inserts[0].items[1].box_k == [34, 655, 79, 690]);
 }
 
 fn job_nothing_new_makes_no_call() {
@@ -726,7 +747,7 @@ fn apply_inserts_after_page() {
     // the answer state: items on their answer pages, the answer pages, the pictures, the fingerprints
     let st = answers_load(&f.env.ai_dir, "spain");
     check!(st.items.len() == 2 && st.items[0].n == 1 && st.items[0].page_id == 2 && st.items[0].answer_page_id == a);
-    check!(st.items[1].n == 2 && st.items[1].page_id == 3 && st.items[1].answer_page_id == b && st.items[0].box_k == [100, 200, 300, 260]);
+    check!(st.items[1].n == 2 && st.items[1].page_id == 3 && st.items[1].answer_page_id == b && st.items[0].box_k == [200, 100, 260, 300]);
     check!(st.answer_pages.get(&a) == Some(&2) && st.answer_pages.get(&b) == Some(&3) && st.next_n == 3);
     check!(st.pictures.contains(&paper_image_id(papers[2])) && st.pictures.contains(&paper_image_id(papers[4])));
     check!(st.fingerprints.get(&2) == Some(&ink2) && st.fingerprints.contains_key(&3));
@@ -957,6 +978,7 @@ fn test_ask_job() {
     run!(job_bad_json_inserts_nothing);
     run!(job_empty_items_records_fingerprints);
     run!(job_unknown_page_goes_to_first_sent);
+    run!(job_real_boxes_are_ymin_first);
     run!(job_nothing_new_makes_no_call);
     run!(job_page_output_placement);
     run!(marks_blocks_number_sources);

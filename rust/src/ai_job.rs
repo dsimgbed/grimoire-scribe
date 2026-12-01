@@ -400,7 +400,7 @@ pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[Stri
     blocks
 }
 
-/// One item of the model's `marks` answer, as it sent it.
+/// One item of the model's `marks` answer; `box4` is already [x0, y0, x1, y1].
 struct RawItem {
     page: i32,
     box4: [i32; 4],
@@ -480,7 +480,8 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
         }
         let ints = |key: &str| d.items(d.get(it, key)).unwrap_or_default().into_iter().filter_map(|t| d.int(t)).collect::<Vec<i32>>();
         let bx = ints("box");
-        let box4 = if bx.len() >= 4 { [bx[0], bx[1], bx[2], bx[3]] } else { [0, 0, 1000, 1000] };
+        // The model's box is Gemini's native [ymin, xmin, ymax, xmax] (0 to 1000); the rest of Ask has [x0, y0, x1, y1].
+        let box4 = if bx.len() >= 4 { [bx[1], bx[0], bx[3], bx[2]] } else { [0, 0, 1000, 1000] };
         items.push(RawItem {
             page: d.int(d.get(it, "page")).unwrap_or(0),
             box4,

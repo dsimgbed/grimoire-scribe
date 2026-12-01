@@ -1,0 +1,70 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "parts": [
+     {
+      "text": "{\n  \"items\": [\n    {\n      \"page\": 2,\n      \"box\": [580, 15, 648, 158],\n      \"quote\": \"1. Corruption charges -> inner circle\\n2. coddling of separatist regional parties\",\n      \"question\": \"need explanation\",\n      \"answer\": \"Sánchez's government was rocked by corruption investigations into his wife (Begoña Gómez) and former transport minister José Luis Ábalos. Additionally, to secure the parliamentary majority needed to stay in power, Sánchez granted controversial concessions—most notably an amnesty law—to Catalan separatist leaders who led an illegal 2017 independence referendum.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 2,\n      \"box\": [650, 30, 695, 80],\n      \"quote\": \"3. Migrant surge in Ceuta\",\n      \"question\": \"explain\",\n      \"answer\": \"Ceuta is a Spanish autonomous territory located on the north coast of Morocco. A sharp rise in migrants attempting to enter the enclave escalated domestic controversy over immigration control and fueled voter discontent against Sánchez's administration.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [6, 305, 75, 465],\n      \"quote\": \"snap elections\",\n      \"question\": \"What are snap elections?\",\n      \"answer\": \"A snap election is an election called earlier than scheduled, typically by a prime minister seeking a strategic mandate or responding to political crisis. Here, Sánchez dissolved parliament early hoping public anger over housing costs would distract from his scandals, but the gamble backfired.\",\n      \"source_kind\": \"text\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [156, 95, 185, 351],\n      \"quote\": \"separatist regional parties\",\n      \"question\": \"explain\",\n      \"answer\": \"Political parties advocating for greater autonomy or outright independence for specific Spanish regions, primarily Catalonia and the Basque Country (such as Junts and ERC). Sánchez relied on their votes to form and maintain his governing coalition.\",\n      \"source_kind\": \"text\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [276, 98, 303, 368],\n      \"quote\": \"Franco dictatorship in 1975.\",\n      \"question\": \"explain\",\n      \"answer\": \"The authoritarian nationalist regime led by General Francisco Franco that ruled Spain from 1939 until his death in 1975. The impending coalition is historic because it marks the first time a far-right party (Vox) has entered national government since Spain's transition to democracy.\",\n      \"source_kind\": \"text\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [818, 142, 869, 548],\n      \"quote\": \"three center-left governments\",\n      \"question\": \"which ones?\",\n      \"answer\": \"Following the defeat of the Socialists in Spain, the three remaining EU member states led by center-left governments are Denmark, Malta, and Lithuania.\",\n      \"source_kind\": \"web\",\n      \"sources\": [0]\n    }\n  ],\n  \"sources\": [\n    {\n      \"title\": \"Spain's Socialist era faces major test in landmark poll - Arab News\",\n      \"url\": \"https://www.arabnews.com/node/2573216/world\"\n    }\n  ]\n} "
+     }
+    ],
+    "role": "model"
+   },
+   "finishReason": "STOP",
+   "index": 0,
+   "groundingMetadata": {
+    "searchEntryPoint": {
+     "renderedContent": "<trimmed>"
+    },
+    "groundingChunks": [
+     {
+      "web": {
+       "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQEQa9fyqtlo8A2rMDnIjag4LuZdAX7uVyFOULA9xoE0YY94huQ68uHglyB2Gb3hwJ3eJYbZZMFtbyUF0KOOiQ_9KcKXhHR8w8aSusWGcgyxy2b6GJ9pMFcE9i-2HJerH2kFo5OxnhvbT52Dr2dxZw1-_EbJiy2jqMh6A9rA4Uuoq1Ou6ZxLtoB8gdJE65ztSGg57LVoUQ==",
+       "title": "arabnews.com"
+      }
+     },
+     {
+      "web": {
+       "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQHLrYrTHVzMTfFKs9hU0Ab0zS4tDwAA8s48q_nZos9Fzb-ar--jH4txEE_O3cmNjBSjVlAoCDLHDrb8eALRza2r7irclpEy6CSHpOZAj-_a-S5kRoDtNHNhyvl2SuxUk60wXNv2F3As0Q2nwp9ZIGy2EjGZswL2TQxvNpOX8Q1ZuQxZNi746SUTWWc1FQ7992sj0vN4",
+       "title": "vreme.com"
+      }
+     }
+    ],
+    "groundingSupports": [
+     {
+      "segment": {
+       "startIndex": 2728,
+       "endIndex": 2889,
+       "text": "\"answer\": \"Following the defeat of the Socialists in Spain, the three remaining EU member states led by center-left governments are Denmark, Malta, and Lithuania"
+      },
+      "groundingChunkIndices": [
+       0,
+       1
+      ]
+     }
+    ],
+    "webSearchQueries": [
+     "center-left governments in the EU 2024 Germany Malta Denmark"
+    ]
+   }
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 8928,
+  "candidatesTokenCount": 880,
+  "totalTokenCount": 14652,
+  "promptTokensDetails": [
+   {
+    "modality": "TEXT",
+    "tokenCount": 3608
+   },
+   {
+    "modality": "IMAGE",
+    "tokenCount": 5320
+   }
+  ],
+  "thoughtsTokenCount": 4844,
+  "serviceTier": "standard"
+ },
+ "modelVersion": "gemini-3.8-flash",
+ "responseId": "B-4Oa5b6G4aIxN8PoqurqAM"
+}

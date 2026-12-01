@@ -457,7 +457,7 @@ pub const MARKS_SCHEMA: &str = r#"{
         "type": "object",
         "properties": {
           "page": {"type": "integer"},
-          "box": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
+          "box": {"type": "array", "description": "[ymin, xmin, ymax, xmax] around the mark, each 0 to 1000, from the top left of the page", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
           "quote": {"type": "string"},
           "question": {"type": "string"},
           "answer": {"type": "string"},
@@ -535,8 +535,8 @@ prompt = You are helping a student who reads news and history PDFs on an e-ink t
   \"not sure\" rather than guess.
 
   Reply with JSON only: {\"items\": [...], \"sources\": [...]}. Each item has page (the page number
-  given for that image), box ([x0, y0, x1, y1] around the mark, in 0 to 1000 page units from the top
-  left), quote (the marked text), question (what the reader asked, in a few words), answer,
+  given for that image), box ([ymin, xmin, ymax, xmax] around the mark, each 0 to 1000, from the
+  top left), quote (the marked text), question (what was asked, in a few words), answer,
   source_kind and sources (positions, from 0, in the top-level sources list, whose entries have a
   title and a url). If there is nothing to answer, items and sources are empty.
 
