@@ -78,10 +78,12 @@ wait 300
 tap 2312 289
 wait 200
 shot 07-eraser-row-landscape
-tap 2089 1440
+expect penset.ui_at.2232.680 is eraser.1
+tap 2232 680
 wait 200
 expect settings.eraser_mode is 1
-tap 1389 1440
+expect penset.ui_at.1837.680 is eraser.0
+tap 1837 680
 wait 200
 expect settings.eraser_mode is 0
 rotate 0

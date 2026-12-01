@@ -1530,7 +1530,7 @@ wait 100
 expect screen is penset
 tap 1834 289
 wait 50
-pen line 700 600 1500 700 40 0.2 1.0
+pen line 150 1250 900 1350 40 0.2 1.0
 wait 100
 shot 56-penfeel-landscape
 tap 2312 289
