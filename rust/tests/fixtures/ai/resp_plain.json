@@ -1,0 +1,22 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          { "text": "Weighing the mark first.", "thought": true },
+          { "text": "Snap elections are…" }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 6200,
+    "candidatesTokenCount": 900,
+    "totalTokenCount": 8500,
+    "thoughtsTokenCount": 1400
+  },
+  "modelVersion": "gemini-3.8-flash"
+}
