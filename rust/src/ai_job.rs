@@ -871,6 +871,183 @@ pub fn ai_clear_work(env: &AiEnv, nb_id: &str) {
     }
 }
 
+// ---- applying a result: the answer pages ----
+
+/// Whether `paper` is the picture of an answer page of `nb` (Ask), by the notebook's answer state. Cheap for
+/// every other paper and with no AI dir (one stat); what `store_new_page_paper` asks so a page added after an
+/// answer page does not get the answer's picture.
+pub fn ai_is_answer_paper(nb: &NotebookInfo, paper: PaperKind) -> bool {
+    if !paper_is_image(paper) || paper_is_document(paper) || !id_ok(nb.id.as_str()) {
+        return false;
+    }
+    let env = ai_env();
+    env.ai_dir.is_dir() && answers_load(&env.ai_dir, nb.id.as_str()).pictures.contains(&paper_image_id(paper))
+}
+
+/// The largest answer picture taken (a typeset page is some 100 KB).
+const PNG_MAX: u64 = 32 << 20;
+
+/// Where an insert goes in `nb.page_ids`: right after `prev`'s page when that was this insert's group too (a
+/// long answer stays in order), else after the page `after` names (the end when it is gone), else (0) before
+/// the first document page (the start when the notebook has none).
+fn insert_at(nb: &NotebookInfo, papers: &[PaperKind], after: u32, prev: Option<(u32, usize)>) -> usize {
+    if let Some((_, at)) = prev.filter(|(a, _)| *a == after) {
+        return at + 1;
+    }
+    if after != 0 {
+        return nb.page_ids.iter().position(|&p| p == after).map_or(nb.page_ids.len(), |i| i + 1);
+    }
+    papers.iter().position(|&p| paper_is_document(p)).unwrap_or(0)
+}
+
+/// What one insert came to: a page (its index) or nothing, its picture being gone for good.
+enum Applied {
+    Page { at: usize, added: bool, paper: PaperKind },
+    Skipped,
+}
+
+/// The answer picture of `ins` in the notebook's bg/ (its id claimed by content, the PNG copied as it is) and
+/// a page on it: the page the notebook already has on that picture (an earlier, unfinished run put it there)
+/// or a new one at `at`.
+fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, ins: &PendingInsert, prev: Option<(u32, usize)>) -> Result<Applied, String> {
+    let name = |e: &dyn std::fmt::Display| format!("{}: {e}", ins.png.display());
+    let bytes = match std::fs::metadata(&ins.png).and_then(|m| if m.len() <= PNG_MAX { std::fs::read(&ins.png) } else { Err(std::io::ErrorKind::InvalidData.into()) }) {
+        Ok(b) => b,
+        // gone for good (or no PNG): a run that failed on it every time would keep its job for ever
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::InvalidData => {
+            qlog!("ask: answer picture %s is not there; left out", ins.png.to_string_lossy().as_ref());
+            return Ok(Applied::Skipped);
+        }
+        Err(e) => return Err(name(&e)),
+    };
+    let mut pic = BgPicture::default();
+    let mut why = "";
+    match bgimage_decode(&bytes, &mut pic, &mut why) {
+        0 => {}
+        -2 => return Err(format!("{}: out of memory", ins.png.display())),
+        _ => {
+            qlog!("ask: answer picture %s does not decode (%s); left out", ins.png.to_string_lossy().as_ref(), why);
+            return Ok(Applied::Skipped);
+        }
+    }
+    let key = bgimage_key(&pic);
+    drop(pic);
+    let mut ix = BgIndex::default();
+    let (mut id, mut added) = (0u32, false);
+    if mkdir_p(bgdir) != 0 || bgindex_load(bgdir, &mut ix) != 0 || bgindex_claim(&mut ix, bgdir, key, &mut id, &mut added) != 0 {
+        return Err("cannot take a picture id".to_string());
+    }
+    // (the index first: a crash after it leaves an id with no file, which the next run fills in)
+    if added && bgindex_save(bgdir, &ix) != 0 {
+        return Err("cannot write bg/index.ini".to_string());
+    }
+    let mut file = String::new();
+    bgimage_file(bgdir, id, &mut file, 800);
+    if !Path::new(&file).exists() && write_file_atomic(&file, &bytes) != 0 {
+        return Err(format!("cannot write {file}"));
+    }
+    let paper = paper_image(PAPER_ROLE_TEMPLATE, id);
+    // A page on this picture is already there when an earlier run was cut short after adding it: not added twice.
+    if let Some(at) = papers.iter().position(|&p| p == paper) {
+        return Ok(Applied::Page { at, added: false, paper });
+    }
+    let at = insert_at(nb, papers, ins.after_page_id, prev);
+    // (the notebook's own paper as the page is made: what a page added after an answer page gets, store_new_page_paper)
+    if store_add_page(nb, at as i32, nb.paper) != 0 {
+        return Err("cannot add a page".to_string());
+    }
+    let at = at.min(nb.page_ids.len() - 1);
+    let (mut w, mut h) = (0, 0);
+    store_notebook_page_size(nb, &mut w, &mut h);
+    let mut page: Option<Box<Page>> = None;
+    let put = store_load_page(nb, at as i32, w, h, &mut page) == 0
+        && page.as_deref_mut().is_some_and(|p| {
+            p.paper = paper;
+            store_save_page(nb, at as i32, p) == 0
+        });
+    if !put {
+        // (the blank page it made goes back to the trash, so the next run starts from what the owner had)
+        let _ = store_delete_page(nb, at as i32);
+        return Err("cannot write the answer page".to_string());
+    }
+    papers.insert(at, paper);
+    Ok(Applied::Page { at, added: true, paper })
+}
+
+/// Puts the answer pages of the Done result waiting for `nb` into it, each as a role 0 picture page (never a
+/// document page, which would shift Zotero ink sync's count) just after the page it answers (the end when that
+/// page is gone, before the first document page for 0), a long answer's pages in order. Then it names them,
+/// records the marks, the answer pages, the pictures and the fingerprints of the pages the run covered in
+/// `answers/<nb>.ini`, and only then removes the job's files (`ai_clear_work`). Returns how many pages it added.
+///
+/// Safe to run again: with no Done result it does nothing (Ok(0)), and a run cut short by an error (the result
+/// is kept, Err) or a crash adds no page twice, since a page already on an answer's picture is that answer's.
+/// The notebook may be open: `nb` is its info, but its page names (nav.ini) are written here, so an open editor
+/// reloads them, and its current index is its own to follow.
+pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, String> {
+    let nb_id = nb.id.as_str().to_string();
+    let Some(AskOutcome::Done { inserts, pages }) = ai_take_result(env, &nb_id) else { return Ok(0) };
+    let mut bgdir = String::new();
+    if bgimage_dir(&nb_id, &mut bgdir, 700) != 0 {
+        return Err("no such notebook".to_string());
+    }
+    let mut state = answers_load(&env.ai_dir, &nb_id);
+    let mut papers: Vec<PaperKind> = (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect();
+    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    if nav_load(&nb_id, &mut nav) != 0 {
+        qlog!("ask: page names could not be read; the answer pages stay unnamed");
+    }
+    let (mut added, mut failure) = (0u32, None);
+    let mut prev: Option<(u32, usize)> = None;
+    for ins in &inserts {
+        match apply_one(nb, &mut papers, &bgdir, ins, prev) {
+            Ok(Applied::Skipped) => {}
+            Ok(Applied::Page { at, added: new, paper }) => {
+                let pid = nb.page_ids[at];
+                added += new as u32;
+                prev = Some((ins.after_page_id, at));
+                if nav_name(&nav, pid).is_empty() {
+                    let _ = nav_set_name(&mut nav, pid, &ins.name);
+                }
+                state.pictures.insert(paper_image_id(paper));
+                state.answer_pages.insert(pid, ins.after_page_id);
+                for it in &ins.items {
+                    state.items.retain(|o| o.n != it.n);
+                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid });
+                    state.next_n = state.next_n.max(it.n.saturating_add(1));
+                }
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = nav_save(&nb_id, &mut nav, nb);
+    // the notebook is left on the page it was left on, wherever the new pages went before it
+    if let Some(i) = open_id.and_then(|id| nb.page_ids.iter().position(|&p| p == id)) {
+        if i as i32 != nb.last_page {
+            nb.last_page = i as i32;
+            let _ = store_save_info(nb);
+        }
+    }
+    if let Some(e) = failure {
+        // (what was done is kept, the pages the run covered are not recorded: the result is still to apply)
+        let _ = answers_save(&env.ai_dir, &nb_id, &state);
+        return Err(e);
+    }
+    for p in &pages {
+        record_page(&mut state, p.page_id, p.fingerprint, p.len, p.mtime);
+    }
+    if answers_save(&env.ai_dir, &nb_id, &state) != 0 {
+        return Err("cannot save the answer state".to_string());
+    }
+    ai_clear_work(env, &nb_id);
+    Ok(added)
+}
+
 // ---- what the user is told ----
 
 /// The toast for an outcome; `sent` is how many pages the run sent to the model.

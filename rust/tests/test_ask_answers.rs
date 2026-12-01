@@ -165,6 +165,8 @@ fn sample_state() -> NotebookAnswers {
     a.items.push(item(3, 7, [5, 6, 7, 8], 10));
     a.answer_pages.insert(9, 3);
     a.answer_pages.insert(10, 7);
+    a.pictures.insert(0x1234);
+    a.pictures.insert(0xabcdef);
     a.next_n = 4;
     a
 }

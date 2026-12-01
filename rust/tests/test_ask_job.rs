@@ -3,6 +3,7 @@
 
 mod testlib;
 use grimoire::ai_answers::*;
+use grimoire::ai_context::*;
 use grimoire::ai_gemini::Source;
 use grimoire::ai_job::*;
 use grimoire::ai_presets::*;
@@ -125,6 +126,8 @@ fn fx(tag: &str, ink: bool, replies: &[(&str, &str, &str, &str)]) -> Fx {
     std::env::set_var("FAKE_CURL_LOG", &log);
     std::env::set_var("FAKE_CURL_REPLY_DIR", &rd);
     std::env::set_var("GRIMOIRE_AI_CURL", fake_curl());
+    // (the store's answer-picture check finds the state through ai_env())
+    std::env::set_var("GRIMOIRE_AI_DIR", &ai_dir);
     std::env::remove_var("GRIMOIRE_AI_DOCS");
     Fx { env: AiEnv { ai_dir, curl: fake_curl() }, nb, base, log }
 }
@@ -575,6 +578,292 @@ fn request_roundtrip_and_env() {
     std::env::remove_var("GRIMOIRE_AI_DIR");
 }
 
+// ---- applying a result: answer pages ----
+
+fn reload(id: &str) -> NotebookInfo {
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_load_info(id, &mut nb), 0);
+    nb
+}
+
+fn papers_of(nb: &NotebookInfo) -> Vec<PaperKind> {
+    (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect()
+}
+
+fn page_name(nb: &NotebookInfo, pid: u32) -> String {
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    let _ = nav_load(nb.id.as_str(), &mut nav);
+    nav_name(&nav, pid).to_string()
+}
+
+fn bg_file(nb: &NotebookInfo, pic: PaperKind) -> PathBuf {
+    Path::new(&store_root()).join("notebooks").join(nb.id.as_str()).join("bg").join(format!("{:06x}.png", paper_image_id(pic)))
+}
+
+/// A fixture whose request ran and answered `TWO_ITEMS` (pages 2 and 3): the result waits to be applied.
+fn answered(tag: &str) -> Fx {
+    let f = fx(tag, true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { ref inserts, .. } if inserts.len() == 2));
+    f
+}
+
+/// A grey picture of the page size with a bar at `y`, as a typeset answer page's PNG.
+fn write_pic(path: &Path, y: usize) {
+    let mut px = vec![255u8; (W * H) as usize];
+    for row in y..y + 20 {
+        for x in 50..400 {
+            px[row * W as usize + x] = 0;
+        }
+    }
+    let png = encode_png_gray(&px, W, H);
+    assert!(!png.is_empty());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, png).unwrap();
+}
+
+/// Writes `jobs/spain.result` by hand: `inserts` are (after page id, picture, name, items), `pages` the page ids sent.
+fn put_result(f: &Fx, inserts: &[(u32, &Path, &str, &str)], pages: &[u32]) {
+    let mut t = format!("status = done\nsent = {}\ninserts = {}\n", pages.len(), inserts.len());
+    for (i, (after, png, name, items)) in inserts.iter().enumerate() {
+        t.push_str(&format!("insert.{i}.after = {after}\ninsert.{i}.png = {}\ninsert.{i}.name = {name}\ninsert.{i}.items = {items}\n", png.display()));
+    }
+    t.push_str(&format!("pages = {}\n", pages.len()));
+    for (i, p) in pages.iter().enumerate() {
+        t.push_str(&format!("page.{i} = {p},{:x},0,0\n", 0xabcdu64 + *p as u64));
+    }
+    std::fs::create_dir_all(f.jobs()).unwrap();
+    std::fs::write(f.jobs().join("spain.result"), t).unwrap();
+}
+
+fn apply_inserts_after_page() {
+    let f = answered("apply-after");
+    let Some(AskOutcome::Done { inserts, .. }) = ai_take_result(&f.env, "spain") else {
+        check!(false);
+        return;
+    };
+    let png0 = std::fs::read(&inserts[0].png).unwrap();
+    let ink2 = ink_of(&f.nb, 1);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    // [1, 2, A, 3, B, 4]: each answer right after the page it answers
+    check!(nb.page_ids.len() == 6 && nb.page_ids[1] == 2 && nb.page_ids[3] == 3 && nb.page_ids[5] == 4);
+    let (a, b) = (nb.page_ids[2], nb.page_ids[4]);
+    let papers = papers_of(&nb);
+    check!(paper_is_image(papers[2]) && !paper_is_document(papers[2]) && paper_image(PAPER_ROLE_TEMPLATE, paper_image_id(papers[2])) == papers[2]);
+    check!(paper_is_image(papers[4]) && !paper_is_document(papers[4]));
+    check!(papers[2] != papers[4]);
+    check!(page_name(&nb, a) == "Answers · p.2" && page_name(&nb, b) == "Answers · p.3");
+    // the picture is the job's, kept in the notebook's bg/ and listed in its two ini files
+    check!(std::fs::read(bg_file(&nb, papers[2])).unwrap() == png0);
+    let bg = Path::new(&store_root()).join("notebooks/spain/bg");
+    let pages_ini = std::fs::read_to_string(bg.join("pages.ini")).unwrap();
+    check!(pages_ini.contains(&format!("p{a}={}", papers[2].0)) && pages_ini.contains(&format!("p{b}={}", papers[4].0)));
+    check!(std::fs::read_to_string(bg.join("index.ini")).unwrap().contains(&format!("{:06x}=", paper_image_id(papers[2]))));
+    // the answer state: items on their answer pages, the answer pages, the pictures, the fingerprints
+    let st = answers_load(&f.env.ai_dir, "spain");
+    check!(st.items.len() == 2 && st.items[0].n == 1 && st.items[0].page_id == 2 && st.items[0].answer_page_id == a);
+    check!(st.items[1].n == 2 && st.items[1].page_id == 3 && st.items[1].answer_page_id == b && st.items[0].box_k == [100, 200, 300, 260]);
+    check!(st.answer_pages.get(&a) == Some(&2) && st.answer_pages.get(&b) == Some(&3) && st.next_n == 3);
+    check!(st.pictures.contains(&paper_image_id(papers[2])) && st.pictures.contains(&paper_image_id(papers[4])));
+    check!(st.fingerprints.get(&2) == Some(&ink2) && st.fingerprints.contains_key(&3));
+    // the job is over: nothing left of it
+    check!(ai_take_result(&f.env, "spain").is_none() && !f.work().exists() && !f.jobs().join("spain.req").exists());
+    // the notebook was left open at the same page
+    check!(nb.last_page == 0 && reload("spain").page_ids == nb.page_ids);
+}
+
+fn apply_keeps_zotero_mapping() {
+    let f = answered("apply-zmap");
+    let mut nb = reload("spain");
+    let by_id = |nb: &NotebookInfo| -> Vec<(u32, Option<u32>)> {
+        let map = grimoire::zotero_ink::pdf_page_index_map(&papers_of(nb), 3);
+        nb.page_ids.iter().copied().zip(map).collect()
+    };
+    let before = by_id(&nb);
+    check!(before.iter().filter(|(_, m)| m.is_some()).count() == 3);
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    let after = by_id(&nb);
+    check!(after.len() == 6);
+    // every page that was there maps to the same PDF page, and the new ones to none
+    for (pid, m) in &before {
+        check!(after.iter().find(|(p, _)| p == pid).map(|(_, m2)| m2) == Some(m));
+    }
+    check!(after.iter().filter(|(p, _)| !before.iter().any(|(q, _)| q == p)).all(|(_, m)| m.is_none()));
+}
+
+fn apply_after_page_deleted_appends() {
+    let f = answered("apply-deleted");
+    let mut nb = reload("spain");
+    // the owner deleted page 3 (index 2) while the job ran: its answer goes to the end
+    check!(store_delete_page(&mut nb, 2) == 0 && nb.page_ids == vec![1, 2, 4]);
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    check!(nb.page_ids.len() == 5 && nb.page_ids[2] != 0 && nb.page_ids[1] == 2);
+    let (a, b) = (nb.page_ids[2], nb.page_ids[4]);
+    check!(nb.page_ids[3] == 4);
+    check!(page_name(&nb, a) == "Answers · p.2" && page_name(&nb, b) == "Answers · p.3");
+    check!(!paper_is_document(store_page_paper(&nb, 4)) && paper_is_image(store_page_paper(&nb, 4)));
+    let st = answers_load(&f.env.ai_dir, "spain");
+    check!(st.items.iter().any(|i| i.n == 2 && i.answer_page_id == b) && st.answer_pages.get(&b) == Some(&3));
+}
+
+fn apply_after_restart() {
+    let f = answered("apply-restart");
+    // everything in memory is gone: the notebook and the env are read again from disk
+    let env = ai_env();
+    check!(env.ai_dir == f.env.ai_dir);
+    let mut nb = reload("spain");
+    check!(matches!(ai_take_result(&env, "spain"), Some(AskOutcome::Done { .. })));
+    check!(ai_apply_pending(&mut nb, &env) == Ok(2));
+    check!(reload("spain").page_ids.len() == 6);
+    check!(answers_load(&env.ai_dir, "spain").items.len() == 2);
+}
+
+fn apply_twice_is_noop() {
+    let f = answered("apply-twice");
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    let (ids, st) = (nb.page_ids.clone(), answers_load(&f.env.ai_dir, "spain"));
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0));
+    check!(nb.page_ids == ids && reload("spain").page_ids == ids && answers_load(&f.env.ai_dir, "spain") == st);
+    // a crash after the state was saved but before the job's files were removed: the result is still there
+    let again = answered("apply-twice-crash");
+    let mut nb = reload("spain");
+    let Some(AskOutcome::Done { inserts, pages }) = ai_take_result(&again.env, "spain") else {
+        check!(false);
+        return;
+    };
+    let kept: Vec<(PathBuf, Vec<u8>)> = inserts.iter().map(|i| (i.png.clone(), std::fs::read(&i.png).unwrap())).collect();
+    let result = std::fs::read(again.jobs().join("spain.result")).unwrap();
+    check!(ai_apply_pending(&mut nb, &again.env) == Ok(2));
+    let (ids, st) = (nb.page_ids.clone(), answers_load(&again.env.ai_dir, "spain"));
+    for (p, bytes) in &kept {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+    std::fs::write(again.jobs().join("spain.result"), result).unwrap();
+    check!(pages.len() == 2);
+    check!(ai_apply_pending(&mut nb, &again.env) == Ok(0));
+    check!(nb.page_ids == ids && answers_load(&again.env.ai_dir, "spain") == st);
+    check!(ai_take_result(&again.env, "spain").is_none());
+}
+
+fn apply_midway_failure_is_rerunnable() {
+    let f = fx("apply-midway", true, &[]);
+    let (p1, p2, p3) = (f.base.join("w/answer-1.png"), f.base.join("w/answer-2.png"), f.base.join("w/answer-3.png"));
+    write_pic(&p1, 100);
+    write_pic(&p3, 300);
+    // the second picture cannot be read (a directory is there: an error that is no "missing")
+    std::fs::create_dir_all(&p2).unwrap();
+    put_result(&f, &[(2, &p1, "Answers · p.2", "1,2,10,20,30,40"), (2, &p2, "Answers · p.2 (2)", ""), (2, &p3, "Answers · p.2 (3)", "")], &[2]);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env).is_err());
+    // the result and the pictures are kept for the next run; the page that was in is in
+    check!(f.jobs().join("spain.result").exists() && p1.exists());
+    check!(nb.page_ids.len() == 5 && nb.page_ids[1] == 2);
+    let first = nb.page_ids[2];
+    // fixed: the next run adds the others once, after the first, and nothing twice
+    std::fs::remove_dir_all(&p2).unwrap();
+    write_pic(&p2, 200);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    check!(nb.page_ids.len() == 7 && nb.page_ids[2] == first && nb.page_ids[5] == 3 && nb.page_ids[6] == 4);
+    let papers = papers_of(&nb);
+    check!((2..5).all(|i| paper_is_image(papers[i]) && !paper_is_document(papers[i])));
+    check!(papers[2] != papers[3] && papers[3] != papers[4] && papers[2] != papers[4]);
+    check!(page_name(&nb, nb.page_ids[3]) == "Answers · p.2 (2)" && page_name(&nb, nb.page_ids[2]) == "Answers · p.2");
+    let st = answers_load(&f.env.ai_dir, "spain");
+    check!(st.items.len() == 1 && st.items[0].answer_page_id == first && st.fingerprints.contains_key(&2));
+    check!(st.answer_pages.len() == 3 && !f.jobs().join("spain.result").exists());
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0) && nb.page_ids.len() == 7);
+}
+
+fn apply_long_answer_stays_together() {
+    let f = fx("apply-long", true, &[]);
+    let pics: Vec<PathBuf> = (1..=3).map(|k| f.base.join(format!("w/answer-{k}.png"))).collect();
+    for (i, p) in pics.iter().enumerate() {
+        write_pic(p, 100 + 60 * i);
+    }
+    // a second answer goes before the first document page, and one after a page that is not there any more
+    let q = f.base.join("w/answer-4.png");
+    write_pic(&q, 500);
+    put_result(
+        &f,
+        &[(2, &pics[0], "Answers · p.2", "1,2,1,2,3,4"), (2, &pics[1], "Answers · p.2 (2)", ""), (2, &pics[2], "Answers · p.2 (3)", ""), (0, &q, "Background brief", "")],
+        &[2],
+    );
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(4));
+    // [brief, 1, 2, A, A2, A3, 3, 4]: the brief before the first document page (1); A, A2, A3 in order after 2
+    let names: Vec<String> = nb.page_ids.iter().map(|&p| page_name(&nb, p)).collect();
+    check!(nb.page_ids.len() == 8 && nb.page_ids[1] == 1 && nb.page_ids[2] == 2 && nb.page_ids[6] == 3 && nb.page_ids[7] == 4);
+    check!(names[0] == "Background brief" && names[3] == "Answers · p.2" && names[4] == "Answers · p.2 (2)" && names[5] == "Answers · p.2 (3)");
+    let st = answers_load(&f.env.ai_dir, "spain");
+    check!(st.items.len() == 1 && st.items[0].answer_page_id == nb.page_ids[3]);
+    check!(st.answer_pages.get(&nb.page_ids[0]) == Some(&0) && st.answer_pages.get(&nb.page_ids[5]) == Some(&2));
+    // a mark answered on the page the notebook was left on keeps it: the open page is still page 1
+    check!(nb.page_ids[nb.last_page as usize] == 1);
+}
+
+fn apply_only_done_results() {
+    let f = fx("apply-notdone", true, &[]);
+    let mut nb = reload("spain");
+    // no result, a queued one and a failed one: nothing happens, and nothing is deleted
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0));
+    std::fs::create_dir_all(f.jobs()).unwrap();
+    std::fs::write(f.jobs().join("spain.result"), "status = queued\n").unwrap();
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0) && f.jobs().join("spain.result").exists());
+    std::fs::write(f.jobs().join("spain.result"), "status = failed\nmessage = http: 500\n").unwrap();
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0) && f.jobs().join("spain.result").exists());
+    check!(nb.page_ids.len() == 4 && !f.env.ai_dir.join("answers/spain.ini").exists());
+}
+
+fn apply_missing_picture_is_skipped() {
+    let f = fx("apply-missing", true, &[]);
+    let (p1, gone) = (f.base.join("w/answer-1.png"), f.base.join("w/answer-9.png"));
+    write_pic(&p1, 100);
+    put_result(&f, &[(2, &gone, "Answers · p.2", "1,2,1,2,3,4"), (3, &p1, "Answers · p.3", "")], &[2]);
+    let mut nb = reload("spain");
+    // a picture that is gone for good is left out (a run that fails every time would keep the job for ever)
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(1));
+    check!(nb.page_ids.len() == 5 && nb.page_ids[2] == 3 && !f.jobs().join("spain.result").exists());
+    check!(answers_load(&f.env.ai_dir, "spain").fingerprints.contains_key(&2));
+}
+
+fn page_after_answer_not_inheriting() {
+    let f = answered("apply-inherit");
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    let answer = store_page_paper(&nb, 2);
+    check!(paper_is_image(answer) && !paper_is_document(answer));
+    // a page added after an answer page does not get its picture: the notebook's own paper
+    check!(store_new_page_paper(&nb, answer) != answer && store_new_page_paper(&nb, answer) == nb.paper);
+    check!(store_add_page(&mut nb, 3, answer) == 0);
+    check!(store_page_paper(&nb, 3) == nb.paper);
+    // a template's picture is still passed on, as before
+    let tpl = paper_image(PAPER_ROLE_TEMPLATE, 0x777);
+    check!(store_new_page_paper(&nb, tpl) == tpl);
+    // the answer pages keep their pictures
+    check!(store_page_paper(&nb, 2) == answer);
+}
+
+fn apply_records_pages_with_nothing_found() {
+    let f = fx("apply-empty", true, &[(&reply("{\"items\":[],\"sources\":[]}"), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { ref inserts, .. } if inserts.is_empty()));
+    let (presets, settings, _) = ai_load_or_init(&f.env.ai_dir);
+    let preset = presets.iter().find(|p| p.id == "explain-marks").unwrap();
+    let mut nb = reload("spain");
+    let plan = |nb: &NotebookInfo| plan_ask(nb, 0, preset, PagesSel::NewMarks, ContextLevel::Nearby, &settings, &answers_load(&f.env.ai_dir, "spain"));
+    check!(plan(&nb).targets.len() == 2);
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(0));
+    check!(nb.page_ids.len() == 4);
+    // the model found nothing on pages 2 and 3, but they are answered: not sent (or billed) again
+    check!(plan(&nb).targets.is_empty());
+    check!(ai_take_result(&f.env, "spain").is_none());
+}
+
 #[test]
 fn test_ask_job() {
     run!(job_explain_done);
@@ -590,6 +879,17 @@ fn test_ask_job() {
     run!(job_whole_book_uploads_pdf);
     run!(job_error_text_is_scrubbed);
     run!(queue_refuses_unapplied_result);
+    run!(apply_inserts_after_page);
+    run!(apply_keeps_zotero_mapping);
+    run!(apply_after_page_deleted_appends);
+    run!(apply_after_restart);
+    run!(apply_twice_is_noop);
+    run!(apply_midway_failure_is_rerunnable);
+    run!(apply_long_answer_stays_together);
+    run!(apply_only_done_results);
+    run!(apply_missing_picture_is_skipped);
+    run!(page_after_answer_not_inheriting);
+    run!(apply_records_pages_with_nothing_found);
     run!(request_roundtrip_and_env);
     done();
 }

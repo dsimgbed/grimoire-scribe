@@ -11,7 +11,7 @@ use crate::font::*;
 use crate::i18n::tr;
 use crate::page::Page;
 use crate::util::{mm_to_px, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -626,11 +626,14 @@ pub struct NotebookAnswers {
     /// page whose file still has this length and time is unchanged, found without opening it (the UI
     /// thread never reads page files). Written by `record_page`; a state file without it loads empty.
     pub stats: HashMap<u32, (u64, i64)>,
+    /// The ids of the pictures (`bg/<id>.png`, role 0) the answer pages were given. A page added after one of
+    /// them takes the notebook's paper, not the answer (`store_new_page_paper`): an answer is no template.
+    pub pictures: HashSet<u32>,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new() }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new() }
     }
 }
 
@@ -775,7 +778,7 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = match name {
-                "fingerprints" | "items" | "answer_pages" | "stats" => name,
+                "fingerprints" | "items" | "answer_pages" | "stats" | "pictures" => name,
                 _ => "",
             };
             continue;
@@ -795,6 +798,11 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
                     if f.len() == 2 {
                         a.stats.insert(id, (len, mt));
                     }
+                }
+            }
+            "pictures" => {
+                if let Ok(id) = k.parse::<u32>() {
+                    a.pictures.insert(id);
                 }
             }
             "answer_pages" => {
@@ -853,6 +861,12 @@ pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     aps.sort();
     for (id, of) in aps {
         out.push_str(&format!("{id}={of}\n"));
+    }
+    out.push_str("\n[pictures]\n");
+    let mut pics: Vec<&u32> = a.pictures.iter().collect();
+    pics.sort();
+    for id in pics {
+        out.push_str(&format!("{id}=1\n"));
     }
     crate::util::write_file_atomic(&path.to_string_lossy(), out.as_bytes())
 }
