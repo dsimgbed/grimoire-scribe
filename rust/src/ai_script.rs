@@ -26,9 +26,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Whether `c` is in a block of Arabic script: Arabic (U+0600 to 06FF), Arabic Supplement (0750 to 077F),
-/// Arabic Extended-A (08A0 to 08FF), and Presentation Forms-A (FB50 to FDFF) and -B (FE70 to FEFF).
+/// Arabic Extended-B and -A (0870 to 08FF), and Presentation Forms-A (FB50 to FDFF) and -B (FE70 to FEFF).
 pub fn is_arabic_script(c: char) -> bool {
-    matches!(c as u32, 0x600..=0x6FF | 0x750..=0x77F | 0x8A0..=0x8FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+    matches!(c as u32, 0x600..=0x6FF | 0x750..=0x77F | 0x870..=0x8FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
 /// One shaped glyph: its id in the Arabic face, and where it goes from the run's left edge and baseline, in

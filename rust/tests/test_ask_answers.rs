@@ -43,7 +43,7 @@ fn strip_undrawable_cases() {
     check!(strip_undrawable(&format!("'{ar}' (mafk\u{16b}ra)")) == format!("'{ar}' (mafk\u{16b}ra)"));
     check!(strip_undrawable(&format!("1. What does '{ar}' (mafk\u{16b}ra) mean?")) == format!("1. What does '{ar}' (mafk\u{16b}ra) mean?"));
     // every Arabic block, the joiners and direction marks, the marks and punctuation, empty-looking pairs too
-    for t in ["a\u{600}\u{6ff}\u{750}\u{77f}\u{8a0}\u{8ff}\u{fb50}\u{fdff}\u{fe70}\u{feff}b", "\u{627}\u{628}\u{62a}", "\"\u{627}\u{60c}\" end", "a \u{627} '' b", "\u{628}\u{200c}\u{628}\u{200d}\u{628}\u{200f}", "\u{64e}\u{64b}", "(\u{627}) [ \u{627} ] {\u{627}} **\u{627}**", "\u{6f2}\u{6f0}\u{6f2}\u{6f6} \u{662}"] {
+    for t in ["a\u{600}\u{6ff}\u{750}\u{77f}\u{870}\u{89f}\u{8a0}\u{8ff}\u{fb50}\u{fdff}\u{fe70}\u{feff}b", "\u{627}\u{628}\u{62a}", "\"\u{627}\u{60c}\" end", "a \u{627} '' b", "\u{628}\u{200c}\u{628}\u{200d}\u{628}\u{200f}", "\u{64e}\u{64b}", "(\u{627}) [ \u{627} ] {\u{627}} **\u{627}**", "\u{6f2}\u{6f0}\u{6f2}\u{6f6} \u{662}"] {
         check!(strip_undrawable(t) == t);
     }
     // Markdown line structure and indents stay

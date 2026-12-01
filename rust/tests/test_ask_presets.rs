@@ -28,12 +28,14 @@ fn defaults_parse_clean() {
     for x in &p {
         check!(!x.prompt.is_empty() && x.prompt.len() < 3600);
         check!(x.prompt.contains("not sure"));
-        // the language rule (the prompt wraps its lines): the reader's language, English by default; never Arabic script
+        // the language rule (the prompt wraps its lines): the reader's language, English by default; Arabic-script
+        // words may be written in their own script, with a transliteration in brackets on first mention
         let flat = x.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         if x.id != "pashto" {
-            check!(flat.contains("Answer in the language the reader's question is written in; default to English. Grimoire cannot draw Arabic-script text (Pashto, Urdu, Arabic, Persian) yet: write any such words in Latin transliteration, never in Arabic script."));
+            check!(flat.contains("Answer in the language the reader's question is written in; default to English. Words from languages written in Arabic script (Pashto, Urdu, Arabic, Persian) may be written in their own script, with a transliteration in brackets on first mention."));
         }
-        check!(x.prompt.contains("transliteration") && flat.contains("never in Arabic script"));
+        check!(!flat.contains("never in Arabic script") && !flat.contains("cannot draw") && !flat.contains("Grimoire cannot"));
+        check!(!flat.contains("Latin transliteration, never") && !flat.contains("yet:"));
         check!(!x.prompt.contains("English-only") && !x.prompt.contains("Write every answer in English") && !x.prompt.contains("Write in English"));
     }
 }
@@ -62,13 +64,14 @@ fn pashto_preset() {
     for k in ["Pashto", "bare circle counts", "pronunciation", "dictionary form", "part of speech", "ergative", "example", "wrote by hand", "oblique", "handwritten instruction", "Skip a mark you cannot read", "light grey"] {
         check!(t.contains(k));
     }
-    // the same JSON and box instructions as Explain's, with the quote in transliteration
+    // the same JSON and box instructions as Explain's, with the quote in Pashto script
     for k in ["items", "sources", "page", "box", "quote", "question", "answer", "source_kind"] {
         check!(t.contains(k));
     }
     check!(t.contains("[ymin, xmin, ymax, xmax]") && t.contains("0 to 1000") && t.contains("WHOLE mark"));
     check!(t.contains("circle, bracket or \"?\"") && t.contains("handwritten words"));
-    check!(t.contains("the transliteration of the marked Pashto, not Arabic script"));
+    check!(t.contains("quote (the marked Pashto, in Pashto script,"));
+    check!(!t.contains("not Arabic script") && !t.contains("the transliteration of the marked Pashto"));
     // the one fixed transliteration scheme, with its key (the prompt wraps its lines)
     check!(flat.contains("use this one scheme every time"));
     for k in ["ā ē ī ō ū", "schwa ə", "retroflex ṭ ḍ ř ṇ", "ts and dz", "ښ as ĥ (northern speakers say kh)", "ږ as ǵ (northern speakers say g)", "ř vs r", "ṭ vs t"] {
@@ -95,16 +98,17 @@ fn pashto_preset() {
     check!(flat.contains("add its simple meaning in brackets so they need no dictionary"));
     check!(flat.contains("their whole message rewritten in correct, standard literary Pashto"));
     check!(flat.contains("leave out Corrections and Standard version"));
-    check!(flat.contains("in Corrections and Standard version too, in Latin transliteration"));
+    // Pashto is written in Pashto script, in Corrections and Standard version too, with a bracketed transliteration
+    // (the key above) on first mention as a pronunciation aid
+    check!(flat.contains("write all Pashto words, sentences, corrections and the standard version in Pashto script"));
+    check!(flat.contains("on first mention of a Pashto word or sentence add its transliteration in brackets") && flat.contains("pronunciation aid"));
+    check!(!flat.contains("always write Pashto") && !flat.contains("never in Arabic script") && !flat.contains("cannot draw") && !flat.contains("Latin transliteration"));
     check!(flat.contains("professional, encouraging Pashto guide") && flat.contains("kind, patient and encouraging"));
-    // Arabic-script letters appear only in the Pashto prompt's scheme key and example (to name letters), never elsewhere
+    // the Pashto prompt names letters in script; the others may mention the rule but need no Arabic letters
     let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
     check!(arabic(t));
-    for x in p.iter().filter(|x| x.id != "pashto") {
-        check!(!arabic(&x.prompt));
-    }
-    // and Pashto is still to be written in Latin only
-    check!(flat.contains("always write Pashto, in Corrections and Standard version too, in Latin transliteration, never in Arabic script"));
+    // explanations stay in English unless the reader asked in another language
+    check!(flat.contains("Explain in English unless the reader wrote their question in another language"));
 }
 
 fn explain_prompt_counts_bare_circles() {

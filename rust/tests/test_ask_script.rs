@@ -19,10 +19,10 @@ fn gids(s: &str) -> Vec<u16> {
 }
 
 fn script_ranges() {
-    for c in ['\u{600}', '\u{6ff}', '\u{750}', '\u{77f}', '\u{8a0}', '\u{8ff}', '\u{fb50}', '\u{fdff}', '\u{fe70}', '\u{feff}', '\u{685}', '\u{60c}'] {
+    for c in ['\u{600}', '\u{6ff}', '\u{750}', '\u{77f}', '\u{870}', '\u{89f}', '\u{8a0}', '\u{8ff}', '\u{fb50}', '\u{fdff}', '\u{fe70}', '\u{feff}', '\u{685}', '\u{60c}'] {
         check!(is_arabic_script(c));
     }
-    for c in ['a', 'Z', '0', ' ', '(', '\u{5ff}', '\u{700}', '\u{74f}', '\u{780}', '\u{89f}', '\u{900}', '\u{fb4f}', '\u{fe00}', '\u{ff00}', '\u{4e2d}'] {
+    for c in ['a', 'Z', '0', ' ', '(', '\u{5ff}', '\u{700}', '\u{74f}', '\u{780}', '\u{86f}', '\u{900}', '\u{fb4f}', '\u{fe00}', '\u{ff00}', '\u{4e2d}'] {
         check!(!is_arabic_script(c));
     }
 }

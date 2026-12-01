@@ -611,6 +611,42 @@ fn marks_blocks_headings() {
     check!(head("?", &exact) == format!("3. {exact}"));
 }
 
+/// A long quote is cut only at a space, so a Pashto word is never split mid-cluster; a single word longer than
+/// the cap is cut at a character boundary.
+fn marks_blocks_headings_cut_at_a_space() {
+    let head = |q: &str, quote: &str| {
+        let b = ai_marks_blocks(&[item(4, q, quote, "A.", "text")], &[], &[]);
+        match &b[0] {
+            Block::Heading(h) => h.clone(),
+            _ => String::new(),
+        }
+    };
+    // words of 6 letters: 10 words are 69 chars, the 11th starts at 70 and would be split by a plain cut
+    let w = "\u{645}\u{641}\u{6a9}\u{648}\u{631}\u{647}";
+    let long = vec![w; 20].join(" ");
+    let h = head("explain", &long);
+    let body = h.strip_prefix("4. ").unwrap().strip_suffix('\u{2026}').unwrap();
+    check!(body == vec![w; 10].join(" ") && body.chars().count() <= 70);
+    check!(body.split(' ').all(|x| x == w));
+    // a word that ends one character past the cap goes whole to the ellipsis side: the cut is before it
+    let w9 = "\u{645}".repeat(9);
+    let q = format!("{} {} {w9} tail more", "a".repeat(30), "b".repeat(30));
+    let body = head("?", &q);
+    check!(body == format!("4. {} {}\u{2026}", "a".repeat(30), "b".repeat(30)));
+    // exactly at the cap with a space next: the word that ends at 70 stays
+    let q = format!("{} {} tail", "a".repeat(30), "b".repeat(39));
+    check!(head("?", &q) == format!("4. {} {}\u{2026}", "a".repeat(30), "b".repeat(39)));
+    // one word over the cap: a character boundary, as before
+    check!(head("explain", &"x".repeat(100)) == format!("4. {}\u{2026}", "x".repeat(70)));
+    let one = "\u{645}".repeat(100);
+    check!(head("explain", &one) == format!("4. {}\u{2026}", "\u{645}".repeat(70)));
+    // a long question (no quote involved) is cut at a space too
+    let q = vec!["word"; 60].join(" ");
+    let h = head(&q, "unrelated");
+    let body = h.strip_prefix("4. ").unwrap();
+    check!(body.chars().count() <= 160 && body.split(' ').all(|x| x == "word"));
+}
+
 /// The two real answers, as the transport reads them: the default-thinking run searched and has grounding
 /// metadata; the thinking-low run did not search (its JSON `sources` are the model's own, and shown nowhere).
 fn marks_blocks_from_real_answers() {
@@ -1194,6 +1230,7 @@ fn test_ask_job() {
     run!(marks_blocks_list_only_grounding_sources);
     run!(marks_blocks_note_unsearched_web_answers);
     run!(marks_blocks_headings);
+    run!(marks_blocks_headings_cut_at_a_space);
     run!(marks_blocks_strip_undrawable);
     run!(marks_blocks_from_real_answers);
     run!(cap_blocks);

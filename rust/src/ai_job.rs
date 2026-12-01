@@ -135,6 +135,20 @@ fn cut_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// `s` cut to at most `n` characters, at a space: a word (a Pashto word, joined letters) is never split. Only a
+/// first word longer than `n` is cut at a character boundary. The text cut off is dropped, as is the space before it.
+fn cut_at_space(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    // (the character just past the cap may itself be the space that ends a word of exactly n characters)
+    let space = s.char_indices().take(n + 1).filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i).last();
+    match space.map(|i| s[..i].trim_end()) {
+        Some(head) if !head.is_empty() => head.to_string(),
+        _ => cut_chars(s, n),
+    }
+}
+
 fn write_kv(path: &Path, kv: &[(String, String)]) -> i32 {
     let mut text = String::new();
     for (k, v) in kv {
@@ -366,13 +380,13 @@ fn heading_text(question: &str, quote: &str) -> String {
     let (q, quote) = (question.trim(), quote.trim());
     let generic = GENERIC_QUESTIONS.contains(&q.to_lowercase().as_str()) || q.to_lowercase() == quote.to_lowercase();
     if generic && !quote.is_empty() {
-        let mut t = cut_chars(quote, QUOTE_HEADING_MAX);
+        let mut t = cut_at_space(quote, QUOTE_HEADING_MAX);
         if quote.chars().count() > QUOTE_HEADING_MAX {
             t.push('\u{2026}');
         }
         t
     } else {
-        cut_chars(if q.is_empty() { quote } else { q }, HEADING_MAX)
+        cut_at_space(if q.is_empty() { quote } else { q }, HEADING_MAX)
     }
 }
 
