@@ -3680,7 +3680,16 @@ and its Nomad support. What's new is docs/whatsnew/2.3.1.md (the owner's choice 
 show 54 of the 1,276 texts in English each. Automated: each fix's own gate, the five merged with the test fix in one
 gate (tree df7d0fbf, main's), and the full gate on the release commit with the pinned toolchain. At the Kindle
 Scribe's sizes every screen the fixes touch was compared byte for byte before and after; the differences are the
-CHANGELOG's "On the Kindle Scribe too". Not yet on a Kindle.
+CHANGELOG's "On the Kindle Scribe too". Crate ages: `rust/Cargo.lock` is 2.3.0's; wasmi, wasmi_collections,
+wasmi_core and wasmi_ir 2.0.3 (2026-11-24) are still younger than two weeks at the tag, the same versions 2.2.0 and
+2.3.0 shipped under the owner's waiver of 2026-11-25. The bump commit's build (`7d96ece5`, build `1899505585ad`, the
+gate's KPM package, its sha256 checked on the Mac and the Scribe) was installed on the owner's Scribe (firmware
+5.20.1.0.2) on 2026-12-01 through KPM (uninstall, then install from the file), which kept the notebooks, settings and
+app cache, with the Scribe left on the stable feed. Asked to look at What's new opening by itself on 2.3.1's notes,
+Pen feel held sideways (sliders in a column beside the curve and test pad, on one page), the link strip held sideways
+clear of the toolbar's Library and Settings buttons, and everything else as in 2.3.0, the owner said: "looks good".
+The tagged commit is that tree with this TESTING text added; its binary is byte for byte the one the owner tested
+(the release gate's cmp).
 
 ## 2.3.0
 
