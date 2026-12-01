@@ -11,7 +11,7 @@ labels es gothic 4a76e4caaa2f9d40
 labels es classic e24c326679a45f8b
 labels ja gothic 360768ee67c998aa
 labels ja classic 5384fdc5d29e2384
-labels pl gothic ac0f1a3c8dd757e6
+labels pl gothic 01c0395c4c17b495
 labels pl classic 81b23712cf26f6de
 == music
 music pg L0 rect 60 217 1740 1827 systems 5 hash fdb27b1c8f8fb58a
