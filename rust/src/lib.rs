@@ -106,6 +106,7 @@ pub mod ai_gemini; // Ask: the Gemini request body and response parser (pure) //
 pub mod ai_presets; // Ask: the query presets and settings files, with their defaults (pure) // fork: Ask
 pub mod ai_answers; // Ask: typesets an answer into page pictures (answer state comes later) // fork: Ask
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
+pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod send_config; // "Send to…": destinations.ini parsing, folder matching, upload path templates
 pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, the .grimoire.json info file
 pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git Data API, one commit per send)

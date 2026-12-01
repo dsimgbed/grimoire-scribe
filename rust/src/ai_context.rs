@@ -348,7 +348,8 @@ pub fn find_source_pdf(nb_dir: &Path, store_root: &Path, docs_dir: &Path) -> Opt
 
 // ---- the plan ----
 
-fn price_of(s: &AiSettings, model: &str) -> Prices {
+/// The prices of `model` (also what the job's ledger charges a run by).
+pub fn price_of(s: &AiSettings, model: &str) -> Prices {
     if let Some(p) = s.prices.get(model) {
         return *p;
     }

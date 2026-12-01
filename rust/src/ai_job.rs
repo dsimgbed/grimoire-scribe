@@ -1,0 +1,916 @@
+//! Ask (Gemini from the Kindle): the background job. The UI writes `<ai_dir>/jobs/<nb_id>.req` and queues a
+//! bgjob (BgKind::AiQuery); the forked child plans the pages, renders them, asks Gemini, typesets the answers
+//! into pictures under `jobs/<nb_id>/` and writes `jobs/<nb_id>.result`; poll_jobs turns that into a toast.
+//! The child never touches the notebook or `answers/<nb_id>.ini`: what it found is in the result (answer
+//! pictures to insert, the pages to record as answered), for the UI side to apply when it can. A run that
+//! cannot reach Gemini keeps its request and is queued again later (`ai_retry_queued`); a failed one is
+//! reported once. Every run's tokens go in `usage.tsv`, which the monthly cap sums.
+//! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, sections 2 and 6.
+//! Runs in the child (or a test's own process): the store is thread-local state.
+
+use crate::ai_answers::*;
+use crate::ai_context::*;
+use crate::ai_gemini::*;
+use crate::ai_presets::*;
+use crate::net_curl::scrub;
+use crate::prelude::*;
+use crate::send_record::send_utc_iso;
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+pub struct AiEnv {
+    pub ai_dir: PathBuf,
+    pub curl: String,
+}
+
+/// What one job asks: the notebook, the page it was asked from (by id, which survives moves) and the query's
+/// choices as the sheet left them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskRequest {
+    pub nb_id: String,
+    pub at_page_id: u32,
+    pub preset_id: String,
+    pub pages: PagesSel,
+    pub context: ContextLevel,
+    pub web: bool,
+}
+
+/// One answer picture to put in the notebook. `after_page_id` is the page it goes after (0: before the first
+/// document page). An answer longer than a page is several inserts in a row with the same `after_page_id`
+/// (the first carries `items`, the rest none, their names end ` (2)`, ` (3)`): each goes after the one
+/// before it. `png` is under `jobs/<nb_id>/`; whoever applies the result copies it and then calls
+/// `ai_clear_work`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingInsert {
+    pub after_page_id: u32,
+    pub png: PathBuf,
+    pub name: String,
+    /// the marks this page answers, with `answer_page_id` 0 (the page does not exist yet)
+    pub items: Vec<MarkItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskOutcome {
+    /// `pages`: every page the run sent or found unchanged, to be recorded as answered (`record_page`) only
+    /// now that the answer is in, whether or not the model had anything to say about it.
+    Done { inserts: Vec<PendingInsert>, pages: Vec<SentPage> },
+    /// Gemini could not be reached (or was busy): the request is kept for `ai_retry_queued`.
+    Queued,
+    /// `<key>` or `<key>: <detail>`: key, cap, too_large, blocked, truncated, bad_answer, no_pages, http, setup.
+    /// The detail is short English, already scrubbed of the API key.
+    Failed(String),
+}
+
+const REQ_MAX: usize = 1 << 16;
+const RESULT_MAX: usize = 1 << 20;
+const KEY_MAX: usize = 4096;
+/// Output tokens a reply may take, thinking included (the API counts both against one limit).
+const MAX_OUT_TOKENS: u32 = 32768;
+/// JSON tokens a model's JSON answer may hold (ai_gemini's limit for a whole reply).
+const ANSWER_TOKENS: usize = 65_536;
+const HEADING_MAX: usize = 160;
+const DETAIL_MAX: usize = 200;
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// GRIMOIRE_AI_DIR or `<store_root()>/ai`; GRIMOIRE_AI_CURL or the Kindle's curl (none elsewhere, so a sim
+/// build or test never reaches the network by itself).
+pub fn ai_env() -> AiEnv {
+    let ai_dir = env_nonempty("GRIMOIRE_AI_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(store_root()).join("ai"));
+    AiEnv { ai_dir, curl: curl_from_env() }
+}
+
+fn curl_from_env() -> String {
+    env_nonempty("GRIMOIRE_AI_CURL").unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "" }.to_string())
+}
+
+// The folder the source PDF may be in besides the import's: none outside the Kindle unless the env names one.
+fn docs_dir() -> PathBuf {
+    PathBuf::from(env_nonempty("GRIMOIRE_AI_DOCS").unwrap_or_else(|| if cfg!(feature = "kindle") { "/mnt/us/documents" } else { "" }.to_string()))
+}
+
+/// The API key: `<ai_dir>/gemini_key` trimmed. None when it is missing or empty.
+fn read_key(ai_dir: &Path) -> Option<String> {
+    let bytes = read_file_max(&ai_dir.join("gemini_key").to_string_lossy(), KEY_MAX)?;
+    let key = String::from_utf8_lossy(&bytes).trim().to_string();
+    (!key.is_empty()).then_some(key)
+}
+
+/// Whether Ask can be offered: the AI dir exists, it holds a key and there is a curl to use.
+pub fn ai_available(env: &AiEnv) -> bool {
+    env.ai_dir.is_dir() && !env.curl.is_empty() && read_key(&env.ai_dir).is_some()
+}
+
+// A notebook id that is safe as a file name (store ids are `YYYYMMDD-HHMMSS-hex`).
+fn id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() < STORE_ID_LEN && !id.starts_with('.') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn job_file(env: &AiEnv, nb_id: &str, ext: &str) -> PathBuf {
+    env.ai_dir.join("jobs").join(format!("{nb_id}.{ext}"))
+}
+
+fn work_dir(env: &AiEnv, nb_id: &str) -> PathBuf {
+    env.ai_dir.join("jobs").join(nb_id)
+}
+
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect()
+}
+
+fn cut_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn write_kv(path: &Path, kv: &[(String, String)]) -> i32 {
+    let mut text = String::new();
+    for (k, v) in kv {
+        text.push_str(k);
+        text.push_str(" = ");
+        text.push_str(&one_line(v));
+        text.push('\n');
+    }
+    if let Some(dir) = path.parent() {
+        if mkdir_p(&dir.to_string_lossy()) != 0 {
+            return -1;
+        }
+    }
+    write_file_atomic(&path.to_string_lossy(), text.as_bytes())
+}
+
+/// `key = value` lines (the first `=` splits; both sides trimmed). None: no such file.
+fn read_kv(path: &Path, max: usize) -> Option<Vec<(String, String)>> {
+    let bytes = read_file_max(&path.to_string_lossy(), max)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(text.lines().filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect())
+}
+
+fn kv_get<'a>(kv: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    kv.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn kv(k: &str, v: impl Into<String>) -> (String, String) {
+    (k.to_string(), v.into())
+}
+
+// ---- the request ----
+
+fn pages_name(p: PagesSel) -> &'static str {
+    match p {
+        PagesSel::ThisPage => "this-page",
+        PagesSel::NewMarks => "new-marks",
+        PagesSel::Section => "section",
+    }
+}
+
+fn context_name(c: ContextLevel) -> &'static str {
+    match c {
+        ContextLevel::Nearby => "nearby",
+        ContextLevel::Section => "section",
+        ContextLevel::WholeBook => "whole-book",
+    }
+}
+
+/// Writes `jobs/<nb_id>.req` (what ai_run reads). 0 on success.
+pub fn ai_write_request(env: &AiEnv, r: &AskRequest) -> i32 {
+    if !id_ok(&r.nb_id) {
+        return -1;
+    }
+    write_kv(
+        &job_file(env, &r.nb_id, "req"),
+        &[
+            kv("at", r.at_page_id.to_string()),
+            kv("preset", r.preset_id.clone()),
+            kv("pages", pages_name(r.pages)),
+            kv("context", context_name(r.context)),
+            kv("web", if r.web { "on" } else { "off" }),
+        ],
+    )
+}
+
+/// The request of notebook `nb_id`, None when there is none or it is damaged.
+pub fn ai_read_request(env: &AiEnv, nb_id: &str) -> Option<AskRequest> {
+    if !id_ok(nb_id) {
+        return None;
+    }
+    let kv = read_kv(&job_file(env, nb_id, "req"), REQ_MAX)?;
+    let pages = match kv_get(&kv, "pages")? {
+        "this-page" => PagesSel::ThisPage,
+        "new-marks" => PagesSel::NewMarks,
+        "section" => PagesSel::Section,
+        _ => return None,
+    };
+    let context = match kv_get(&kv, "context")? {
+        "nearby" => ContextLevel::Nearby,
+        "section" => ContextLevel::Section,
+        "whole-book" => ContextLevel::WholeBook,
+        _ => return None,
+    };
+    Some(AskRequest {
+        nb_id: nb_id.to_string(),
+        at_page_id: kv_get(&kv, "at")?.parse().ok()?,
+        preset_id: kv_get(&kv, "preset")?.to_string(),
+        pages,
+        context,
+        web: kv_get(&kv, "web")? == "on",
+    })
+}
+
+/// Writes the request and queues the job (the user waits on it: its end is reported through poll_jobs).
+/// false: nothing was queued: a job for this notebook is pending, an answer of an earlier one still waits
+/// to be put in the notebook (a new run would overwrite it), the id is bad or the request could not be
+/// written. A stale failed or queued result goes first.
+pub fn ai_queue(env: &AiEnv, r: &AskRequest) -> bool {
+    if !id_ok(&r.nb_id) || bg_pending(BgKind::AiQuery, &r.nb_id) {
+        return false;
+    }
+    if matches!(read_result(env, &r.nb_id), Some((AskOutcome::Done { .. }, _))) {
+        return false;
+    }
+    let _ = std::fs::remove_file(job_file(env, &r.nb_id, "result"));
+    if ai_write_request(env, r) != 0 {
+        qlog!("ask: cannot write the request for %s", r.nb_id.as_str());
+        return false;
+    }
+    let dir = env.ai_dir.to_string_lossy().into_owned();
+    bg_queue(BgKind::AiQuery, Some(&r.nb_id), Some(&dir), 0.0, true);
+    true
+}
+
+/// Queues again every request that is waiting for Gemini to be reachable: a `jobs/*.req` with no job running
+/// or queued whose last result was Queued. (Call it when the Wi-Fi comes back, or the app starts.)
+pub fn ai_retry_queued(env: &AiEnv) {
+    let Ok(rd) = std::fs::read_dir(env.ai_dir.join("jobs")) else { return };
+    let mut ids: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".req")).map(|s| s.to_string()))
+        .filter(|id| id_ok(id))
+        .collect();
+    ids.sort();
+    for id in ids {
+        if bg_pending(BgKind::AiQuery, &id) {
+            continue;
+        }
+        let queued = read_kv(&job_file(env, &id, "result"), RESULT_MAX).is_some_and(|kv| kv_get(&kv, "status") == Some("queued"));
+        if queued {
+            qlog!("ask: queueing %s again", id.as_str());
+            // (the old result stays until this run replaces it: a run that dies is retried again)
+            bg_queue(BgKind::AiQuery, Some(&id), Some(&env.ai_dir.to_string_lossy()), 0.0, true);
+        }
+    }
+}
+
+// ---- the ledger ----
+
+const USAGE_FILE: &str = "usage.tsv";
+
+fn month_prefix(now: i64) -> String {
+    send_utc_iso(now).chars().take(7).collect()
+}
+
+/// (searches, cost) of each `usage.tsv` row of `now`'s month (UTC); a damaged line is skipped.
+fn month_rows(env: &AiEnv, now: i64) -> Vec<(u64, f64)> {
+    let Ok(f) = std::fs::File::open(env.ai_dir.join(USAGE_FILE)) else { return Vec::new() };
+    let month = month_prefix(now);
+    let mut out = Vec::new();
+    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        let c: Vec<&str> = line.split('\t').collect();
+        if c.len() < 9 || !c[0].starts_with(&month) {
+            continue;
+        }
+        if let (Ok(searches), Ok(cost)) = (c[7].trim().parse::<u64>(), c[8].trim().parse::<f64>()) {
+            if cost.is_finite() && cost >= 0.0 {
+                out.push((searches, cost));
+            }
+        }
+    }
+    out
+}
+
+/// The estimated spend of `now`'s month, in US dollars (the sum of `usage.tsv`).
+pub fn month_spend(env: &AiEnv, now: i64) -> f64 {
+    month_rows(env, now).iter().map(|r| r.1).sum()
+}
+
+/// Whether a run estimated at `est` dollars fits the month's cap (`spend + est <= cap`).
+pub fn cap_allows(env: &AiEnv, s: &AiSettings, est: f64, now: i64) -> bool {
+    month_spend(env, now) + est <= s.monthly_cap + 1e-9
+}
+
+/// What a run cost: its tokens at the model's prices, and its searches above the month's free ones.
+/// The whole prompt is charged at the full input price (the discount on cached tokens is not taken off: an
+/// estimate must not be low); thinking counts as output.
+fn run_cost(model: &str, u: &Usage, searches: u64, month_searches: u64, s: &AiSettings) -> f64 {
+    let pr = price_of(s, model);
+    let tokens = (u.prompt as f64 + u.tool_prompt as f64) * pr.input_per_m / 1e6 + (u.output as f64 + u.thoughts as f64) * pr.output_per_m / 1e6;
+    let free = pr.free_searches as u64;
+    let billable = (month_searches + searches).saturating_sub(free) - month_searches.saturating_sub(free);
+    tokens + billable as f64 * pr.search_per_k / 1000.0
+}
+
+fn tsv_cell(s: &str) -> String {
+    one_line(s)
+}
+
+/// Appends one row: `utc_iso preset model prompt cached output thoughts searches_est cost_est`. A row that
+/// cannot be written is logged and lost (the cap is an estimate).
+fn ledger_append(env: &AiEnv, now: i64, preset: &str, model: &str, u: &Usage, searches: u64, cost: f64) {
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\n",
+        send_utc_iso(now),
+        tsv_cell(preset),
+        tsv_cell(model),
+        u.prompt,
+        u.cached,
+        u.output,
+        u.thoughts,
+        searches,
+        cost
+    );
+    let _ = std::fs::create_dir_all(&env.ai_dir);
+    let ok = std::fs::OpenOptions::new().create(true).append(true).open(env.ai_dir.join(USAGE_FILE)).and_then(|mut f| f.write_all(line.as_bytes())).is_ok();
+    if !ok {
+        qlog!("ask: cannot write usage.tsv");
+    }
+}
+
+// ---- answer pages ----
+
+/// One answered mark as an answer page shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerItem {
+    pub n: u32,
+    pub question: String,
+    pub quote: String,
+    pub answer: String,
+    /// indexes (from 0) into the answer's sources
+    pub cites: Vec<usize>,
+}
+
+/// The blocks of the answer page for these items: per item a heading `<n>. <question or quote>` and the answer
+/// as paragraphs, ending with its citations as `[1][2]`; then the searches, if any, and the sources the items
+/// cite (and only those), numbered from 1 in order of first citation. A citation outside `sources` is dropped.
+pub fn ai_marks_blocks(items: &[AnswerItem], sources: &[Source], queries: &[String]) -> Vec<Block> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut blocks = Vec::new();
+    for it in items {
+        let head = if it.question.trim().is_empty() { it.quote.trim() } else { it.question.trim() };
+        blocks.push(Block::Heading(format!("{}. {}", it.n, cut_chars(head, HEADING_MAX))));
+        let mut marks = String::new();
+        let mut seen: Vec<usize> = Vec::new();
+        for &c in &it.cites {
+            if c >= sources.len() || seen.contains(&c) {
+                continue;
+            }
+            seen.push(c);
+            let pos = order.iter().position(|&o| o == c).unwrap_or_else(|| {
+                order.push(c);
+                order.len() - 1
+            });
+            marks.push_str(&format!("[{}]", pos + 1));
+        }
+        let mut md = it.answer.trim_end().to_string();
+        if !marks.is_empty() {
+            md.push(' ');
+            md.push_str(&marks);
+        }
+        for b in parse_light_markdown(&md) {
+            // (a heading inside an answer is only text: the item's own heading is the page's)
+            blocks.push(match b {
+                Block::Heading(h) => Block::Para(h),
+                other => other,
+            });
+        }
+    }
+    if !queries.is_empty() {
+        blocks.push(Block::Searched(queries.to_vec()));
+    }
+    if !order.is_empty() {
+        blocks.push(Block::Sources(order.iter().enumerate().map(|(k, &i)| (k as u32 + 1, sources[i].title.clone(), sources[i].uri.clone())).collect()));
+    }
+    blocks
+}
+
+/// One item of the model's `marks` answer, as it sent it.
+struct RawItem {
+    page: i32,
+    box4: [i32; 4],
+    quote: String,
+    question: String,
+    answer: String,
+    cites: Vec<usize>,
+}
+
+struct Marks {
+    items: Vec<RawItem>,
+    sources: Vec<Source>,
+}
+
+struct Jd<'a> {
+    text: &'a [u8],
+    toks: &'a [JsonTok],
+}
+
+impl Jd<'_> {
+    fn get(&self, obj: i32, key: &str) -> i32 {
+        json_get(self.text, self.toks, obj, key)
+    }
+    fn string(&self, t: i32) -> Option<String> {
+        if t < 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        json_string(self.text, &self.toks[t as usize], &mut out, self.text.len() + 1).then(|| String::from_utf8_lossy(&out).into_owned())
+    }
+    fn int(&self, t: i32) -> Option<i32> {
+        let mut v = 0;
+        (t >= 0 && json_int(self.text, &self.toks[t as usize], &mut v)).then_some(v)
+    }
+    fn items(&self, t: i32) -> Option<Vec<i32>> {
+        if t < 0 || self.toks[t as usize].type_ != JsonType::Array {
+            return None;
+        }
+        let mut v = Vec::new();
+        let mut at = t + 1;
+        for _ in 0..self.toks[t as usize].size {
+            if at as usize >= self.toks.len() {
+                break;
+            }
+            v.push(at);
+            at = self.toks[at as usize].next;
+        }
+        Some(v)
+    }
+    fn is_object(&self, t: i32) -> bool {
+        t >= 0 && self.toks[t as usize].type_ == JsonType::Object
+    }
+}
+
+/// Reads the model's `{"items": [...], "sources": [...]}`. Anything that is not a whole answer of that shape
+/// is an error, never half of one: a non-JSON text, no `items` list, an item that is not an object or has
+/// no answer text. An item with an empty answer is skipped (nothing to show).
+fn parse_marks(text: &str) -> Result<Marks, String> {
+    let b = text.as_bytes();
+    let mut toks = vec![JsonTok::default(); ANSWER_TOKENS];
+    let n = json_parse(b, &mut toks);
+    if n <= 0 || toks[0].type_ != JsonType::Object {
+        return Err("the reply is not a JSON object".into());
+    }
+    toks.truncate(n as usize);
+    let d = Jd { text: b, toks: &toks };
+    let list = d.items(d.get(0, "items")).ok_or("the reply has no items list")?;
+    let mut items = Vec::new();
+    for it in list {
+        if !d.is_object(it) {
+            return Err("an item is not an object".into());
+        }
+        let answer = d.string(d.get(it, "answer")).ok_or("an item has no answer")?;
+        if answer.trim().is_empty() {
+            continue;
+        }
+        let ints = |key: &str| d.items(d.get(it, key)).unwrap_or_default().into_iter().filter_map(|t| d.int(t)).collect::<Vec<i32>>();
+        let bx = ints("box");
+        let box4 = if bx.len() >= 4 { [bx[0], bx[1], bx[2], bx[3]] } else { [0, 0, 1000, 1000] };
+        items.push(RawItem {
+            page: d.int(d.get(it, "page")).unwrap_or(0),
+            box4,
+            quote: d.string(d.get(it, "quote")).unwrap_or_default(),
+            question: d.string(d.get(it, "question")).unwrap_or_default(),
+            answer,
+            cites: ints("sources").into_iter().filter(|&c| c >= 0).map(|c| c as usize).collect(),
+        });
+    }
+    let mut sources = Vec::new();
+    for s in d.items(d.get(0, "sources")).unwrap_or_default() {
+        if d.is_object(s) {
+            sources.push(Source { title: d.string(d.get(s, "title")).unwrap_or_default(), uri: d.string(d.get(s, "url")).unwrap_or_default() });
+        }
+    }
+    Ok(Marks { items, sources })
+}
+
+/// Typesets `blocks` into pictures in the work dir and lists them as inserts after `after`. `k` numbers the
+/// picture files across the whole run.
+fn make_inserts(work: &Path, blocks: &[Block], size: (i32, i32), dpi: f32, k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, Stop> {
+    let pages = typeset_pages(blocks, size.0, size.1, dpi);
+    let mut out = Vec::new();
+    let mut items = Some(items);
+    for (i, px) in pages.iter().enumerate() {
+        let png = encode_png_gray(px, size.0, size.1);
+        if png.is_empty() {
+            return Err(fail("setup", "cannot encode an answer picture"));
+        }
+        *k += 1;
+        let path = work.join(format!("answer-{k}.png"));
+        std::fs::write(&path, &png).map_err(|e| fail("setup", format!("cannot write an answer picture: {e}")))?;
+        let name = if i == 0 { name.to_string() } else { format!("{name} ({})", i + 1) };
+        out.push(PendingInsert { after_page_id: after, png: path, name, items: items.take().unwrap_or_default() });
+    }
+    Ok(out)
+}
+
+// ---- the run ----
+
+/// Why a run stopped short of an answer.
+enum Stop {
+    /// Gemini could not be reached or was busy: try again later.
+    Retry,
+    Fail(String),
+}
+
+fn fail(key: &str, detail: impl AsRef<str>) -> Stop {
+    let d = cut_chars(&one_line(detail.as_ref()), DETAIL_MAX);
+    Stop::Fail(if d.trim().is_empty() { key.to_string() } else { format!("{key}: {}", d.trim()) })
+}
+
+fn gem_stop(e: GeminiError) -> Stop {
+    use crate::net_curl::NetError;
+    if gemini_retryable(&e) {
+        return Stop::Retry;
+    }
+    match e {
+        GeminiError::KeyRejected => fail("key", ""),
+        GeminiError::TooLarge => fail("too_large", ""),
+        GeminiError::Blocked(why) => fail("blocked", why),
+        GeminiError::Truncated => fail("truncated", ""),
+        GeminiError::BadResponse(m) => fail("bad_answer", m),
+        GeminiError::Net(NetError::Http(s, body)) => fail("http", format!("{s} {body}")),
+        GeminiError::Net(NetError::Setup(m)) => fail("setup", m),
+        GeminiError::Net(_) | GeminiError::Quota => Stop::Retry,
+        GeminiError::SchemaWithSearchUnsupported => fail("setup", "the model takes neither search with this answer format nor a retry without it"),
+    }
+}
+
+/// The job's work dir: made fresh, and emptied again however the run ends, except the answer pictures when
+/// `keep_answers` is set (the result names them).
+struct Work {
+    dir: PathBuf,
+    keep_answers: bool,
+}
+
+impl Work {
+    fn fresh(&self) -> Result<(), Stop> {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        std::fs::create_dir_all(&self.dir).map_err(|e| fail("setup", format!("cannot make the work folder: {e}")))
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        if !self.keep_answers {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        for e in rd.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("answer-") && name.ends_with(".png")) {
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+    }
+}
+
+/// Whether a PDF part has to go through the Files API: a whole book always, any other PDF when it would push
+/// the inline request over its limit (`inline_bytes` is what the pictures and the PDFs before it take).
+pub fn pdf_needs_upload(inline_bytes: u64, pdf_len: u64, whole_book: bool) -> bool {
+    whole_book || inline_bytes.saturating_add(pdf_len) > INLINE_MAX_BYTES
+}
+
+fn upload_big_pdfs(net: &AiNet, parts: Vec<Part>, whole_book: Option<&Path>) -> Result<Vec<Part>, GeminiError> {
+    let len_of = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut inline: u64 = parts.iter().map(|p| if let Part::Png(f) = p { len_of(f) } else { 0 }).sum();
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            Part::Pdf(path) => {
+                let len = len_of(&path);
+                if pdf_needs_upload(inline, len, whole_book == Some(path.as_path())) {
+                    qlog!("ask: uploading the source PDF (%u bytes)", len as u32);
+                    let f = gemini_upload_file(net, &path, "application/pdf", "grimoire-ask.pdf")?;
+                    out.push(Part::FileUri { uri: f.uri, mime: f.mime });
+                } else {
+                    inline += len;
+                    out.push(Part::Pdf(path));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+struct Ran {
+    inserts: Vec<PendingInsert>,
+    pages: Vec<SentPage>,
+    /// target pages sent to the model (0: nothing was new, no call was made)
+    sent: u32,
+}
+
+fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) -> Result<Ran, Stop> {
+    if env.curl.is_empty() {
+        return Err(fail("setup", "GRIMOIRE_AI_CURL not set"));
+    }
+    let req = ai_read_request(env, nb_id).ok_or_else(|| fail("setup", "no request"))?;
+    *key = read_key(&env.ai_dir).ok_or_else(|| fail("key", ""))?;
+    let (presets, settings, warns) = ai_load_or_init(&env.ai_dir);
+    for w in &warns {
+        qlog!("ask: %s", w.as_str());
+    }
+    let preset = presets.iter().find(|p| p.id == req.preset_id).ok_or_else(|| fail("setup", format!("no query \"{}\"", req.preset_id)))?;
+    let mut nb = Box::<NotebookInfo>::default();
+    if store_load_info(nb_id, &mut nb) != 0 {
+        return Err(fail("setup", "cannot open the notebook"));
+    }
+    let answers = answers_load(&env.ai_dir, nb_id);
+    let at = nb.page_ids.iter().position(|&p| p == req.at_page_id).unwrap_or(0) as i32;
+    let mut plan = plan_ask(&nb, at, preset, req.pages, req.context, &settings, &answers);
+    resolve_source_pdf(&nb, &mut plan, &docs_dir());
+    work.fresh()?;
+    let built = build_parts_report(&nb, &plan, preset, &answers, &work.dir, &InlineBudget::default()).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
+    if built.nothing_new() {
+        return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0 });
+    }
+    if !cap_allows(env, &settings, plan.est_cost, now) {
+        return Err(fail("cap", ""));
+    }
+    let net = AiNet { curl: env.curl.clone(), key: key.clone(), work_dir: work.dir.clone() };
+    let parts = upload_big_pdfs(&net, built.parts, plan.whole_book.as_deref()).map_err(gem_stop)?;
+    let model = model_for(preset, &settings).to_string();
+    let marks = preset.output == OutputKind::Marks;
+    let greq = GeminiRequest {
+        model: model.clone(),
+        system: preset.prompt.clone(),
+        parts,
+        web_search: req.web,
+        json_schema: marks.then(|| MARKS_SCHEMA.to_string()),
+        thinking: None,
+        max_output_tokens: MAX_OUT_TOKENS,
+    };
+    let answer = gemini_generate(&net, &greq).map_err(gem_stop)?;
+    // The tokens are spent, whatever the answer turns out to be. (When the search-then-schema fallback runs
+    // and its second call fails, gemini_generate returns the error alone: the first call's tokens are not
+    // known here and the row is missing. Accepted undercount.)
+    let searches = answer.queries.len() as u64;
+    let month_searches: u64 = month_rows(env, now).iter().map(|r| r.0).sum();
+    let cost = run_cost(&model, &answer.usage, searches, month_searches, &settings);
+    ledger_append(env, now, &preset.id, &model, &answer.usage, searches, cost);
+
+    let (mut w, mut h) = (0, 0);
+    store_notebook_page_size(&nb, &mut w, &mut h);
+    let dpi = if store_dpi() > 0.0 { store_dpi() } else { 300.0 };
+    let mut k = 0u32;
+    let mut inserts = Vec::new();
+    if marks {
+        let found = parse_marks(&answer.text).map_err(|m| fail("bad_answer", m))?;
+        let sent_refs: Vec<&PageRef> = plan.targets.iter().filter(|t| built.sent.iter().any(|s| s.page_id == t.page_id)).collect();
+        let first = sent_refs.first().copied().ok_or_else(|| fail("setup", "no page was sent"))?;
+        // by page, in notebook order; a page that was not sent (or none) is the first one sent
+        let mut groups: BTreeMap<i32, Vec<&RawItem>> = BTreeMap::new();
+        for it in &found.items {
+            let idx = sent_refs.iter().find(|t| t.index + 1 == it.page).map_or(first.index, |t| t.index);
+            groups.entry(idx).or_default().push(it);
+        }
+        let mut n = answers.next_n;
+        for (idx, its) in groups {
+            let page = sent_refs.iter().find(|t| t.index == idx).copied().unwrap_or(first);
+            let mut shown = Vec::new();
+            let mut marks_here = Vec::new();
+            for it in its {
+                shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone(), cites: it.cites.clone() });
+                marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0 });
+                n += 1;
+            }
+            let blocks = ai_marks_blocks(&shown, &found.sources, &answer.queries);
+            // TRANSLATORS: the name of the page an answer is put on, in the page list; %d is the page it answers (a number)
+            let name = cformat!(tr("Answers · p.%d"), page.index + 1);
+            inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);
+        }
+    } else {
+        let mut blocks = parse_light_markdown(&answer.text);
+        if !answer.queries.is_empty() {
+            blocks.push(Block::Searched(answer.queries.clone()));
+        }
+        if !answer.sources.is_empty() {
+            blocks.push(Block::Sources(answer.sources.iter().enumerate().map(|(i, s)| (i as u32 + 1, s.title.clone(), s.uri.clone())).collect()));
+        }
+        let label = cut_chars(&preset.label, 60);
+        let (after, name) = match preset.placement {
+            Placement::After => (nb.page_ids.get(at as usize).copied().unwrap_or(0), format!("{label} · p.{}", at + 1)),
+            Placement::BeforeDocument => (0, label),
+        };
+        inserts = make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, after, &name, Vec::new())?;
+    }
+    let sent = built.sent.len() as u32;
+    let mut pages = built.sent;
+    pages.extend(built.confirmed);
+    Ok(Ran { inserts, pages, sent })
+}
+
+// ---- the result file ----
+
+fn items_text(items: &[MarkItem]) -> String {
+    items.iter().map(|i| format!("{},{},{},{},{},{}", i.n, i.page_id, i.box_k[0], i.box_k[1], i.box_k[2], i.box_k[3])).collect::<Vec<_>>().join(";")
+}
+
+fn items_parse(s: &str) -> Vec<MarkItem> {
+    s.split(';')
+        .filter_map(|t| {
+            let f: Vec<u32> = t.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<u32>>>()?;
+            (f.len() == 6).then(|| MarkItem { n: f[0], page_id: f[1], box_k: clamp_box([f[2].min(1000) as i32, f[3].min(1000) as i32, f[4].min(1000) as i32, f[5].min(1000) as i32]), answer_page_id: 0 })
+        })
+        .collect()
+}
+
+fn write_result(env: &AiEnv, nb_id: &str, o: &AskOutcome, sent: u32) -> i32 {
+    let mut v: Vec<(String, String)> = Vec::new();
+    match o {
+        AskOutcome::Done { inserts, pages } => {
+            v.push(kv("status", "done"));
+            v.push(kv("sent", sent.to_string()));
+            v.push(kv("inserts", inserts.len().to_string()));
+            for (i, ins) in inserts.iter().enumerate() {
+                v.push(kv(&format!("insert.{i}.after"), ins.after_page_id.to_string()));
+                v.push(kv(&format!("insert.{i}.png"), ins.png.to_string_lossy()));
+                v.push(kv(&format!("insert.{i}.name"), ins.name.clone()));
+                v.push(kv(&format!("insert.{i}.items"), items_text(&ins.items)));
+            }
+            v.push(kv("pages", pages.len().to_string()));
+            for (i, p) in pages.iter().enumerate() {
+                v.push(kv(&format!("page.{i}"), format!("{},{:x},{},{}", p.page_id, p.fingerprint, p.len, p.mtime)));
+            }
+        }
+        AskOutcome::Queued => v.push(kv("status", "queued")),
+        AskOutcome::Failed(m) => {
+            v.push(kv("status", "failed"));
+            v.push(kv("message", m.clone()));
+        }
+    }
+    write_kv(&job_file(env, nb_id, "result"), &v)
+}
+
+/// The result of the last run of `nb_id` and how many pages it sent, left in place. None: there is none.
+fn read_result(env: &AiEnv, nb_id: &str) -> Option<(AskOutcome, u32)> {
+    let kv = read_kv(&job_file(env, nb_id, "result"), RESULT_MAX)?;
+    let get = |k: &str| kv_get(&kv, k).unwrap_or("");
+    let num = |k: &str| get(k).parse::<usize>().unwrap_or(0);
+    let outcome = match get("status") {
+        "done" => {
+            let mut inserts = Vec::new();
+            for i in 0..num("inserts").min(1000) {
+                let (Ok(after), png) = (get(&format!("insert.{i}.after")).parse::<u32>(), get(&format!("insert.{i}.png"))) else { continue };
+                if png.is_empty() {
+                    continue;
+                }
+                inserts.push(PendingInsert { after_page_id: after, png: PathBuf::from(png), name: get(&format!("insert.{i}.name")).to_string(), items: items_parse(get(&format!("insert.{i}.items"))) });
+            }
+            let mut pages = Vec::new();
+            for i in 0..num("pages").min(100_000) {
+                let f: Vec<&str> = get(&format!("page.{i}")).split(',').collect();
+                if f.len() != 4 {
+                    continue;
+                }
+                if let (Ok(page_id), Ok(fingerprint), Ok(len), Ok(mtime)) = (f[0].parse(), u64::from_str_radix(f[1], 16), f[2].parse(), f[3].parse()) {
+                    pages.push(SentPage { page_id, fingerprint, len, mtime });
+                }
+            }
+            AskOutcome::Done { inserts, pages }
+        }
+        "queued" => AskOutcome::Queued,
+        "failed" => AskOutcome::Failed(get("message").to_string()),
+        _ => AskOutcome::Failed("setup: unreadable result".to_string()),
+    };
+    Some((outcome, num("sent") as u32))
+}
+
+/// Runs one request in the child (or a test): the outcome, also written to `jobs/<nb_id>.result`.
+pub fn ai_run(env: &AiEnv, nb_id: &str, now: i64) -> AskOutcome {
+    if !id_ok(nb_id) {
+        return AskOutcome::Failed("setup: bad notebook id".to_string());
+    }
+    let mut key = String::new();
+    let mut work = Work { dir: work_dir(env, nb_id), keep_answers: false };
+    let mut sent = 0;
+    let mut outcome = match run_steps(env, nb_id, now, &mut key, &work) {
+        Ok(r) => {
+            sent = r.sent;
+            work.keep_answers = !r.inserts.is_empty();
+            AskOutcome::Done { inserts: r.inserts, pages: r.pages }
+        }
+        Err(Stop::Retry) => AskOutcome::Queued,
+        // (every text that can reach the result, the log or a toast is scrubbed of the key)
+        Err(Stop::Fail(m)) => AskOutcome::Failed(scrub(&m, &key)),
+    };
+    if write_result(env, nb_id, &outcome, sent) != 0 {
+        qlog!("ask: cannot write the result for %s", nb_id);
+        work.keep_answers = false;
+        outcome = AskOutcome::Failed("setup: cannot write the result".to_string());
+    }
+    match &outcome {
+        AskOutcome::Done { inserts, .. } => qlog!("ask: %s done, %d answer pages", nb_id, inserts.len() as i32),
+        AskOutcome::Queued => qlog!("ask: %s waits for a connection", nb_id),
+        AskOutcome::Failed(m) => qlog!("ask: %s failed: %s", nb_id, m.as_str()),
+    }
+    outcome
+}
+
+/// The bgjob entry (run_job, in the forked child): 0 answered, 1 not.
+pub fn ai_job_run(id: &str, ai_dir: &str) -> i32 {
+    let env = AiEnv { ai_dir: PathBuf::from(ai_dir), curl: curl_from_env() };
+    if matches!(ai_run(&env, id, wall_time()), AskOutcome::Done { .. }) {
+        0
+    } else {
+        1
+    }
+}
+
+/// The finished run's result, taken: its file and (unless another run is pending) its request go. A queued
+/// run is only reported: its request and result stay for `ai_retry_queued`. The answer pictures stay too,
+/// for whoever applies the result; `ai_clear_work` removes them.
+pub fn ai_take_result(env: &AiEnv, nb_id: &str) -> Option<AskOutcome> {
+    if !id_ok(nb_id) {
+        return None;
+    }
+    let r = read_result(env, nb_id);
+    if matches!(r, Some((AskOutcome::Queued, _))) {
+        return Some(AskOutcome::Queued);
+    }
+    let _ = std::fs::remove_file(job_file(env, nb_id, "result"));
+    if !bg_pending(BgKind::AiQuery, nb_id) {
+        let _ = std::fs::remove_file(job_file(env, nb_id, "req"));
+    }
+    r.map(|r| r.0)
+}
+
+/// Removes the job's work dir (the answer pictures a result named), once they are in the notebook.
+pub fn ai_clear_work(env: &AiEnv, nb_id: &str) {
+    if id_ok(nb_id) {
+        let _ = std::fs::remove_dir_all(work_dir(env, nb_id));
+    }
+}
+
+// ---- what the user is told ----
+
+/// The toast for an outcome; `sent` is how many pages the run sent to the model.
+pub fn ai_result_message(o: &AskOutcome, sent: u32) -> String {
+    match o {
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's answers are done and wait to be put in the notebook.
+        AskOutcome::Done { inserts, .. } if !inserts.is_empty() => tr("Gemini's answers are ready").to_string(),
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): every page with marks was already answered, so nothing was sent to Gemini.
+        AskOutcome::Done { .. } if sent == 0 => tr("No new marks to explain").to_string(),
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): Gemini read the marked pages and found no mark to explain.
+        AskOutcome::Done { .. } => tr("Gemini found nothing to explain").to_string(),
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini could not be reached; the question is kept and asked again later.
+        AskOutcome::Queued => tr("Ask: no connection, will retry later").to_string(),
+        AskOutcome::Failed(m) => {
+            let (key, detail) = m.split_once(':').map_or((m.as_str(), ""), |(k, d)| (k.trim(), d.trim()));
+            match key {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the Gemini API key in ai/gemini_key is missing or was refused.
+                "key" => tr("Ask failed: Gemini API key missing or refused").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): this month's budget for Gemini is used up.
+                "cap" => tr("Ask paused: this month's Gemini budget is used up").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the pages are too big to send to Gemini in one request.
+                "too_large" => tr("Ask failed: the pages are too big to send").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's safety filter stopped the question or the answer.
+                "blocked" => tr("Ask failed: Gemini's safety filter stopped it").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's answer was cut off, so none of it was used.
+                "truncated" => tr("Ask failed: Gemini's answer was cut off").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's answer could not be read, so none of it was used.
+                "bad_answer" => tr("Ask failed: Gemini's answer was unreadable").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): there is no page to ask about.
+                "no_pages" => tr("Ask failed: no pages to ask about").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): asking Gemini failed; %s is a short English reason.
+                _ => cformat!(tr("Ask failed: %s"), if detail.is_empty() { key } else { detail }),
+            }
+        }
+    }
+}
+
+/// The toast for a finished job of `nb_id`. A failed run's result is taken with it (nothing is left to do); an
+/// answer waits for the UI to apply it, and a queued request for its retry.
+pub fn ai_finished_message(env: &AiEnv, nb_id: &str) -> String {
+    match read_result(env, nb_id) {
+        Some((o, sent)) => {
+            let msg = ai_result_message(&o, sent);
+            if matches!(o, AskOutcome::Failed(_)) {
+                ai_take_result(env, nb_id);
+            }
+            msg
+        }
+        None => {
+            ai_take_result(env, nb_id);
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold): a question to Gemini ended without saying how; grimoire.log (a file name) has the reason.
+            tr("Ask failed: see grimoire.log").to_string()
+        }
+    }
+}
+
+/// poll_jobs's end of an Ask: its result as one toast.
+pub fn ai_job_finished(a: &mut App, nb_id: &str) {
+    let msg = ai_finished_message(&ai_env(), nb_id);
+    app_toast(a, &msg, 6000);
+}

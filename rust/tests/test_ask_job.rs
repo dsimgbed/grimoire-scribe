@@ -1,0 +1,556 @@
+//! Ask (Gemini from the Kindle): the background job, spend ledger and offline queue, ai_job.rs, over the
+//! fake curl and the fixture notebook.
+
+mod testlib;
+use grimoire::ai_answers::*;
+use grimoire::ai_gemini::Source;
+use grimoire::ai_job::*;
+use grimoire::ai_presets::*;
+use grimoire::json_min::*;
+use grimoire::prelude::*;
+use std::path::{Path, PathBuf};
+use testlib::*;
+
+const W: i32 = 620;
+const H: i32 = 826;
+const DPI: f32 = 100.0;
+const KEY: &str = "AIzaTESTKEY";
+/// 2026-12-15 12:00:00 UTC
+const NOW: i64 = 1_797_336_000;
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/nb_spain")
+}
+
+fn tiny_pdf() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/tiny.pdf")
+}
+
+fn fake_curl() -> String {
+    format!("{}/tests/fixtures/ai/fake_curl.py", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+fn stroke_at(pts: &[(f32, f32)]) -> Box<Stroke> {
+    let mut tp = ToolParams::default();
+    tool_params_default(TOOL_BALLPOINT, &mut tp);
+    let mut s = stroke_new(TOOL_BALLPOINT, &tp, 7);
+    for (i, (x, y)) in pts.iter().enumerate() {
+        let q = PenSample { x: *x, y: *y, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, t_ms: i as u32 * 4 };
+        stroke_append(&mut s, &q, DPI);
+    }
+    s
+}
+
+fn ink_of(nb: &NotebookInfo, index: i32) -> u64 {
+    let mut p: Option<Box<Page>> = None;
+    assert_eq!(store_read_page(nb, index, &mut p), 0);
+    ink_fingerprint(&p.unwrap())
+}
+
+fn draw_line(nb: &NotebookInfo, index: i32, y: f32) {
+    let mut p: Option<Box<Page>> = None;
+    assert_eq!(store_read_page(nb, index, &mut p), 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(100.0, y), (200.0, y + 10.0), (300.0, y)]));
+    assert_eq!(store_save_page(nb, index, &p), 0);
+}
+
+struct Fx {
+    env: AiEnv,
+    nb: NotebookInfo,
+    base: PathBuf,
+    log: PathBuf,
+}
+
+impl Fx {
+    fn jobs(&self) -> PathBuf {
+        self.env.ai_dir.join("jobs")
+    }
+    fn work(&self) -> PathBuf {
+        self.jobs().join("spain")
+    }
+    fn result(&self) -> String {
+        std::fs::read_to_string(self.jobs().join("spain.result")).unwrap_or_default()
+    }
+    fn usage(&self) -> String {
+        std::fs::read_to_string(self.env.ai_dir.join("usage.tsv")).unwrap_or_default()
+    }
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(|l| l.to_string()).collect()
+    }
+}
+
+/// replies: (body, status, exit, headers) per curl call, 1-based. `ink`: pages 2 and 3 carry a mark.
+fn fx(tag: &str, ink: bool, replies: &[(&str, &str, &str, &str)]) -> Fx {
+    let base = PathBuf::from(tl_tmp()).join(format!("ask-job-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    assert_eq!(store_init(root.to_str().unwrap()), 0);
+    store_set_device(DPI, W, H);
+    copy_dir(&fixture_dir(), &root.join("notebooks").join("spain"));
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_load_info("spain", &mut nb), 0);
+    if ink {
+        draw_line(&nb, 1, 200.0);
+        draw_line(&nb, 2, 300.0);
+    }
+    let ai_dir = base.join("ai");
+    std::fs::create_dir_all(&ai_dir).unwrap();
+    std::fs::write(ai_dir.join("gemini_key"), format!("{KEY}\n")).unwrap();
+    let rd = base.join("replies");
+    std::fs::create_dir_all(&rd).unwrap();
+    for (i, (body, status, exit, headers)) in replies.iter().enumerate() {
+        let n = i + 1;
+        for (ext, v) in [("json", body), ("status", status), ("exit", exit), ("headers", headers)] {
+            if !v.is_empty() {
+                std::fs::write(rd.join(format!("{n}.{ext}")), v).unwrap();
+            }
+        }
+    }
+    let log = base.join("calls.log");
+    // Safe: the test runs with --test-threads=1 and one #[test] fn.
+    std::env::set_var("FAKE_CURL_LOG", &log);
+    std::env::set_var("FAKE_CURL_REPLY_DIR", &rd);
+    std::env::set_var("GRIMOIRE_AI_CURL", fake_curl());
+    std::env::remove_var("GRIMOIRE_AI_DOCS");
+    Fx { env: AiEnv { ai_dir, curl: fake_curl() }, nb, base, log }
+}
+
+fn req(preset: &str, at_page_id: u32, pages: PagesSel, context: ContextLevel) -> AskRequest {
+    AskRequest { nb_id: "spain".into(), at_page_id, preset_id: preset.into(), pages, context, web: false }
+}
+
+fn explain() -> AskRequest {
+    req("explain-marks", 1, PagesSel::NewMarks, ContextLevel::Nearby)
+}
+
+fn esc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// A generateContent reply whose one text part is `text`.
+fn reply(text: &str) -> String {
+    format!(
+        "{{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{}\"}}]}},\"finishReason\":\"STOP\"}}],\
+         \"usageMetadata\":{{\"promptTokenCount\":6200,\"candidatesTokenCount\":900,\"thoughtsTokenCount\":1400}}}}",
+        esc(text)
+    )
+}
+
+const TWO_ITEMS: &str = r#"{"items":[
+ {"page":2,"box":[100,200,300,260],"quote":"Reconquista","question":"What was it?","answer":"The Christian campaign.\n\nIt ended in 1492.","source_kind":"web","sources":[0]},
+ {"page":3,"box":[10,20,30,40],"quote":"q","question":"","answer":"Answer two.","source_kind":"text","sources":[]}],
+ "sources":[{"title":"Britannica","url":"https://example.com/a"}]}"#;
+
+fn log_field(line: &str, key: &str) -> String {
+    let b = line.as_bytes();
+    let mut toks = vec![JsonTok::default(); 64 + line.len() / 2];
+    assert!(json_parse(b, &mut toks) > 0);
+    let t = json_get(b, &toks, 0, key);
+    let mut out = Vec::new();
+    if t >= 0 && json_string(b, &toks[t as usize], &mut out, 1 << 24) {
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn is_png(p: &Path) -> bool {
+    std::fs::read(p).map(|b| b.starts_with(&[0x89, b'P', b'N', b'G'])).unwrap_or(false)
+}
+
+fn job_explain_done() {
+    let f = fx("explain", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    let AskOutcome::Done { inserts, pages } = &out else {
+        eprintln!("outcome: {out:?}");
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 2);
+    check!(inserts[0].after_page_id == 2 && inserts[1].after_page_id == 3);
+    check!(inserts[0].items.len() == 1 && inserts[0].items[0].n == 1 && inserts[0].items[0].page_id == 2);
+    check!(inserts[1].items.len() == 1 && inserts[1].items[0].n == 2 && inserts[1].items[0].page_id == 3);
+    check!(inserts[0].items[0].box_k == [100, 200, 300, 260] && inserts[1].items[0].box_k == [10, 20, 30, 40]);
+    check!(inserts[0].items[0].answer_page_id == 0);
+    check!(inserts.iter().all(|i| is_png(&i.png) && i.png.starts_with(f.work())));
+    check!(inserts[0].name.contains("p.2") && inserts[1].name.contains("p.3"));
+    // every page that was sent is reported, with the ink it had
+    check!(pages.len() == 2);
+    check!(pages[0].page_id == 2 && pages[0].fingerprint == ink_of(&f.nb, 1));
+    check!(pages[1].page_id == 3 && pages[1].fingerprint == ink_of(&f.nb, 2));
+    let nb_dir = f.base.join("root/notebooks/spain");
+    check!(Some((pages[1].len, pages[1].mtime)) == file_stat(&nb_dir.join("p3.qpg")));
+    // the result file says the same, and nothing but the answer pictures is left in the work dir
+    check!(ai_take_result(&f.env, "spain") == Some(out.clone()));
+    check!(!f.jobs().join("spain.result").exists() && !f.jobs().join("spain.req").exists());
+    let mut left: Vec<String> = std::fs::read_dir(f.work()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    check!(left == vec!["answer-1.png".to_string(), "answer-2.png".to_string()]);
+    // the child never writes the answer state (Task 9 does, in the UI)
+    check!(!f.env.ai_dir.join("answers").join("spain.ini").exists());
+    // the ledger: one row, nine columns, no key
+    let u = f.usage();
+    check!(u.lines().count() == 1);
+    let cols: Vec<&str> = u.trim_end().split('\t').collect();
+    check!(cols.len() == 9 && cols[0] == "2026-12-15T12:00:00Z" && cols[1] == "explain-marks" && cols[2] == "gemini-3.8-flash");
+    check!(cols[3] == "6200" && cols[4] == "0" && cols[5] == "900" && cols[6] == "1400" && cols[7] == "0");
+    // 6200 in at $0.75/M + (900 + 1400) out at $3.75/M
+    check_near!(cols[8].parse::<f64>().unwrap(), 6200.0 * 0.75 / 1e6 + 2300.0 * 3.75 / 1e6, 1e-6);
+    check!(!u.contains(KEY) && !std::fs::read_to_string(f.jobs().join("spain.req")).unwrap_or_default().contains(KEY));
+    // the key reached curl only through the -K file
+    let calls = f.calls();
+    check!(calls.len() == 1);
+    check!(!log_field(&calls[0], "argv").contains(KEY) && log_field(&calls[0], "headers").contains(KEY));
+    check!(log_field(&calls[0], "url").ends_with("/models/gemini-3.8-flash:generateContent"));
+    check!(!f.work().join("curl.cfg").exists());
+}
+
+fn job_offline_keeps_request() {
+    // call 1: Wi-Fi down; call 2 (the retry, in the background child): the answer
+    let f = fx("offline", true, &[("", "", "6", ""), (&reply(TWO_ITEMS), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(out == AskOutcome::Queued);
+    check!(f.jobs().join("spain.req").exists());
+    check!(f.result().lines().any(|l| l == "status = queued"));
+    // no pictures, no ledger row, no state
+    check!(!f.work().exists());
+    check!(f.usage().is_empty());
+    check!(!f.env.ai_dir.join("answers").join("spain.ini").exists());
+    // taking a queued result leaves it and the request for the retry
+    check!(ai_take_result(&f.env, "spain") == Some(AskOutcome::Queued));
+    check!(f.jobs().join("spain.req").exists() && f.jobs().join("spain.result").exists());
+    // a retry queues the job again, once
+    check!(!bg_busy() && !bg_pending(BgKind::AiQuery, "spain"));
+    ai_retry_queued(&f.env);
+    check!(bg_pending(BgKind::AiQuery, "spain"));
+    ai_retry_queued(&f.env);
+    check!(!ai_queue(&f.env, &explain()));
+    let (mut kind, mut id, mut res, mut ms) = (-1, FixedStr::new(), -1, 0);
+    while bg_busy() && ms < 60000 {
+        let r = bg_poll_job(Some(&mut kind), Some(&mut id));
+        if kind >= 0 {
+            res = r;
+            break;
+        }
+        sleep_ms(5);
+        ms += 5;
+    }
+    check!(kind == BgKind::AiQuery as i32 && id.as_str() == "spain" && res == 1);
+    check!(f.calls().len() == 2);
+    check!(matches!(ai_take_result(&f.env, "spain"), Some(AskOutcome::Done { ref inserts, .. }) if inserts.len() == 2));
+    // nothing queued is left to retry
+    ai_retry_queued(&f.env);
+    check!(!bg_pending(BgKind::AiQuery, "spain"));
+    // a timeout and a 5xx wait for a retry too; a 429 as well
+    for (tag, rep) in [("timeout", ("", "", "28", "")), ("http503", ("{}", "503", "", "")), ("http429", ("{}", "429", "", ""))] {
+        let f = fx(&format!("offline-{tag}"), true, &[rep]);
+        check!(ai_write_request(&f.env, &explain()) == 0);
+        check!(ai_run(&f.env, "spain", NOW) == AskOutcome::Queued);
+        check!(f.jobs().join("spain.req").exists() && !f.work().exists());
+    }
+}
+
+fn failed_message(o: &AskOutcome) -> String {
+    match o {
+        AskOutcome::Failed(m) => m.clone(),
+        _ => String::from("(not failed)"),
+    }
+}
+
+fn job_bad_json_inserts_nothing() {
+    for (tag, text) in [("prose", "Here are your answers: ..."), ("shape", "{\"items\":\"x\",\"sources\":[]}"), ("noanswer", "{\"items\":[{\"page\":2}],\"sources\":[]}")] {
+        let f = fx(&format!("badjson-{tag}"), true, &[(&reply(text), "200", "", "")]);
+        check!(ai_write_request(&f.env, &explain()) == 0);
+        let out = ai_run(&f.env, "spain", NOW);
+        check!(failed_message(&out).starts_with("bad_answer"));
+        // the work dir is gone with its pictures, the answer state untouched, the request kept for the toast
+        check!(!f.work().exists());
+        check!(!f.env.ai_dir.join("answers").join("spain.ini").exists());
+        // (the tokens were spent: the ledger has the row)
+        check!(f.usage().lines().count() == 1);
+        check!(ai_take_result(&f.env, "spain") == Some(out));
+        check!(!f.jobs().join("spain.req").exists());
+    }
+    // a cut-off answer is an error too
+    let cut = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"items\\\":[{\\\"pa\"}]},\"finishReason\":\"MAX_TOKENS\"}]}";
+    let f = fx("badjson-cut", true, &[(cut, "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("truncated"));
+    check!(!f.work().exists());
+}
+
+fn job_empty_items_records_fingerprints() {
+    let f = fx("empty", true, &[(&reply("{\"items\":[],\"sources\":[]}"), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    let AskOutcome::Done { inserts, pages } = &out else {
+        check!(false);
+        return;
+    };
+    check!(inserts.is_empty());
+    // a page where the model found nothing is still reported as answered
+    check!(pages.iter().map(|p| p.page_id).collect::<Vec<_>>() == vec![2, 3]);
+    check!(pages[0].fingerprint == ink_of(&f.nb, 1) && pages[1].fingerprint == ink_of(&f.nb, 2));
+    check!(!f.work().exists());
+    check!(ai_take_result(&f.env, "spain") == Some(out));
+}
+
+fn job_unknown_page_goes_to_first_sent() {
+    let text = r#"{"items":[{"page":99,"box":[-5,2000,10,20],"quote":"x","question":"x?","answer":"A.","source_kind":"background","sources":[7]}],"sources":[]}"#;
+    let f = fx("unknown", true, &[(&reply(text), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let AskOutcome::Done { inserts, .. } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 1 && inserts[0].after_page_id == 2);
+    check!(inserts[0].items[0].page_id == 2 && inserts[0].items[0].box_k == clamp_box([-5, 2000, 10, 20]));
+}
+
+fn job_nothing_new_makes_no_call() {
+    let f = fx("nothing", false, &[]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(out == AskOutcome::Done { inserts: vec![], pages: vec![] });
+    check!(f.calls().is_empty() && f.usage().is_empty() && !f.work().exists());
+    check!(ai_result_message(&out, 0) == "No new marks to explain");
+    check!(ai_result_message(&out, 2) != "No new marks to explain");
+}
+
+fn job_page_output_placement() {
+    let md = "# Notes\n- Right: the date.\n- **Wrong:** the king.\n";
+    let grounded = format!(
+        "{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{}\"}}]}},\"finishReason\":\"STOP\",\"groundingMetadata\":{{\"webSearchQueries\":[\"q one\"],\
+         \"groundingChunks\":[{{\"web\":{{\"uri\":\"https://example.com/x\",\"title\":\"X\"}}}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":100,\"candidatesTokenCount\":50}}}}",
+        esc(md)
+    );
+    let f = fx("page", true, &[(&grounded, "200", "", ""), (&reply("# Brief\n- one"), "200", "", "")]);
+    // after the page asked about
+    check!(ai_write_request(&f.env, &req("check-notes", 2, PagesSel::ThisPage, ContextLevel::Nearby)) == 0);
+    let AskOutcome::Done { inserts, pages } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 1 && inserts[0].after_page_id == 2 && inserts[0].items.is_empty() && is_png(&inserts[0].png));
+    check!(inserts[0].name.starts_with("Check my notes") && inserts[0].name.contains("p.2"));
+    check!(pages.iter().map(|p| p.page_id).collect::<Vec<_>>() == vec![2]);
+    check!(f.usage().lines().next().unwrap().split('\t').nth(1) == Some("check-notes"));
+    // before the first document page
+    check!(ai_take_result(&f.env, "spain").is_some());
+    check!(ai_write_request(&f.env, &req("background-brief", 1, PagesSel::ThisPage, ContextLevel::Nearby)) == 0);
+    let AskOutcome::Done { inserts, .. } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.len() == 1 && inserts[0].after_page_id == 0 && inserts[0].name == "Background brief");
+}
+
+fn marks_blocks_number_sources() {
+    let items = vec![
+        AnswerItem { n: 4, question: "What?".into(), quote: "q".into(), answer: "First.\n\nSecond.".into(), cites: vec![2, 0] },
+        AnswerItem { n: 5, question: String::new(), quote: "the quote".into(), answer: "- bullet".into(), cites: vec![0, 9] },
+    ];
+    let src = |t: &str| Source { title: t.into(), uri: format!("https://example.com/{t}") };
+    let sources = vec![src("A"), src("B"), src("C")];
+    let blocks = ai_marks_blocks(&items, &sources, &["q one".to_string()]);
+    check!(blocks[0] == Block::Heading("4. What?".into()));
+    check!(blocks[1] == Block::Para("First.".into()) && blocks[2] == Block::Para("Second. [1][2]".into()));
+    check!(blocks[3] == Block::Heading("5. the quote".into()) && blocks[4] == Block::Bullet("bullet [2]".into()));
+    check!(blocks[5] == Block::Searched(vec!["q one".into()]));
+    // only the cited sources, numbered from 1 in order of first citation; an index out of range is dropped
+    check!(blocks[6] == Block::Sources(vec![(1, "C".into(), "https://example.com/C".into()), (2, "A".into(), "https://example.com/A".into())]));
+    check!(blocks.len() == 7);
+    // nothing searched, nothing cited: neither block
+    let plain = vec![AnswerItem { n: 1, question: "Q".into(), quote: String::new(), answer: "A".into(), cites: vec![] }];
+    check!(ai_marks_blocks(&plain, &sources, &[]) == vec![Block::Heading("1. Q".into()), Block::Para("A".into())]);
+}
+
+fn cap_blocks() {
+    let f = fx("cap", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    let s = AiSettings { monthly_cap: 8.0, ..AiSettings::default() };
+    let row = |iso: &str, cost: &str| format!("{iso}\texplain-marks\tgemini-3.8-flash\t1000\t0\t100\t0\t0\t{cost}\n");
+    // 7.99 this month, 100.00 in November: only this month counts
+    let tsv = format!("{}{}{}", row("2026-11-30T23:59:59Z", "100.000000"), row("2026-12-01T00:00:00Z", "7.000000"), row("2026-12-14T10:00:00Z", "0.990000"));
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), &tsv).unwrap();
+    check_near!(month_spend(&f.env, NOW), 7.99, 1e-9);
+    check!(!cap_allows(&f.env, &s, 0.02, NOW));
+    check!(cap_allows(&f.env, &s, 0.01, NOW));
+    // the next month starts at zero
+    check_near!(month_spend(&f.env, NOW + 20 * 86400), 0.0, 1e-9);
+    check!(cap_allows(&f.env, &s, 0.02, NOW + 20 * 86400));
+    // damaged lines are skipped
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), format!("junk\n\n{}x\ty\n{}", "2026-12-01T00:00:00Z", row("2026-12-02T00:00:00Z", "1.5"))).unwrap();
+    check_near!(month_spend(&f.env, NOW), 1.5, 1e-9);
+    // the job refuses a run the estimate would push over, before any call
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), row("2026-12-14T10:00:00Z", "7.999999")).unwrap();
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(failed_message(&out).starts_with("cap") && f.calls().is_empty() && !f.work().exists());
+    // searches above the month's free ones are charged by the thousand: 5,000 free, then $14 per 1,000
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), "2026-12-01T00:00:00Z\tp\tgemini-3.8-flash\t0\t0\t0\t0\t4999\t0\n").unwrap();
+    let text = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"items\\\":[],\\\"sources\\\":[]}\"}]},\"finishReason\":\"STOP\",\
+                \"groundingMetadata\":{\"webSearchQueries\":[\"a\",\"b\",\"c\"]}}],\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":0}}";
+    std::fs::write(f.base.join("replies").join("1.json"), text).unwrap();
+    check!(ai_write_request(&f.env, &AskRequest { web: true, ..explain() }) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    let last = f.usage().lines().last().unwrap().to_string();
+    let cols: Vec<&str> = last.split('\t').collect();
+    // 4,999 + 3 = 5,002: two of this run's searches are over the free 5,000
+    check!(cols[7] == "3");
+    check_near!(cols[8].parse::<f64>().unwrap(), 2.0 * 14.0 / 1000.0, 1e-6);
+}
+
+fn no_key_unavailable() {
+    let f = fx("nokey", false, &[]);
+    check!(ai_available(&f.env));
+    std::fs::write(f.env.ai_dir.join("gemini_key"), "").unwrap();
+    check!(!ai_available(&f.env));
+    std::fs::write(f.env.ai_dir.join("gemini_key"), "  \n").unwrap();
+    check!(!ai_available(&f.env));
+    std::fs::remove_file(f.env.ai_dir.join("gemini_key")).unwrap();
+    check!(!ai_available(&f.env));
+    std::fs::write(f.env.ai_dir.join("gemini_key"), KEY).unwrap();
+    check!(ai_available(&f.env));
+    check!(!ai_available(&AiEnv { ai_dir: f.env.ai_dir.clone(), curl: String::new() }));
+    check!(!ai_available(&AiEnv { ai_dir: f.base.join("nowhere"), curl: fake_curl() }));
+    // a run without a key fails before any call
+    std::fs::remove_file(f.env.ai_dir.join("gemini_key")).unwrap();
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("key") && f.calls().is_empty());
+}
+
+fn job_whole_book_uploads_pdf() {
+    let start = "HTTP/2 200\r\nx-goog-upload-url: https://up/1\r\n\r\n";
+    let file = "{\"file\":{\"name\":\"files/abc\",\"uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\",\"mimeType\":\"application/pdf\",\"state\":\"ACTIVE\"}}";
+    let f = fx("book", true, &[("", "200", "", start), (file, "200", "", ""), (&reply("{\"items\":[],\"sources\":[]}"), "200", "", "")]);
+    let nbf = f.base.join("root/notebooks/spain/zotero_source.json");
+    let t = std::fs::read_to_string(&nbf).unwrap();
+    let from = t.find("\"pdf_local_path\":\"").unwrap() + "\"pdf_local_path\":\"".len();
+    let to = from + t[from..].find('"').unwrap();
+    std::fs::write(&nbf, format!("{}{}{}", &t[..from], tiny_pdf().display(), &t[to..])).unwrap();
+    check!(ai_write_request(&f.env, &req("explain-marks", 1, PagesSel::ThisPage, ContextLevel::WholeBook)) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 3);
+    check!(log_field(&calls[0], "url").contains("/upload/v1beta/files"));
+    let body = log_field(&calls[2], "body");
+    check!(body.contains("\"file_uri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\""));
+    check!(!body.contains("\"inline_data\":{\"mime_type\":\"application/pdf\""));
+    check!(body.contains("\"inline_data\":{\"mime_type\":\"image/png\""));
+    check!(!f.work().exists());
+    // the rule: a book always goes through the Files API, other PDFs only when they would not fit inline
+    check!(pdf_needs_upload(0, 10, true));
+    check!(!pdf_needs_upload(1 << 20, 1 << 20, false));
+    check!(pdf_needs_upload(19 << 20, 2 << 20, false));
+    check!(!pdf_needs_upload(10 << 20, 10 << 20, false));
+}
+
+fn job_error_text_is_scrubbed() {
+    let body = format!("{{\"error\":{{\"message\":\"bad request near {KEY} here\",\"status\":\"INVALID_ARGUMENT\"}}}}");
+    let f = fx("scrub", true, &[(&body, "400", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    let m = failed_message(&out);
+    check!(m.starts_with("http") && m.contains("bad request") && !m.contains(KEY) && !m.contains("TESTKEY"));
+    check!(!f.result().contains(KEY));
+    check!(!ai_finished_message(&f.env, "spain").contains(KEY));
+    // a rejected key, a blocked prompt and a missing preset each have their own message
+    for (tag, rep, want) in [("403", ("{}", "403", "", ""), "key"), ("blocked", ("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}", "200", "", ""), "blocked")] {
+        let f = fx(&format!("scrub-{tag}"), true, &[rep]);
+        check!(ai_write_request(&f.env, &explain()) == 0);
+        check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with(want));
+    }
+    let f = fx("scrub-nopreset", true, &[]);
+    check!(ai_write_request(&f.env, &req("nope", 1, PagesSel::NewMarks, ContextLevel::Nearby)) == 0);
+    check!(failed_message(&ai_run(&f.env, "spain", NOW)).starts_with("setup"));
+    // no request at all
+    check!(failed_message(&ai_run(&f.env, "ghost", NOW)).starts_with("setup"));
+}
+
+fn queue_refuses_unapplied_result() {
+    let f = fx("queue", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    std::fs::create_dir_all(f.jobs()).unwrap();
+    // an answer that has not been put in the notebook yet is never overwritten by a new run
+    std::fs::write(f.jobs().join("spain.result"), "status = done\ninserts = 0\npages = 0\n").unwrap();
+    check!(!ai_queue(&f.env, &explain()));
+    check!(!bg_busy() && !f.jobs().join("spain.req").exists());
+    // a stale queued or failed result goes when a fresh request is queued
+    std::fs::write(f.jobs().join("spain.result"), "status = failed\nmessage = key\n").unwrap();
+    check!(ai_queue(&f.env, &explain()));
+    check!(!f.result().contains("failed"));
+    check!(!ai_queue(&f.env, &explain()));
+    let (mut kind, mut id, mut ms) = (-1, FixedStr::new(), 0);
+    while bg_busy() && ms < 60000 {
+        bg_poll_job(Some(&mut kind), Some(&mut id));
+        if kind >= 0 {
+            break;
+        }
+        sleep_ms(5);
+        ms += 5;
+    }
+    check!(matches!(ai_take_result(&f.env, "spain"), Some(AskOutcome::Done { .. })));
+    // a bad id is no request
+    check!(!ai_queue(&f.env, &AskRequest { nb_id: "../x".into(), ..explain() }));
+}
+
+fn request_roundtrip_and_env() {
+    let f = fx("req", false, &[]);
+    let r = AskRequest { nb_id: "spain".into(), at_page_id: 4, preset_id: "check-notes".into(), pages: PagesSel::Section, context: ContextLevel::WholeBook, web: true };
+    check!(ai_write_request(&f.env, &r) == 0);
+    check!(ai_read_request(&f.env, "spain") == Some(r));
+    check!(ai_read_request(&f.env, "nobody").is_none());
+    std::env::set_var("GRIMOIRE_AI_DIR", "/x/ai");
+    std::env::set_var("GRIMOIRE_AI_CURL", "/x/curl");
+    let e = ai_env();
+    check!(e.ai_dir == PathBuf::from("/x/ai") && e.curl == "/x/curl");
+    std::env::set_var("GRIMOIRE_AI_DIR", "");
+    std::env::remove_var("GRIMOIRE_AI_CURL");
+    let e = ai_env();
+    check!(e.ai_dir == PathBuf::from(store_root()).join("ai") && e.curl.is_empty());
+    std::env::remove_var("GRIMOIRE_AI_DIR");
+}
+
+#[test]
+fn test_ask_job() {
+    run!(job_explain_done);
+    run!(job_offline_keeps_request);
+    run!(job_bad_json_inserts_nothing);
+    run!(job_empty_items_records_fingerprints);
+    run!(job_unknown_page_goes_to_first_sent);
+    run!(job_nothing_new_makes_no_call);
+    run!(job_page_output_placement);
+    run!(marks_blocks_number_sources);
+    run!(cap_blocks);
+    run!(no_key_unavailable);
+    run!(job_whole_book_uploads_pdf);
+    run!(job_error_text_is_scrubbed);
+    run!(queue_refuses_unapplied_result);
+    run!(request_roundtrip_and_env);
+    done();
+}
