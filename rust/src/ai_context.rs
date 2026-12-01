@@ -88,6 +88,9 @@ pub struct BuiltParts {
     /// stat as it is now: recording them (`record_page`) stops them being candidates again. Recorded with
     /// `sent`, whether or not anything was sent.
     pub confirmed: Vec<SentPage>,
+    /// the ids of the context pages whose pictures went along (not the target pages): a mark the model
+    /// reports on one of them is not to be answered
+    pub context_sent: Vec<u32>,
 }
 
 impl BuiltParts {
@@ -663,10 +666,25 @@ pub fn today_utc(now: i64) -> String {
     send_utc_iso(now).chars().take(10).collect()
 }
 
+/// Longest quote kept in the already-answered list, and the length of the whole list, in characters.
+const ANSWERED_QUOTE_MAX: usize = 80;
+const ANSWERED_LIST_MAX: usize = 1500;
+
+/// A recorded quote on one line, without double quotes, cut to `ANSWERED_QUOTE_MAX` characters.
+fn clean_quote(q: &str) -> String {
+    let one: String = q.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'");
+    if one.chars().count() <= ANSWERED_QUOTE_MAX {
+        return one;
+    }
+    let mut cut: String = one.chars().take(ANSWERED_QUOTE_MAX - 1).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
 /// `build_parts_report`, with `find_pdf` asked for the source PDF when the plan has none and the context
 /// pictures do not fit (step 2), so a search that reads files runs only then. `today` (`YYYY-MM-DD`, UTC) is
 /// the date the text part opens with: the model has no clock, and "recent" depends on it.
-pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget, find_pdf: &dyn Fn() -> Option<PathBuf>, today: &str) -> Result<BuiltParts, String> {
+pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a: &NotebookAnswers, work: &Path, budget: &InlineBudget, find_pdf: &dyn Fn() -> Option<PathBuf>, today: &str) -> Result<BuiltParts, String> {
     let stat_of = |r: &PageRef| nb.page_ids.get(r.index.max(0) as usize).and_then(|&pid| file_stat(Path::new(&store_page_file_path(nb, pid))));
     // the targets that are really new (stat before the read: a page that changes meanwhile then differs
     // from this stat next time)
@@ -686,7 +704,7 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a
     }
     if targets.is_empty() {
         if plan.confirm_new {
-            return Ok(BuiltParts { parts: Vec::new(), sent: Vec::new(), confirmed });
+            return Ok(BuiltParts { parts: Vec::new(), sent: Vec::new(), confirmed, context_sent: Vec::new() });
         }
         return Err(ERR_NO_PAGES.to_string());
     }
@@ -781,6 +799,35 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a
     for (k, i) in imgs.iter().enumerate() {
         text.push_str(&format!("Image {} is {}{}.\n", k + 1, i.r.label, if i.target { "" } else { " (context)" }));
     }
+    if p.output == OutputKind::Marks {
+        // which images hold the marks to answer, and what was answered already (the greying alone is not enough:
+        // a mark the model's box only partly covered leaves some of its ink black)
+        let targets: Vec<&str> = imgs.iter().filter(|i| i.target).map(|i| i.r.label.as_str()).collect();
+        text.push_str(&format!("Answer marks only on: {}.", targets.join(", ")));
+        if imgs.iter().any(|i| !i.target) {
+            text.push_str(" The other images are context only \u{2014} do not answer marks on them.");
+        }
+        text.push('\n');
+        let mut room = ANSWERED_LIST_MAX;
+        for i in &imgs {
+            let quotes: Vec<String> = a.items.iter().filter(|it| it.page_id == i.r.page_id).map(|it| clean_quote(&it.quote)).filter(|q| !q.is_empty()).collect();
+            let (mut shown, mut line) = (0, format!("Already answered on p.{} (do not answer again): ", i.r.index + 1));
+            for q in &quotes {
+                let piece = format!("\"{q}\"");
+                if room < piece.chars().count() {
+                    break;
+                }
+                room -= piece.chars().count();
+                line.push_str(if shown == 0 { "" } else { "; " });
+                line.push_str(&piece);
+                shown += 1;
+            }
+            if shown > 0 {
+                line.push_str(".\n");
+                text.push_str(&line);
+            }
+        }
+    }
     let mut parts = vec![Part::Text(text)];
     if let Some(pdf) = book_pdf {
         parts.push(Part::Pdf(pdf.clone()));
@@ -794,5 +841,6 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, _p: &Preset, a
             let _ = std::fs::remove_file(&i.full);
         }
     }
-    Ok(BuiltParts { parts, sent, confirmed })
+    let context_sent = imgs.iter().filter(|i| !i.target).map(|i| i.r.page_id).collect();
+    Ok(BuiltParts { parts, sent, confirmed, context_sent })
 }

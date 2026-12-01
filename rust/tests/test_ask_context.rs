@@ -647,6 +647,71 @@ fn fingerprint_stable_across_reload() {
     check!(ink_fingerprint(&r2.unwrap()) == after_read);
 }
 
+fn context_text_names_targets_and_lists_answered() {
+    let (nb, root) = open_fixture("ctxtext");
+    let p1 = nb.page_ids[0];
+    let mut a = NotebookAnswers::default();
+    let mk = |n: u32, page_id: u32, q: &str| MarkItem { n, page_id, box_k: [10, 10, 20, 20], answer_page_id: 9, quote: q.to_string() };
+    a.items.push(mk(1, p1, "need explanation"));
+    a.items.push(mk(2, p1, "Ceuta"));
+    a.items.push(mk(3, NOTES_PID, "snap elections"));
+    a.items.push(mk(4, p1, ""));
+    // the page to answer is p.2; p.1 and p.3 are context
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("w")).unwrap();
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    check!(t.contains("Answer marks only on: p.2. The other images are context only"));
+    check!(t.contains("do not answer marks on them"));
+    check!(t.contains("Already answered on p.1 (do not answer again): \"need explanation\"; \"Ceuta\"."));
+    check!(t.contains("Already answered on p.2 (do not answer again): \"snap elections\"."));
+    check!(!t.contains("on p.3 (do not"));
+    // a page-output query has no marks to answer: neither the target line nor the list
+    let mut page_preset = preset(None);
+    page_preset.output = OutputKind::Page;
+    let parts = build_parts(&nb, &plan, &page_preset, &a, &root.join("w2")).unwrap();
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    check!(!t.contains("Answer marks only on") && !t.contains("Already answered"));
+    // with nothing recorded there is no list, but the targets are still named
+    let none = NotebookAnswers::default();
+    let parts = build_parts(&nb, &plan, &preset(None), &none, &root.join("w3")).unwrap();
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    check!(t.contains("Answer marks only on: p.2.") && !t.contains("Already answered"));
+    // a long quote is cut, and the whole list is capped
+    let mut big = NotebookAnswers::default();
+    for n in 0..60 {
+        big.items.push(mk(n + 1, p1, &format!("{n:02}{}", "x".repeat(200))));
+    }
+    let parts = build_parts(&nb, &plan, &preset(None), &big, &root.join("w4")).unwrap();
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    let line = t.lines().find(|l| l.starts_with("Already answered on p.1")).unwrap_or("");
+    check!(line.contains("\"00xxxx") && !line.contains(&"x".repeat(100)));
+    check!(line.chars().count() < 1700 && line.contains("\"01xxx") && !line.contains("\"59xxx"));
+}
+
+fn context_pages_are_greyed_too() {
+    let (nb, root) = open_fixture("ctxgrey");
+    let mut p: Option<Box<Page>> = None;
+    check!(store_read_page(&nb, 0, &mut p) == 0);
+    let mut p = p.unwrap();
+    page_add(&mut p, stroke_at(&[(100.0, 200.0), (200.0, 200.0), (300.0, 200.0)], TOOL_FINELINER, 2.0));
+    page_add(&mut p, stroke_at(&[(100.0, 500.0), (200.0, 500.0), (300.0, 500.0)], TOOL_FINELINER, 2.0));
+    check!(store_save_page(&nb, 0, &p) == 0);
+    let mut a = NotebookAnswers::default();
+    // the model's box covers only the left end of the upper line: the stroke still touches it
+    a.items.push(MarkItem { n: 1, page_id: nb.page_ids[0], box_k: [150, 230, 190, 270], answer_page_id: 9, quote: String::new() });
+    let plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("w")).unwrap();
+    let pngs = png_paths(&parts);
+    check!(pngs.len() == 3);
+    // image 2 is p.1, a context page
+    let Part::Text(t) = &parts[0] else { panic!("first part is text") };
+    check!(t.contains("Image 2 is p.1") && t.contains("(context)"));
+    let (px, w, _) = decode(&pngs[1]);
+    let (lo_answered, _) = range_in(&px, w, 150, 197, 250, 204);
+    check!(lo_answered >= 150 && lo_answered < 230);
+    check!(range_in(&px, w, 150, 497, 250, 504).0 < 80);
+}
+
 fn todays_date_opens_the_text() {
     // 2026-12-15 12:00:00 UTC, and the edges of a UTC day
     check!(today_utc(1_797_336_000) == "2026-12-15");
@@ -677,6 +742,8 @@ fn test_ask_context() {
     run!(resolve_finds_hash_for_whole_book);
     run!(source_pdf_search_is_lazy_and_remembered);
     run!(parts_grey_answered);
+    run!(context_text_names_targets_and_lists_answered);
+    run!(context_pages_are_greyed_too);
     run!(estimate_matches_formula);
     run!(inline_limit_steps);
     run!(fingerprint_stable_across_reload);

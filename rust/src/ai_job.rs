@@ -816,9 +816,15 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         let found = parse_marks(&answer.text).map_err(|m| fail("bad_answer", m))?;
         let sent_refs: Vec<&PageRef> = plan.targets.iter().filter(|t| built.sent.iter().any(|s| s.page_id == t.page_id)).collect();
         let first = sent_refs.first().copied().ok_or_else(|| fail("setup", "no page was sent"))?;
-        // by page, in notebook order; a page that was not sent (or none) is the first one sent
+        // by page, in notebook order. An item on a context page (sent, but not one to answer) is dropped: the
+        // model was told not to answer there, and its mark is not the reader's new one. A page number that was
+        // not sent at all (or none) is the first target.
         let mut groups: BTreeMap<i32, Vec<&RawItem>> = BTreeMap::new();
         for it in &found.items {
+            if let Some(c) = plan.context_pages.iter().find(|c| c.index + 1 == it.page && built.context_sent.contains(&c.page_id)) {
+                qlog!("ask: dropped an answer on the context page %d", c.index + 1);
+                continue;
+            }
             let idx = sent_refs.iter().find(|t| t.index + 1 == it.page).map_or(first.index, |t| t.index);
             groups.entry(idx).or_default().push(it);
         }

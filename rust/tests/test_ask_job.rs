@@ -200,6 +200,8 @@ fn job_explain_done() {
     // (the model's box is [ymin, xmin, ymax, xmax]; the items hold [x0, y0, x1, y1])
     check!(inserts[0].items[0].box_k == [200, 100, 260, 300] && inserts[1].items[0].box_k == [20, 10, 40, 30]);
     check!(inserts[0].items[0].answer_page_id == 0);
+    // the model's quote goes with each item (to the answers state, then to the next request's list)
+    check!(inserts[0].items[0].quote == "Reconquista" && inserts[1].items[0].quote == "q");
     check!(inserts.iter().all(|i| is_png(&i.png) && i.png.starts_with(f.work())));
     // (the page number is only known as the page goes in: the apply writes it)
     check!(inserts[0].name.contains("p.{p:2}") && inserts[1].name.contains("p.{p:3}"));
@@ -353,6 +355,39 @@ fn job_unknown_page_goes_to_first_sent() {
     };
     check!(inserts.len() == 1 && inserts[0].after_page_id == 2);
     check!(inserts[0].items[0].page_id == 2 && inserts[0].items[0].box_k == clamp_box([2000, -5, 20, 10]));
+}
+
+fn job_context_page_items_are_dropped() {
+    // pages 2 and 3 carry the marks; page 1 is sent as nearby context. The model reports one item on each of
+    // the three pages and one on a page number that was not sent at all (99).
+    let text = r#"{"items":[
+     {"page":1,"box":[10,10,30,30],"quote":"context page","question":"","answer":"A1.","source_kind":"text","sources":[]},
+     {"page":2,"box":[100,200,300,260],"quote":"target one","question":"","answer":"A2.","source_kind":"text","sources":[]},
+     {"page":3,"box":[10,20,30,40],"quote":"target two","question":"","answer":"A3.","source_kind":"text","sources":[]},
+     {"page":99,"box":[1,2,3,4],"quote":"nowhere","question":"","answer":"A4.","source_kind":"text","sources":[]}],"sources":[]}"#;
+    let f = fx("ctxdrop", true, &[(&reply(text), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let AskOutcome::Done { inserts, pages } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    // the call said which images are targets
+    let body = log_field(&f.calls()[0], "body");
+    check!(body.contains("Answer marks only on: p.2, p.3. The other images are context only"));
+    // nothing is answered on page 1; the unknown page still falls back to the first target (page 2)
+    let quotes: Vec<(u32, String)> = inserts.iter().flat_map(|i| i.items.iter().map(|m| (m.page_id, m.quote.clone()))).collect();
+    check!(quotes.contains(&(2, "target one".into())) && quotes.contains(&(3, "target two".into())) && quotes.contains(&(2, "nowhere".into())));
+    check!(!quotes.iter().any(|(pid, q)| *pid == 1 || q == "context page"));
+    check!(quotes.len() == 3 && pages.iter().map(|p| p.page_id).collect::<Vec<_>>() == vec![2, 3]);
+    // only context-page items: no answer pages at all, the sent pages are still recorded
+    let only = r#"{"items":[{"page":1,"box":[10,10,30,30],"quote":"c","question":"","answer":"A1.","source_kind":"text","sources":[]}],"sources":[]}"#;
+    let f = fx("ctxonly", true, &[(&reply(only), "200", "", "")]);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    let AskOutcome::Done { inserts, pages } = ai_run(&f.env, "spain", NOW) else {
+        check!(false);
+        return;
+    };
+    check!(inserts.is_empty() && pages.len() == 2);
 }
 
 fn real_fixture(name: &str) -> String {
@@ -826,6 +861,7 @@ fn apply_inserts_after_page() {
     let st = answers_load(&f.env.ai_dir, "spain");
     check!(st.items.len() == 2 && st.items[0].n == 1 && st.items[0].page_id == 2 && st.items[0].answer_page_id == a);
     check!(st.items[1].n == 2 && st.items[1].page_id == 3 && st.items[1].answer_page_id == b && st.items[0].box_k == [200, 100, 260, 300]);
+    check!(st.items[0].quote == "Reconquista" && st.items[1].quote == "q");
     check!(st.answer_pages.get(&a) == Some(&2) && st.answer_pages.get(&b) == Some(&3) && st.next_n == 3);
     check!(st.pictures.contains(&paper_image_id(papers[2])) && st.pictures.contains(&paper_image_id(papers[4])));
     check!(st.fingerprints.get(&2) == Some(&ink2) && st.fingerprints.contains_key(&3));
@@ -1056,6 +1092,7 @@ fn test_ask_job() {
     run!(job_bad_json_inserts_nothing);
     run!(job_empty_items_records_fingerprints);
     run!(job_unknown_page_goes_to_first_sent);
+    run!(job_context_page_items_are_dropped);
     run!(job_real_boxes_are_ymin_first);
     run!(job_thinking_and_timeout);
     run!(job_nothing_new_makes_no_call);
