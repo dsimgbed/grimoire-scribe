@@ -3688,8 +3688,13 @@ gate's KPM package, its sha256 checked on the Mac and the Scribe) was installed 
 app cache, with the Scribe left on the stable feed. Asked to look at What's new opening by itself on 2.3.1's notes,
 Pen feel held sideways (sliders in a column beside the curve and test pad, on one page), the link strip held sideways
 clear of the toolbar's Library and Settings buttons, and everything else as in 2.3.0, the owner said: "looks good".
-The tagged commit is that tree with this TESTING text added; its binary is byte for byte the one the owner tested
-(the release gate's cmp).
+That build was made with Homebrew's zig 0.17.0 (the `zig` on the Mac's PATH), not the pinned 0.16.0: the CI dry run
+on the commit that recorded it built another Grimoire.sh (14,199,898 bytes against 14,210,138), so nothing was tagged.
+The same tree gated again from an empty `build/` with zig 0.16.0 and rustc 1.97.1 (`81f61887`, build `b0cb6acf43d0`)
+made the dry run's five files byte for byte. That build was installed the same way the same day (the package's sha256
+checked on the Scribe, its Grimoire.sh the gate's), and after a look at writing, a turn sideways and Pen feel held
+sideways, the owner said: "all good go ahead". The tagged commit is that tree with this TESTING text added; its binary
+is byte for byte the one the owner tested (the release gate's cmp).
 
 ## 2.3.0
 
