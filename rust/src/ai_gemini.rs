@@ -5,8 +5,11 @@
 
 use crate::json_min::{json_get, json_int, json_parse, json_string, JsonTok, JsonType};
 use crate::net_curl::{base64_encode_to, NetError};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use crate::net_curl::{curl_run, CurlCall};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 /// One piece of the user turn, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +238,25 @@ fn with_doc<T>(body: &[u8], f: impl FnOnce(&Doc) -> T) -> Option<T> {
     Some(f(&Doc { text: body, toks: &toks }))
 }
 
+/// Whether a JSON string's raw bytes decode to a NUL: a raw 0 byte or an escaped `\u0000` (an
+/// escaped backslash followed by `u0000` is not one).
+fn has_nul(raw: &[u8]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            0 => return true,
+            b'\\' => {
+                if raw.get(i + 1) == Some(&b'u') && raw.get(i + 2..i + 6) == Some(b"0000") {
+                    return true;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn cut(s: &str) -> String {
     s.chars().take(MSG_CUT).collect()
 }
@@ -253,6 +275,7 @@ fn parse_error(status: u16, body: &[u8]) -> GeminiError {
     } else if status == 413 || low.contains("payload size") || low.contains("request is too large") {
         GeminiError::TooLarge
     } else if status == 400 && low.contains("tool") && (low.contains("mime") || low.contains("responsejsonschema") || low.contains("response schema")) {
+        // Matches the API's current error wording ("Tool use with a response mime type ... is unsupported"); it may need widening.
         GeminiError::SchemaWithSearchUnsupported
     } else {
         GeminiError::Net(NetError::Http(status, cut(msg.trim())))
@@ -285,7 +308,12 @@ pub fn parse_response(status: u16, body: &[u8]) -> Result<GeminiAnswer, GeminiEr
             if is_thought >= 0 && d.toks[is_thought as usize].type_ == JsonType::True {
                 continue;
             }
-            if let Some(t) = d.string(d.get(p, "text")) {
+            let tt = d.get(p, "text");
+            if tt >= 0 && has_nul(&d.text[d.toks[tt as usize].start as usize..d.toks[tt as usize].end as usize]) {
+                // json_string would stop at the NUL and hand back a silently shortened answer.
+                return Err(bad("the answer text holds a NUL"));
+            }
+            if let Some(t) = d.string(tt) {
                 text.push_str(&t);
             }
         }
@@ -314,4 +342,296 @@ pub fn parse_response(status: u16, body: &[u8]) -> Result<GeminiAnswer, GeminiEr
         Ok(GeminiAnswer { text, sources, queries, usage })
     });
     parsed.unwrap_or_else(|| Err(GeminiError::BadResponse("the reply is not a JSON object this reader can hold".to_string())))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The transport
+
+const API: &str = "https://generativelanguage.googleapis.com";
+/// A model call can think and search for a while.
+const GENERATE_TIMEOUT_S: u32 = 240;
+const UPLOAD_START_TIMEOUT_S: u32 = 60;
+/// The bytes of a big PDF over a slow link.
+const UPLOAD_BYTES_TIMEOUT_S: u32 = 900;
+const POLL_TIMEOUT_S: u32 = 30;
+/// How often the Files API is asked whether an uploaded file is ready, and for how long.
+const POLL_EVERY: Duration = Duration::from_secs(2);
+const POLL_FOR: Duration = Duration::from_secs(60);
+/// The most of a reply that is read (the token cap rejects most of what is bigger anyway).
+const MAX_REPLY: u64 = 16 << 20;
+
+/// What the transport needs: the curl to run, the API key (sent only as a secret header) and a
+/// directory for the per-call files. Two calls must not use one work dir at the same time.
+pub struct AiNet {
+    pub curl: String,
+    pub key: String,
+    pub work_dir: PathBuf,
+}
+
+static CALL_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// The request, reply and header files of one call: fresh names (so a stale reply can never be
+/// read), removed again when this is dropped.
+struct Scratch {
+    req: PathBuf,
+    resp: PathBuf,
+    hdr: PathBuf,
+}
+
+impl Scratch {
+    fn new(n: &AiNet) -> Scratch {
+        let _ = std::fs::create_dir_all(&n.work_dir);
+        let id = format!("ask-{}-{}", std::process::id(), CALL_SEQ.fetch_add(1, Ordering::Relaxed));
+        let s = Scratch {
+            req: n.work_dir.join(format!("{id}.req")),
+            resp: n.work_dir.join(format!("{id}.resp")),
+            hdr: n.work_dir.join(format!("{id}.hdr")),
+        };
+        s.clean();
+        s
+    }
+    fn clean(&self) {
+        for p in [&self.req, &self.resp, &self.hdr] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+struct Reply {
+    status: u16,
+    body: Vec<u8>,
+    /// The response headers (empty unless asked for).
+    headers: String,
+}
+
+fn io_err(what: &str, e: io::Error) -> GeminiError {
+    GeminiError::Net(NetError::Setup(format!("{what}: {e}")))
+}
+
+fn read_capped(p: &Path) -> Vec<u8> {
+    let mut v = Vec::new();
+    if let Ok(f) = std::fs::File::open(p) {
+        let _ = f.take(MAX_REPLY).read_to_end(&mut v);
+    }
+    v
+}
+
+/// One curl call with the key as the secret header; an HTTP error is read as the API's error.
+fn exec(
+    n: &AiNet,
+    s: &Scratch,
+    url: &str,
+    method: &str,
+    headers: Vec<String>,
+    body: Option<&Path>,
+    want_headers: bool,
+    timeout_s: u32,
+) -> Result<Reply, GeminiError> {
+    let call = CurlCall {
+        curl: &n.curl,
+        url,
+        method,
+        secret_header: Some(("x-goog-api-key", &n.key)),
+        headers,
+        body_file: body,
+        out_file: &s.resp,
+        header_out_file: if want_headers { Some(&s.hdr) } else { None },
+        work_dir: &n.work_dir,
+        timeout_s,
+    };
+    match curl_run(&call) {
+        Ok(r) => {
+            let headers = if want_headers { String::from_utf8_lossy(&read_capped(&s.hdr)).into_owned() } else { String::new() };
+            Ok(Reply { status: r.status, body: read_capped(&s.resp), headers })
+        }
+        Err(NetError::Http(status, _)) => Err(parse_error(status, &read_capped(&s.resp))),
+        Err(e) => Err(GeminiError::Net(e)),
+    }
+}
+
+fn json_headers() -> Vec<String> {
+    vec!["Content-Type: application/json".to_string()]
+}
+
+/// One `generateContent` call.
+fn generate_once(n: &AiNet, r: &GeminiRequest) -> Result<GeminiAnswer, GeminiError> {
+    let s = Scratch::new(n);
+    {
+        let f = std::fs::File::create(&s.req).map_err(|e| io_err("cannot write the request", e))?;
+        let mut w = io::BufWriter::new(f);
+        write_request_body(r, &mut w).and_then(|_| w.flush()).map_err(|e| io_err("cannot write the request", e))?;
+    }
+    let url = format!("{API}/v1beta/models/{}:generateContent", r.model);
+    let reply = exec(n, &s, &url, "POST", json_headers(), Some(&s.req), false, GENERATE_TIMEOUT_S)?;
+    parse_response(reply.status, &reply.body)
+}
+
+fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt: a.prompt.saturating_add(b.prompt),
+        cached: a.cached.saturating_add(b.cached),
+        output: a.output.saturating_add(b.output),
+        thoughts: a.thoughts.saturating_add(b.thoughts),
+        tool_prompt: a.tool_prompt.saturating_add(b.tool_prompt),
+    }
+}
+
+/// Asks the model. When search grounding and a JSON schema are both wanted and the model refuses
+/// the pair, it asks twice: first grounded without the schema, then (no tools) for the schema'd
+/// answer, given the grounded text before the original parts. The sources and queries are the first
+/// call's; the usage is both calls'.
+pub fn gemini_generate(n: &AiNet, r: &GeminiRequest) -> Result<GeminiAnswer, GeminiError> {
+    match generate_once(n, r) {
+        Err(GeminiError::SchemaWithSearchUnsupported) if r.web_search && r.json_schema.is_some() => {}
+        other => return other,
+    }
+    let grounded = generate_once(n, &GeminiRequest { json_schema: None, ..r.clone() })?;
+    let mut parts = vec![Part::Text(grounded.text.clone())];
+    parts.extend(r.parts.iter().cloned());
+    let shaped = generate_once(n, &GeminiRequest { web_search: false, parts, ..r.clone() })?;
+    Ok(GeminiAnswer {
+        text: shaped.text,
+        sources: grounded.sources,
+        queries: grounded.queries,
+        usage: add_usage(grounded.usage, shaped.usage),
+    })
+}
+
+/// A file in the Files API, as a request part refers to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRef {
+    pub uri: String,
+    pub mime: String,
+}
+
+/// The value of response header `name` (any case), the last one if repeated.
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    headers
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+        .next_back()
+        .filter(|v| !v.is_empty())
+}
+
+/// A file object as the Files API gives it (`{"file":{...}}` or the bare object): its name, uri,
+/// mime type and state.
+struct FileInfo {
+    name: String,
+    uri: String,
+    mime: Option<String>,
+    state: String,
+}
+
+fn parse_file(body: &[u8]) -> Result<FileInfo, GeminiError> {
+    with_doc(body, |d| {
+        let f = match d.get(0, "file") {
+            t if t >= 0 => t,
+            _ => 0,
+        };
+        FileInfo {
+            name: d.string(d.get(f, "name")).unwrap_or_default(),
+            uri: d.string(d.get(f, "uri")).unwrap_or_default(),
+            mime: d.string(d.get(f, "mimeType")),
+            state: d.string(d.get(f, "state")).unwrap_or_default(),
+        }
+    })
+    .ok_or_else(|| GeminiError::BadResponse("the file reply is not a JSON object".to_string()))
+}
+
+/// A file name the poll URL may safely be built from (`files/abc-1`).
+fn file_name_ok(name: &str) -> bool {
+    name.starts_with("files/") && name.len() > 6 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/') && !name.contains("//")
+}
+
+/// Uploads `path` through the resumable Files API and waits until it is ready (polls every 2 s,
+/// for at most 60 s, else `BadResponse("file not ready")`).
+pub fn gemini_upload_file(n: &AiNet, path: &Path, mime: &str, display_name: &str) -> Result<FileRef, GeminiError> {
+    gemini_upload_file_with_poll(n, path, mime, display_name, POLL_EVERY, POLL_FOR)
+}
+
+/// `gemini_upload_file` with its poll interval and total wait given (for tests).
+#[doc(hidden)]
+pub fn gemini_upload_file_with_poll(
+    n: &AiNet,
+    path: &Path,
+    mime: &str,
+    display_name: &str,
+    poll_every: Duration,
+    poll_for: Duration,
+) -> Result<FileRef, GeminiError> {
+    let len = std::fs::metadata(path).map_err(|e| io_err("cannot read the file to upload", e))?.len();
+    // 1. start: the size and type up front, the upload URL in a reply header.
+    let upload_url = {
+        let s = Scratch::new(n);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"{\"file\":{\"display_name\":");
+        json_str(display_name, &mut body).map_err(|e| io_err("cannot write the request", e))?;
+        body.extend_from_slice(b"}}");
+        std::fs::write(&s.req, &body).map_err(|e| io_err("cannot write the request", e))?;
+        let mut headers = vec![
+            "X-Goog-Upload-Protocol: resumable".to_string(),
+            "X-Goog-Upload-Command: start".to_string(),
+            format!("X-Goog-Upload-Header-Content-Length: {len}"),
+            format!("X-Goog-Upload-Header-Content-Type: {mime}"),
+        ];
+        headers.extend(json_headers());
+        let url = format!("{API}/upload/v1beta/files");
+        let reply = exec(n, &s, &url, "POST", headers, Some(&s.req), true, UPLOAD_START_TIMEOUT_S)?;
+        match header_value(&reply.headers, "x-goog-upload-url") {
+            // The key goes to this URL too, so never over plain http.
+            Some(u) if u.starts_with("https://") => u,
+            _ => return Err(GeminiError::BadResponse("no upload URL in the reply".to_string())),
+        }
+    };
+    // 2. the bytes, finalizing.
+    let mut file = {
+        let s = Scratch::new(n);
+        let headers = vec!["X-Goog-Upload-Offset: 0".to_string(), "X-Goog-Upload-Command: upload, finalize".to_string()];
+        let reply = exec(n, &s, &upload_url, "POST", headers, Some(path), false, UPLOAD_BYTES_TIMEOUT_S)?;
+        parse_file(&reply.body)?
+    };
+    // 3. wait until it is ACTIVE.
+    let began = Instant::now();
+    loop {
+        match file.state.as_str() {
+            "ACTIVE" if !file.uri.is_empty() => {
+                return Ok(FileRef { uri: file.uri, mime: file.mime.unwrap_or_else(|| mime.to_string()) });
+            }
+            "FAILED" => return Err(GeminiError::BadResponse("file processing failed".to_string())),
+            _ => {}
+        }
+        if began.elapsed() >= poll_for {
+            return Err(GeminiError::BadResponse("file not ready".to_string()));
+        }
+        if !file_name_ok(&file.name) {
+            return Err(GeminiError::BadResponse("the file reply has no usable name".to_string()));
+        }
+        std::thread::sleep(poll_every);
+        let s = Scratch::new(n);
+        let reply = exec(n, &s, &format!("{API}/v1beta/{}", file.name), "GET", Vec::new(), None, false, POLL_TIMEOUT_S)?;
+        let name = file.name;
+        file = parse_file(&reply.body)?;
+        if file.name.is_empty() {
+            file.name = name;
+        }
+    }
+}
+
+/// Whether trying the same call again later can help: the network is down or slow, the quota is
+/// spent for now, or the server failed (5xx).
+pub fn gemini_retryable(e: &GeminiError) -> bool {
+    match e {
+        GeminiError::Net(NetError::NoNetwork) | GeminiError::Net(NetError::Timeout) | GeminiError::Quota => true,
+        GeminiError::Net(NetError::Http(status, _)) => *status >= 500,
+        _ => false,
+    }
 }

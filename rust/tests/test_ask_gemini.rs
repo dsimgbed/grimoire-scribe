@@ -5,6 +5,7 @@ use grimoire::ai_gemini::*;
 use grimoire::json_min::*;
 use grimoire::net_curl::NetError;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use testlib::*;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -203,13 +204,274 @@ fn parse_empty_or_malformed_is_bad_response() {
     check!(matches!(err_of(200, "[1,2]"), GeminiError::BadResponse(_)));
 }
 
+fn parse_text_with_nul_is_bad_response() {
+    let reply = |text: &str| format!("{{\"candidates\":[{{\"finishReason\":\"STOP\",\"content\":{{\"parts\":[{{\"text\":\"{text}\"}}]}}}}]}}");
+    // The text holds a NUL: never a silently shortened Ok.
+    check!(matches!(err_of(200, &reply("before\\u0000after")), GeminiError::BadResponse(_)));
+    check!(matches!(err_of(200, &reply("\\u0000")), GeminiError::BadResponse(_)));
+    // An escaped backslash followed by the characters u0000 is plain text.
+    check!(parse_response(200, reply("a\\\\u0000b").as_bytes()).unwrap().text == "a\\u0000b");
+}
+
 fn parse_oversized_is_bad_response() {
-    let big = format!("[{}1]", "1,".repeat(1_000_000));
+    // An object, so the token cap is the only reason to refuse it.
+    let big = format!("{{\"candidates\":[{}1]}}", "1,".repeat(1_000_000));
     check!(big.len() > 2_000_000);
     check!(matches!(parse_response(200, big.as_bytes()), Err(GeminiError::BadResponse(_))));
     // Deeply nested input is refused the same way, without a panic.
     let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
     check!(matches!(parse_response(200, deep.as_bytes()), Err(GeminiError::BadResponse(_))));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The transport, over the fake curl
+
+fn fake_curl() -> String {
+    format!("{}/tests/fixtures/ai/fake_curl.py", env!("CARGO_MANIFEST_DIR"))
+}
+
+const KEY: &str = "AIzaTESTKEY123";
+
+struct Env {
+    net: AiNet,
+    log: PathBuf,
+}
+
+/// A fresh work dir and reply dir; `replies` is (n.json body, n.status, n.exit, n.headers), 1-based.
+fn env(name: &str, replies: &[(&str, &str, &str, &str)]) -> Env {
+    let base = PathBuf::from(tl_tmp()).join(format!("ask-gemini-{name}"));
+    let _ = std::fs::remove_dir_all(&base);
+    let work = base.join("work");
+    let rd = base.join("replies");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&rd).unwrap();
+    for (i, (body, status, exit, headers)) in replies.iter().enumerate() {
+        for (ext, v) in [("json", body), ("status", status), ("exit", exit), ("headers", headers)] {
+            if !v.is_empty() {
+                std::fs::write(rd.join(format!("{}.{ext}", i + 1)), v).unwrap();
+            }
+        }
+    }
+    let log = base.join("calls.log");
+    // Safe: the tests of this binary run in one #[test] fn.
+    std::env::set_var("FAKE_CURL_LOG", &log);
+    std::env::set_var("FAKE_CURL_REPLY_DIR", &rd);
+    Env { net: AiNet { curl: fake_curl(), key: KEY.into(), work_dir: work }, log }
+}
+
+/// The logged call `line` (0-based) as a document.
+fn logged(e: &Env, line: usize) -> Doc {
+    let text = std::fs::read_to_string(&e.log).unwrap_or_default();
+    Doc::new(text.lines().nth(line).unwrap_or("{}").as_bytes().to_vec())
+}
+
+fn log_count(e: &Env) -> usize {
+    std::fs::read_to_string(&e.log).map(|t| t.lines().count()).unwrap_or(0)
+}
+
+fn leftovers(e: &Env) -> Vec<String> {
+    std::fs::read_dir(&e.net.work_dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+fn reply_text(text: &str, prompt: u32) -> String {
+    format!(
+        "{{\"candidates\":[{{\"finishReason\":\"STOP\",\"content\":{{\"parts\":[{{\"text\":{}}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":{prompt},\"candidatesTokenCount\":10}}}}",
+        json_quote(text)
+    )
+}
+
+fn json_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn generate_posts_to_model_url() {
+    let e = env("url", &[(&fixture_str("resp_plain.json"), "200", "", "")]);
+    let a = gemini_generate(&e.net, &req(vec![Part::Text("hi".into())])).unwrap();
+    check!(a.text == "Snap elections are…");
+    check!(log_count(&e) == 1);
+    let url = logged(&e, 0).s("url");
+    check!(url.ends_with("/v1beta/models/gemini-3.8-flash:generateContent"));
+    check!(url.starts_with("https://generativelanguage.googleapis.com/"));
+    let d = logged(&e, 0);
+    // The key goes only through the secret header, never argv; the body is the request body.
+    check!(d.s("headers").contains(&format!("x-goog-api-key: {KEY}")));
+    check!(!d.s("argv").contains(KEY));
+    check!(d.s("method") == "POST");
+    check!(d.s("cfg_mode") == "0o600");
+    let sent = Doc::new(d.s("body").into_bytes());
+    check!(sent.s("contents.0.parts.0.text") == "hi");
+    // Scratch files are gone again.
+    check!(leftovers(&e).is_empty());
+}
+
+fn fixture_str(name: &str) -> String {
+    String::from_utf8(fixture(name)).unwrap()
+}
+
+fn fallback_two_calls() {
+    let schema_err = "{\"error\":{\"code\":400,\"message\":\"Tool use with a response mime type: 'application/json' is unsupported\",\"status\":\"INVALID_ARGUMENT\"}}";
+    let grounded = fixture_str("resp_grounded.json"); // prompt 3100, 2 sources, 1 query
+    let json_answer = reply_text("{\"items\":[]}", 400);
+    let e = env("fallback", &[(schema_err, "400", "", ""), (&grounded, "200", "", ""), (&json_answer, "200", "", "")]);
+    let mut r = req(vec![Part::Text("Fact-check this".into())]);
+    r.web_search = true;
+    r.json_schema = Some("{\"type\":\"object\"}".into());
+    let a = gemini_generate(&e.net, &r).unwrap();
+    check!(a.text == "{\"items\":[]}");
+    check!(a.sources.len() == 2 && a.queries.len() == 1);
+    check!(a.usage.prompt == 3100 + 400);
+    check!(a.usage.output == 220 + 10 && a.usage.tool_prompt == 640 && a.usage.thoughts == 300 && a.usage.cached == 500);
+    check!(log_count(&e) == 3);
+    // Call 1 had both; call 2 is grounded without a schema; call 3 is the schema without tools.
+    let b1 = Doc::new(logged(&e, 0).s("body").into_bytes());
+    check!(b1.has("tools") && b1.has("generationConfig.responseJsonSchema"));
+    let b2 = Doc::new(logged(&e, 1).s("body").into_bytes());
+    check!(b2.has("tools") && !b2.has("generationConfig.responseJsonSchema") && !b2.has("generationConfig.responseMimeType"));
+    let b3 = Doc::new(logged(&e, 2).s("body").into_bytes());
+    check!(!b3.has("tools"));
+    check!(b3.has("generationConfig.responseJsonSchema"));
+    check!(b3.s("contents.0.parts.0.text") == "Centre-left parties lead in four member states.");
+    check!(b3.s("contents.0.parts.1.text") == "Fact-check this");
+    check!(leftovers(&e).is_empty());
+
+    // Without search, or without a schema, that error is returned as is (one call).
+    let e = env("nofallback", &[(schema_err, "400", "", "")]);
+    check!(gemini_generate(&e.net, &req(vec![Part::Text("x".into())])) == Err(GeminiError::SchemaWithSearchUnsupported));
+    check!(log_count(&e) == 1);
+    // A failing grounded call ends the run with its error.
+    let e = env("fallback-fails", &[(schema_err, "400", "", ""), ("{}", "429", "", "")]);
+    check!(gemini_generate(&e.net, &r) == Err(GeminiError::Quota));
+    check!(log_count(&e) == 2);
+}
+
+const FILE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/files/abc";
+
+fn file_reply(state: &str) -> String {
+    format!("{{\"file\":{{\"name\":\"files/abc\",\"uri\":\"{FILE_URL}\",\"mimeType\":\"application/pdf\",\"state\":\"{state}\"}}}}")
+}
+
+fn file_object(state: &str) -> String {
+    format!("{{\"name\":\"files/abc\",\"uri\":\"{FILE_URL}\",\"mimeType\":\"application/pdf\",\"state\":\"{state}\"}}")
+}
+
+fn upload_resumable() {
+    let pdf = tmp_file("up.pdf", b"%PDF-1.4 hello");
+    let e = env(
+        "upload",
+        &[
+            ("", "200", "", "HTTP/2 200\r\nX-Goog-Upload-Status: active\r\nx-goog-upload-url: https://up/1\r\n\r\n"),
+            (&file_reply("PROCESSING"), "200", "", ""),
+            (&file_object("PROCESSING"), "200", "", ""),
+            (&file_object("ACTIVE"), "200", "", ""),
+        ],
+    );
+    let f = gemini_upload_file_with_poll(&e.net, &pdf, "application/pdf", "my \"book\"", Duration::from_millis(1), Duration::from_secs(30)).unwrap();
+    check!(f == FileRef { uri: FILE_URL.into(), mime: "application/pdf".into() });
+    check!(log_count(&e) == 4);
+    // 1: start
+    let d = logged(&e, 0);
+    check!(d.s("url") == "https://generativelanguage.googleapis.com/upload/v1beta/files");
+    check!(d.s("method") == "POST");
+    let h = d.s("headers");
+    check!(h.contains("X-Goog-Upload-Protocol: resumable") && h.contains("X-Goog-Upload-Command: start"));
+    check!(h.contains("X-Goog-Upload-Header-Content-Length: 14") && h.contains("X-Goog-Upload-Header-Content-Type: application/pdf"));
+    check!(h.contains("Content-Type: application/json"));
+    check!(Doc::new(d.s("body").into_bytes()).s("file.display_name") == "my \"book\"");
+    // 2: the bytes, to the URL the start reply gave
+    let d = logged(&e, 1);
+    check!(d.s("url") == "https://up/1");
+    check!(d.s("method") == "POST");
+    check!(d.s("headers").contains("X-Goog-Upload-Command: upload, finalize") && d.s("headers").contains("X-Goog-Upload-Offset: 0"));
+    check!(d.s("body") == "%PDF-1.4 hello");
+    // 3, 4: polls of the file name
+    for i in [2, 3] {
+        let d = logged(&e, i);
+        check!(d.s("method") == "GET");
+        check!(d.s("url") == "https://generativelanguage.googleapis.com/v1beta/files/abc");
+    }
+    // The key rode the secret header on every call, and never argv.
+    for i in 0..4 {
+        let d = logged(&e, i);
+        check!(d.s("headers").contains(&format!("x-goog-api-key: {KEY}")));
+        check!(!d.s("argv").contains(KEY));
+    }
+    check!(leftovers(&e).is_empty());
+
+    // Already ACTIVE in the finalize reply: no poll.
+    let e = env(
+        "upload-active",
+        &[("", "200", "", "x-goog-upload-url: https://up/2\r\n"), (&file_reply("ACTIVE"), "200", "", "")],
+    );
+    check!(gemini_upload_file(&e.net, &pdf, "application/pdf", "b").unwrap().uri == FILE_URL);
+    check!(log_count(&e) == 2);
+
+    // No upload URL in the start reply, or one that is not https: an error, and the bytes are not sent.
+    let e = env("upload-nourl", &[("", "200", "", "HTTP/2 200\r\n")]);
+    check!(matches!(gemini_upload_file(&e.net, &pdf, "application/pdf", "b"), Err(GeminiError::BadResponse(_))));
+    check!(log_count(&e) == 1);
+    let e = env("upload-http", &[("", "200", "", "x-goog-upload-url: http://up/1\r\n")]);
+    check!(matches!(gemini_upload_file(&e.net, &pdf, "application/pdf", "b"), Err(GeminiError::BadResponse(_))));
+    check!(log_count(&e) == 1);
+    // A missing file fails before any call.
+    let e = env("upload-nofile", &[]);
+    check!(gemini_upload_file(&e.net, &PathBuf::from("/nonexistent/ask/x.pdf"), "application/pdf", "b").is_err());
+    check!(log_count(&e) == 0);
+}
+
+fn upload_times_out_and_fails() {
+    let pdf = tmp_file("up2.pdf", b"%PDF-1.4 hello");
+    let start = "x-goog-upload-url: https://up/1\r\n";
+    // Never ACTIVE: BadResponse("file not ready") once the wait is spent.
+    let mut replies: Vec<(String, &str, &str, &str)> = vec![("".into(), "200", "", start), (file_reply("PROCESSING"), "200", "", "")];
+    for _ in 0..200 {
+        replies.push((file_object("PROCESSING"), "200", "", ""));
+    }
+    let refs: Vec<(&str, &str, &str, &str)> = replies.iter().map(|(a, b, c, d)| (a.as_str(), *b, *c, *d)).collect();
+    let e = env("upload-timeout", &refs);
+    let t = Instant::now();
+    let r = gemini_upload_file_with_poll(&e.net, &pdf, "application/pdf", "b", Duration::from_millis(5), Duration::from_millis(300));
+    check!(r == Err(GeminiError::BadResponse("file not ready".into())));
+    check!(t.elapsed() < Duration::from_secs(20));
+    check!(log_count(&e) > 3);
+    // A FAILED file is an error right away.
+    let fail = file_object("FAILED");
+    let e = env("upload-failed", &[("", "200", "", start), (&file_reply("PROCESSING"), "200", "", ""), (&fail, "200", "", "")]);
+    let r = gemini_upload_file_with_poll(&e.net, &pdf, "application/pdf", "b", Duration::from_millis(1), Duration::from_secs(30));
+    check!(matches!(r, Err(GeminiError::BadResponse(_))));
+    check!(log_count(&e) == 3);
+    // An HTTP error on the upload maps like any other (a rejected key).
+    let e = env("upload-403", &[("{}", "403", "", "")]);
+    check!(gemini_upload_file(&e.net, &pdf, "application/pdf", "b") == Err(GeminiError::KeyRejected));
+}
+
+fn gemini_network_error_is_retryable() {
+    let r = req(vec![Part::Text("hi".into())]);
+    // curl exit 6 (no DNS) and 28 (timeout)
+    for code in ["6", "28"] {
+        let e = env("net", &[("", "", code, "")]);
+        match gemini_generate(&e.net, &r) {
+            Err(err) => check!(gemini_retryable(&err)),
+            Ok(_) => check!(false),
+        }
+        check!(leftovers(&e).is_empty());
+    }
+    let e = env("403", &[("{\"error\":{\"message\":\"no\"}}", "403", "", "")]);
+    let err = gemini_generate(&e.net, &r).unwrap_err();
+    check!(err == GeminiError::KeyRejected && !gemini_retryable(&err));
+    // The retry rule on its own
+    check!(gemini_retryable(&GeminiError::Net(NetError::NoNetwork)));
+    check!(gemini_retryable(&GeminiError::Net(NetError::Timeout)));
+    check!(gemini_retryable(&GeminiError::Quota));
+    check!(gemini_retryable(&GeminiError::Net(NetError::Http(503, String::new()))));
+    check!(!gemini_retryable(&GeminiError::Net(NetError::Http(400, String::new()))));
+    check!(!gemini_retryable(&GeminiError::Net(NetError::Setup("x".into()))));
+    check!(!gemini_retryable(&GeminiError::Truncated));
+    check!(!gemini_retryable(&GeminiError::TooLarge));
+    check!(!gemini_retryable(&GeminiError::Blocked("SAFETY".into())));
+    check!(!gemini_retryable(&GeminiError::BadResponse("x".into())));
+    // A 5xx reply from the server is retryable too.
+    let e = env("503", &[("overloaded", "503", "", "")]);
+    check!(gemini_retryable(&gemini_generate(&e.net, &r).unwrap_err()));
 }
 
 #[test]
@@ -224,6 +486,12 @@ fn test_ask_gemini() {
     run!(parse_errors);
     run!(parse_truncated_is_error);
     run!(parse_empty_or_malformed_is_bad_response);
+    run!(parse_text_with_nul_is_bad_response);
     run!(parse_oversized_is_bad_response);
+    run!(generate_posts_to_model_url);
+    run!(fallback_two_calls);
+    run!(upload_resumable);
+    run!(upload_times_out_and_fails);
+    run!(gemini_network_error_is_retryable);
     done();
 }
