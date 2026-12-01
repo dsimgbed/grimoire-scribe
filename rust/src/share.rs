@@ -116,6 +116,13 @@ fn draw_line(c: &mut Canvas, f: FontFace, px: f32, r: Rect, s: &str, gray: u8) -
     r.y + r.h
 }
 
+/// draw_line at the largest size from px down to min_px that holds the line on one line (font_fit_px), as
+/// draw_line draws it where it fits at px; cut to fit (and logged) only at min_px.
+fn draw_line_fit(c: &mut Canvas, f: FontFace, px: f32, min_px: f32, r: Rect, s: &str, gray: u8) -> i32 {
+    let fit = font_fit_px(f, px, min_px, s, r.w);
+    draw_line(c, f, if fit > 0.0 { fit } else { min_px }, r, s, gray)
+}
+
 fn placed(a: &mut App, what: &'static str, r: Rect) {
     let parts = &mut s(a).parts;
     if parts.len() < MAX_PARTS {
@@ -286,24 +293,23 @@ fn draw_text(
     if !qr {
         caption = tr("On your computer, open this in a browser:");
     }
-    draw_line(
-        &mut a.screen,
-        FontFace::Regular,
-        ui_text_size(),
-        Rect {
-            x,
-            y,
-            w,
-            h: ui_px(80.0),
-        },
-        caption,
-        0,
-    );
-    y += ui_px(110.0);
-    draw_line(
+    // The caption and the address take a smaller size where their column is too narrow for them (sideways on
+    // a screen smaller than the Scribe's, beside the code; a longer language's caption): the caption down to
+    // the small size, then on two lines at it, the rest of the text moving down by the line it adds; the
+    // address down to the body text's size, never cut, so its port shows.
+    let (f, px, small) = (FontFace::Regular, ui_text_size(), ui_small_size());
+    let cap_h = if font_fit_px(f, px, small, caption, w) > 0.0 {
+        ui_px(80.0)
+    } else {
+        (2 * (font_ascent(f, small) + font_descent(f, small))).max(ui_px(80.0))
+    };
+    ui_text(&mut a.screen, f, px, small, Rect { x, y, w, h: cap_h }, caption, 2, true, 0);
+    y += ui_px(110.0) + cap_h - ui_px(80.0);
+    draw_line_fit(
         &mut a.screen,
         FontFace::Bold,
         ui_title_size() * 1.5f32,
+        ui_text_size(),
         Rect {
             x,
             y,

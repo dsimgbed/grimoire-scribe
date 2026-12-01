@@ -236,6 +236,8 @@ const H_FONT_ADD: i32 = 240;
 const H_SET_CAT_PAGE: i32 = 130;
 const H_SET_ROWS_PAGE: i32 = 131;
 const H_SETTINGS_PAGE: i32 = 132;
+// A Gestures or Buttons group's page arrows, when its rows take more than one page (arg: -1 back, 1 on).
+const H_BIND_PAGE: i32 = 133;
 // 2.1.0-beta.2: Settings' Wi-Fi button, and its submenu's rows: the radio (arg: WIFI_*), a saved network
 // (arg: its row, an index of WifiSheet.rows). (Numbered apart from the ids other work of the same release
 // adds after 97.)
@@ -477,6 +479,8 @@ pub struct LibraryState {
     // press).
     buttons_group: i32,
     learn_row: i32,
+    /// The page a Gestures or Buttons group shows when its rows take more than one (ui_row_page).
+    bind_page: i32,
     learn_step: i32,
     learn_at: u32,
     // The Gestures sheet shares the action rows and binding descriptor with Buttons, while its
@@ -767,12 +771,16 @@ fn home_apps_of(s: &Settings, installed: &[crate::widgetpkg::WidgetInstall]) -> 
 }
 
 /// cols, rows, cw, ch for a screen aw x ah. The covers are portrait (4:3) and the labels sit under
-/// them, so a page shows fewer, taller cards than the old square grid.
+/// them, so a page shows fewer, taller cards than the old square grid. Upright the cards are two rows: on a
+/// screen too short for two rows of 4:3 covers (one smaller than the Scribe's) the covers are cut down to
+/// fit two, as sideways they are cut down to fit one, the cards ending a gap above the foot rule.
 fn grid_geom(aw: i32, ah: i32) -> (i32, i32, i32, i32) {
     let cols = if aw > ah { 5 } else { 4 };
     let cw = (aw - margin() * (cols + 1)) / cols;
     let avail = ah - grid_top() - bottom_h();
-    let max_cover = (avail - margin() - card_label_h()).max(ui_px(200.0));
+    let fit_rows = if aw > ah { 1 } else { 2 };
+    let room = foot_rule_y(aw, ah) - gui_gap() - grid_top();
+    let max_cover = ((room - (fit_rows - 1) * margin()) / fit_rows - card_label_h()).max(ui_px(200.0));
     let th = (cw * 4 / 3).min(max_cover);
     let ch = th + card_label_h();
     let mut rows = avail / (ch + margin());
@@ -2342,6 +2350,16 @@ fn draw_card(c: &mut Canvas, s: &mut LibraryState, dpi: f32, r: Rect, idx: usize
                 nb.npages(),
                 &day
             );
+            // Still too long (the narrower card of a screen smaller than the Scribe's): the smaller size, else
+            // the date alone.
+            if font_measure(FontFace::Regular, ls, &line2) > lr.w {
+                let fs = font_fit_px(FontFace::Regular, ls, ls * 0.8, &line2, lr.w);
+                if fs > 0.0 {
+                    ls = fs;
+                } else {
+                    line2 = day;
+                }
+            }
         }
     }
     font_draw_left(c, FontFace::Regular, ls, lr, &line2, 60);
@@ -6249,6 +6267,7 @@ fn draw_bind_sheet(a: &mut App, kind: BindKind) {
             None => tr(kind.title).to_string(),
         };
         draw_settings_menu(a, &title, &rows);
+        lib(a).bind_page = 0; // (a group opens from here at its first page)
     } else {
         draw_bind_group(a, kind, group as usize);
     }
@@ -6263,8 +6282,28 @@ fn draw_bind_group(a: &mut App, kind: BindKind, group: usize) {
     hits_add(&mut lib(a).hits, page.close, H_SETTINGS_CLOSE, 0);
     let in_ = page.content;
     let gap = ui_px(14.0);
-    let rh = ((in_.h - (n - 1).max(0) * gap) / n.max(1)).clamp(ui_px(90.0), ui_px(140.0));
-    for i in 0..n as usize {
+    let min_h = ui_px(90.0);
+    // Every row on the page while they all fit at 90 px; a group longer than the page has room for (Tools'
+    // 12 rows sideways on a screen smaller than the Scribe's) is paged as Settings' submenus are
+    // (ui_row_page), never cut off at the screen's edge.
+    let (rects, first) = if n * min_h + (n - 1).max(0) * gap <= in_.h {
+        let rh = ((in_.h - (n - 1).max(0) * gap) / n.max(1)).clamp(min_h, ui_px(140.0));
+        ((0..n).map(|i| Rect::new(in_.x, in_.y + i * (rh + gap), in_.w, rh)).collect::<Vec<_>>(), 0)
+    } else {
+        let list = ui_row_page(in_, n as usize, lib(a).bind_page, ui_px(140.0), min_h);
+        lib(a).bind_page = list.page;
+        ui_row_pager(&mut a.screen, &list);
+        if list.page > 0 {
+            hits_add(&mut lib(a).hits, list.prev, H_BIND_PAGE, -1);
+        }
+        if list.page + 1 < list.pages {
+            hits_add(&mut lib(a).hits, list.next, H_BIND_PAGE, 1);
+        }
+        (list.rows, list.first)
+    };
+    for (k, row_rect) in rects.into_iter().enumerate() {
+        let i = first + k;
+        let rh = row_rect.h;
         let r = binding_row_at(kind, group, i).unwrap();
         let learning = kind.modal == BUTTONS.modal
             && lib(a).buttons_group == group as i32
@@ -6283,7 +6322,6 @@ fn draw_bind_group(a: &mut App, kind: BindKind, group: usize) {
         } else {
             None
         };
-        let row_rect = Rect::new(in_.x, in_.y + i as i32 * (rh + gap), in_.w, rh);
         let App { screen: c, lib, .. } = a;
         draw_bind_row(
             c,
@@ -9505,6 +9543,12 @@ fn act(a: &mut App, h: &Hit) {
             s.learn_at = now_ms();
             redraw(a, RefreshMode::Ui);
         }
+        H_BIND_PAGE => {
+            let s = lib(a);
+            s.bind_page += h.arg;
+            s.learn_row = -1; // (the row learning goes off the page)
+            redraw(a, RefreshMode::Ui);
+        }
         H_BUTTONS_RESET => {
             let cp = buttons_pads_path(a);
             let _ = std::fs::remove_file(&cp);
@@ -12330,6 +12374,10 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_GESTURE_GROUP => "gestures.group.", H_GESTURE_ROW => "gestures.row.",
                 H_BUTTON_GROUP => "buttons.group.", H_BUTTON_ROW => "buttons.row.",
                 H_BUTTONS_DONE => "done", H_BUTTONS_RESET => "buttons.reset",
+                H_BIND_PAGE => match (s.modal == Modal::Buttons, hit.arg < 0) {
+                    (true, true) => "buttons.page.prev", (true, false) => "buttons.page.next",
+                    (false, true) => "gestures.page.prev", (false, false) => "gestures.page.next",
+                },
                 H_PAPER => "paper.", H_PAPER_CUSTOM => "paper.custom", H_PAPER_MORE => "paper.more", H_NEW_RENAME => "new.rename", H_NEW_FILE => "new.file",
                 H_EXIT_YES => "exit.yes", H_EXIT_NO => "exit.no",
                 H_MERGE_INTO => "merge.into", H_MERGE_BOTH => "merge.both",

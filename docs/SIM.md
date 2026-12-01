@@ -430,7 +430,11 @@ Use `library.ui_at.X.Y` to check a candidate hit before depending on it. Its
 values include `pair-menu` (Settings' Pair), `gestures`, `updates`, `done`, `settings.back`, `gestures.master`,
 `gestures.group.NAME`, `gestures.row.N`, `gestures.reset`, `gestures.reset.confirm`,
 `gestures.reset.cancel`, `record.use`, `record.retry`, `record.disable` and `record.cancel`. This is a hit-test
-probe, not a coordinate locator; existing unrelated coordinates above remain as documented.
+probe, not a coordinate locator; existing unrelated coordinates above remain as documented. A group whose rows
+do not all fit the page at 90 px (Tools sideways on a screen smaller than the Scribe's, #364) is paged as
+Settings' submenus are: its arrows are `gestures.page.prev` and `gestures.page.next` (`buttons.page.prev` and
+`buttons.page.next` on the Buttons sheet), a row keeps its number N on every page, and an arrow stops a Buttons
+row learning (z_small364_2_tools).
 
 **Recording a gesture in a scenario.** Open Settings > Controls > Gestures and a group; verify each
 candidate tap with `library.ui_at.X.Y`. Tap an action, expect `library.gestures.learning`
@@ -670,6 +674,7 @@ shows what the app holds.
 | `editor.picking` | `new` while the Pages view picks where a new link goes (Link to...'s Choose from the pages...), else empty (it no longer reads `had`: a link held on opens the long-press card) |
 | `editor.link_mode` | `1` while the link-making strip is up (after Add a link: armed, or drawing the lasso), else `0` |
 | `editor.strip` | `new` while the strip is up for a new link (armed or drawing the lasso), `redraw` while it is up for the card's Redraw the area, else `0` |
+| `editor.strip_clear` | while the strip is up: `1` when it stays off the toolbar, `0` when it is over it (whatever shape the toolbar takes: one column or two); empty with no strip (#364) |
 | `editor.lasso` | how many points the lasso being drawn holds (at most 4096), `0` otherwise |
 | `editor.link_area` | the area a new link waits to be given a target for (from the lasso's lift to the pick), `x y w h` in page px; empty otherwise |
 | `editor.undo_kind`, `editor.redo_kind` | the kind of step an undo (a redo) of the open page would apply: `add`, `erase`, `paper`, `clear` or `link`; empty for none |
@@ -868,7 +873,9 @@ so is `make l10n-check`'s run of tests/scenarios/y_all_screens.qs, which visits 
 ### Making links
 
 Add a link (`key 38 0`, the Index's Add a link, or the Links bar's New link) shows the strip along the bottom
-(upright at y 2330 to 2460, its Cancel 260 x 100 at x 1565, centre 1695 2395), and the next pen contact on the page
+(upright at y 2330 to 2460, its Cancel 260 x 100 at x 1565, centre 1695 2395; where the toolbar comes down to it,
+sideways or on a screen shorter than the Scribe's, it ends 20 px short of the toolbar, on its side with more room,
+its Cancel at its right end: z_small364_3_link_strip), and the next pen contact on the page
 draws the dashed lasso around the link's area: a `pen line` (or `pen down`, `pen move` lines and `pen up`) is that
 lasso, never ink, whatever the tool. Its box is the area (`editor.link_area`), unless it is under 5 mm both ways (a
 `pentap`): then the strip stays and says so. At the lift Link to... opens: "Where does the link go?" with the chips

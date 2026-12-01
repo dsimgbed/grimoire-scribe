@@ -7274,11 +7274,38 @@ fn lm_bounds(a: &App) -> Rect {
 }
 
 /// The strip while a link is being made (6.3): along the bottom, 20 px in from the sides and above the edge.
-/// Above the clock corner when it is at the bottom (rule 12: it never meets the corner's zone).
+/// Above the clock corner when it is at the bottom (rule 12: it never meets the corner's zone). Beside the
+/// panel when the panel comes down to it (a screen shorter than the Scribe's, or sideways), on the side with
+/// more room, so its buttons stay in reach; over it only when neither side holds the strip's Cancel and its line.
 fn strip_rect(a: &App) -> Rect {
     let h = ui_px(130.0);
-    Rect { x: ui_px(20.0), y: dock_bottom_y(a) - h, w: a.w - ui_px(40.0), h ,
+    let r = Rect { x: ui_px(20.0), y: dock_bottom_y(a) - h, w: a.w - ui_px(40.0), h };
+    let p = ed_ref(a).panel;
+    if rect_is_empty(p) || !rect_overlaps(r, p) {
+        return r;
     }
+    let gap = ui_px(20.0);
+    let left = p.x - gap - r.x;
+    let right = r.x + r.w - (p.x + p.w + gap);
+    let least = ui_px(260.0) + ui_px(15.0) + 2 * ui_px(32.0) + ui_px(400.0); // Cancel, and room for its line
+    if left >= right && left >= least {
+        Rect { w: left, ..r }
+    } else if right > left && right >= least {
+        Rect { x: p.x + p.w + gap, w: right, ..r }
+    } else {
+        r
+    }
+}
+
+/// Where the strip was and where it is now, when the panel's moving or folding moved it (strip_rect): drawn
+/// again with the panel's own change. Empty when no strip is up, or it stayed.
+fn strip_moved(a: &App) -> Rect {
+    let s = ed_ref(a);
+    if s.lm.state != LmState::Armed && s.lm.state != LmState::Lasso {
+        return RECT_EMPTY;
+    }
+    let now = strip_rect(a);
+    if now == s.lm.strip { RECT_EMPTY } else { rect_union(s.lm.strip, now) }
 }
 
 /// The strip's Cancel: 260 x 100 at its right, 15 px in.
@@ -7314,7 +7341,8 @@ fn draw_strip(a: &mut App, r: Rect) {
         } else {
             tr("Draw around what links.")
         };
-        font_draw_left(c, FontFace::Bold, ui_text_size(), text, line, 0);
+        // (beside the panel a longer language's line takes a smaller size, then two lines)
+        ui_text(c, FontFace::Bold, ui_text_size(), ui_small_size(), text, line, 2, false, 0);
         ui_button(c, cancel, IconKind::None, tr("Cancel"), if pressed { ButtonStyle::Selected } else { ButtonStyle::Plain },
         );
         a.screen.clip = clip;
@@ -9007,6 +9035,7 @@ fn black_and_white(c: &mut Canvas, r: Rect) {
 fn move_panel_to(a: &mut App, x: i32, y: i32, m: RefreshMode) {
     let old = ed(a).panel;
     ed(a).panel = panel_rect_at(a, x, y);
+    let old = rect_union(old, strip_moved(a)); // (the link strip beside it follows)
     compose(a, old);
     draw_panel_over(a);
     let p = ed(a).panel;
@@ -9028,6 +9057,7 @@ fn set_collapsed(a: &mut App, c: bool) {
     // Collapse toward the top-right corner of where the panel was (and expand from there).
     let x = if c { old.x + old.w - box_() } else { old.x + old.w - pw() };
     ed(a).panel = panel_rect_at(a, x, old.y);
+    let old = rect_union(old, strip_moved(a)); // (the link strip beside it follows)
     compose(a, old);
     draw_panel_over(a);
     let p = ed(a).panel;
@@ -14381,6 +14411,12 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // The strip: 0, or new while it is up for a new link, redraw for the card's Redraw the area.
         let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
         csnprintf!(out, cap, "%s", if !on { "0" } else if s.lm.redraw.is_some() { "redraw" } else { "new" });
+    } else if key == "strip_clear" {
+        // While the strip is up: 1 when it stays off the toolbar (strip_rect), 0 when it is over it; empty
+        // with no strip. A script's check that holds whatever shape the toolbar takes (#364).
+        let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
+        let clear = rect_is_empty(s.panel) || !rect_overlaps(s.lm.strip, s.panel);
+        csnprintf!(out, cap, "%s", if !on { "" } else if clear { "1" } else { "0" });
     } else if key == "quicksize" {
         // The quick sizes card: the tool's name while it is up, 0 closed.
         if s.open && s.qs.open {
