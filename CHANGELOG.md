@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.0 (unreleased)
+
+<!-- RELEASE-PLACEHOLDER (2.4.0): what 2.4.0 brings after 2.3.0 (nebuff's Polish and Japanese texts, fixes, new features), one entry each in plain words, then delete this line. -->
+
 ## 2.3.0 (2026-11-30)
 
 - The first stable release of 2.3: 2.3.0-beta.2, now on the stable channel too (KPM 2.3.9999; a preview
