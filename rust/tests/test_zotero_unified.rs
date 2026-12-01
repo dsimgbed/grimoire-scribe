@@ -1146,6 +1146,7 @@ sys.exit(2)
         assert_eq!(books.len(), 1, "one notebook per attachment");
         let id = books[0].id.as_str().to_string();
         check!(books[0].name.as_str() == KUHN_TITLE);
+        check!(books[0].folder.is_empty()); // (no Library folder open: the top)
         check!(books[0].npages() == 2);
         check!(probe(a, "editor.notebook_id") == id);
         check!(probe(a, "editor.page") == "1" && probe(a, "editor.pages") == "2");
@@ -1194,6 +1195,13 @@ sys.exit(2)
         let dest = bridge.join("files").join("ATTCLOUD1").join("cloud001.pdf");
         std::fs::write(zk_home.join("cloud_source.pdf"), paper(CLOUD_TITLE, "Ashish Vaswani et al., 2017")).unwrap();
 
+        // A Library folder open: the Zotero import goes into it, as the Library's own import does.
+        assert_eq!(store_add_folder("Papers"), 0);
+        app_switch(a, ScreenId::Library);
+        app_flush(a);
+        tap(a, "folder.Papers");
+        check!(probe(a, "library.folder") == "Papers");
+
         // Offline: the Library stays, the error is said without the secret.
         set_mock_mode(zk_home, "offline");
         let _ = take_invocations(zk_home);
@@ -1229,7 +1237,17 @@ sys.exit(2)
         let src = zotero_source_load(&id).expect("fetched PDF is bound");
         check!(src.item_key == "CLOUD001" && src.attachment_key == "ATTCLOUD1");
         check!(src.title == CLOUD_TITLE && src.pages.len() == 2 && src.pages[1].rotation == 90);
+        let books = notebooks();
+        let fetched = books.iter().find(|b| b.id.as_str() == id);
+        check!(fetched.is_some_and(|b| b.folder.as_str() == "Papers"));
+        // (the notebook already imported at the top is not moved)
+        let kuhn = books.iter().find(|b| b.name.as_str() == KUHN_TITLE);
+        check!(kuhn.is_some_and(|b| b.folder.is_empty()));
         to_library(a);
+        check!(probe(a, "library.folder") == "Papers");
+        check!(library_back(a));
+        app_flush(a);
+        check!(probe(a, "library.folder").is_empty());
     }
 
     fn fallback_to_zotero(a: &mut App, zk_home: &Path) {

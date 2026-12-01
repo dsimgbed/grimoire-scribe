@@ -2341,7 +2341,9 @@ fn zotero_begin_pdf_import(
         return;
     };
     let nb_title = crate::zotero_sync::zotero_clean_notebook_title(&item, &info);
-    match crate::pdfimport::pdf_import_queue(&sp, Some(&nb_title), None, a.dpi) {
+    // (into the Library folder open now, as the Library's own import; the top when none)
+    let folder = crate::library::library_current_folder(a);
+    match crate::pdfimport::pdf_import_queue(&sp, Some(&nb_title), folder.as_deref(), a.dpi) {
         crate::pdfimport::Queued::Started(job_id) => {
             let st = "Importing PDF into Grimoire...";
             a.zotero_import = Some(ZoteroPendingImport {

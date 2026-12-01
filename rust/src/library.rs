@@ -8018,6 +8018,15 @@ pub fn library_shows_folder(a: &App, folder: &str) -> bool {
         && a.lib.as_deref().is_some_and(|s| s.modal == Modal::None && !s.files.open && !s.map.open && !s.map_picker.open && s.cur_folder.as_str() == folder)
 }
 
+/// The Library folder open now (the one a new notebook goes into), None for the top or no Library: a Zotero
+/// item's PDF imports into it (app.rs), as the Library's own import does (files_result).
+pub(crate) fn library_current_folder(a: &App) -> Option<String> {
+    a.lib
+        .as_deref()
+        .filter(|s| !s.cur_folder.is_empty())
+        .map(|s| s.cur_folder.as_str().to_string())
+}
+
 /// The folder of the Templates sheet in front over New notebook (the picker not over it), or Grimoire's fonts for
 /// the Font sheet in front, in the Library or over a notebook's page (Settings opened from the editor, which reads
 /// the folder again too), None for none: a copy into it that ends is shown there, with no toast (app.rs).
@@ -11108,6 +11117,20 @@ mod tests {
         lib(&mut a).map_picker.open = false;
         a.settings.pinch_zoom = false;
         assert!(!library_touch_view(&a).zoom_ok, "Pinch zoom off");
+        a.lib = None;
+    }
+
+    // A Zotero item's PDF imports into the Library folder open now: None (the top) with no Library or at its top.
+    #[test]
+    fn current_folder_is_the_open_one_or_none_at_the_top() {
+        let mut a = App::default();
+        assert_eq!(library_current_folder(&a), None, "no Library");
+        a.lib = Some(Box::default());
+        assert_eq!(library_current_folder(&a), None, "the top");
+        lib(&mut a).cur_folder.set("School/2026");
+        assert_eq!(library_current_folder(&a).as_deref(), Some("School/2026"));
+        lib(&mut a).cur_folder.clear();
+        assert_eq!(library_current_folder(&a), None, "back at the top");
         a.lib = None;
     }
 
