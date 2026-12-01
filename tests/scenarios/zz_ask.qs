@@ -92,3 +92,39 @@ expect editor.ask.ask is enabled
 expect editor.ask.rows.pages is Pages: All pages with new marks (1)
 shot sheet-one-new
 tap panel ask.cancel
+# An answer that lands while the Pages view is up goes in only once it is closed: what the view ticked is kept by
+# page index, and an insert before it would move the ticks onto other pages.
+tap panel ask
+expect editor.ask.pages is new-marks
+tap panel ask.ask
+expect toast is Asking Gemini…
+pentap panel pages
+wait 400
+expect editor.modal is pages
+tap panel pages.multi
+tap panel pages.page.5
+expect editor.ticked is 1
+waitbg
+expect toast is Gemini's answers are ready
+expect editor.pages is 6
+expect editor.ticked is 1
+tap 125 95
+wait 600
+expect editor.modal is none
+expect editor.pages is 7
+expect toast is 1 answer page added
+# Nor mid stroke: a Check my notes answer waits for the pen to lift.
+tap panel ask
+tap panel ask.query
+expect editor.ask.query is check-notes
+tap panel ask.ask
+expect toast is Asking Gemini…
+pen down 700 1700 0.6
+pen move 800 1720 0.6
+expect editor.owner is draw pen
+waitbg
+expect editor.pages is 7
+pen move 900 1700 0.6
+pen up 1000 1720
+wait 600
+expect editor.pages is 8

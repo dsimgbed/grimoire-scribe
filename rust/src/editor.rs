@@ -157,10 +157,10 @@ pub(crate) enum Owner {
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 28] = [
+    const K: [&str; 28] = [ // fork: Ask
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "zotero", "zotero-bar", "ask",
+        "widgets", "widget", "zotero", "zotero-bar", "ask", // fork: Ask
     ];
     K[o as usize]
 }
@@ -5799,13 +5799,14 @@ fn close_notebook(a: &mut App) {
     bgimage_forget(None); // the notebook's pictures (up to 3 pages' worth) and its failures
 }
 
-/// Whether notebook `id` is the one the editor has open (in front or behind another screen): its notebook.ini is
-/// the editor's to write then.
-/// A finished Ask for notebook `id`: its answer put into it when it is the one open (Some), else left for its next open.
+/// A finished Ask for notebook `id`: its answer put into it when it is the one open and nothing is under way
+/// (Some), else left for a quiet moment (editor_tick) or the notebook's next open.
 pub fn editor_ask_apply(a: &mut App, id: &str) -> Option<Result<u32, String>> { // fork: Ask
-    editor_has_open(a, id).then(|| ask::ask_apply_open(a)) // fork: Ask
+    if editor_has_open(a, id) { ask::ask_apply_when_idle(a) } else { None } // fork: Ask
 }
 
+/// Whether notebook `id` is the one the editor has open (in front or behind another screen): its notebook.ini is
+/// the editor's to write then.
 pub fn editor_has_open(a: &App, id: &str) -> bool {
     a.ed.as_deref().is_some_and(|s| s.open && s.nb.id.as_str() == id)
 }
@@ -14731,6 +14732,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
         render_page_full(a);
         compose_all(a, RefreshMode::Ui);
     }
+    ask::ask_idle(a); // fork: Ask
     lm_say(a);
     touch_context(a);
 }

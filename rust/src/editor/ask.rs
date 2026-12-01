@@ -9,7 +9,7 @@ use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retry_queued, AskRequest};
 use crate::ai_sheet::*;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Whether the panel has the Ask button: 0 not asked yet, 1 no, 2 yes. Found when first needed and again at each
 /// notebook open (the key may have been added since).
@@ -100,11 +100,49 @@ pub(super) fn ask_result(a: &mut App, r: AskResult, d: Rect) {
     }
 }
 
+/// Set when a finished answer could not go in because the editor was busy or a view was up: `ask_idle` puts it
+/// in at the next quiet moment.
+static ASK_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Whether answer pages may be put into the open notebook now: no stroke or gesture is under way, and no sheet
+/// or view is up. The pages go in before later pages, and what the Pages view ticked, the Links bar's peek
+/// and the Ask sheet's own page are all kept by page index, which an insert would move from under them.
+pub(super) fn ask_can_apply(a: &App) -> bool {
+    a.ed.as_deref().is_some_and(|s| !editor_busy(a) && !sheet_open(s))
+}
+
+/// A finished answer of the open notebook: put in now when `ask_can_apply`, else left (it is kept in its result
+/// file) for `ask_idle`. Some(result) when it tried, None when it waits.
+pub(super) fn ask_apply_when_idle(a: &mut App) -> Option<Result<u32, String>> {
+    if !ask_can_apply(a) {
+        ASK_DEFERRED.store(true, Ordering::Relaxed);
+        return None;
+    }
+    Some(ask_apply_open(a))
+}
+
+/// editor_tick: an answer that waited for a quiet moment goes in once there is one.
+pub(super) fn ask_idle(a: &mut App) {
+    if !ASK_DEFERRED.load(Ordering::Relaxed) || !ask_can_apply(a) {
+        return;
+    }
+    ASK_DEFERRED.store(false, Ordering::Relaxed);
+    match ask_apply_open(a) {
+        Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
+        Ok(_) => {}
+        Err(e) => {
+            qlog!("ask: could not add the answers: %s", e.as_str());
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Gemini's answers came but could not be put into the notebook (the storage may be full); they are kept and tried again when the notebook is opened.
+            app_toast(a, tr("Ask: couldn't add the answers, will retry"), 6000);
+        }
+    }
+}
+
 /// Queues the job and says so until the result's toast replaces it. An earlier answer still waiting to be put
 /// in is put in first (ai_queue refuses while one waits).
 fn ask_submit(a: &mut App, req: &AskRequest) {
     let env = ai_env();
-    if let Ok(n) = ask_apply_open(a) {
+    if let Some(Ok(n)) = ask_apply_when_idle(a) {
         if n > 0 {
             app_toast(a, &ai_added_message(n), 3000);
         }
@@ -146,7 +184,7 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
         s.nb.last_page = s.index;
         s.pv.current = s.index;
         nav_load(s.nb.id.as_str(), &mut s.nav);
-        s.boxes.stale = true;
+        migration_reset(s); // (as after any nav_load that drops what memory held: the links are the file's again)
         s.changed = true;
     }
     let id = s.nb.id.as_str().to_string();
@@ -236,6 +274,11 @@ const BADGE_HIT_MM: f32 = 9.0;
 /// A tap in the top of an answer page this high goes back to the page it answers.
 const BACK_MM: f32 = 20.0;
 
+/// The answer page badge `n` leads to, when the notebook still has it.
+fn badge_page(st: &NotebookAnswers, nb: &NotebookInfo, n: u32) -> Option<u32> {
+    st.items.iter().find(|it| it.n == n).map(|it| it.answer_page_id).filter(|id| nb.page_ids.contains(id))
+}
+
 /// The answered marks' numbered badges on the open page, over the strokes (never into them).
 pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
     if !ask_on() {
@@ -247,7 +290,8 @@ pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
         return;
     }
     let (pw, ph, dpi) = (s.pgw, s.pgh, a.dpi);
-    let rects = with_answers(s.nb.id.as_str(), |st| badge_rects(st, pid, pw, ph, dpi)).unwrap_or_default();
+    // (a badge whose answer page is gone from the notebook is not shown: a tap on it would lead nowhere)
+    let rects = with_answers(s.nb.id.as_str(), |st| badge_rects(st, pid, pw, ph, dpi).into_iter().filter(|(n, _)| badge_page(st, &s.nb, *n).is_some()).collect::<Vec<_>>()).unwrap_or_default();
     if rects.is_empty() {
         return;
     }
@@ -279,7 +323,8 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
     }
     let s = ed_ref(a);
     let pid = s.open_pid();
-    if !s.open || pid == 0 {
+    // (a tap while a selection is up belongs to the selection, as it does for a Zotero badge)
+    if !s.open || pid == 0 || s.sel.state != crate::editor::select::SelState::Off {
         return false;
     }
     let (pw, ph, dpi) = (s.pgw, s.pgh, a.dpi);
@@ -291,7 +336,7 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
             let grow = ((hit - sr.w.min(sr.h)) / 2).max(0);
             let sr = rect_inflate(sr, grow);
             let on = rect_contains(sr, x as i32, y as i32);
-            on.then(|| st.items.iter().find(|it| it.n == n).map(|it| it.answer_page_id)).flatten()
+            on.then(|| badge_page(st, &s.nb, n)).flatten()
         })
     })
     .flatten();

@@ -55,7 +55,7 @@ pub fn send_read_token(send_dir: &Path) -> Result<String, SendError> {
     Ok(t.to_string())
 }
 
-pub use crate::net_curl::base64_encode_to;
+pub use crate::net_curl::base64_encode_to; // fork: Ask
 
 /// Text safe to log or show: the token replaced by `***`, at most 160 characters.
 pub fn gh_scrub(text: &str, token: &str) -> String {
