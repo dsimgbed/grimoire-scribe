@@ -232,7 +232,25 @@ pub fn test_status(s: Option<crate::status::SystemStatus>) {
 /// The wall clock, unix seconds: what the corner shows (the simulator's script can set it).
 #[inline]
 pub fn sys_wall_clock() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_WALL_CLOCK.get() {
+        return t;
+    }
     active().sys_wall_clock()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A unit test's clock in place of the platform's, on that test's thread alone (`test_wall_clock`).
+    static TEST_WALL_CLOCK: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// Unit tests: `sys_wall_clock` answers `t` on this thread until it is called again with None (the
+/// platform's clock again), as a script's `clock` line holds the simulator's: for a test that
+/// compares drawn status bars, which show the minute (#371).
+#[cfg(test)]
+pub fn test_wall_clock(t: Option<i64>) {
+    TEST_WALL_CLOCK.set(t);
 }
 /// Which of the device's services Grimoire looks after itself here (`Services`).
 #[inline]
