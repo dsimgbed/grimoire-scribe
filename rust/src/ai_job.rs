@@ -35,6 +35,8 @@ pub struct AskRequest {
     pub pages: PagesSel,
     pub context: ContextLevel,
     pub web: bool,
+    /// the reader's typed prompt (the `typed` query only); empty: none
+    pub instruction: String,
 }
 
 /// One answer picture to put in the notebook. `after_page_id` is the page it goes after (0: before the first
@@ -204,16 +206,18 @@ pub fn ai_write_request(env: &AiEnv, r: &AskRequest) -> i32 {
     if !id_ok(&r.nb_id) {
         return -1;
     }
-    write_kv(
-        &job_file(env, &r.nb_id, "req"),
-        &[
-            kv("at", r.at_page_id.to_string()),
-            kv("preset", r.preset_id.clone()),
-            kv("pages", pages_name(r.pages)),
-            kv("context", context_name(r.context)),
-            kv("web", if r.web { "on" } else { "off" }),
-        ],
-    )
+    let mut lines = vec![
+        kv("at", r.at_page_id.to_string()),
+        kv("preset", r.preset_id.clone()),
+        kv("pages", pages_name(r.pages)),
+        kv("context", context_name(r.context)),
+        kv("web", if r.web { "on" } else { "off" }),
+    ];
+    // (hex: the text may hold `=`, newlines or any script, none of which the one-line file format keeps)
+    if !r.instruction.is_empty() {
+        lines.push(kv("instruction", hex_encode(&r.instruction)));
+    }
+    write_kv(&job_file(env, &r.nb_id, "req"), &lines)
 }
 
 /// The request of notebook `nb_id`, None when there is none or it is damaged.
@@ -241,6 +245,7 @@ pub fn ai_read_request(env: &AiEnv, nb_id: &str) -> Option<AskRequest> {
         pages,
         context,
         web: kv_get(&kv, "web")? == "on",
+        instruction: kv_get(&kv, "instruction").and_then(hex_decode).unwrap_or_default(),
     })
 }
 
@@ -818,7 +823,16 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     for w in &warns {
         qlog!("ask: %s", w.as_str());
     }
-    let preset = presets.iter().find(|p| p.id == req.preset_id).ok_or_else(|| fail("setup", format!("no query \"{}\"", req.preset_id)))?;
+    let typed;
+    let preset = if req.preset_id == TYPED_ID {
+        if clean_instruction(&req.instruction).is_empty() {
+            return Err(fail("setup", "no typed prompt"));
+        }
+        typed = typed_preset(&req.instruction);
+        &typed
+    } else {
+        presets.iter().find(|p| p.id == req.preset_id).ok_or_else(|| fail("setup", format!("no query \"{}\"", req.preset_id)))?
+    };
     let mut nb = Box::<NotebookInfo>::default();
     if store_load_info(nb_id, &mut nb) != 0 {
         return Err(fail("setup", "cannot open the notebook"));

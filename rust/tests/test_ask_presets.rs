@@ -380,6 +380,20 @@ fn prompt_schema_is_valid_json() {
     check!(json_get(text, &toks, ip, "id") > 0 && json_get(text, &toks, ip, "text") > 0);
 }
 
+fn typed_preset_wraps_text() {
+    let t = typed_preset("compare this with chapter 2");
+    check!(t.id == TYPED_ID && TYPED_ID == "typed" && t.label == "Typed prompt");
+    check!(t.output == OutputKind::Marks && t.pages == PagesSel::ThisPage && t.context == ContextLevel::Nearby && t.web);
+    check!(t.placement == Placement::After && t.model.is_none() && t.thinking.as_deref() == Some("medium"));
+    check!(t.prompt.contains("compare this with chapter 2") && t.prompt.contains(MARKS_JSON_RULES));
+    check!(t.prompt == own_preset_prompt("compare this with chapter 2"));
+    check!(!preset_is_own(&t));
+    // one line, cut to 1000 characters
+    let long = "x".repeat(1200);
+    check!(typed_preset(&long).prompt == own_preset_prompt(&"x".repeat(1000)));
+    check!(typed_preset("  a\nb\r\nc  ").prompt == own_preset_prompt("a b c"));
+}
+
 #[test]
 fn test_ask_presets() {
     run!(defaults_parse_clean);
@@ -402,5 +416,6 @@ fn test_ask_presets() {
     run!(my_sections_reserved_in_queries);
     run!(preset_name_prefill);
     run!(prompt_schema_is_valid_json);
+    run!(typed_preset_wraps_text);
     done();
 }

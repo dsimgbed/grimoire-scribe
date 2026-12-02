@@ -313,7 +313,7 @@ fn choose_query(s: &mut AskSheet, id: &str) -> bool {
 
 fn request(s: &AskSheet) -> Option<AskRequest> {
     let q = preset(s)?;
-    Some(AskRequest { nb_id: s.nb.id.as_str().to_string(), at_page_id: s.at_page_id, preset_id: q.id.clone(), pages: s.pages, context: s.context, web: s.web })
+    Some(AskRequest { nb_id: s.nb.id.as_str().to_string(), at_page_id: s.at_page_id, preset_id: q.id.clone(), pages: s.pages, context: s.context, web: s.web, instruction: String::new() })
 }
 
 fn act(s: &mut AskSheet, id: i32) -> AskResult {

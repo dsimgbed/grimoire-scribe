@@ -441,7 +441,7 @@ fn run_names_the_followup_page() {
     // page 3 is an answer page (to page 2) and the reader wrote on it
     draw_line(&nb, 2, 300.0);
     check!(answers_save(&env.ai_dir, "spain", &state(&[(3, 2)])) == 0);
-    let r = AskRequest { nb_id: "spain".into(), at_page_id: 3, preset_id: "explain-marks".into(), pages: PagesSel::NewMarks, context: ContextLevel::Nearby, web: false };
+    let r = AskRequest { nb_id: "spain".into(), at_page_id: 3, preset_id: "explain-marks".into(), pages: PagesSel::NewMarks, context: ContextLevel::Nearby, web: false, instruction: String::new() };
     check!(ai_write_request(&env, &r) == 0);
     let out = ai_run(&env, "spain", 1_797_336_000);
     let AskOutcome::Done { inserts, .. } = &out else {

@@ -184,7 +184,7 @@ fn the_cost_line_and_the_request() {
     ask_sheet_set(&mut s, "context", "section");
     ask_sheet_set(&mut s, "web", "off");
     let r = ask_sheet_set(&mut s, "ask", "");
-    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: 2, preset_id: "explain-marks".into(), pages: PagesSel::NewMarks, context: ContextLevel::Section, web: false }));
+    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: 2, preset_id: "explain-marks".into(), pages: PagesSel::NewMarks, context: ContextLevel::Section, web: false, instruction: String::new() }));
     check!(probe(&s, "state") == "closed" && ask_sheet_set(&mut s, "ask", "") == AskResult::None);
     // Cancel closes and asks nothing
     let mut s = open(&f, 3);
@@ -259,7 +259,7 @@ fn new_box_picks_handwritten() {
     put_boxes(&f, &[(pid, false, "")]);
     let mut s = open(&f, 1);
     let r = ask_sheet_set(&mut s, "ask", "");
-    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: pid, preset_id: "handwritten".into(), pages: PagesSel::ThisPage, context: ContextLevel::Nearby, web: true }));
+    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: pid, preset_id: "handwritten".into(), pages: PagesSel::ThisPage, context: ContextLevel::Nearby, web: true, instruction: String::new() }));
 }
 
 fn count_line_ignores_boxes_of_missing_pages() {

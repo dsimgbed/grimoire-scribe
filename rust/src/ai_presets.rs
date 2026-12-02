@@ -11,6 +11,8 @@ pub const AI_SETTINGS_FILE: &str = "settings.ini";
 pub const MY_QUERIES_FILE: &str = "my_queries.ini";
 /// The built-in query that follows the instructions the reader handwrote in PROMPT boxes.
 pub const HANDWRITTEN_ID: &str = "handwritten";
+/// The id of the one-off query the reader types on the Ask sheet (built from the request's text, never saved).
+pub const TYPED_ID: &str = "typed";
 /// Own presets' ids start with this; queries.ini may not use it.
 const MY_PREFIX: &str = "my-";
 const MY_LABEL_MAX: usize = 40;
@@ -516,6 +518,12 @@ pub fn handwritten_preset() -> Preset {
     marks_preset(HANDWRITTEN_ID, "Handwritten prompt", HANDWRITTEN_PROMPT.to_string())
 }
 
+/// The one-off Typed prompt query: the reader's typed text as an own preset's instruction, made one line and cut
+/// as `my_preset_save` cuts it.
+pub fn typed_preset(instruction: &str) -> Preset {
+    marks_preset(TYPED_ID, "Typed prompt", own_preset_prompt(&clean_instruction(instruction)))
+}
+
 fn marks_preset(id: &str, label: &str, prompt: String) -> Preset {
     Preset {
         id: id.to_string(),
@@ -562,7 +570,7 @@ fn clean_label(label: &str) -> String {
 }
 
 /// An instruction as one line, cut to 1000 characters.
-fn clean_instruction(text: &str) -> String {
+pub(crate) fn clean_instruction(text: &str) -> String {
     let s: String = text
         .replace("\r\n", " ")
         .chars()

@@ -134,7 +134,7 @@ fn fx(tag: &str, ink: bool, replies: &[(&str, &str, &str, &str)]) -> Fx {
 }
 
 fn req(preset: &str, at_page_id: u32, pages: PagesSel, context: ContextLevel) -> AskRequest {
-    AskRequest { nb_id: "spain".into(), at_page_id, preset_id: preset.into(), pages, context, web: false }
+    AskRequest { nb_id: "spain".into(), at_page_id, preset_id: preset.into(), pages, context, web: false, instruction: String::new() }
 }
 
 fn explain() -> AskRequest {
@@ -889,7 +889,7 @@ fn queue_refuses_unapplied_result() {
 
 fn request_roundtrip_and_env() {
     let f = fx("req", false, &[]);
-    let r = AskRequest { nb_id: "spain".into(), at_page_id: 4, preset_id: "check-notes".into(), pages: PagesSel::Section, context: ContextLevel::WholeBook, web: true };
+    let r = AskRequest { nb_id: "spain".into(), at_page_id: 4, preset_id: "check-notes".into(), pages: PagesSel::Section, context: ContextLevel::WholeBook, web: true, instruction: String::new() };
     check!(ai_write_request(&f.env, &r) == 0);
     check!(ai_read_request(&f.env, "spain") == Some(r));
     check!(ai_read_request(&f.env, "nobody").is_none());
@@ -1296,6 +1296,51 @@ fn handwritten_run_with_no_box_makes_no_call() {
     check!(ai_result_message(&out, 0) == "Ask: no prompt box to follow");
 }
 
+const TYPED_REPLY: &str = r#"{"items":[
+ {"page":1,"box":[100,100,300,500],"quote":"","question":"compare this with chapter 2","answer":"Plain words.","source_kind":"background","sources":[]}],
+ "sources":[]}"#;
+
+fn typed_req(text: &str) -> AskRequest {
+    AskRequest { instruction: text.into(), ..req(TYPED_ID, 1, PagesSel::ThisPage, ContextLevel::Nearby) }
+}
+
+fn typed_request_round_trip() {
+    let f = fx("typed-rt", false, &[]);
+    let text = "Explain, = \"this\"\n\u{633}\u{644}\u{627}\u{645}";
+    check!(ai_queue(&f.env, &typed_req(text)));
+    let r = ai_read_request(&f.env, "spain").unwrap();
+    check!(r.instruction == text && r.preset_id == "typed");
+    // the file holds the text in hex, on one line
+    let file = std::fs::read_to_string(f.jobs().join("spain.req")).unwrap();
+    check!(file.lines().filter(|l| l.starts_with("instruction")).count() == 1 && !file.contains("Explain"));
+    // no text: no key, and a file without the key reads as empty
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(!std::fs::read_to_string(f.jobs().join("spain.req")).unwrap().contains("instruction"));
+    check!(ai_read_request(&f.env, "spain").unwrap().instruction.is_empty());
+}
+
+fn typed_run_sends_the_text() {
+    let f = fx("typed-run", false, &[(&reply(TYPED_REPLY), "200", "", "")]);
+    check!(ai_write_request(&f.env, &typed_req("compare this with chapter 2")) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Done { ref inserts, .. } if inserts.len() == 1));
+    let calls = f.calls();
+    check!(calls.len() == 1);
+    check!(log_field(&calls[0], "body").contains("compare this with chapter 2"));
+    let u = f.usage();
+    check!(u.lines().count() == 1 && u.split('\t').nth(1) == Some("typed"));
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(1));
+}
+
+fn typed_without_text_fails() {
+    let f = fx("typed-none", false, &[(&reply(TYPED_REPLY), "200", "", "")]);
+    check!(ai_write_request(&f.env, &typed_req("")) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Failed(ref m) if m.starts_with("setup")));
+    check!(f.calls().is_empty());
+}
+
 fn other_queries_leave_the_boxes_alone() {
     let f = fx("prompt-other", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
     put_box(&f);
@@ -1353,5 +1398,8 @@ fn test_ask_job() {
     run!(handwritten_run_with_no_box_makes_no_call);
     run!(other_queries_leave_the_boxes_alone);
     run!(request_roundtrip_and_env);
+    run!(typed_request_round_trip);
+    run!(typed_run_sends_the_text);
+    run!(typed_without_text_fails);
     done();
 }
