@@ -26,7 +26,7 @@ fn defaults_parse_clean() {
     check!(p[2].placement == Placement::BeforeDocument && p[2].web);
     check!(!p[3].web && p[3].placement == Placement::After);
     for x in &p {
-        check!(!x.prompt.is_empty() && x.prompt.len() < 3600);
+        check!(!x.prompt.is_empty() && x.prompt.len() < 4000);
         check!(x.prompt.contains("not sure"));
         // the language rule (the prompt wraps its lines): the reader's language, English by default; Arabic-script
         // words may be written in their own script, with a transliteration in brackets on first mention
@@ -95,13 +95,17 @@ fn pashto_preset() {
     // the tutor's three labelled parts for handwritten Pashto, in order, and what is left out for a printed word
     let at = |k: &str| flat.find(k).unwrap_or(usize::MAX);
     check!(at("\"Corrections:\"") < at("\"Standard version:\"") && at("\"Standard version:\"") < at("\"Answer:\"") && at("\"Answer:\"") != usize::MAX);
-    check!(flat.contains("add its simple meaning in brackets so they need no dictionary"));
+    check!(flat.contains("add its simple meaning in the same brackets after an equals sign, as in (mafkūra = idea), so they need no dictionary"));
     check!(flat.contains("their whole message rewritten in correct, standard literary Pashto"));
     check!(flat.contains("leave out Corrections and Standard version"));
     // Pashto is written in Pashto script, in Corrections and Standard version too, with a bracketed transliteration
     // (the key above) on first mention as a pronunciation aid
     check!(flat.contains("write all Pashto words, sentences, corrections and the standard version in Pashto script"));
-    check!(flat.contains("on first mention of a Pashto word or sentence add its transliteration in brackets") && flat.contains("pronunciation aid"));
+    check!(flat.contains("In each answer, on first mention of a Pashto word or sentence add its transliteration in round brackets right after it as a pronunciation aid"));
+    // Pashto letter forms, not Arabic ones; vowel marks only where needed; the quote copied as printed
+    check!(flat.contains("with Pashto letter forms (ی ې ۍ ئ, ک, ه, ټ ډ ړ ڼ ښ ږ ځ څ), never Arabic ي or ك."));
+    check!(flat.contains("Add vowel marks (zabar, zer, pesh) only where they tell two words apart or where the book prints them."));
+    check!(flat.contains("quote (the marked Pashto, in Pashto script, exactly as written in the book, including its marks, without correcting it)"));
     check!(!flat.contains("always write Pashto") && !flat.contains("never in Arabic script") && !flat.contains("cannot draw") && !flat.contains("Latin transliteration"));
     check!(flat.contains("professional, encouraging Pashto guide") && flat.contains("kind, patient and encouraging"));
     // the Pashto prompt names letters in script; the others may mention the rule but need no Arabic letters
