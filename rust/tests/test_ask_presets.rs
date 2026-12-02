@@ -98,6 +98,7 @@ fn pashto_preset() {
     check!(flat.contains("add its simple meaning in the same brackets after an equals sign, as in (mafkūra = idea), so they need no dictionary"));
     check!(flat.contains("their whole message rewritten in correct, standard literary Pashto"));
     check!(flat.contains("leave out Corrections and Standard version"));
+    check!(flat.contains("each starting on a new paragraph (after a blank line) with its label in bold (**Corrections:**)"));
     // Pashto is written in Pashto script, in Corrections and Standard version too, with a bracketed transliteration
     // (the key above) on first mention as a pronunciation aid
     check!(flat.contains("write all Pashto words, sentences, corrections and the standard version in Pashto script"));

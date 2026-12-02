@@ -656,7 +656,8 @@ prompt = Act as a professional, encouraging Pashto guide for a student who is le
   plural and oblique forms together.
   (2) Pashto the reader wrote by hand (a sentence to check, a question, a description, anything): if
   the handwriting is ambiguous, first state how you read it. Then the answer has three short
-  labelled paragraphs. \"Corrections:\" point out spelling, grammar and colloquial or non-standard
+  labelled paragraphs, each starting on a new paragraph (after a blank line) with its label in bold
+  (**Corrections:**). \"Corrections:\" point out spelling, grammar and colloquial or non-standard
   words in what they wrote, and give the standard form; whenever you replace a colloquial word with
   a literary one, add its simple meaning in the same brackets after an equals sign, as in
   (mafkūra = idea), so they need no dictionary; if all is correct,

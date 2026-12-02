@@ -643,6 +643,29 @@ fn punctuation_and_digits_in_rtl() {
     check!(find_at(&ink_cols(&p, 0, margin() + 260), &profile("3.14")).is_some());
 }
 
+/// A Pashto sentence quoted in an English line keeps its own end punctuation: the Arabic question mark (a
+/// right-to-left letter in Unicode) and a full stop before the closing guillemet or bracket are drawn at the
+/// Pashto run's left end, as in the same text alone, not after it on the right. Without a closer, a full stop
+/// after a Pashto word at the end of an English sentence stays on the right.
+fn quoted_pashto_keeps_its_punctuation() {
+    let head = profile("mmmm \u{ab}");
+    for (end, close) in [("\u{61f}", "\u{bb}"), (".", "\u{bb}"), (".", ")")] {
+        let quoted = format!("{MAFKURA} {GOOD}{end}");
+        let alone = profile(&quoted);
+        let md = format!("mmmm \u{ab}{quoted}{close}, wwww");
+        let p = page_of(&md);
+        check!(!has_missing_box(&p));
+        let cols = ink_cols(&p, 0, margin() + 260);
+        let line = &cols[cols.iter().position(|&b| b).unwrap()..=cols.iter().rposition(|&b| b).unwrap()];
+        check!(find_from(line, &alone, head.len().saturating_sub(4)).is_some());
+        check!(layout_text(&parse_light_markdown(&md), W, DPI) == vec![md.clone()]);
+    }
+    // an English sentence ending in a Pashto word: the word, then the full stop on its right
+    let line = profile(&format!("The word {MAFKURA}."));
+    let tail = [profile(MAFKURA), profile(".")];
+    check!(line.ends_with(&tail[1]) && find_at(&line, &tail[0]).is_some_and(|i| i + tail[0].len() < line.len()));
+}
+
 /// Pashto words, joined into a long paragraph.
 fn long_pashto() -> String {
     let words = [SENTENCE, MAFKURA, GOOD, "\u{6a9}\u{62a}\u{627}\u{628} \u{62f}\u{6d0}", "\u{685}\u{648}\u{6a9}\u{6d0} \u{6cc}\u{6d0}"];
@@ -776,6 +799,7 @@ fn test_ask_answers() {
     run!(rtl_paragraph_right_aligned);
     run!(mixed_line_order);
     run!(punctuation_and_digits_in_rtl);
+    run!(quoted_pashto_keeps_its_punctuation);
     run!(long_rtl_paragraph_wraps);
     run!(odd_input_never_panics);
     run!(arabic_lines_are_taller);

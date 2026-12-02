@@ -541,9 +541,9 @@ fn classify(c: char) -> Bidi {
         match c as u32 {
             // Arabic-Indic digits
             0x660..=0x669 | 0x6F0..=0x6F9 => Bidi::D,
-            // joiners and direction marks, the Arabic comma, semicolon, question mark and percent sign, the decimal and
-            // thousands separators, the ornate parentheses
-            0x200C..=0x200F | 0x61C | 0x60C | 0x61B | 0x61F | 0x66A..=0x66C | 0xFD3E | 0xFD3F => Bidi::N,
+            // joiners and direction marks, the Arabic comma and percent sign, the decimal and thousands separators,
+            // the ornate parentheses (the Arabic semicolon and question mark are right-to-left letters in Unicode: AL)
+            0x200C..=0x200F | 0x61C | 0x60C | 0x66A..=0x66C | 0xFD3E | 0xFD3F => Bidi::N,
             _ => Bidi::R,
         }
     } else if c.is_ascii_digit() {
@@ -553,6 +553,11 @@ fn classify(c: char) -> Bidi {
     } else {
         Bidi::N
     }
+}
+
+/// A closing guillemet, bracket or quotation mark (not the straight `"`, which opens quotes as well).
+fn is_closer(c: char) -> bool {
+    matches!(c, '\u{BB}' | ')' | ']' | '}' | '\u{203A}' | '\u{201D}')
 }
 
 /// A mark that stays inside a number between two digits (`3.14`, `1,000`, the Arabic decimal separator).
@@ -569,7 +574,10 @@ fn paragraph_is_rtl(text: &[char]) -> bool {
 /// Arabic-script letters are at level 1; Latin letters at 0, or 2 in a right-to-left paragraph; digits after
 /// an Arabic letter stay left to right at level 2 (after a Latin letter, or in a left-to-right paragraph, they
 /// are Latin letters); a run of neutrals (spaces, punctuation) between two characters of one direction takes
-/// it, any other takes the paragraph's. No explicit embeddings, overrides or isolates. Never panics.
+/// it, any other takes the paragraph's, except that in a left-to-right paragraph the punctuation after an
+/// Arabic letter and before a closing guillemet or bracket in the same run belongs to the quoted Arabic
+/// (`«... دی.»`: the full stop ends the Pashto sentence, at its left). No explicit embeddings, overrides or
+/// isolates. Never panics.
 fn resolve_levels(text: &[char], rtl: bool) -> Vec<u8> {
     let n = text.len();
     let mut cls: Vec<Bidi> = text.iter().map(|&c| classify(c)).collect();
@@ -609,6 +617,11 @@ fn resolve_levels(text: &[char], rtl: bool) -> Vec<u8> {
                 let after = if j == n { rtl } else { reads_rtl(cls[j]) };
                 let level = if before == after && before { 1 } else if before == after { left_to_right_level } else if rtl { 1 } else { 0 };
                 levels[i..j].fill(level);
+                if !rtl && i > 0 && cls[i - 1] == Bidi::R && level == 0 {
+                    if let Some(k) = (i..j).find(|&k| is_closer(text[k])) {
+                        levels[i..k].fill(1);
+                    }
+                }
                 i = j;
                 continue;
             }
