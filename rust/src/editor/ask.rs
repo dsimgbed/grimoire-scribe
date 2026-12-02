@@ -97,6 +97,20 @@ pub(super) fn ask_result(a: &mut App, r: AskResult, d: Rect) {
             compose_all(a, RefreshMode::Ui);
             ask_submit(a, &req);
         }
+        // (Task 6 starts box mode for DrawBox; for now it closes the sheet like Close)
+        AskResult::DrawBox => {
+            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
+            compose_all(a, RefreshMode::Ui);
+        }
+        AskResult::CloseWith(msg) => {
+            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
+            compose_all(a, RefreshMode::Ui);
+            app_toast(a, &msg, 3000);
+        }
+        AskResult::Toast(msg) => {
+            compose_all(a, RefreshMode::Ui);
+            app_toast(a, &msg, 4000);
+        }
     }
 }
 

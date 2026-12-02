@@ -4,6 +4,7 @@
 mod testlib;
 use grimoire::ai_job::*;
 use grimoire::ai_presets::*;
+use grimoire::ai_prompts::*;
 use grimoire::ai_sheet::*;
 use grimoire::prelude::*;
 use std::path::{Path, PathBuf};
@@ -190,11 +191,310 @@ fn the_cost_line_and_the_request() {
     check!(ask_sheet_set(&mut s, "cancel", "") == AskResult::Close && probe(&s, "state") == "closed");
 }
 
+// ---- prompt boxes, own presets ----
+
+/// Writes the notebook's boxes: (page id, asked, text). Returns their ids.
+fn put_boxes(f: &Fx, boxes: &[(u32, bool, &str)]) -> Vec<u32> {
+    let mut p = prompts_load(&f.env.ai_dir, "spain");
+    let mut ids = Vec::new();
+    for (page_id, asked, text) in boxes {
+        let id = prompts_add(&mut p, *page_id, [100, 100, 500, 300]);
+        let b = p.boxes.iter_mut().find(|b| b.id == id).unwrap();
+        b.asked = *asked;
+        b.text = text.to_string();
+        ids.push(id);
+    }
+    assert_eq!(prompts_save(&f.env.ai_dir, "spain", &p), 0);
+    ids
+}
+
+fn open_box(f: &Fx, at: i32, box_id: u32) -> AskSheet {
+    let mut s = AskSheet::default();
+    ask_sheet_setup_box(&mut s, &f.env, &f.nb, at, NOW, DPI, box_id);
+    s
+}
+
+fn disk_boxes(f: &Fx) -> Vec<PromptBox> {
+    prompts_load(&f.env.ai_dir, "spain").boxes
+}
+
+fn box_row_starts_box_mode() {
+    let f = fx("box-row", true, true);
+    let mut s = open(&f, 1);
+    check!(probe(&s, "view") == "main" && !s.box_mode);
+    check!(ask_sheet_set(&mut s, "box", "") == AskResult::DrawBox);
+    check!(probe(&s, "state") == "closed");
+}
+
+fn new_box_picks_handwritten() {
+    let f = fx("new-box", true, true);
+    let pid = f.nb.page_ids[1];
+    put_boxes(&f, &[(pid, false, "")]);
+    let s = open(&f, 1);
+    check!(probe(&s, "query") == "handwritten" && probe(&s, "pages") == "this-page");
+    check!(probe(&s, "line").starts_with("1 handwritten prompt on this page"));
+    check!(probe(&s, "line").contains("this month") && probe(&s, "ask") == "enabled");
+    // a box on another page does not pick it
+    let s = open(&f, 0);
+    check!(probe(&s, "query") == "explain-marks");
+    // two boxes: plural
+    put_boxes(&f, &[(pid, false, "")]);
+    let s = open(&f, 1);
+    check!(probe(&s, "line").starts_with("2 handwritten prompts on this page"));
+    // an asked box: the first query, and Handwritten has nothing to send
+    let f = fx("new-box-asked", true, true);
+    put_boxes(&f, &[(pid, true, "Explain this")]);
+    let mut s = open(&f, 1);
+    check!(probe(&s, "query") == "explain-marks");
+    check!(ask_sheet_set(&mut s, "query", "handwritten") == AskResult::Changed);
+    check!(probe(&s, "ask") == "disabled" && probe(&s, "line") == "No prompt box on this page");
+    check!(ask_sheet_set(&mut s, "ask", "") == AskResult::None && probe(&s, "state") == "open");
+    // no box at all: the same
+    let f = fx("new-box-none", true, true);
+    let mut s = open(&f, 1);
+    ask_sheet_set(&mut s, "query", "handwritten");
+    check!(probe(&s, "ask") == "disabled" && probe(&s, "line") == "No prompt box on this page");
+    // with a box, Ask sends the handwritten query as the rows stand
+    let f = fx("new-box-ask", true, true);
+    put_boxes(&f, &[(pid, false, "")]);
+    let mut s = open(&f, 1);
+    let r = ask_sheet_set(&mut s, "ask", "");
+    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: pid, preset_id: "handwritten".into(), pages: PagesSel::ThisPage, context: ContextLevel::Nearby, web: true }));
+}
+
+fn count_line_ignores_boxes_of_missing_pages() {
+    let f = fx("missing", true, true);
+    let pid = f.nb.page_ids[1];
+    // a box on a page id the notebook does not have: not counted, does not pick Handwritten
+    put_boxes(&f, &[(9999, false, ""), (pid, true, "old")]);
+    let mut s = open(&f, 1);
+    check!(probe(&s, "query") == "explain-marks");
+    ask_sheet_set(&mut s, "query", "handwritten");
+    check!(probe(&s, "line") == "No prompt box on this page" && probe(&s, "ask") == "disabled");
+    // one live box beside it: counted once
+    put_boxes(&f, &[(pid, false, "")]);
+    let s = open(&f, 1);
+    check!(probe(&s, "query") == "handwritten" && probe(&s, "line").starts_with("1 handwritten prompt on this page"));
+    // Section pages count the boxes of every target page
+    let mut s = open(&f, 1);
+    check!(ask_sheet_set(&mut s, "pages", "section") == AskResult::Changed);
+    check!(probe(&s, "line").starts_with("1 handwritten prompt on this page"));
+}
+
+fn own_preset_delete_confirms() {
+    let f = fx("own-delete", true, true);
+    assert_eq!(my_preset_save(&f.env.ai_dir, "Simple", "Explain simply").unwrap(), "my-simple");
+    let mut s = open(&f, 1);
+    // a built-in query has no Delete
+    check!(ask_sheet_set(&mut s, "delete", "") == AskResult::None && probe(&s, "view") == "main");
+    check!(ask_sheet_set(&mut s, "query", "my-simple") == AskResult::Changed && probe(&s, "query.label") == "Simple");
+    check!(ask_sheet_set(&mut s, "delete", "") == AskResult::Changed && probe(&s, "view") == "confirm");
+    check!(probe(&s, "line") == "Delete the preset \u{201c}Simple\u{201d}?");
+    // Cancel goes back, the preset kept
+    check!(ask_sheet_set(&mut s, "cancel", "") == AskResult::Changed && probe(&s, "view") == "main" && probe(&s, "query") == "my-simple");
+    check!(my_presets_load(&f.env.ai_dir).len() == 1);
+    ask_sheet_set(&mut s, "delete", "");
+    check!(ask_sheet_set(&mut s, "confirm", "") == AskResult::Changed);
+    check!(probe(&s, "view") == "main" && probe(&s, "query") == "explain-marks");
+    check!(my_presets_load(&f.env.ai_dir).is_empty());
+    check!(!std::fs::read_to_string(f.env.ai_dir.join(MY_QUERIES_FILE)).unwrap().contains("my-simple"));
+    // the preset is gone from the sheet's own choices too: the query cycle never reaches it
+    check!(taps(&mut s, "query", 7).iter().all(|q| q != "my-simple"));
+    // confirm outside the confirm view does nothing
+    check!(ask_sheet_set(&mut s, "confirm", "") == AskResult::None);
+}
+
+fn box_menu_actions() {
+    let f = fx("box-menu", true, true);
+    let pid = f.nb.page_ids[1];
+    let ids = put_boxes(&f, &[(pid, true, "Explain this like I'm new"), (pid, true, ""), (pid, false, "Another")]);
+    // an asked box with text: the menu, Ask again
+    let mut s = open_box(&f, 1, ids[0]);
+    check!(probe(&s, "view") == "box-menu" && probe(&s, "state") == "open");
+    check!(probe(&s, "menu.ask") == "Ask again" && probe(&s, "menu.save") == "enabled");
+    check!(ask_sheet_set(&mut s, "menu.ask", "") == AskResult::Changed);
+    check!(probe(&s, "view") == "main" && probe(&s, "query") == "handwritten");
+    check!(disk_boxes(&f).iter().find(|b| b.id == ids[0]).is_some_and(|b| !b.asked));
+    check!(probe(&s, "line").starts_with("2 handwritten prompts on this page"));
+    // the menu controls belong to the menu
+    check!(ask_sheet_set(&mut s, "menu.delete", "") == AskResult::None && disk_boxes(&f).len() == 3);
+    // an empty box: Save as preset is off, and says why; a not-asked box says Ask
+    let mut s = open_box(&f, 1, ids[1]);
+    check!(probe(&s, "menu.save") == "disabled" && probe(&s, "line") == "Ask first to save as a preset");
+    check!(ask_sheet_set(&mut s, "menu.save", "") == AskResult::None && probe(&s, "view") == "box-menu");
+    let s2 = open_box(&f, 1, ids[2]);
+    check!(probe(&s2, "menu.ask") == "Ask");
+    // Cancel closes
+    check!(ask_sheet_set(&mut s, "cancel", "") == AskResult::Close && probe(&s, "state") == "closed");
+    // Delete box: the box is gone on disk, the sheet closes with a toast
+    let mut s = open_box(&f, 1, ids[1]);
+    check!(ask_sheet_set(&mut s, "menu.delete", "") == AskResult::CloseWith("Prompt box deleted".into()));
+    check!(probe(&s, "state") == "closed" && disk_boxes(&f).iter().all(|b| b.id != ids[1]) && disk_boxes(&f).len() == 2);
+    // a box id that is not there opens the main view
+    let s = open_box(&f, 1, 777);
+    check!(probe(&s, "view") == "main");
+}
+
+fn save_card_saves_preset() {
+    let f = fx("save-card", true, true);
+    let pid = f.nb.page_ids[1];
+    let ids = put_boxes(&f, &[(pid, true, "Explain this like I'm new to economics")]);
+    let mut s = open_box(&f, 1, ids[0]);
+    check!(ask_sheet_set(&mut s, "menu.save", "") == AskResult::Changed);
+    check!(probe(&s, "view") == "save" && probe(&s, "kb.text") == "Explain this like I'm" && probe(&s, "kb.title") == "Preset name");
+    check!(probe(&s, "line") == "Gemini read: \u{201c}Explain this like I'm new to economics\u{201d}");
+    ask_sheet_set(&mut s, "kb.text", "Simple");
+    check!(probe(&s, "kb.text") == "Simple");
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::CloseWith("Saved preset \u{201c}Simple\u{201d}".into()));
+    check!(probe(&s, "state") == "closed");
+    let mine = my_presets_load(&f.env.ai_dir);
+    check!(mine.len() == 1 && mine[0].label == "Simple" && mine[0].id == "my-simple");
+    // an empty name is refused: the reason in a toast, the card stays
+    let mut s = open_box(&f, 1, ids[0]);
+    ask_sheet_set(&mut s, "menu.save", "");
+    ask_sheet_set(&mut s, "kb.text", "");
+    check!(matches!(ask_sheet_set(&mut s, "kb.done", ""), AskResult::Toast(m) if !m.is_empty()));
+    check!(probe(&s, "view") == "save" && probe(&s, "state") == "open" && my_presets_load(&f.env.ai_dir).len() == 1);
+    // Cancel on the keyboard goes back to the menu, nothing saved
+    check!(ask_sheet_set(&mut s, "kb.cancel", "") == AskResult::Changed && probe(&s, "view") == "box-menu");
+    check!(my_presets_load(&f.env.ai_dir).len() == 1);
+    // the saved preset is in the next sheet's queries
+    let s = open(&f, 1);
+    check!(probe(&s, "state") == "open");
+    let mut s = s;
+    check!(ask_sheet_set(&mut s, "query", "my-simple") == AskResult::Changed && probe(&s, "pages") == "this-page");
+}
+
+fn views_lay_out_and_draw() {
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let f = fx("views", true, true);
+    let pid = f.nb.page_ids[1];
+    let ids = put_boxes(&f, &[(pid, true, "Explain this like I'm new to economics")]);
+    assert_eq!(my_preset_save(&f.env.ai_dir, "Simple", "Explain simply").unwrap(), "my-simple");
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    let r = Rect::new(0, 0, 1860, 2480);
+    // main: five rows, Cancel, Ask; Delete only for an own preset
+    let mut s = open(&f, 0);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    for n in ["query", "pages", "context", "web", "box", "cancel", "ask"] {
+        check!(ask_sheet_control_point(&s, n).is_some());
+    }
+    check!(ask_sheet_control_point(&s, "delete").is_none() && ask_sheet_control_point(&s, "menu.ask").is_none());
+    let card = ask_sheet_draw(&mut s, &mut a, r);
+    check!(card.h > 0 && rect_contains(Rect::new(0, 0, 1860, 2480), card.x, card.y + card.h - 1));
+    ask_sheet_set(&mut s, "query", "my-simple");
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(ask_sheet_control_point(&s, "delete").is_some());
+    ask_sheet_draw(&mut s, &mut a, r);
+    ask_sheet_set(&mut s, "delete", "");
+    ask_sheet_draw(&mut s, &mut a, r);
+    for n in ["cancel", "confirm"] {
+        check!(ask_sheet_control_point(&s, n).is_some());
+    }
+    // the menu
+    let mut s = open_box(&f, 0, ids[0]);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    for n in ["menu.ask", "menu.save", "menu.delete", "cancel"] {
+        check!(ask_sheet_control_point(&s, n).is_some());
+    }
+    check!(ask_sheet_control_point(&s, "query").is_none());
+    ask_sheet_draw(&mut s, &mut a, r);
+    // the save card: the keyboard under the card, on the screen
+    ask_sheet_set(&mut s, "menu.save", "");
+    let all = ask_sheet_draw(&mut s, &mut a, r);
+    check!(s.kb.open && !rect_is_empty(s.kb.area) && s.kb.area.y >= s.rect.y + 1);
+    check!(s.kb.area.y + s.kb.area.h <= 2480 && all.y + all.h <= 2480 && rect_contains(all, s.kb.area.x, s.kb.area.y));
+}
+
+fn pen(a: &mut App, s: &mut AskSheet, ty: InType, x: i32, y: i32) -> AskResult {
+    let ev = InEvent { type_: ty, x: x as f32, y: y as f32, t_ms: now_ms(), ..Default::default() };
+    let mut d = RECT_EMPTY;
+    ask_sheet_pointer(s, a, &ev, &mut d)
+}
+
+fn tap_at(a: &mut App, s: &mut AskSheet, x: i32, y: i32) -> AskResult {
+    let r = pen(a, s, InType::TouchDown, x, y);
+    check!(r == AskResult::None);
+    pen(a, s, InType::TouchUp, x, y)
+}
+
+/// A tap on the card's control `name`, as the pointer finds it.
+fn tap_ctl(a: &mut App, s: &mut AskSheet, name: &str) -> AskResult {
+    ask_sheet_layout(s, 1860, 2480);
+    let (x, y) = ask_sheet_control_point(s, name).unwrap_or((-5.0, -5.0));
+    tap_at(a, s, x as i32, y as i32)
+}
+
+fn taps_and_the_keyboard() {
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let f = fx("pointer", true, true);
+    let pid = f.nb.page_ids[1];
+    let ids = put_boxes(&f, &[(pid, true, "Explain this like I'm new to economics")]);
+    assert_eq!(my_preset_save(&f.env.ai_dir, "Simple", "Explain simply").unwrap(), "my-simple");
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    let r = Rect::new(0, 0, 1860, 2480);
+    // main: a tap on the Query row cycles; on Delete (where an own preset is chosen) confirms; on Draw a prompt box starts box mode
+    let mut s = open(&f, 0);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "query") == "check-notes");
+    ask_sheet_set(&mut s, "query", "my-simple");
+    check!(tap_ctl(&mut a, &mut s, "delete") == AskResult::Changed && probe(&s, "view") == "confirm");
+    check!(tap_ctl(&mut a, &mut s, "cancel") == AskResult::Changed && probe(&s, "view") == "main");
+    check!(tap_ctl(&mut a, &mut s, "box") == AskResult::DrawBox && probe(&s, "state") == "closed");
+    // a tap outside the card closes
+    let mut s = open(&f, 0);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(tap_at(&mut a, &mut s, 3, 3) == AskResult::Close);
+    // the menu by taps: Save as preset, then keys typed on the keyboard, then Done
+    let mut s = open_box(&f, 0, ids[0]);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(tap_ctl(&mut a, &mut s, "menu.save") == AskResult::Changed && probe(&s, "view") == "save");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(s.kb.open && probe(&s, "kb.text") == "Explain this like I'm");
+    // (a key: its centre; the text keeps going from its end)
+    let mut kr = Rect::default();
+    check!(keyboard_key_rect(&s.kb, 'x' as u32, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::None);
+    check!(probe(&s, "kb.text") == "Explain this like I'mx" && probe(&s, "view") == "save" && probe(&s, "state") == "open");
+    // Done by a tap on the keyboard saves the preset under the name as typed
+    check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::CloseWith("Saved preset \u{201c}Explain this like I'mx\u{201d}".into()));
+    check!(my_presets_load(&f.env.ai_dir).iter().any(|p| p.label == "Explain this like I'mx"));
+    // the keyboard's Cancel goes back to the menu
+    let mut s = open_box(&f, 0, ids[0]);
+    ask_sheet_set(&mut s, "menu.save", "");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(keyboard_key_rect(&s.kb, KB_KEY_CANCEL, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::Changed);
+    check!(probe(&s, "view") == "box-menu" && !s.kb.open);
+    // closing the sheet clears box mode and the keyboard
+    s.box_mode = true;
+    ask_sheet_set(&mut s, "menu.save", "");
+    ask_sheet_close(&mut s);
+    check!(!s.box_mode && !s.kb.open && probe(&s, "state") == "closed");
+}
+
 #[test]
 fn test_ask_sheet() {
     run!(defaults_and_resets);
     run!(rows_skip_what_cannot_work);
     run!(ask_is_off_when_it_cannot_run);
     run!(the_cost_line_and_the_request);
+    run!(box_row_starts_box_mode);
+    run!(new_box_picks_handwritten);
+    run!(count_line_ignores_boxes_of_missing_pages);
+    run!(own_preset_delete_confirms);
+    run!(box_menu_actions);
+    run!(save_card_saves_preset);
+    run!(views_lay_out_and_draw);
+    run!(taps_and_the_keyboard);
     done();
 }
