@@ -6645,7 +6645,7 @@ pub fn editor_pen_not_ink(a: &App) -> bool {
             || s.widgets_open
             || s.find.open
             || s.zsheet.open
-            || s.asheet.open // fork: Ask
+            || s.asheet.open || s.asheet.box_mode // fork: Ask
             || s.card.open
             || s.qs.open
             || s.lm.state != LmState::Off
@@ -13645,7 +13645,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             return;
         }
         // The Ask sheet takes every contact while it is up, the same way.
-        if s.asheet.open { // fork: Ask
+        if s.asheet.open || (pen && s.asheet.box_mode) { // fork: Ask
             ask::ask_down(a, ev, pen); // fork: Ask
             return; // fork: Ask
         }

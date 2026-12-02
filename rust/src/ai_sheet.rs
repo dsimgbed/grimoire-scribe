@@ -1005,11 +1005,23 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
     AskResult::Changed
 }
 
-/// The centre of a named control as last laid out (`tap panel ask.NAME`); None while closed, for a control the
+/// The centre of a named control as last laid out (`tap panel ask.NAME`; on the save card also the keyboard's keys, `ask.kb.KEY`); None while closed, for a control the
 /// view has not, or for a button that is off (a disabled Ask has no hit, as a human tap finds nothing).
 pub fn ask_sheet_control_point(s: &AskSheet, name: &str) -> Option<(f32, f32)> {
     if !s.open {
         return None;
+    }
+    // the save card's keyboard keys: `kb.done`, `kb.del`, `kb.cancel`, or a character (`kb.a`)
+    if let Some(k) = name.strip_prefix("kb.") {
+        let code = match k {
+            "done" => KB_KEY_DONE,
+            "del" => KB_KEY_BKSP,
+            "cancel" => KB_KEY_CANCEL,
+            c if c.chars().count() == 1 => c.chars().next()? as u32,
+            _ => return None,
+        };
+        let mut r = RECT_EMPTY;
+        return (s.kb.open && keyboard_key_rect(&s.kb, code, &mut r)).then(|| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32));
     }
     let id = AS_NAMES.iter().find(|(_, n)| *n == name)?.0;
     hit_rect(s, id).map(|r| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))

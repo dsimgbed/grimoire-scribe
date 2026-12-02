@@ -7,8 +7,9 @@
 use super::*;
 use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retry_queued, AskRequest};
+use crate::ai_prompts::{prompt_at, prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
 use crate::ai_sheet::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Whether the panel has the Ask button: 0 not asked yet, 1 no, 2 yes. Found when first needed and again at each
@@ -65,6 +66,12 @@ fn with_answers<R>(nb_id: &str, f: impl FnOnce(&NotebookAnswers) -> R) -> Option
 
 /// The panel's `?`: saves the page (its new ink counts as new marks), then opens the sheet over it.
 pub(super) fn open_ask(a: &mut App) {
+    open_sheet(a, 0);
+}
+
+/// Saves the page and opens the sheet over it: on prompt box `box_id`'s menu when that is not 0 (the notebook
+/// having such a box), else on the main view.
+fn open_sheet(a: &mut App, box_id: u32) {
     if !ask_available() || !save_page(a) {
         return;
     }
@@ -72,11 +79,25 @@ pub(super) fn open_ask(a: &mut App) {
         let s = ed_ref(a);
         (s.nb.clone(), s.index)
     };
-    with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_open(z, a, &nb, at));
+    if box_id == 0 {
+        with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_open(z, a, &nb, at));
+    } else {
+        with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_open_box(z, a, &nb, at, box_id));
+    }
     if !ed_ref(a).asheet.open {
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): ai/queries.ini holds no query, so there is nothing to ask.
         app_toast(a, tr("Ask: no queries in ai/queries.ini"), 4000);
         return;
+    }
+    compose_all(a, RefreshMode::Ui);
+}
+
+/// Closes the sheet (which ends box mode and the save card's keyboard) and reads the answer state again, so the
+/// prompt boxes it changed are painted as they now are.
+fn ask_close(a: &mut App) {
+    with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
+    if ed_ref(a).open {
+        answers_reload(ed_ref(a).nb.id.as_str());
     }
     compose_all(a, RefreshMode::Ui);
 }
@@ -88,23 +109,20 @@ pub(super) fn ask_result(a: &mut App, r: AskResult, d: Rect) {
     }
     match r {
         AskResult::None | AskResult::Changed => compose_all(a, RefreshMode::Ui),
-        AskResult::Close => {
-            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
-            compose_all(a, RefreshMode::Ui);
-        }
+        AskResult::Close => ask_close(a),
         AskResult::Ask(req) => {
-            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
-            compose_all(a, RefreshMode::Ui);
+            ask_close(a);
             ask_submit(a, &req);
         }
-        // (Task 6 starts box mode for DrawBox; for now it closes the sheet like Close)
         AskResult::DrawBox => {
-            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
-            compose_all(a, RefreshMode::Ui);
+            ask_close(a);
+            DRAG.with(|d| d.set(None));
+            ed(a).asheet.box_mode = true;
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the reader chose to draw a prompt box; the next pen drag on the page is its two corners.
+            app_toast(a, tr("Drag a box with the pen"), 4000);
         }
         AskResult::CloseWith(msg) => {
-            with_modal(a, |s| &mut s.asheet, |z, _| ask_sheet_close(z));
-            compose_all(a, RefreshMode::Ui);
+            ask_close(a);
             app_toast(a, &msg, 3000);
         }
         AskResult::Toast(msg) => {
@@ -137,6 +155,13 @@ pub(super) fn ask_apply_when_idle(a: &mut App) -> Option<Result<u32, String>> {
 
 /// editor_tick: an answer that waited for a quiet moment goes in once there is one.
 pub(super) fn ask_idle(a: &mut App) {
+    // The save card's keyboard: a held delete repeats, and typing that paused gets its clean refresh.
+    if ed_ref(a).asheet.open && ed_ref(a).asheet.kb.open {
+        let now = now_ms();
+        if with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_tick(z, a, now)) {
+            ask_result(a, AskResult::Changed, RECT_EMPTY);
+        }
+    }
     if !ASK_DEFERRED.load(Ordering::Relaxed) || !ask_can_apply(a) {
         return;
     }
@@ -233,11 +258,52 @@ pub(super) fn ask_on_open(a: &mut App) {
 
 // ---- the sheet's input ----
 
-/// A contact that began while the sheet is up: on the card it is the sheet's; outside it closes it (a finger at
-/// the lift, a pen at its down).
+/// The prompt box being dragged (box mode, the pen down): its two corners in page px.
+#[derive(Clone, Copy)]
+struct Drag {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+}
+
+/// A prompt box must be this wide and this high (mm) to be kept; a smaller drag is a tap.
+const BOX_MIN_MM: f32 = 5.0;
+
+/// The drag as a page-px rect, corners in order and held to the page.
+fn drag_page_rect(d: &Drag, pw: i32, ph: i32) -> Rect {
+    let (x0, x1) = (d.x0.min(d.x1).clamp(0.0, pw as f32), d.x0.max(d.x1).clamp(0.0, pw as f32));
+    let (y0, y1) = (d.y0.min(d.y1).clamp(0.0, ph as f32), d.y0.max(d.y1).clamp(0.0, ph as f32));
+    Rect { x: x0.round() as i32, y: y0.round() as i32, w: (x1 - x0).round() as i32, h: (y1 - y0).round() as i32 }
+}
+
+/// A page-px rect on the screen, exactly (page_to_screen widens by a few px for ink).
+fn page_rect_to_screen(s: &EditorState, r: Rect) -> Rect {
+    let (x0, y0) = ((r.x as f32 - s.ox) * s.zoom, (r.y as f32 - s.oy) * s.zoom);
+    let (x1, y1) = (((r.x + r.w) as f32 - s.ox) * s.zoom, ((r.y + r.h) as f32 - s.oy) * s.zoom);
+    Rect { x: x0.round() as i32, y: y0.round() as i32, w: ((x1 - x0).round() as i32).max(1), h: ((y1 - y0).round() as i32).max(1) }
+}
+
+/// A contact that began while the sheet is up: on the card (and the save card's keyboard) it is the sheet's;
+/// outside it closes it (a finger at the lift, a pen at its down). With the sheet closed and box mode on (the
+/// hook sends only the pen) it starts a prompt box's drag.
 pub(super) fn ask_down(a: &mut App, ev: &InEvent, pen: bool) {
     let s = ed(a);
-    if rect_contains(s.asheet.rect, ev.x as i32, ev.y as i32) {
+    if !s.asheet.open {
+        if s.asheet.box_mode && pen {
+            s.owner = Owner::Ask;
+            let (mut px, mut py) = (0.0, 0.0);
+            to_page(s, ev.x, ev.y, &mut px, &mut py);
+            DRAG.with(|d| d.set(Some(Drag { x0: px, y0: py, x1: px, y1: py })));
+        }
+        return;
+    }
+    let (x, y) = (ev.x as i32, ev.y as i32);
+    if rect_contains(s.asheet.rect, x, y) || (s.asheet.kb.open && rect_contains(s.asheet.kb.area, x, y)) {
         s.owner = Owner::Ask;
         let mut d = RECT_EMPTY;
         let r = with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_pointer(z, a, ev, &mut d));
@@ -252,14 +318,70 @@ pub(super) fn ask_down(a: &mut App, ev: &InEvent, pen: bool) {
     }
 }
 
-/// The rest of a contact that began on the card.
+/// The screen rect to refresh for a drag at its old and new place: both, with room for the dashes and the halo.
+fn drag_dirty(a: &App, was: Option<Drag>, now: Option<Drag>) -> Rect {
+    let s = ed_ref(a);
+    let pad = mm_to_px(2.0, a.dpi).round() as i32;
+    [was, now].iter().flatten().map(|d| rect_inflate(page_rect_to_screen(s, drag_page_rect(d, s.pgw, s.pgh)), pad)).fold(RECT_EMPTY, rect_union)
+}
+
+/// The rest of a contact that began on the card, or the pen's drag of a prompt box.
 pub(super) fn ask_move(a: &mut App, ph: i32, ev: &InEvent) {
+    if !ed_ref(a).asheet.open {
+        ask_drag(a, ph, ev);
+        return;
+    }
     let mut d = RECT_EMPTY;
     let r = with_modal(a, |s| &mut s.asheet, |z, a| ask_sheet_pointer(z, a, ev, &mut d));
     if ph == 2 {
         ed(a).owner = Owner::None;
     }
     ask_result(a, r, d);
+}
+
+fn ask_drag(a: &mut App, ph: i32, ev: &InEvent) {
+    let Some(was) = DRAG.with(|d| d.get()) else {
+        ed(a).owner = Owner::None;
+        return;
+    };
+    let s = ed(a);
+    let (mut px, mut py) = (0.0, 0.0);
+    to_page(s, ev.x, ev.y, &mut px, &mut py);
+    let now = Drag { x1: px, y1: py, ..was };
+    DRAG.with(|d| d.set(Some(now)));
+    if ph != 2 {
+        // (the old box's place is rebuilt from the layers, the new one painted over it)
+        let r = drag_dirty(a, Some(was), Some(now));
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Fast);
+        return;
+    }
+    DRAG.with(|d| d.set(None));
+    let min = mm_to_px(BOX_MIN_MM, a.dpi);
+    let s = ed(a);
+    s.owner = Owner::None;
+    s.asheet.box_mode = false;
+    let (pw, ph_) = (s.pgw, s.pgh);
+    let r = drag_page_rect(&now, pw, ph_);
+    if (r.w as f32) < min || (r.h as f32) < min || touch_cancelled(ev) {
+        compose_all(a, RefreshMode::Ui);
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the reader's pen drag in box mode was too small (a tap, or under 5 mm a side), so no prompt box was made.
+        app_toast(a, tr("No prompt box drawn"), 3000);
+        return;
+    }
+    let k = |v: i32, of: i32| ((v as i64 * 1000 + of as i64 / 2) / of.max(1) as i64).clamp(0, 1000) as u16;
+    let box_k = [k(r.x, pw), k(r.y, ph_), k(r.x + r.w, pw), k(r.y + r.h, ph_)];
+    let (pid, nb_id) = (s.open_pid(), s.nb.id.as_str().to_string());
+    let env = ai_env();
+    let mut p = prompts_load(&env.ai_dir, &nb_id);
+    prompts_add(&mut p, pid, box_k);
+    let saved = prompts_save(&env.ai_dir, &nb_id, &p) == 0;
+    answers_reload(&nb_id);
+    compose_all(a, RefreshMode::Ui);
+    if !saved {
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the prompt box could not be changed or removed because the file could not be written (the storage may be full).
+        app_toast(a, tr("Could not save the prompt box"), 4000);
+    }
 }
 
 /// A finger's lift outside the card that was swallowed: closes the sheet. True when it did.
@@ -273,6 +395,19 @@ pub(super) fn ask_dismiss(a: &mut App) -> bool {
 
 /// `editor.ask.KEY` (ai_sheet's probes).
 pub(super) fn ask_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
+    // `box_mode` (on|off) and `boxes` (the prompt boxes on the open page) are the editor's own; the rest are the sheet's
+    let own = a.ed.as_deref().and_then(|s| match key {
+        "box_mode" => Some((if s.asheet.box_mode { "on" } else { "off" }).to_string()),
+        "boxes" => {
+            let pid = s.open_pid();
+            Some(with_answers(s.nb.id.as_str(), |st| prompts_on_page(&st.prompts, pid).len()).unwrap_or(0).to_string())
+        }
+        _ => None,
+    });
+    if let Some(v) = own {
+        csnprintf!(out, cap, "%s", &v);
+        return 0;
+    }
     match a.ed.as_deref().and_then(|s| ask_sheet_probe(&s.asheet, key)) {
         Some(v) => {
             csnprintf!(out, cap, "%s", &v);
@@ -293,7 +428,8 @@ fn badge_page(st: &NotebookAnswers, nb: &NotebookInfo, n: u32) -> Option<u32> {
     st.items.iter().find(|it| it.n == n).map(|it| it.answer_page_id).filter(|id| nb.page_ids.contains(id))
 }
 
-/// The answered marks' numbered badges on the open page, over the strokes (never into them).
+/// The open page's prompt boxes (and the one being dragged), then the answered marks' numbered badges on it,
+/// over the strokes (never into them).
 pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
     if !ask_on() {
         return;
@@ -306,12 +442,33 @@ pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
     let (pw, ph, dpi) = (s.pgw, s.pgh, a.dpi);
     // (a badge whose answer page is gone from the notebook is not shown: a tap on it would lead nowhere)
     let rects = with_answers(s.nb.id.as_str(), |st| badge_rects(st, pid, pw, ph, dpi).into_iter().filter(|(n, _)| badge_page(st, &s.nb, *n).is_some()).collect::<Vec<_>>()).unwrap_or_default();
-    if rects.is_empty() {
+    let mut boxes: Vec<(Rect, bool)> = with_answers(s.nb.id.as_str(), |st| {
+        prompts_on_page(&st.prompts, pid)
+            .into_iter()
+            .map(|b| {
+                let k = b.box_k;
+                let (x0, y0, x1, y1) = (k[0] as i32 * pw / 1000, k[1] as i32 * ph / 1000, k[2] as i32 * pw / 1000, k[3] as i32 * ph / 1000);
+                (page_rect_to_screen(s, Rect { x: x0, y: y0, w: (x1 - x0).max(1), h: (y1 - y0).max(1) }), b.asked)
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    if s.owner == Owner::Ask && s.asheet.box_mode && !s.asheet.open {
+        if let Some(d) = DRAG.with(|d| d.get()) {
+            boxes.push((page_rect_to_screen(s, drag_page_rect(&d, pw, ph)), false));
+        }
+    }
+    if rects.is_empty() && boxes.is_empty() {
         return;
     }
     let page_clip = page_to_screen(a, Rect { x: 0, y: 0, w: pw, h: ph });
     let clip = a.screen.clip;
     canvas_set_clip(&mut a.screen, rect_intersect(r, rect_intersect(clip, page_clip)));
+    for (sr, asked) in boxes {
+        if rect_overlaps(a.screen.clip, rect_inflate(sr, 4)) {
+            prompt_box_paint(&mut a.screen, sr, asked, dpi);
+        }
+    }
     for (n, pr) in rects {
         let sr = page_to_screen(a, pr);
         if !rect_overlaps(a.screen.clip, sr) {
@@ -354,10 +511,16 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
         })
     })
     .flatten();
+    let (mut px, mut py) = (0.0, 0.0);
+    to_page(ed_ref(a), x, y, &mut px, &mut py);
+    if badge_to.is_none() && px >= 0.0 && px < pw as f32 && py >= 0.0 && py < ph as f32 {
+        let (xk, yk) = ((px * 1000.0 / pw as f32).round() as i32, (py * 1000.0 / ph as f32).round() as i32);
+        if let Some(b) = with_answers(&id, |st| prompt_at(&st.prompts, pid, xk, yk)).flatten() {
+            open_sheet(a, b);
+            return true;
+        }
+    }
     let back_to = || {
-        let s = ed_ref(a);
-        let (mut px, mut py) = (0.0, 0.0);
-        to_page(s, x, y, &mut px, &mut py);
         if px < 0.0 || px >= pw as f32 || py < 0.0 || py >= mm_to_px(BACK_MM, dpi) {
             return None;
         }

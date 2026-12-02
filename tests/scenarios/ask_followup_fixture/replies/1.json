@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"items\": [{\"page\": 2, \"box\": [380, 376, 430, 591], \"quote\": \"Reconquista\", \"question\": \"What was it?\", \"answer\": \"The centuries-long Christian campaign to retake Iberia from the Moors.\\n\\nIt ended in 1492 with the fall of Granada.\", \"source_kind\": \"text\", \"sources\": []}], \"sources\": []}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 6200,
+  "candidatesTokenCount": 900,
+  "thoughtsTokenCount": 1400
+ }
+}
