@@ -103,7 +103,7 @@ fn defaults_and_resets() {
     check!(ask_sheet_set(&mut s, "query", "") == AskResult::Changed);
     check!(probe(&s, "query") == "check-notes" && probe(&s, "pages") == "this-page" && probe(&s, "web") == "off");
     // and back: Explain's, whatever was changed in between
-    for _ in 0..4 {
+    for _ in 0..5 {
         ask_sheet_set(&mut s, "query", "");
     }
     check!(probe(&s, "query") == "explain-marks" && probe(&s, "pages") == "new-marks" && probe(&s, "web") == "on");
@@ -111,6 +111,9 @@ fn defaults_and_resets() {
     check!(ask_sheet_set(&mut s, "query", "pashto") == AskResult::Changed);
     check!(probe(&s, "query") == "pashto" && probe(&s, "query.label") == "Pashto tutor");
     check!(probe(&s, "pages") == "new-marks" && probe(&s, "web") == "off");
+    // the sixth is the built-in Handwritten prompt: marks on this page, web on; one more returns to Explain
+    check!(ask_sheet_set(&mut s, "query", "") == AskResult::Changed && probe(&s, "query") == "handwritten");
+    check!(probe(&s, "pages") == "this-page" && probe(&s, "web") == "on");
     check!(ask_sheet_set(&mut s, "query", "") == AskResult::Changed && probe(&s, "query") == "explain-marks");
     // a query by its id, one that is not there
     check!(ask_sheet_set(&mut s, "query", "quiz-me") == AskResult::Changed && probe(&s, "query") == "quiz-me");

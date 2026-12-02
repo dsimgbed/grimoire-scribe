@@ -7,6 +7,15 @@ use std::path::Path;
 
 pub const AI_QUERIES_FILE: &str = "queries.ini";
 pub const AI_SETTINGS_FILE: &str = "settings.ini";
+/// The reader's own presets (saved from the Ask sheet), apart from queries.ini so that resetting one keeps the other.
+pub const MY_QUERIES_FILE: &str = "my_queries.ini";
+/// The built-in query that follows the instructions the reader handwrote in PROMPT boxes.
+pub const HANDWRITTEN_ID: &str = "handwritten";
+/// Own presets' ids start with this; queries.ini may not use it.
+const MY_PREFIX: &str = "my-";
+const MY_LABEL_MAX: usize = 40;
+const MY_INSTRUCTION_MAX: usize = 1000;
+const MY_SLUG_MAX: usize = 30;
 
 /// Cap on either file, far above any real one.
 const AI_CONFIG_MAX: usize = 64 * 1024;
@@ -191,9 +200,12 @@ pub fn parse_queries(text: &str) -> (Vec<Preset>, Vec<String>) {
         blanks = 0;
         if let Some(rest) = line.strip_prefix('[') {
             let id = rest.split(']').next().unwrap_or("").trim().to_string();
-            let dup = id.is_empty() || seen.contains(&id);
+            let reserved = id.starts_with(MY_PREFIX);
+            let dup = id.is_empty() || reserved || seen.contains(&id);
             if id.is_empty() {
                 warns.push("queries: empty section header [] ignored".to_string());
+            } else if reserved {
+                warns.push(format!("queries: [{id}] is reserved for your own presets; ignored"));
             } else if dup {
                 warns.push(format!("queries: duplicate section [{id}] ignored"));
             } else {
@@ -454,17 +466,263 @@ pub fn ai_load_or_init(ai_dir: &Path) -> (Vec<Preset>, AiSettings, Vec<String>) 
     };
     let q = load(AI_QUERIES_FILE, DEFAULT_QUERIES);
     let s = load(AI_SETTINGS_FILE, DEFAULT_SETTINGS);
-    let (presets, w1) = parse_queries(&q);
+    let (mut presets, w1) = parse_queries(&q);
     let (settings, w2) = parse_settings(&s);
     warns.extend(w1);
     warns.extend(w2);
+    // the built-in Handwritten prompt (unless queries.ini has its own), then the reader's own presets
+    if !presets.iter().any(|p| p.id == HANDWRITTEN_ID) {
+        presets.push(handwritten_preset());
+    }
+    presets.extend(my_presets_load(ai_dir));
     (presets, settings, warns)
 }
 
-/// The JSON Schema (as JSON text) for the `marks` output: `GeminiRequest.json_schema`, sent as
-/// `responseJsonSchema`. `source_kind` and `sources` (indexes into the top-level `sources`, from 0) say where
-/// an answer's facts come from. Keep the Explain prompt's description of the JSON in step with it.
-pub const MARKS_SCHEMA: &str = r#"{
+/// The shared paragraphs of the Handwritten prompt and own-preset prompts, as macros so `concat!` can use them.
+macro_rules! answer_rules {
+    () => {
+        "Answer in the language the reader's question is written in; default to English. Words from languages written in Arabic script (Pashto, Urdu, Arabic, Persian) may be written in their own script, with a transliteration in brackets on first mention. Prefer what the text itself says, then the web, then general knowledge, and say which in source_kind (text, web or background). For anything about current events, recent results, or facts that may have changed, run a Google search before answering; if you did not search, do not label the answer web. Never invent a source. Say \"not sure\" rather than guess on recent events."
+    };
+}
+macro_rules! marks_json_rules {
+    () => {
+        "Each item has page (the page number given for that image), box ([ymin, xmin, ymax, xmax], each 0 to 1000), quote (the text the answer is about), question (the instruction or the mark's question), answer, source_kind and sources (positions, from 0, in the top-level sources list, whose entries have a title and a url). If there is nothing to answer, items and sources are empty."
+    };
+}
+macro_rules! reader_intro {
+    () => {
+        "You are helping a reader who reads PDFs and handwritten notes on an e-ink tablet. The images show the pages with the reader's pen marks on top. Marks in light grey are already answered: skip them."
+    };
+}
+
+pub const ANSWER_RULES: &str = answer_rules!();
+pub const MARKS_JSON_RULES: &str = marks_json_rules!();
+
+/// The Handwritten prompt query's prompt: the reader's instructions are the handwriting inside PROMPT boxes.
+pub const HANDWRITTEN_PROMPT: &str = concat!(
+    reader_intro!(),
+    "\n\n",
+    "The reader drew dashed boxes labelled PROMPT and wrote an instruction inside each. The request lists the boxes to follow. Read the handwriting inside each such box and follow it, even if it is grey. If the instruction is about the reader's marks (\"answer my circles simply\"), answer those marks, one item per mark, with the box around the mark. Otherwise apply it to the text near the box, or to the page if it says so, and give one item whose box is the PROMPT box's own box, as the request gives it. Handwriting outside the boxes is not an instruction.",
+    "\n\n",
+    answer_rules!(),
+    "\n\n",
+    "Reply with JSON only: {\"items\": [...], \"sources\": [...], \"prompts\": [...]}. ",
+    marks_json_rules!(),
+    " prompts has one entry per box followed: id (the number after PROMPT) and text (the instruction exactly as handwritten, spelling kept, on one line)."
+);
+
+/// The built-in Handwritten prompt query (not in queries.ini, so a reset never loses it).
+pub fn handwritten_preset() -> Preset {
+    marks_preset(HANDWRITTEN_ID, "Handwritten prompt", HANDWRITTEN_PROMPT.to_string())
+}
+
+fn marks_preset(id: &str, label: &str, prompt: String) -> Preset {
+    Preset {
+        id: id.to_string(),
+        label: label.to_string(),
+        output: OutputKind::Marks,
+        pages: PagesSel::ThisPage,
+        context: ContextLevel::Nearby,
+        web: true,
+        placement: Placement::After,
+        model: None,
+        thinking: Some("medium".to_string()),
+        prompt,
+    }
+}
+
+/// The prompt of an own preset: the reader's instruction wrapped in the same rules as the built-in queries.
+pub fn own_preset_prompt(instruction: &str) -> String {
+    let mut s = String::from(reader_intro!());
+    s.push_str("\n\nThe reader's instruction for these pages: \"");
+    s.push_str(instruction);
+    s.push_str("\"\n\nFollow it. If it is about the reader's marks, answer those marks, one item per mark, with the box around the mark. Otherwise give one item about the pages, whose box is around the heading or first lines of the text the answer is about.\n\n");
+    s.push_str(ANSWER_RULES);
+    s.push_str("\n\nReply with JSON only: {\"items\": [...], \"sources\": [...]}. ");
+    s.push_str(MARKS_JSON_RULES);
+    s
+}
+
+/// An own preset's id is `my-`, then this.
+pub fn preset_is_own(p: &Preset) -> bool {
+    p.id.starts_with(MY_PREFIX)
+}
+
+/// The save card's prefilled name: the first four words of what the reader wrote, cut to 40 characters.
+pub fn preset_name_from(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().take(4).collect();
+    let name: String = words.join(" ").chars().take(MY_LABEL_MAX).collect();
+    name.trim_end().to_string()
+}
+
+/// A label for the file: no control characters or `[]=` (which would break the format), cut to 40 characters.
+fn clean_label(label: &str) -> String {
+    let s: String = label.chars().filter(|c| !c.is_control() && !"[]=".contains(*c)).collect();
+    s.trim().chars().take(MY_LABEL_MAX).collect::<String>().trim().to_string()
+}
+
+/// An instruction as one line, cut to 1000 characters.
+fn clean_instruction(text: &str) -> String {
+    let s: String = text
+        .replace("\r\n", " ")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    s.trim().chars().take(MY_INSTRUCTION_MAX).collect::<String>().trim().to_string()
+}
+
+/// `my-` and a lowercase ASCII slug of the label (`preset` if nothing is left of it).
+fn my_slug_id(label: &str) -> String {
+    let mut slug = String::new();
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.chars().take(MY_SLUG_MAX).collect();
+    let slug = slug.trim_matches('-');
+    format!("{MY_PREFIX}{}", if slug.is_empty() { "preset" } else { slug })
+}
+
+/// The ids of the `[section]` headers in my_queries.ini text.
+fn my_section_ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix('['))
+        .map(|rest| rest.split(']').next().unwrap_or("").trim().to_string())
+        .collect()
+}
+
+/// my_queries.ini's text: `Ok("")` when it is not there, `Err` when it is there and cannot be read.
+fn my_queries_read(ai_dir: &Path) -> Result<String, String> {
+    let path = ai_dir.join(MY_QUERIES_FILE);
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    match crate::util::read_file_max(&path.to_string_lossy(), AI_CONFIG_MAX) {
+        Some(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        None => Err(format!("could not read {MY_QUERIES_FILE}")),
+    }
+}
+
+fn my_queries_write(ai_dir: &Path, text: &str) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(ai_dir);
+    if crate::util::write_file_atomic(&ai_dir.join(MY_QUERIES_FILE).to_string_lossy(), text.as_bytes()) == 0 {
+        Ok(())
+    } else {
+        Err(format!("could not write {MY_QUERIES_FILE}"))
+    }
+}
+
+/// The reader's own presets from `<ai_dir>/my_queries.ini`: a `[my-…]` section with a `label` and an `instruction`
+/// each. Marks output on this page with the nearby pages, web on. A section missing either is skipped.
+pub fn my_presets_load(ai_dir: &Path) -> Vec<Preset> {
+    let Ok(text) = my_queries_read(ai_dir) else { return Vec::new() };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut out: Vec<Preset> = Vec::new();
+    // (id, label, instruction) of the section being read
+    let mut cur: Option<(String, Option<String>, Option<String>)> = None;
+    let mut flush = |cur: &mut Option<(String, Option<String>, Option<String>)>| {
+        if let Some((id, Some(label), Some(ins))) = cur.take() {
+            if id.starts_with(MY_PREFIX) && !out.iter().any(|p| p.id == id) {
+                out.push(marks_preset(&id, &label, own_preset_prompt(&ins)));
+            }
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            flush(&mut cur);
+            cur = Some((rest.split(']').next().unwrap_or("").trim().to_string(), None, None));
+            continue;
+        }
+        let (Some(c), Some((k, v))) = (cur.as_mut(), line.split_once('=')) else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "label" if !v.is_empty() => c.1 = Some(v.to_string()),
+            "instruction" if !v.is_empty() => c.2 = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    flush(&mut cur);
+    out
+}
+
+/// Saves an own preset (appended to my_queries.ini, written atomically) and returns its new id. The label and the
+/// instruction are cleaned first (see `clean_label`); either empty is an `Err`.
+pub fn my_preset_save(ai_dir: &Path, label: &str, instruction: &str) -> Result<String, String> {
+    let label = clean_label(label);
+    if label.is_empty() {
+        return Err("the name is empty".to_string());
+    }
+    let instruction = clean_instruction(instruction);
+    if instruction.is_empty() {
+        return Err("the instruction is empty".to_string());
+    }
+    let mut text = my_queries_read(ai_dir)?;
+    let taken = my_section_ids(&text);
+    let base = my_slug_id(&label);
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken.contains(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&format!("[{id}]\nlabel = {label}\ninstruction = {instruction}\n"));
+    if text.len() > AI_CONFIG_MAX {
+        return Err(format!("{MY_QUERIES_FILE} is full"));
+    }
+    my_queries_write(ai_dir, &text)?;
+    Ok(id)
+}
+
+/// Deletes the own preset `id` (its whole section) from my_queries.ini. False if there was none, or it could not be
+/// written.
+pub fn my_preset_delete(ai_dir: &Path, id: &str) -> bool {
+    if !id.starts_with(MY_PREFIX) {
+        return false;
+    }
+    let Ok(text) = my_queries_read(ai_dir) else { return false };
+    let mut out = String::new();
+    let mut skipping = false;
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        if let Some(rest) = line.trim().strip_prefix('[') {
+            skipping = rest.split(']').next().unwrap_or("").trim() == id;
+            found |= skipping;
+        }
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    if !found {
+        return false;
+    }
+    let out = out.trim_end();
+    let out = if out.is_empty() { String::new() } else { format!("{out}\n") };
+    my_queries_write(ai_dir, &out).is_ok()
+}
+
+/// The two `marks` schemas differ by one top-level property, so one macro writes both (`concat!` takes literals and
+/// macro calls, not consts).
+macro_rules! marks_schema {
+    ($extra:literal, $required:literal) => {
+        concat!(
+            r#"{
   "type": "object",
   "properties": {
     "items": {
@@ -493,10 +751,39 @@ pub const MARKS_SCHEMA: &str = r#"{
         },
         "required": ["title", "url"]
       }
-    }
+    }"#,
+            $extra,
+            r#"
   },
-  "required": ["items", "sources"]
-}"#;
+  "required": "#,
+            $required,
+            "\n}"
+        )
+    };
+}
+
+/// The JSON Schema (as JSON text) for the `marks` output: `GeminiRequest.json_schema`, sent as
+/// `responseJsonSchema`. `source_kind` and `sources` (indexes into the top-level `sources`, from 0) say where
+/// an answer's facts come from. Keep the Explain prompt's description of the JSON in step with it.
+pub const MARKS_SCHEMA: &str = marks_schema!("", r#"["items", "sources"]"#);
+
+/// `MARKS_SCHEMA` plus a required top-level `prompts`: one entry per PROMPT box the Handwritten prompt query
+/// followed, with its number and the instruction as read.
+pub const PROMPT_MARKS_SCHEMA: &str = marks_schema!(
+    r#",
+    "prompts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer"},
+          "text": {"type": "string"}
+        },
+        "required": ["id", "text"]
+      }
+    }"#,
+    r#"["items", "sources", "prompts"]"#
+);
 
 /// Written to `ai/settings.ini` when it is missing. Prices are US dollars; edit them when Google's change.
 pub const DEFAULT_SETTINGS: &str = "\

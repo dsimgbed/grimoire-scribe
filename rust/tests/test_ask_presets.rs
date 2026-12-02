@@ -215,7 +215,7 @@ fn settings_overrides_and_warnings() {
 fn init_writes_defaults() {
     let d = tmp_dir("init");
     let (p, s, w) = ai_load_or_init(&d.join("ai"));
-    check!(p.len() == 5 && w.is_empty() && s.monthly_cap == 8.0);
+    check!(p.len() == 6 && w.is_empty() && s.monthly_cap == 8.0);
     check!(std::fs::read_to_string(d.join("ai/queries.ini")).unwrap() == DEFAULT_QUERIES);
     check!(std::fs::read_to_string(d.join("ai/settings.ini")).unwrap() == DEFAULT_SETTINGS);
 }
@@ -227,14 +227,15 @@ fn init_never_overwrites() {
     std::fs::write(d.join("queries.ini"), mine).unwrap();
     std::fs::write(d.join("settings.ini"), "monthly_cap = 3\n").unwrap();
     let (p, s, w) = ai_load_or_init(&d);
-    check!(p.len() == 1 && p[0].id == "mine" && p[0].prompt == "my prompt");
+    // (the built-in Handwritten prompt follows the file's queries)
+    check!(ids(&p) == ["mine", "handwritten"] && p[0].prompt == "my prompt");
     check!(s.monthly_cap == 3.0 && w.is_empty());
     check!(std::fs::read_to_string(d.join("queries.ini")).unwrap() == mine);
     check!(std::fs::read_to_string(d.join("settings.ini")).unwrap() == "monthly_cap = 3\n");
     // an emptied queries.ini stays empty: the owner's choice, not a missing file
     std::fs::write(d.join("queries.ini"), "").unwrap();
     let (p, _, _) = ai_load_or_init(&d);
-    check!(p.is_empty());
+    check!(ids(&p) == ["handwritten"]);
     check!(std::fs::read_to_string(d.join("queries.ini")).unwrap().is_empty());
 }
 
@@ -264,6 +265,121 @@ fn marks_schema_is_valid_json() {
     check!(req > 0 && toks[req as usize].size == 2);
 }
 
+fn ids(p: &[Preset]) -> Vec<&str> {
+    p.iter().map(|x| x.id.as_str()).collect()
+}
+
+fn handwritten_is_built_in() {
+    let d = tmp_dir("hw");
+    let (p, _, w) = ai_load_or_init(&d.join("ai"));
+    check!(w.is_empty());
+    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten"]);
+    let h = &p[5];
+    check!(h.id == HANDWRITTEN_ID && h.label == "Handwritten prompt");
+    check!(h.output == OutputKind::Marks && h.pages == PagesSel::ThisPage && h.context == ContextLevel::Nearby && h.web);
+    check!(h.placement == Placement::After && h.model.is_none() && h.thinking.as_deref() == Some("medium"));
+    for k in ["PROMPT", "even if it is grey", "\"prompts\"", "not sure"] {
+        check!(h.prompt.contains(k));
+    }
+    check!(h.prompt == handwritten_preset().prompt);
+    check!(!preset_is_own(h));
+    // a queries.ini with its own [handwritten] wins
+    let d = tmp_dir("hw-own");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("queries.ini"), "[handwritten]\nlabel = Mine\nprompt = x\n").unwrap();
+    let (p, _, _) = ai_load_or_init(&d);
+    check!(ids(&p) == ["handwritten"] && p[0].label == "Mine");
+}
+
+fn own_presets_round_trip() {
+    let d = tmp_dir("own");
+    let ai = d.join("ai");
+    let id = my_preset_save(&ai, "Explain simply", "Explain this like\nI'm new to economics");
+    check!(id == Ok("my-explain-simply".to_string()));
+    let (p, _, w) = ai_load_or_init(&ai);
+    check!(w.is_empty());
+    let m = p.last().unwrap();
+    check!(m.id == "my-explain-simply" && m.label == "Explain simply" && preset_is_own(m));
+    check!(m.output == OutputKind::Marks && m.pages == PagesSel::ThisPage && m.context == ContextLevel::Nearby && m.web);
+    check!(m.placement == Placement::After && m.thinking.as_deref() == Some("medium"));
+    check!(m.prompt.contains("\"Explain this like I'm new to economics\""));
+    check!(m.prompt.contains(MARKS_JSON_RULES));
+    check!(m.prompt == own_preset_prompt("Explain this like I'm new to economics"));
+    check!(my_preset_delete(&ai, "my-explain-simply"));
+    let (p, _, _) = ai_load_or_init(&ai);
+    check!(!ids(&p).contains(&"my-explain-simply"));
+    check!(!my_preset_delete(&ai, "my-explain-simply"));
+    check!(!my_preset_delete(&ai, "explain-marks"));
+}
+
+fn save_cleans_and_uniquifies_names() {
+    let d = tmp_dir("clean");
+    let ai = d.join("ai");
+    check!(my_preset_save(&ai, "  ", "do it").is_err());
+    check!(my_preset_save(&ai, "Name", "").is_err());
+    check!(my_preset_save(&ai, "Name", " \n ").is_err());
+    check!(my_preset_save(&ai, "Explain simply", "a") == Ok("my-explain-simply".to_string()));
+    check!(my_preset_save(&ai, "Explain simply", "b") == Ok("my-explain-simply-2".to_string()));
+    check!(my_preset_save(&ai, "Explain simply", "c") == Ok("my-explain-simply-3".to_string()));
+    check!(my_preset_save(&ai, "a]b=c\nd", "x").is_ok());
+    check!(my_preset_save(&ai, &"w".repeat(200), "x").is_ok());
+    check!(my_preset_save(&ai, "!!!", "x") == Ok("my-preset".to_string()));
+    let (p, _, w) = ai_load_or_init(&ai);
+    check!(w.is_empty());
+    let label = |id: &str| p.iter().find(|x| x.id == id).map(|x| x.label.clone());
+    check!(label("my-abcd") == Some("abcd".to_string()));
+    let long = p.iter().find(|x| x.id.starts_with("my-www")).unwrap();
+    check!(long.label == "w".repeat(40) && long.id.len() == 3 + 30);
+    check!(label("my-preset") == Some("!!!".to_string()));
+    // the instruction is one line, cut to 1000 chars
+    my_preset_save(&ai, "Long", &format!("  {}  ", "i".repeat(1500))).unwrap();
+    let (p, _, _) = ai_load_or_init(&ai);
+    let l = p.iter().find(|x| x.id == "my-long").unwrap();
+    check!(l.prompt.contains(&format!("\"{}\"", "i".repeat(1000))));
+}
+
+fn resetting_queries_keeps_own_presets() {
+    let d = tmp_dir("reset");
+    let ai = d.join("ai");
+    my_preset_save(&ai, "Mine", "do it").unwrap();
+    std::fs::create_dir_all(&ai).unwrap();
+    std::fs::write(ai.join("queries.ini"), "garbage").unwrap();
+    std::fs::remove_file(ai.join("queries.ini")).unwrap();
+    let (p, _, _) = ai_load_or_init(&ai);
+    check!(std::fs::read_to_string(ai.join("queries.ini")).unwrap() == DEFAULT_QUERIES);
+    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten", "my-mine"]);
+}
+
+fn my_sections_reserved_in_queries() {
+    let (p, w) = parse_queries("[my-x]\nlabel=X\noutput=page\npages=this-page\ncontext=nearby\nweb=off\nprompt=p\n");
+    check!(p.is_empty());
+    check!(w.len() == 1 && w[0].contains("reserved") && w[0].contains("[my-x]"));
+}
+
+fn preset_name_prefill() {
+    check!(preset_name_from("explain this like I'm new to economics") == "explain this like I'm");
+    check!(preset_name_from("  hi\n there ") == "hi there");
+    check!(preset_name_from("") == "");
+    check!(preset_name_from(&"x".repeat(100)) == "x".repeat(40));
+}
+
+fn prompt_schema_is_valid_json() {
+    let text = PROMPT_MARKS_SCHEMA.as_bytes();
+    let mut toks = vec![JsonTok::default(); 512];
+    let n = json_parse(text, &mut toks);
+    check!(n > 0);
+    toks.truncate(n.max(0) as usize);
+    let req = json_get(text, &toks, 0, "required");
+    check!(req > 0 && toks[req as usize].size == 3);
+    let props = json_get(text, &toks, 0, "properties");
+    check!(json_get(text, &toks, props, "items") > 0 && json_get(text, &toks, props, "sources") > 0);
+    let pr = json_get(text, &toks, props, "prompts");
+    check!(pr > 0);
+    let item = json_get(text, &toks, pr, "items");
+    let ip = json_get(text, &toks, item, "properties");
+    check!(json_get(text, &toks, ip, "id") > 0 && json_get(text, &toks, ip, "text") > 0);
+}
+
 #[test]
 fn test_ask_presets() {
     run!(defaults_parse_clean);
@@ -279,5 +395,12 @@ fn test_ask_presets() {
     run!(init_writes_defaults);
     run!(init_never_overwrites);
     run!(marks_schema_is_valid_json);
+    run!(handwritten_is_built_in);
+    run!(own_presets_round_trip);
+    run!(save_cleans_and_uniquifies_names);
+    run!(resetting_queries_keeps_own_presets);
+    run!(my_sections_reserved_in_queries);
+    run!(preset_name_prefill);
+    run!(prompt_schema_is_valid_json);
     done();
 }
