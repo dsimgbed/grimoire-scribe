@@ -1120,11 +1120,13 @@ pub struct NotebookAnswers {
     /// The ids of the pictures (`bg/<id>.png`, role 0) the answer pages were given. A page added after one of
     /// them takes the notebook's paper, not the answer (`store_new_page_paper`): an answer is no template.
     pub pictures: HashSet<u32>,
+    /// the notebook's prompt boxes (`prompts/<nb_id>.ini`): filled by `answers_load`, never written by `answers_save`
+    pub prompts: crate::ai_prompts::NotebookPrompts, // fork: Ask
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new() }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() } }
     }
 }
 
@@ -1334,6 +1336,7 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
     }
     let used = a.items.iter().map(|it| it.n).max().unwrap_or(0);
     a.next_n = next_n.max(used.saturating_add(1)).max(1);
+    a.prompts = crate::ai_prompts::prompts_load(ai_dir, nb_id); // fork: Ask
     a
 }
 

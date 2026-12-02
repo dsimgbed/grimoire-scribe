@@ -108,6 +108,7 @@ pub mod ai_answers; // Ask: typesets an answer into page pictures (answer state 
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
+pub mod ai_prompts; // Ask: prompt boxes (overlays) store and painting // fork: Ask
 pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto Naskh Arabic) // fork: Ask
 pub mod send_config; // "Send to…": destinations.ini parsing, folder matching, upload path templates
 pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, the .grimoire.json info file
