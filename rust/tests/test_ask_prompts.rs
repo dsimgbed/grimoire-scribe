@@ -2,8 +2,12 @@
 
 mod testlib;
 use grimoire::ai_answers::*;
+use grimoire::ai_context::*;
+use grimoire::ai_gemini::Part;
+use grimoire::ai_presets::*;
 use grimoire::ai_prompts::*;
 use grimoire::canvas::*;
+use grimoire::prelude::{store_init, store_load_info, store_set_device, NotebookInfo};
 use grimoire::util::Rect;
 use testlib::*;
 
@@ -153,6 +157,129 @@ fn paint_marks_the_box() {
     check!(asked_black > 0 && asked_black < new_black);
 }
 
+// ---- prompt boxes in the request ----
+
+const W: i32 = 620;
+const H: i32 = 826;
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// The fixture notebook (pages 1 to 4, ids 1..=4) in a fresh store, and a work dir.
+fn open_fixture(tag: &str) -> (NotebookInfo, std::path::PathBuf) {
+    let root = fresh_dir(&format!("ask_prompts_req_{tag}"));
+    assert_eq!(store_init(root.to_str().unwrap()), 0);
+    store_set_device(100.0, W, H);
+    copy_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/nb_spain"), &root.join("notebooks").join("spain"));
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_load_info("spain", &mut nb), 0);
+    (nb, root)
+}
+
+/// State with a box [100,100,500,300] on page 2 (id 2), and `more` extra boxes.
+fn state_with_box(asked: bool, text: &str) -> NotebookAnswers {
+    let mut a = NotebookAnswers::default();
+    let id = prompts_add(&mut a.prompts, 2, [100, 100, 500, 300]);
+    a.prompts.boxes[(id - 1) as usize].asked = asked;
+    a.prompts.boxes[(id - 1) as usize].text = text.to_string();
+    a
+}
+
+fn preset_by_id(id: &str, dir: &std::path::Path) -> Preset {
+    let (presets, _, _) = ai_load_or_init(dir);
+    let mut p = presets.into_iter().find(|p| p.id == id).unwrap();
+    p.pages = PagesSel::ThisPage;
+    p
+}
+
+fn built(tag: &str, a: &NotebookAnswers, preset_id: &str) -> (BuiltParts, std::path::PathBuf) {
+    let (nb, root) = open_fixture(tag);
+    let p = preset_by_id(preset_id, &root.join("ai"));
+    let plan = plan_ask(&nb, 1, &p, PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), a);
+    let b = build_parts_report(&nb, &plan, &p, a, &root.join("w"), &InlineBudget::default()).unwrap();
+    (b, root)
+}
+
+fn text_of(b: &BuiltParts) -> String {
+    match &b.parts[0] {
+        Part::Text(t) => t.clone(),
+        _ => panic!("first part is text"),
+    }
+}
+
+fn boxes_drawn_into_the_picture() {
+    check!(grimoire::font::font_init() == 0);
+    let a = state_with_box(false, "");
+    let (b, _root) = built("drawn", &a, HANDWRITTEN_ID);
+    let t = text_of(&b);
+    check!(t.contains("PROMPT 1 on p.2"));
+    check!(t.contains("= [100, 100, 300, 500]: follow the handwritten instruction inside it.\n"));
+    check!(b.prompt_ids == vec![1]);
+    // the prompt lines come after the Image lines
+    check!(t.find("Image 1 is").unwrap() < t.find("PROMPT 1 on").unwrap());
+    let png = b.parts.iter().find_map(|p| if let Part::Png(f) = p { Some(f.clone()) } else { None }).unwrap();
+    let data = std::fs::read(&png).unwrap();
+    let mut pic = grimoire::prelude::BgPicture::default();
+    let mut why = "";
+    check!(grimoire::prelude::bgimage_decode(&data, &mut pic, &mut why) == 0 && pic.ch == 1);
+    let (w, h) = (pic.w, pic.h);
+    let (x0, y0, x1) = (100 * w / 1000, 100 * h / 1000, 500 * w / 1000);
+    let row = |y: i32| (x0..x1).filter(|&x| pic.px[(y * w + x) as usize] == 0).count();
+    // black dashes along the top edge, and the dash pattern leaves gaps
+    check!(row(y0) > 20 && row(y0) < (x1 - x0) as usize);
+    // the label is just above the corner: black text pixels on white, in the rows above the edge
+    let lh = (2.5f32 / 25.4 * 100.0).round() as i32;
+    let mut black = 0;
+    for y in (y0 - lh).max(0)..y0 {
+        black += (x0..x0 + 8 * lh).filter(|&x| pic.px[(y * w + x) as usize] < 100).count();
+    }
+    check!(black > 20);
+}
+
+fn other_queries_are_told_to_skip_prompt_boxes() {
+    let a = state_with_box(false, "");
+    let (b, _root) = built("other", &a, "explain-marks");
+    let t = text_of(&b);
+    check!(t.contains("do not answer it"));
+    check!(!t.contains("follow the handwritten instruction"));
+    check!(b.prompt_ids.is_empty());
+    // no boxes: neither sentence
+    let none = NotebookAnswers::default();
+    let (b, _root) = built("other-none", &none, "explain-marks");
+    check!(!text_of(&b).contains("do not answer it"));
+}
+
+fn reasked_box_is_followed_despite_grey() {
+    // a box that has text from before but is not asked, with an answered mark covering it
+    let mut a = state_with_box(false, "Explain simply");
+    a.items.push(MarkItem { n: 1, page_id: 2, box_k: [90, 90, 510, 310], answer_page_id: 3, quote: "q".into() });
+    a.next_n = 2;
+    let (b, _root) = built("reasked", &a, HANDWRITTEN_ID);
+    let t = text_of(&b);
+    check!(t.contains("PROMPT 1 on p.2") && t.contains("follow the handwritten instruction"));
+    check!(b.prompt_ids == vec![1]);
+    check!(HANDWRITTEN_PROMPT.contains("even if it is grey"));
+}
+
+fn asked_boxes_are_skipped() {
+    let a = state_with_box(true, "Why?");
+    let (b, _root) = built("asked", &a, HANDWRITTEN_ID);
+    let t = text_of(&b);
+    check!(t.contains("PROMPT 1 on p.2 was already followed: skip it."));
+    check!(!t.contains("follow the handwritten instruction"));
+    check!(b.prompt_ids.is_empty());
+}
+
 #[test]
 fn test_ask_prompts() {
     run!(store_round_trip);
@@ -162,5 +289,9 @@ fn test_ask_prompts() {
     run!(answers_load_carries_prompts);
     run!(answers_load_carries_prompts_without_answers);
     run!(paint_marks_the_box);
+    run!(boxes_drawn_into_the_picture);
+    run!(other_queries_are_told_to_skip_prompt_boxes);
+    run!(reasked_box_is_followed_despite_grey);
+    run!(asked_boxes_are_skipped);
     done();
 }

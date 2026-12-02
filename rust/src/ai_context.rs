@@ -7,6 +7,7 @@
 use crate::ai_answers::*;
 use crate::ai_gemini::Part;
 use crate::ai_presets::*;
+use crate::ai_prompts::{prompt_box_paint, prompts_on_page};
 use crate::prelude::*;
 use crate::send_record::send_utc_iso;
 use std::collections::HashSet;
@@ -21,6 +22,8 @@ pub const INLINE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub const MIN_WIDTH_PX: i32 = 1240;
 /// The grey an answered mark is drawn in.
 const ANSWERED_GREY: u32 = 170;
+/// The height of a prompt box's `PROMPT <id>` label on a page picture.
+const PROMPT_LABEL_MM: f32 = 2.5;
 /// Input tokens a page picture costs at high media resolution, and the fixed part of a request.
 const TOKENS_PER_IMAGE: f64 = 1120.0;
 const TOKENS_FIXED: f64 = 1500.0;
@@ -107,6 +110,8 @@ pub struct BuiltParts {
     /// the ids of the context pages whose pictures went along (not the target pages): a mark the model
     /// reports on one of them is not to be answered
     pub context_sent: Vec<u32>,
+    /// the prompt boxes a handwritten request asked the model to follow (empty for any other query)
+    pub prompt_ids: Vec<u32>,
 }
 
 impl BuiltParts {
@@ -558,7 +563,7 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
     if !answered.contains(&true) {
         page_render_layers(&mut c, &p, whole, dpi, PAGE_LAYER_ALL);
         let px = std::mem::take(&mut c.px);
-        return Ok((px, w, h, fp));
+        return Ok((paint_prompt_boxes(px, w, h, a, pid, dpi), w, h, fp));
     }
     // paper and unanswered ink, then the answered ink alone on white, laid over as grey
     let all = std::mem::take(&mut p.strokes);
@@ -584,7 +589,37 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
         let grey = 255 - cover * (255 - ANSWERED_GREY) / 255;
         *o = (*o).min(grey as u8);
     }
-    Ok((px, w, h, fp))
+    Ok((paint_prompt_boxes(px, w, h, a, pid, dpi), w, h, fp))
+}
+
+/// `px` (a w x h grey page) with the page's prompt boxes drawn on it, each new-style (not asked) with a bold
+/// `PROMPT <id>` label about 2.5 mm high on a white fill just above its top-left corner (inside it when the
+/// box touches the page top): the text part names the boxes by these numbers. Boxes are overlays, not ink,
+/// so they are drawn on the final pixels, over the greyed answered ink. Every query's pictures get them.
+fn paint_prompt_boxes(px: Vec<u8>, w: i32, h: i32, a: &NotebookAnswers, page_id: u32, dpi: f32) -> Vec<u8> { // fork: Ask
+    let boxes = prompts_on_page(&a.prompts, page_id);
+    if boxes.is_empty() {
+        return px;
+    }
+    let mut c = Canvas { px, w, h, stride: w, clip: Rect { x: 0, y: 0, w, h } };
+    let lh = (mm_to_px(PROMPT_LABEL_MM, dpi).round() as i32).max(8);
+    let tag = (mm_to_px(5.0, dpi).round() as i32).max(1);
+    for b in boxes {
+        let k = b.box_k;
+        let (x0, y0) = (k[0] as i32 * w / 1000, k[1] as i32 * h / 1000);
+        let (x1, y1) = (k[2] as i32 * w / 1000, k[3] as i32 * h / 1000);
+        let r = Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1));
+        prompt_box_paint(&mut c, r, false, dpi);
+        let label = format!("PROMPT {}", b.id);
+        let size = lh as f32 * 0.8;
+        let lw = font_measure(FontFace::Bold, size, &label) + lh / 2;
+        let above = y0 - lh >= 0;
+        // (inside the box the label sits right of the corner tag that prompt_box_paint draws)
+        let at = if above { Rect::new(x0, y0 - lh, lw, lh) } else { Rect::new(x0 + tag + lh / 4, y0 + lh / 8, lw, lh) };
+        canvas_fill(&mut c, at, 255);
+        font_draw_centered(&mut c, FontFace::Bold, size, at, &label, 0);
+    }
+    c.px
 }
 
 /// `src` (sw x sh) averaged down to dw x dh: each pixel the mean of the box of source pixels it covers.
@@ -748,7 +783,7 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
     }
     if targets.is_empty() {
         if plan.confirm_new {
-            return Ok(BuiltParts { parts: Vec::new(), sent: Vec::new(), confirmed, context_sent: Vec::new() });
+            return Ok(BuiltParts { parts: Vec::new(), sent: Vec::new(), confirmed, context_sent: Vec::new(), prompt_ids: Vec::new() });
         }
         return Err(ERR_NO_PAGES.to_string());
     }
@@ -858,6 +893,30 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
         }
         text.push_str(". Answer them like other marks.\n");
     }
+    // prompt boxes on the pages to answer: a handwritten query follows the ones not asked yet (the boxes
+    // are listed with their place so a box's own answer can be anchored to it); any other query is told
+    // to leave the handwriting inside them alone
+    let mut prompt_ids = Vec::new();
+    let handwritten = p.id == HANDWRITTEN_ID;
+    let mut boxed = false;
+    for i in imgs.iter().filter(|i| i.target) {
+        for b in prompts_on_page(&a.prompts, i.r.page_id) {
+            boxed = true;
+            if !handwritten {
+                continue;
+            }
+            if b.asked {
+                text.push_str(&format!("PROMPT {} on {} was already followed: skip it.\n", b.id, i.r.label));
+            } else {
+                let k = b.box_k;
+                text.push_str(&format!("PROMPT {} on {} is at [ymin, xmin, ymax, xmax] = [{}, {}, {}, {}]: follow the handwritten instruction inside it.\n", b.id, i.r.label, k[1], k[0], k[3], k[2]));
+                prompt_ids.push(b.id);
+            }
+        }
+    }
+    if boxed && !handwritten {
+        text.push_str("Handwriting inside the dashed boxes labelled PROMPT is an instruction for another query: do not answer it.\n");
+    }
     if p.output == OutputKind::Marks {
         // which images hold the marks to answer, and what was answered already (the greying alone is not enough:
         // a mark the model's box only partly covered leaves some of its ink black)
@@ -901,5 +960,5 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
         }
     }
     let context_sent = imgs.iter().filter(|i| !i.target).map(|i| i.r.page_id).collect();
-    Ok(BuiltParts { parts, sent, confirmed, context_sent })
+    Ok(BuiltParts { parts, sent, confirmed, context_sent, prompt_ids })
 }

@@ -12,6 +12,7 @@ use crate::ai_answers::*;
 use crate::ai_context::*;
 use crate::ai_gemini::*;
 use crate::ai_presets::*;
+use crate::ai_prompts::prompts_save;
 use crate::net_curl::scrub;
 use crate::prelude::*;
 use crate::send_record::send_utc_iso;
@@ -439,6 +440,8 @@ struct RawItem {
 
 struct Marks {
     items: Vec<RawItem>,
+    /// the prompt boxes' handwriting as the model read it: (box id, text). Absent or damaged: empty.
+    prompts: Vec<(u32, String)>,
 }
 
 struct Jd<'a> {
@@ -521,7 +524,16 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
     if listed > 0 && items.is_empty() {
         return Err("every item has an empty answer".into());
     }
-    Ok(Marks { items })
+    // (the prompts the model transcribed are a bonus: a missing or bad list is not an error)
+    let mut prompts = Vec::new();
+    for t in d.items(d.get(0, "prompts")).unwrap_or_default() {
+        if !d.is_object(t) {
+            continue;
+        }
+        let Some(id) = d.int(d.get(t, "id")).and_then(|v| u32::try_from(v).ok()) else { continue };
+        prompts.push((id, d.string(d.get(t, "text")).unwrap_or_default()));
+    }
+    Ok(Marks { items, prompts })
 }
 
 /// `bgimage_key` of a PNG as the editor will decode it (None when it does not decode).
@@ -783,11 +795,17 @@ fn upload_big_pdfs(net: &AiNet, cache: &mut FileCache, parts: Vec<Part>, whole_b
     Ok((out, reused))
 }
 
+/// The longest text kept for a prompt box (what the model read in it).
+const PROMPT_TEXT_MAX: usize = 500;
+
 struct Ran {
     inserts: Vec<PendingInsert>,
     pages: Vec<SentPage>,
     /// target pages sent to the model (0: nothing was new, no call was made)
     sent: u32,
+    /// the prompt boxes the request asked the model to follow, each with the text the model read in it
+    /// (empty when the model gave none)
+    prompts: Vec<(u32, String)>,
 }
 
 fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) -> Result<Ran, Stop> {
@@ -814,7 +832,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     work.fresh()?;
     let built = build_parts_report_with(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }, &|| source_pdf_of(&nb, &docs_dir(), Some(&pdf_path_file)), &today_utc(now)).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
     if built.nothing_new() {
-        return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0 });
+        return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0, prompts: Vec::new() });
     }
     if !cap_allows(env, &settings, plan.est_cost, now) {
         return Err(fail("cap", ""));
@@ -829,7 +847,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         system: preset.prompt.clone(),
         parts,
         web_search: req.web,
-        json_schema: marks.then(|| MARKS_SCHEMA.to_string()),
+        json_schema: marks.then(|| if preset.id == HANDWRITTEN_ID { PROMPT_MARKS_SCHEMA } else { MARKS_SCHEMA }.to_string()),
         thinking: Some(preset.thinking.clone().unwrap_or_else(|| settings.thinking.clone())),
         max_output_tokens: MAX_OUT_TOKENS,
     };
@@ -860,8 +878,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let dpi = if store_dpi() > 0.0 { store_dpi() } else { 300.0 };
     let mut k = 0u32;
     let mut inserts = Vec::new();
+    let mut prompts = Vec::new();
     if marks {
         let found = parse_marks(&answer.text).map_err(|m| fail("bad_answer", m))?;
+        // every box the request asked for is marked asked, with the text the model read (or none)
+        prompts = built.prompt_ids.iter().map(|&id| (id, found.prompts.iter().find(|p| p.0 == id).map(|p| cut_chars(&strip_undrawable(&p.1), PROMPT_TEXT_MAX)).unwrap_or_default())).collect();
         let sent_refs: Vec<&PageRef> = plan.targets.iter().filter(|t| built.sent.iter().any(|s| s.page_id == t.page_id)).collect();
         let first = sent_refs.first().copied().ok_or_else(|| fail("setup", "no page was sent"))?;
         // by page, in notebook order. An item on a context page (sent, but not one to answer) is dropped: the
@@ -918,7 +939,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let sent = built.sent.len() as u32;
     let mut pages = built.sent;
     pages.extend(built.confirmed);
-    Ok(Ran { inserts, pages, sent })
+    Ok(Ran { inserts, pages, sent, prompts })
 }
 
 // ---- the result file ----
@@ -953,7 +974,7 @@ fn items_parse(s: &str) -> Vec<MarkItem> {
         .collect()
 }
 
-fn write_result(env: &AiEnv, nb_id: &str, o: &AskOutcome, sent: u32) -> i32 {
+fn write_result(env: &AiEnv, nb_id: &str, o: &AskOutcome, sent: u32, prompts: &[(u32, String)]) -> i32 {
     let mut v: Vec<(String, String)> = Vec::new();
     match o {
         AskOutcome::Done { inserts, pages } => {
@@ -972,6 +993,10 @@ fn write_result(env: &AiEnv, nb_id: &str, o: &AskOutcome, sent: u32) -> i32 {
             v.push(kv("pages", pages.len().to_string()));
             for (i, p) in pages.iter().enumerate() {
                 v.push(kv(&format!("page.{i}"), format!("{},{:x},{},{}", p.page_id, p.fingerprint, p.len, p.mtime)));
+            }
+            v.push(kv("prompts", prompts.len().to_string()));
+            for (i, (id, text)) in prompts.iter().enumerate() {
+                v.push(kv(&format!("prompt.{i}"), format!("{id},{}", hex_encode(text))));
             }
         }
         AskOutcome::Queued => v.push(kv("status", "queued")),
@@ -1026,9 +1051,11 @@ pub fn ai_run(env: &AiEnv, nb_id: &str, now: i64) -> AskOutcome {
     let mut key = String::new();
     let mut work = Work { dir: work_dir(env, nb_id), keep_answers: false };
     let mut sent = 0;
+    let mut prompts = Vec::new();
     let mut outcome = match run_steps(env, nb_id, now, &mut key, &work) {
         Ok(r) => {
             sent = r.sent;
+            prompts = r.prompts;
             work.keep_answers = !r.inserts.is_empty();
             AskOutcome::Done { inserts: r.inserts, pages: r.pages }
         }
@@ -1036,7 +1063,7 @@ pub fn ai_run(env: &AiEnv, nb_id: &str, now: i64) -> AskOutcome {
         // (every text that can reach the result, the log or a toast is scrubbed of the key, then cut)
         Err(Stop::Fail(m)) => AskOutcome::Failed(cut_chars(&scrub(&m, &key), DETAIL_MAX + 16)),
     };
-    if write_result(env, nb_id, &outcome, sent) != 0 {
+    if write_result(env, nb_id, &outcome, sent, &prompts) != 0 {
         qlog!("ask: cannot write the result for %s", nb_id);
         work.keep_answers = false;
         outcome = AskOutcome::Failed("setup: cannot write the result".to_string());
@@ -1067,6 +1094,26 @@ pub fn ai_take_result(env: &AiEnv, nb_id: &str) -> Option<AskOutcome> {
         return None;
     }
     read_result(env, nb_id).map(|r| r.0)
+}
+
+/// The prompt boxes the waiting Done result of `nb_id` followed: (box id, the text the model read in it,
+/// empty for none), from its `prompt.{i}` lines. Empty with no result, a result that is not Done, or none
+/// of these lines. Read it before `ai_clear_work`.
+pub fn ai_result_prompts(env: &AiEnv, nb_id: &str) -> Vec<(u32, String)> {
+    if !id_ok(nb_id) {
+        return Vec::new();
+    }
+    let Some(kv) = read_kv(&job_file(env, nb_id, "result"), RESULT_MAX) else { return Vec::new() };
+    let get = |k: &str| kv_get(&kv, k).unwrap_or("");
+    if get("status") != "done" {
+        return Vec::new();
+    }
+    (0..get("prompts").parse::<usize>().unwrap_or(0).min(10_000))
+        .filter_map(|i| {
+            let (id, hex) = get(&format!("prompt.{i}")).split_once(',').map_or((get(&format!("prompt.{i}")), ""), |(a, b)| (a, b));
+            Some((id.trim().parse::<u32>().ok()?, hex_decode(hex.trim()).unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// Ends the job of `nb_id` once its result is dealt with (a Done one applied and recorded, a failed one
@@ -1216,6 +1263,8 @@ fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, in
 pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, String> {
     let nb_id = nb.id.as_str().to_string();
     let Some(AskOutcome::Done { inserts, pages }) = ai_take_result(env, &nb_id) else { return Ok(0) };
+    // (the result file stays until ai_clear_work, so the prompt lines can be read at any point before it)
+    let prompts = ai_result_prompts(env, &nb_id);
     let mut bgdir = String::new();
     if bgimage_dir(&nb_id, &mut bgdir, 700) != 0 {
         return Err("no such notebook".to_string());
@@ -1276,6 +1325,20 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     }
     if answers_save(&env.ai_dir, &nb_id, &state) != 0 {
         return Err("cannot save the answer state".to_string());
+    }
+    // the boxes the run followed are asked now, with the reader's words as the model read them
+    if !prompts.is_empty() {
+        for (id, text) in &prompts {
+            if let Some(b) = state.prompts.boxes.iter_mut().find(|b| b.id == *id) {
+                b.asked = true;
+                if !text.is_empty() {
+                    b.text = text.clone();
+                }
+            }
+        }
+        if prompts_save(&env.ai_dir, &nb_id, &state.prompts) != 0 {
+            return Err("cannot save the prompt boxes".to_string());
+        }
     }
     ai_clear_work(env, &nb_id);
     Ok(added)

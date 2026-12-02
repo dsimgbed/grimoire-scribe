@@ -7,6 +7,7 @@ use grimoire::ai_context::*;
 use grimoire::ai_gemini::Source;
 use grimoire::ai_job::*;
 use grimoire::ai_presets::*;
+use grimoire::ai_prompts::*;
 use grimoire::json_min::*;
 use grimoire::prelude::*;
 use std::path::{Path, PathBuf};
@@ -1215,6 +1216,93 @@ fn apply_records_pages_with_nothing_found() {
     check!(ai_take_result(&f.env, "spain").is_none());
 }
 
+const BOX_REPLY: &str = r#"{"items":[
+ {"page":1,"box":[100,100,300,500],"quote":"","question":"Explain simply","answer":"Plain words.","source_kind":"background","sources":[]}],
+ "sources":[],"prompts":[{"id":1,"text":"Explain this simply"}]}"#;
+
+fn handwritten() -> AskRequest {
+    req(HANDWRITTEN_ID, 1, PagesSel::ThisPage, ContextLevel::Nearby)
+}
+
+/// A box on page 1 (id 1), saved for the notebook.
+fn put_box(f: &Fx) {
+    let mut p = NotebookPrompts { next_id: 1, boxes: vec![] };
+    check!(prompts_add(&mut p, 1, [100, 100, 500, 300]) == 1);
+    check!(prompts_save(&f.env.ai_dir, "spain", &p) == 0);
+}
+
+fn prompt_text_reaches_the_box() {
+    let f = fx("prompt-text", false, &[(&reply(BOX_REPLY), "200", "", "")]);
+    put_box(&f);
+    check!(ai_write_request(&f.env, &handwritten()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Done { ref inserts, .. } if inserts.len() == 1));
+    // the request carried the box, and the handwritten schema (with prompts) went to the model
+    let calls = f.calls();
+    check!(calls.len() == 1);
+    let body = log_field(&calls[0], "body");
+    check!(body.contains("PROMPT 1 on p.1") && body.contains("= [100, 100, 300, 500]"));
+    check!(body.contains("\"responseJsonSchema\"") && body.contains("\"required\": [\"items\", \"sources\", \"prompts\"]"));
+    // the result file has the model's reading, the text in hex
+    let r = f.result();
+    check!(r.contains("prompts") && r.lines().any(|l| l.replace(' ', "").starts_with("prompt.0=1,")));
+    check!(ai_result_prompts(&f.env, "spain") == vec![(1, "Explain this simply".to_string())]);
+    // the box is not touched until the answer is applied
+    check!(!prompts_load(&f.env.ai_dir, "spain").boxes[0].asked);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(1));
+    let p = prompts_load(&f.env.ai_dir, "spain");
+    check!(p.boxes.len() == 1 && p.boxes[0].asked && p.boxes[0].text == "Explain this simply");
+    check!(p.boxes[0].box_k == [100, 100, 500, 300]);
+    // the badge item sits on the box's box
+    let st = answers_load(&f.env.ai_dir, "spain");
+    check!(st.items.len() == 1 && st.items[0].box_k == p.boxes[0].box_k && st.items[0].page_id == 1);
+    check!(st.prompts == p);
+    // the result is gone with the job, and no prompt lines are read from nothing
+    check!(ai_result_prompts(&f.env, "spain").is_empty());
+}
+
+fn missing_prompts_field_is_fine() {
+    let no_prompts = r#"{"items":[
+ {"page":1,"box":[100,100,300,500],"quote":"","question":"","answer":"Plain words.","source_kind":"background","sources":[]}],
+ "sources":[]}"#;
+    let f = fx("prompt-missing", false, &[(&reply(no_prompts), "200", "", "")]);
+    put_box(&f);
+    // a box that already has text keeps it when the model reads none
+    let mut p = prompts_load(&f.env.ai_dir, "spain");
+    p.boxes[0].text = "typed before".into();
+    check!(prompts_save(&f.env.ai_dir, "spain", &p) == 0);
+    check!(ai_write_request(&f.env, &handwritten()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(ai_result_prompts(&f.env, "spain") == vec![(1, String::new())]);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(1));
+    let p = prompts_load(&f.env.ai_dir, "spain");
+    check!(p.boxes[0].asked && p.boxes[0].text == "typed before");
+    // an asked box is not sent again: the same request now has no box to follow
+    let f2 = fx("prompt-missing2", false, &[(&reply(no_prompts), "200", "", "")]);
+    put_box(&f2);
+    check!(ai_write_request(&f2.env, &handwritten()) == 0);
+    check!(matches!(ai_run(&f2.env, "spain", NOW), AskOutcome::Done { .. }));
+    let mut nb2 = reload("spain");
+    check!(ai_apply_pending(&mut nb2, &f2.env) == Ok(1));
+    check!(prompts_load(&f2.env.ai_dir, "spain").boxes[0].asked && prompts_load(&f2.env.ai_dir, "spain").boxes[0].text.is_empty());
+}
+
+fn other_queries_leave_the_boxes_alone() {
+    let f = fx("prompt-other", true, &[(&reply(TWO_ITEMS), "200", "", "")]);
+    put_box(&f);
+    check!(ai_write_request(&f.env, &explain()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(ai_result_prompts(&f.env, "spain").is_empty());
+    // the other query's request has the plain schema (no prompts)
+    let body = log_field(&f.calls()[0], "body");
+    check!(!body.contains("\"required\": [\"items\", \"sources\", \"prompts\"]"));
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &f.env) == Ok(2));
+    check!(!prompts_load(&f.env.ai_dir, "spain").boxes[0].asked);
+}
+
 #[test]
 fn test_ask_job() {
     run!(job_explain_done);
@@ -1253,6 +1341,9 @@ fn test_ask_job() {
     run!(apply_missing_picture_is_skipped);
     run!(page_after_answer_not_inheriting);
     run!(apply_records_pages_with_nothing_found);
+    run!(prompt_text_reaches_the_box);
+    run!(missing_prompts_field_is_fine);
+    run!(other_queries_leave_the_boxes_alone);
     run!(request_roundtrip_and_env);
     done();
 }
