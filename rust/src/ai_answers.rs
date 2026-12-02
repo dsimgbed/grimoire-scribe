@@ -1275,6 +1275,7 @@ fn answers_path(ai_dir: &Path, nb_id: &str) -> Option<std::path::PathBuf> {
 /// line is skipped. `next_n` is never left at or below a number already used.
 pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
     let mut a = NotebookAnswers::default();
+    a.prompts = crate::ai_prompts::prompts_load(ai_dir, nb_id); // fork: Ask (on every path: a box can exist before any answer)
     let Some(path) = answers_path(ai_dir, nb_id) else { return a };
     let Some(bytes) = crate::util::read_file_max(&path.to_string_lossy(), ANSWERS_FILE_MAX) else { return a };
     let text = String::from_utf8_lossy(&bytes);
@@ -1336,7 +1337,6 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
     }
     let used = a.items.iter().map(|it| it.n).max().unwrap_or(0);
     a.next_n = next_n.max(used.saturating_add(1)).max(1);
-    a.prompts = crate::ai_prompts::prompts_load(ai_dir, nb_id); // fork: Ask
     a
 }
 

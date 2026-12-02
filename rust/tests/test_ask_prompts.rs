@@ -100,6 +100,25 @@ fn answers_load_carries_prompts() {
     check!(NotebookAnswers::default().prompts == NotebookPrompts { next_id: 1, boxes: vec![] });
 }
 
+fn answers_load_carries_prompts_without_answers() {
+    let dir = fresh_dir("ask_prompts_no_answers");
+    let mut p = NotebookPrompts { next_id: 1, boxes: vec![] };
+    prompts_add(&mut p, 7, [100, 100, 400, 300]);
+    check!(prompts_save(&dir, "nb", &p) == 0);
+    // a prompts file and no answers file (a box drawn before any answer)
+    check!(!dir.join("answers/nb.ini").exists());
+    check!(answers_load(&dir, "nb").prompts == p);
+    // an answers file that is damaged (garbage bytes), or unreadable (a directory in its place)
+    std::fs::create_dir_all(dir.join("answers")).unwrap();
+    std::fs::write(dir.join("answers/nb.ini"), [0xff, 0xfe, 0x00, b'=', b'\n', 0x80]).unwrap();
+    check!(answers_load(&dir, "nb").prompts == p);
+    std::fs::remove_file(dir.join("answers/nb.ini")).unwrap();
+    std::fs::create_dir_all(dir.join("answers/nb.ini")).unwrap();
+    check!(answers_load(&dir, "nb").prompts == p);
+    // a bad id loads nothing, prompts included
+    check!(answers_load(&dir, "../x").prompts == NotebookPrompts { next_id: 1, boxes: vec![] });
+}
+
 fn px(c: &Canvas, x: i32, y: i32) -> u8 {
     c.px[(y * c.stride + x) as usize]
 }
@@ -141,6 +160,7 @@ fn test_ask_prompts() {
     run!(hit_test);
     run!(boxes_of_missing_pages_are_ignored);
     run!(answers_load_carries_prompts);
+    run!(answers_load_carries_prompts_without_answers);
     run!(paint_marks_the_box);
     done();
 }
