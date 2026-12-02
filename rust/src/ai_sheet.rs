@@ -123,6 +123,8 @@ pub struct AskSheet {
     /// the Type view's This-page estimate (the typed query, no words yet), for its cost line
     type_est: f64,
     type_over_cap: bool,
+    /// tests: Some(busy) stands in for whether a job of this notebook is running or waiting (else the background queue says)
+    pub job_busy: Option<bool>,
     /// A box whose Ask again was tapped: counted as new while the sheet is up, but it is marked not asked in
     /// the file only when Ask is pressed on the Handwritten query (Cancel leaves it as it was).
     reask: Option<u32>,
@@ -167,6 +169,7 @@ impl Default for AskSheet {
             type_save: false,
             type_est: 0.0,
             type_over_cap: false,
+            job_busy: None,
             reask: None,
             spend: 0.0,
             now: 0,
@@ -518,6 +521,12 @@ fn type_result(s: &mut AskSheet, r: KbResult) -> AskResult {
             if !type_plan_cap(s, &text).1 {
                 kb_reopen(s);
                 return AskResult::Toast(cap_text(s));
+            }
+            if s.job_busy.unwrap_or_else(|| bg_pending(BgKind::AiQuery, s.nb.id.as_str())) {
+                // (as the editor refuses a second job: the sheet stays, the typed words with it; nothing is saved)
+                kb_reopen(s);
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Ask was tapped while Gemini is still working on an earlier question of this notebook.
+                return AskResult::Toast(tr("Gemini is still working on your last question").to_string());
             }
             if s.type_save {
                 // (the ask goes on if the preset cannot be saved)
@@ -918,7 +927,7 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
         AskView::Type => {
             // TRANSLATORS: the Type a prompt card's toggle row (about 1500 px at 44 px): when On, the words typed are also kept as a preset of the reader's own, a named question to ask again from the Query row.
             let label = if s.type_save { tr("Also save as a preset: On") } else { tr("Also save as a preset: Off") };
-            vec![(AS_TYPE_SAVE, IconKind::Check, label.to_string(), ButtonStyle::Plain)]
+            vec![(AS_TYPE_SAVE, if s.type_save { IconKind::Check } else { IconKind::None }, label.to_string(), ButtonStyle::Plain)]
         }
         AskView::BoxMenu(id) => {
             let b = box_of(s, id);

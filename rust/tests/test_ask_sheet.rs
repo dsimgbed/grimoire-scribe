@@ -585,6 +585,22 @@ fn type_view_respects_cap() {
     check!(probe(&s, "view") == "type" && probe(&s, "state") == "open" && s.kb.open);
 }
 
+fn type_view_waits_for_a_running_job() {
+    let f = fx("type-busy", true, true);
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "type.save", "on");
+    ask_sheet_set(&mut s, "kb.text", "tldr");
+    s.job_busy = Some(true);
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::Toast("Gemini is still working on your last question".into()));
+    check!(probe(&s, "view") == "type" && probe(&s, "state") == "open" && s.kb.open && probe(&s, "kb.text") == "tldr" && probe(&s, "type.save") == "on");
+    // nothing was saved on the refused ask
+    check!(my_presets_load(&f.env.ai_dir).is_empty());
+    // once the job is done the same words go
+    s.job_busy = Some(false);
+    check!(matches!(ask_sheet_set(&mut s, "kb.done", ""), AskResult::Ask(r) if r.instruction == "tldr"));
+    check!(my_presets_load(&f.env.ai_dir).len() == 1);
+}
+
 fn type_view_saves_preset_when_toggled() {
     let f = fx("type-save", true, true);
     let mut s = open_type(&f, 1);
@@ -679,6 +695,7 @@ fn test_ask_sheet() {
     run!(type_view_asks_with_text);
     run!(type_view_refuses_empty);
     run!(type_view_respects_cap);
+    run!(type_view_waits_for_a_running_job);
     run!(type_view_saves_preset_when_toggled);
     run!(type_cancel_returns_to_main);
     run!(type_view_lays_out_and_takes_taps);
