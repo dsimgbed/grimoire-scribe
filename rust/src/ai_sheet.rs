@@ -450,6 +450,10 @@ fn kb_result(s: &mut AskSheet, r: KbResult, box_id: u32) -> AskResult {
                     AskResult::CloseWith(cformat!(tr("Saved preset \u{201c}%s\u{201d}"), label.as_str()))
                 }
                 Err(e) => {
+                    // (a Done key closed the keyboard: it opens again with the text as it was, so the name can be fixed)
+                    s.kb.open = true;
+                    s.kb.pressed_key = -1;
+                    s.kb.repeat_at = 0;
                     let mut cs = e.chars();
                     AskResult::Toast(cs.next().map_or(String::new(), |c| c.to_uppercase().collect::<String>() + cs.as_str()))
                 }
@@ -949,7 +953,11 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
                 s.kb.anchor = s.kb.caret;
                 AskResult::Changed
             }
-            "kb.done" if s.kb.open => kb_result(s, KbResult::Done, box_id),
+            "kb.done" if s.kb.open => {
+                // (as the Done key: it closes the keyboard before the sheet hears of it)
+                s.kb.open = false;
+                kb_result(s, KbResult::Done, box_id)
+            }
             "kb.cancel" | "cancel" | "close" => kb_result(s, KbResult::Cancel, box_id),
             _ => AskResult::None,
         };

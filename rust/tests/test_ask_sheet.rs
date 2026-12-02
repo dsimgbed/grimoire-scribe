@@ -468,6 +468,35 @@ fn taps_and_the_keyboard() {
     check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
     check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::CloseWith("Saved preset \u{201c}Explain this like I'mx\u{201d}".into()));
     check!(my_presets_load(&f.env.ai_dir).iter().any(|p| p.label == "Explain this like I'mx"));
+    // Done with the name cleared: refused, a toast, and the card still has its keyboard, with the text, to fix it
+    let mut s = open_box(&f, 0, ids[0]);
+    ask_sheet_set(&mut s, "menu.save", "");
+    ask_sheet_draw(&mut s, &mut a, r);
+    let n_saved = my_presets_load(&f.env.ai_dir).len();
+    for _ in 0..40 {
+        if s.kb.text.len() == 0 {
+            break;
+        }
+        check!(keyboard_key_rect(&s.kb, KB_KEY_BKSP, &mut kr));
+        tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2);
+    }
+    check!(probe(&s, "kb.text") == "");
+    check!(keyboard_key_rect(&s.kb, 'q' as u32, &mut kr));
+    tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2);
+    tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2);
+    check!(probe(&s, "kb.text") == "qq");
+    // (spaces only is not a name either)
+    s.kb.text.set_bytes(b"  ");
+    check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
+    check!(matches!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2), AskResult::Toast(m) if !m.is_empty()));
+    check!(probe(&s, "view") == "save" && probe(&s, "state") == "open" && s.kb.open && probe(&s, "kb.text") == "  ");
+    check!(my_presets_load(&f.env.ai_dir).len() == n_saved);
+    // the keyboard works again: type, Done saves
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(keyboard_key_rect(&s.kb, 'z' as u32, &mut kr));
+    tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2);
+    check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::CloseWith("Saved preset \u{201c}z\u{201d}".into()));
     // the keyboard's Cancel goes back to the menu
     let mut s = open_box(&f, 0, ids[0]);
     ask_sheet_set(&mut s, "menu.save", "");
