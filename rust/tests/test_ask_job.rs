@@ -1279,14 +1279,21 @@ fn missing_prompts_field_is_fine() {
     check!(ai_apply_pending(&mut nb, &f.env) == Ok(1));
     let p = prompts_load(&f.env.ai_dir, "spain");
     check!(p.boxes[0].asked && p.boxes[0].text == "typed before");
-    // an asked box is not sent again: the same request now has no box to follow
-    let f2 = fx("prompt-missing2", false, &[(&reply(no_prompts), "200", "", "")]);
-    put_box(&f2);
-    check!(ai_write_request(&f2.env, &handwritten()) == 0);
-    check!(matches!(ai_run(&f2.env, "spain", NOW), AskOutcome::Done { .. }));
-    let mut nb2 = reload("spain");
-    check!(ai_apply_pending(&mut nb2, &f2.env) == Ok(1));
-    check!(prompts_load(&f2.env.ai_dir, "spain").boxes[0].asked && prompts_load(&f2.env.ai_dir, "spain").boxes[0].text.is_empty());
+    // an asked box is not sent again: the same request now has no box to follow, and goes nowhere
+    check!(f.calls().len() == 1);
+    check!(ai_write_request(&f.env, &handwritten()) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Failed(ref m) if m == "no_prompt"));
+    check!(f.calls().len() == 1);
+}
+
+fn handwritten_run_with_no_box_makes_no_call() {
+    // a queued retry whose box was deleted meanwhile: no box on the notebook at all
+    let f = fx("prompt-gone", false, &[(&reply(BOX_REPLY), "200", "", "")]);
+    check!(ai_write_request(&f.env, &handwritten()) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Failed(ref m) if m == "no_prompt"));
+    check!(f.calls().is_empty());
+    check!(ai_result_message(&out, 0) == "Ask: no prompt box to follow");
 }
 
 fn other_queries_leave_the_boxes_alone() {
@@ -1343,6 +1350,7 @@ fn test_ask_job() {
     run!(apply_records_pages_with_nothing_found);
     run!(prompt_text_reaches_the_box);
     run!(missing_prompts_field_is_fine);
+    run!(handwritten_run_with_no_box_makes_no_call);
     run!(other_queries_leave_the_boxes_alone);
     run!(request_roundtrip_and_env);
     done();

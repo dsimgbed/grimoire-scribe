@@ -112,6 +112,9 @@ pub struct AskSheet {
     web: bool,
     plan: Option<AskPlan>,
     over_cap: bool,
+    /// A box whose Ask again was tapped: counted as new while the sheet is up, but it is marked not asked in
+    /// the file only when Ask is pressed on the Handwritten query (Cancel leaves it as it was).
+    reask: Option<u32>,
     spend: f64,
     now: i64,
     dpi: f32,
@@ -150,6 +153,7 @@ impl Default for AskSheet {
             web: false,
             plan: None,
             over_cap: false,
+            reask: None,
             spend: 0.0,
             now: 0,
             dpi: 300.0,
@@ -228,11 +232,11 @@ fn is_handwritten(s: &AskSheet) -> bool {
     preset(s).is_some_and(|q| q.id == HANDWRITTEN_ID)
 }
 
-/// The prompt boxes not yet asked on the pages the query would send (a box of a page no longer in the notebook
-/// is not counted).
+/// The prompt boxes not yet asked (or about to be asked again) on the pages the query would send (a box of a page
+/// no longer in the notebook is not counted).
 fn new_boxes(s: &AskSheet) -> usize {
     let targets: Vec<u32> = s.plan.as_ref().map_or_else(Vec::new, |p| p.targets.iter().map(|t| t.page_id).collect());
-    prompts_live(&s.answers.prompts, &s.nb.page_ids).into_iter().filter(|b| !b.asked && targets.contains(&b.page_id)).count()
+    prompts_live(&s.answers.prompts, &s.nb.page_ids).into_iter().filter(|b| (!b.asked || s.reask == Some(b.id)) && targets.contains(&b.page_id)).count()
 }
 
 fn box_of(s: &AskSheet, id: u32) -> Option<&PromptBox> {
@@ -350,6 +354,14 @@ fn act_main(s: &mut AskSheet, id: i32) -> AskResult {
             return AskResult::Close;
         }
         AS_ASK if gate(s) == Gate::Open => {
+            // (the box to ask again is marked not asked now, as the job is queued; the job reads the file)
+            if let Some(box_id) = s.reask.filter(|_| is_handwritten(s)) {
+                if !prompts_commit(s, |p| p.boxes.iter_mut().find(|b| b.id == box_id).map(|b| b.asked = false).is_some()) {
+                    // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the prompt box could not be changed or removed because the file could not be written (the storage may be full).
+                    return AskResult::Toast(tr("Could not save the prompt box").to_string());
+                }
+                s.reask = None;
+            }
             return match request(s) {
                 Some(r) => {
                     s.open = false;
@@ -375,10 +387,8 @@ fn act_menu(s: &mut AskSheet, id: i32, box_id: u32) -> AskResult {
     };
     match id {
         AS_MENU_ASK => {
-            if !prompts_commit(s, |p| p.boxes.iter_mut().find(|b| b.id == box_id).map(|b| b.asked = false).is_some()) {
-                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the prompt box could not be changed or removed because the file could not be written (the storage may be full).
-                return AskResult::Toast(tr("Could not save the prompt box").to_string());
-            }
+            // (kept in the sheet: the file says asked until Ask is pressed, so Cancel leaves the box as it was)
+            s.reask = Some(box_id);
             s.view = AskView::Main;
             choose_query(s, HANDWRITTEN_ID);
             replan(s);
@@ -454,6 +464,10 @@ fn kb_result(s: &mut AskSheet, r: KbResult, box_id: u32) -> AskResult {
                     s.kb.open = true;
                     s.kb.pressed_key = -1;
                     s.kb.repeat_at = 0;
+                    if e == "the name is empty" {
+                        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the reader tapped Done on the keyboard without typing a name for the new preset.
+                        return AskResult::Toast(tr("Give the preset a name").to_string());
+                    }
                     let mut cs = e.chars();
                     AskResult::Toast(cs.next().map_or(String::new(), |c| c.to_uppercase().collect::<String>() + cs.as_str()))
                 }

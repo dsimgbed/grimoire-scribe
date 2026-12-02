@@ -592,10 +592,13 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
     Ok((paint_prompt_boxes(px, w, h, a, pid, dpi), w, h, fp))
 }
 
-/// `px` (a w x h grey page) with the page's prompt boxes drawn on it, each new-style (not asked) with a bold
-/// `PROMPT <id>` label about 2.5 mm high on a white fill just above its top-left corner (inside it when the
-/// box touches the page top): the text part names the boxes by these numbers. Boxes are overlays, not ink,
-/// so they are drawn on the final pixels, over the greyed answered ink. Every query's pictures get them.
+/// `px` (a w x h grey page) with the page's prompt boxes drawn on it, each new-style (not asked, and with no
+/// corner tag: it would hide handwriting) with a bold `PROMPT <id>` label about 2.5 mm high on a white fill
+/// just above its top-left corner, below the box when there is no room above, left of it when there is none
+/// below either, right of it as the last choice, never inside it: the text part names the boxes by these
+/// numbers. (A box that fills the page leaves no room at all: its label is cut off at the left edge.) Boxes are
+/// overlays, not ink, so they are drawn on the final pixels, over the greyed answered ink. Every query's
+/// pictures get them.
 fn paint_prompt_boxes(px: Vec<u8>, w: i32, h: i32, a: &NotebookAnswers, page_id: u32, dpi: f32) -> Vec<u8> { // fork: Ask
     let boxes = prompts_on_page(&a.prompts, page_id);
     if boxes.is_empty() {
@@ -603,19 +606,28 @@ fn paint_prompt_boxes(px: Vec<u8>, w: i32, h: i32, a: &NotebookAnswers, page_id:
     }
     let mut c = Canvas { px, w, h, stride: w, clip: Rect { x: 0, y: 0, w, h } };
     let lh = (mm_to_px(PROMPT_LABEL_MM, dpi).round() as i32).max(8);
-    let tag = (mm_to_px(5.0, dpi).round() as i32).max(1);
     for b in boxes {
         let k = b.box_k;
         let (x0, y0) = (k[0] as i32 * w / 1000, k[1] as i32 * h / 1000);
         let (x1, y1) = (k[2] as i32 * w / 1000, k[3] as i32 * h / 1000);
         let r = Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1));
-        prompt_box_paint(&mut c, r, false, dpi);
+        prompt_box_paint(&mut c, r, false, false, dpi);
         let label = format!("PROMPT {}", b.id);
         let size = lh as f32 * 0.8;
         let lw = font_measure(FontFace::Bold, size, &label) + lh / 2;
-        let above = y0 - lh >= 0;
-        // (inside the box the label sits right of the corner tag that prompt_box_paint draws)
-        let at = if above { Rect::new(x0, y0 - lh, lw, lh) } else { Rect::new(x0 + tag + lh / 4, y0 + lh / 8, lw, lh) };
+        let x_in = x0.min(w - lw).max(0);
+        let y_in = y0.min(h - lh).max(0);
+        let at = if y0 - lh >= 0 {
+            Rect::new(x_in, y0 - lh, lw, lh)
+        } else if y1 + lh <= h {
+            Rect::new(x_in, y1, lw, lh)
+        } else if x0 - lw >= 0 {
+            Rect::new(x0 - lw, y_in, lw, lh)
+        } else if x1 + lw <= w {
+            Rect::new(x1, y_in, lw, lh)
+        } else {
+            Rect::new(x0 - lw, y_in, lw, lh)
+        };
         canvas_fill(&mut c, at, 255);
         font_draw_centered(&mut c, FontFace::Bold, size, at, &label, 0);
     }
@@ -878,9 +890,10 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
     for (k, i) in imgs.iter().enumerate() {
         text.push_str(&format!("Image {} is {}{}.\n", k + 1, i.r.label, if i.target { "" } else { " (context)" }));
     }
-    // a follow-up: the printed text of the answer page is an earlier answer, not the reader's writing
+    // a follow-up: the printed text of the answer page is an earlier answer, not the reader's writing (said
+    // for a query that answers marks only: a page-output query makes no answer to a mark)
     let label_of = |pid: u32| plan.targets.iter().chain(&plan.context_pages).find(|r| r.page_id == pid).map(|r| r.label.as_str());
-    for f in &plan.followups {
+    for f in plan.followups.iter().filter(|_| p.output == OutputKind::Marks) {
         let Some(me) = imgs.iter().find(|i| i.target && i.r.page_id == f.target) else { continue };
         let book_page = f.chain.last().filter(|&&p| !a.answer_pages.contains_key(&p)).copied();
         let earlier: Vec<&str> = f.chain.iter().filter(|&&p| Some(p) != book_page).filter_map(|&p| label_of(p)).collect();

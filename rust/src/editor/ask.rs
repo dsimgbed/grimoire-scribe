@@ -7,7 +7,7 @@
 use super::*;
 use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retry_queued, AskRequest};
-use crate::ai_prompts::{prompt_at, prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
+use crate::ai_prompts::{prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
 use crate::ai_sheet::*;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -117,7 +117,9 @@ pub(super) fn ask_result(a: &mut App, r: AskResult, d: Rect) {
         AskResult::DrawBox => {
             ask_close(a);
             DRAG.with(|d| d.set(None));
-            ed(a).asheet.box_mode = true;
+            let s = ed(a);
+            s.asheet.box_mode = true;
+            BOX_PAGE.with(|p| p.set(s.open_pid()));
             // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the reader chose to draw a prompt box; the next pen drag on the page is its two corners.
             app_toast(a, tr("Drag a box with the pen"), 4000);
         }
@@ -155,6 +157,9 @@ pub(super) fn ask_apply_when_idle(a: &mut App) -> Option<Result<u32, String>> {
 
 /// editor_tick: an answer that waited for a quiet moment goes in once there is one.
 pub(super) fn ask_idle(a: &mut App) {
+    if ed_ref(a).open && DRAG.with(|d| d.get()).is_none() {
+        box_mode_stale(ed(a));
+    }
     // The save card's keyboard: a held delete repeats, and typing that paused gets its clean refresh.
     if ed_ref(a).asheet.open && ed_ref(a).asheet.kb.open {
         let now = now_ms();
@@ -216,6 +221,8 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
     let s = ed(a);
     let open = s.open_pid();
     s.nb.last_page = s.index;
+    let nb_id = s.nb.id.as_str().to_string();
+    let boxes_before = with_answers(&nb_id, |st| st.prompts.clone());
     let added = ai_apply_pending(&mut s.nb, &env)?;
     let s = ed(a);
     if added > 0 {
@@ -228,7 +235,9 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
     }
     let id = s.nb.id.as_str().to_string();
     answers_reload(&id);
-    if added > 0 && a.scr == ScreenId::Editor && !a.asleep {
+    // (boxes the apply marked asked are painted lighter, whether or not a page was added)
+    let boxes_changed = boxes_before.is_some_and(|b| with_answers(&id, |st| st.prompts != b).unwrap_or(false));
+    if (added > 0 || boxes_changed) && a.scr == ScreenId::Editor && !a.asleep {
         compose_all(a, RefreshMode::Ui);
     }
     Ok(added)
@@ -269,6 +278,25 @@ struct Drag {
 
 thread_local! {
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+    /// The id of the page box mode began on: it ends when another page is open (or another sheet comes up).
+    static BOX_PAGE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Ends box mode (and a drag under way) when something else took the screen: another sheet or view is up, or
+/// the open page is not the one the reader asked the box for. True when it did.
+fn box_mode_stale(s: &mut EditorState) -> bool {
+    if !s.asheet.box_mode || s.asheet.open {
+        return false;
+    }
+    if sheet_open(s) || s.open_pid() != BOX_PAGE.with(|p| p.get()) {
+        s.asheet.box_mode = false;
+        DRAG.with(|d| d.set(None));
+        if s.owner == Owner::Ask {
+            s.owner = Owner::None;
+        }
+        return true;
+    }
+    false
 }
 
 /// A prompt box must be this wide and this high (mm) to be kept; a smaller drag is a tap.
@@ -294,7 +322,7 @@ fn page_rect_to_screen(s: &EditorState, r: Rect) -> Rect {
 pub(super) fn ask_down(a: &mut App, ev: &InEvent, pen: bool) {
     let s = ed(a);
     if !s.asheet.open {
-        if s.asheet.box_mode && pen {
+        if s.asheet.box_mode && pen && !box_mode_stale(s) {
             s.owner = Owner::Ask;
             let (mut px, mut py) = (0.0, 0.0);
             to_page(s, ev.x, ev.y, &mut px, &mut py);
@@ -466,7 +494,7 @@ pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
     canvas_set_clip(&mut a.screen, rect_intersect(r, rect_intersect(clip, page_clip)));
     for (sr, asked) in boxes {
         if rect_overlaps(a.screen.clip, rect_inflate(sr, 4)) {
-            prompt_box_paint(&mut a.screen, sr, asked, dpi);
+            prompt_box_paint(&mut a.screen, sr, asked, true, dpi);
         }
     }
     for (n, pr) in rects {
@@ -484,6 +512,23 @@ pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
         font_draw_centered(&mut a.screen, FontFace::Bold, rad * 1.1, inner, &label, 0);
     }
     a.screen.clip = clip;
+}
+
+/// A box's tag is this square (mm), as `prompt_box_paint` draws it.
+const BOX_TAG_MM: f32 = 5.0;
+/// A tap this near a box's border (mm), inside or outside it, is on the box.
+const BOX_EDGE_MM: f32 = 4.0;
+
+/// Whether a tap at (x, y) opens the menu of the prompt box drawn at screen rect `sr`: it is on the tag square
+/// in the top-left corner, or within 4 mm of the border, inside or outside.
+fn box_menu_hit(sr: Rect, x: i32, y: i32, dpi: f32) -> bool {
+    let tag = (mm_to_px(BOX_TAG_MM, dpi).round() as i32).max(1);
+    if rect_contains(Rect { x: sr.x, y: sr.y, w: tag.min(sr.w), h: tag.min(sr.h) }, x, y) {
+        return true;
+    }
+    let e = mm_to_px(BOX_EDGE_MM, dpi).round() as i32;
+    let inner = Rect { x: sr.x + e, y: sr.y + e, w: sr.w - 2 * e, h: sr.h - 2 * e };
+    rect_contains(rect_inflate(sr, e), x, y) && (inner.w <= 0 || inner.h <= 0 || !rect_contains(inner, x, y))
 }
 
 /// A finger's tap at (x, y) on the page: a badge goes to the answer it numbers; the top of an answer page goes
@@ -513,9 +558,19 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
     .flatten();
     let (mut px, mut py) = (0.0, 0.0);
     to_page(ed_ref(a), x, y, &mut px, &mut py);
-    if badge_to.is_none() && px >= 0.0 && px < pw as f32 && py >= 0.0 && py < ph as f32 {
-        let (xk, yk) = ((px * 1000.0 / pw as f32).round() as i32, (py * 1000.0 / ph as f32).round() as i32);
-        if let Some(b) = with_answers(&id, |st| prompt_at(&st.prompts, pid, xk, yk)).flatten() {
+    if badge_to.is_none() {
+        // (only the tag or the border opens a box's menu: what is inside a box, a link or a badge, still works)
+        let s = ed_ref(a);
+        let hit = with_answers(&id, |st| {
+            prompts_on_page(&st.prompts, pid).into_iter().rev().find_map(|b| {
+                let k = b.box_k;
+                let (x0, y0, x1, y1) = (k[0] as i32 * pw / 1000, k[1] as i32 * ph / 1000, k[2] as i32 * pw / 1000, k[3] as i32 * ph / 1000);
+                let sr = page_rect_to_screen(s, Rect { x: x0, y: y0, w: (x1 - x0).max(1), h: (y1 - y0).max(1) });
+                box_menu_hit(sr, x as i32, y as i32, dpi).then_some(b.id)
+            })
+        })
+        .flatten();
+        if let Some(b) = hit {
             open_sheet(a, b);
             return true;
         }

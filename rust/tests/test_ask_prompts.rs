@@ -130,7 +130,7 @@ fn px(c: &Canvas, x: i32, y: i32) -> u8 {
 fn paint_marks_the_box() {
     let mut c = Canvas::default();
     check!(canvas_init(&mut c, 600, 400) == 0);
-    prompt_box_paint(&mut c, Rect::new(100, 100, 300, 200), false, 300.0);
+    prompt_box_paint(&mut c, Rect::new(100, 100, 300, 200), false, true, 300.0);
     // top edge row: some black, and only black or white anywhere
     let row_black = (100..400).filter(|&x| px(&c, x, 100) == 0).count();
     check!(row_black > 20);
@@ -151,10 +151,24 @@ fn paint_marks_the_box() {
     // an asked box has fewer black pixels on its top edge than a new one
     let mut d = Canvas::default();
     check!(canvas_init(&mut d, 600, 400) == 0);
-    prompt_box_paint(&mut d, Rect::new(100, 100, 300, 200), true, 300.0);
+    prompt_box_paint(&mut d, Rect::new(100, 100, 300, 200), true, true, 300.0);
     let asked_black = (200..400).filter(|&x| px(&d, x, 100) == 0).count();
     let new_black = (200..400).filter(|&x| px(&c, x, 100) == 0).count();
     check!(asked_black > 0 && asked_black < new_black);
+    // without the tag (the pictures sent to the model) the corner stays white: handwriting there is not hidden
+    let mut e = Canvas::default();
+    check!(canvas_init(&mut e, 600, 400) == 0);
+    prompt_box_paint(&mut e, Rect::new(100, 100, 300, 200), false, false, 300.0);
+    let mut corner = 0;
+    for y in 110..150 {
+        for x in 110..150 {
+            if px(&e, x, y) == 0 {
+                corner += 1;
+            }
+        }
+    }
+    check!(corner == 0);
+    check!((100..400).filter(|&x| px(&e, x, 100) == 0).count() == row_black);
 }
 
 // ---- prompt boxes in the request ----
@@ -217,6 +231,24 @@ fn text_of(b: &BuiltParts) -> String {
     }
 }
 
+fn picture_of(b: &BuiltParts) -> grimoire::prelude::BgPicture {
+    let png = b.parts.iter().find_map(|p| if let Part::Png(f) = p { Some(f.clone()) } else { None }).unwrap();
+    let data = std::fs::read(&png).unwrap();
+    let mut pic = grimoire::prelude::BgPicture::default();
+    let mut why = "";
+    assert!(grimoire::prelude::bgimage_decode(&data, &mut pic, &mut why) == 0 && pic.ch == 1);
+    pic
+}
+
+/// Black pixels (text) in a rectangle of the picture, clipped to it.
+fn dark_in(pic: &grimoire::prelude::BgPicture, x0: i32, y0: i32, x1: i32, y1: i32) -> usize {
+    let mut n = 0;
+    for y in y0.max(0)..y1.min(pic.h) {
+        n += (x0.max(0)..x1.min(pic.w)).filter(|&x| pic.px[(y * pic.w + x) as usize] < 100).count();
+    }
+    n
+}
+
 fn boxes_drawn_into_the_picture() {
     check!(grimoire::font::font_init() == 0);
     let a = state_with_box(false, "");
@@ -227,11 +259,7 @@ fn boxes_drawn_into_the_picture() {
     check!(b.prompt_ids == vec![1]);
     // the prompt lines come after the Image lines
     check!(t.find("Image 1 is").unwrap() < t.find("PROMPT 1 on").unwrap());
-    let png = b.parts.iter().find_map(|p| if let Part::Png(f) = p { Some(f.clone()) } else { None }).unwrap();
-    let data = std::fs::read(&png).unwrap();
-    let mut pic = grimoire::prelude::BgPicture::default();
-    let mut why = "";
-    check!(grimoire::prelude::bgimage_decode(&data, &mut pic, &mut why) == 0 && pic.ch == 1);
+    let pic = picture_of(&b);
     let (w, h) = (pic.w, pic.h);
     let (x0, y0, x1) = (100 * w / 1000, 100 * h / 1000, 500 * w / 1000);
     let row = |y: i32| (x0..x1).filter(|&x| pic.px[(y * w + x) as usize] == 0).count();
@@ -244,6 +272,36 @@ fn boxes_drawn_into_the_picture() {
         black += (x0..x0 + 8 * lh).filter(|&x| pic.px[(y * w + x) as usize] < 100).count();
     }
     check!(black > 20);
+    // no tag in the picture: the box's top-left corner is white inside (the label used to be hidden there too)
+    let tag = (5.0f32 / 25.4 * 100.0).round() as i32;
+    check!(dark_in(&pic, x0 + 4, y0 + 4, x0 + tag, y0 + tag) == 0);
+}
+
+fn label_is_never_inside_the_box() {
+    check!(grimoire::font::font_init() == 0);
+    let lh = (2.5f32 / 25.4 * 100.0).round() as i32;
+    let at = |boxk: [u16; 4], tag: &str| {
+        let mut a = NotebookAnswers::default();
+        prompts_add(&mut a.prompts, 2, boxk);
+        let (b, _root) = built(tag, &a, HANDWRITTEN_ID);
+        picture_of(&b)
+    };
+    // touching the page top: the label goes below the box, and the inside stays white
+    let pic = at([100, 0, 500, 300], "top");
+    let (w, h) = (pic.w, pic.h);
+    let (x0, x1, y1) = (100 * w / 1000, 500 * w / 1000, 300 * h / 1000);
+    check!(dark_in(&pic, x0 + 4, 4, x1 - 4, y1 - 4) == 0);
+    check!(dark_in(&pic, x0, y1 + 1, x0 + 8 * lh, y1 + lh) > 20);
+    // touching the top and the bottom: left of the box
+    let pic = at([300, 0, 700, 1000], "tall");
+    let (x0, x1) = (300 * w / 1000, 700 * w / 1000);
+    check!(dark_in(&pic, x0 + 4, 4, x1 - 4, h - 4) == 0);
+    check!(dark_in(&pic, 0, 0, x0 - 2, 3 * lh) > 20);
+    // ...and right of it when the left has no room either
+    let pic = at([40, 0, 500, 1000], "left");
+    let x1 = 500 * w / 1000;
+    check!(dark_in(&pic, 40 * w / 1000 + 4, 4, x1 - 4, h - 4) == 0);
+    check!(dark_in(&pic, x1 + 2, 0, w, 3 * lh) > 20);
 }
 
 fn other_queries_are_told_to_skip_prompt_boxes() {
@@ -290,6 +348,7 @@ fn test_ask_prompts() {
     run!(answers_load_carries_prompts_without_answers);
     run!(paint_marks_the_box);
     run!(boxes_drawn_into_the_picture);
+    run!(label_is_never_inside_the_box);
     run!(other_queries_are_told_to_skip_prompt_boxes);
     run!(reasked_box_is_followed_despite_grey);
     run!(asked_boxes_are_skipped);

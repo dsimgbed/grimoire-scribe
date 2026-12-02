@@ -314,8 +314,20 @@ fn box_menu_actions() {
     check!(probe(&s, "menu.ask") == "Ask again" && probe(&s, "menu.save") == "enabled");
     check!(ask_sheet_set(&mut s, "menu.ask", "") == AskResult::Changed);
     check!(probe(&s, "view") == "main" && probe(&s, "query") == "handwritten");
+    // (the box is counted as new while the sheet is up, but the file says asked until Ask is pressed)
+    check!(disk_boxes(&f).iter().find(|b| b.id == ids[0]).is_some_and(|b| b.asked));
+    check!(probe(&s, "line").starts_with("2 handwritten prompts on this page") && probe(&s, "ask") == "enabled");
+    // Cancel leaves the box as it was
+    check!(ask_sheet_set(&mut s, "cancel", "") == AskResult::Close);
+    check!(disk_boxes(&f).iter().find(|b| b.id == ids[0]).is_some_and(|b| b.asked));
+    // Ask writes asked=false, and returns the request
+    let mut s = open_box(&f, 1, ids[0]);
+    check!(ask_sheet_set(&mut s, "menu.ask", "") == AskResult::Changed);
+    check!(matches!(ask_sheet_set(&mut s, "ask", ""), AskResult::Ask(r) if r.preset_id == "handwritten"));
     check!(disk_boxes(&f).iter().find(|b| b.id == ids[0]).is_some_and(|b| !b.asked));
-    check!(probe(&s, "line").starts_with("2 handwritten prompts on this page"));
+    let mut s = open_box(&f, 1, ids[0]);
+    check!(probe(&s, "menu.ask") == "Ask");
+    ask_sheet_set(&mut s, "menu.ask", "");
     // the menu controls belong to the menu
     check!(ask_sheet_set(&mut s, "menu.delete", "") == AskResult::None && disk_boxes(&f).len() == 3);
     // an empty box: Save as preset is off, and says why; a not-asked box says Ask
@@ -353,7 +365,7 @@ fn save_card_saves_preset() {
     let mut s = open_box(&f, 1, ids[0]);
     ask_sheet_set(&mut s, "menu.save", "");
     ask_sheet_set(&mut s, "kb.text", "");
-    check!(matches!(ask_sheet_set(&mut s, "kb.done", ""), AskResult::Toast(m) if !m.is_empty()));
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::Toast("Give the preset a name".into()));
     check!(probe(&s, "view") == "save" && probe(&s, "state") == "open" && my_presets_load(&f.env.ai_dir).len() == 1);
     // Cancel on the keyboard goes back to the menu, nothing saved
     check!(ask_sheet_set(&mut s, "kb.cancel", "") == AskResult::Changed && probe(&s, "view") == "box-menu");

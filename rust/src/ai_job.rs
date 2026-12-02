@@ -64,7 +64,7 @@ pub enum AskOutcome {
     Done { inserts: Vec<PendingInsert>, pages: Vec<SentPage> },
     /// Gemini could not be reached (or was busy): the request is kept for `ai_retry_queued`.
     Queued,
-    /// `<key>` or `<key>: <detail>`: key, cap, too_large, blocked, truncated, bad_answer, no_pages, http, setup.
+    /// `<key>` or `<key>: <detail>`: key, cap, too_large, blocked, truncated, bad_answer, no_pages, no_prompt, http, setup.
     /// The detail is short English, already scrubbed of the API key.
     Failed(String),
 }
@@ -831,6 +831,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     resolve_source_pdf_cached(&nb, &mut plan, &docs_dir(), Some(&pdf_path_file));
     work.fresh()?;
     let built = build_parts_report_with(&nb, &plan, preset, &answers, &work.dir, &InlineBudget { max_bytes: INLINE_RAW_MAX, ..InlineBudget::default() }, &|| source_pdf_of(&nb, &docs_dir(), Some(&pdf_path_file)), &today_utc(now)).map_err(|m| if m == ERR_NO_PAGES { fail("no_pages", "") } else { fail("setup", m) })?;
+    // (a Handwritten prompt run is for the boxes; one whose boxes are gone, or already followed, has nothing to ask:
+    // a queued retry after its box was deleted must not go to Gemini with the pages alone)
+    if preset.id == HANDWRITTEN_ID && built.prompt_ids.is_empty() {
+        return Err(fail("no_prompt", ""));
+    }
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0, prompts: Vec::new() });
     }
@@ -1279,10 +1284,17 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     }
     let (mut added, mut failure) = (0u32, None);
     let mut prev: Option<(u32, usize)> = None;
+    if state.legacy_continuations {
+        // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
+        state.continuations = guess_continuations(&state, &nb.page_ids);
+        state.legacy_continuations = false;
+    }
     for ins in &inserts {
         // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
         // run are in it, so a follow-up never lands between them)
         let anchor = followup_anchor(&state, &nb.page_ids, ins.after_page_id);
+        // (an insert that goes on after the one before it is a long answer's next page)
+        let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
         match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
             Ok(Applied::Skipped) => {}
             Ok(Applied::Page { at, added: new, paper }) => {
@@ -1295,6 +1307,9 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
                 }
                 state.pictures.insert(paper_image_id(paper));
                 state.answer_pages.insert(pid, ins.after_page_id);
+                if chained {
+                    state.continuations.insert(pid);
+                }
                 for it in &ins.items {
                     state.items.retain(|o| o.n != it.n);
                     state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
@@ -1374,6 +1389,8 @@ pub fn ai_result_message(o: &AskOutcome, sent: u32) -> String {
                 "bad_answer" => tr("Ask failed: Gemini's answer was unreadable").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold): there is no page to ask about.
                 "no_pages" => tr("Ask failed: no pages to ask about").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the Handwritten prompt query found no prompt box on the pages to follow (the box was deleted, or was already answered).
+                "no_prompt" => tr("Ask: no prompt box to follow").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): asking Gemini failed; %s is a short English reason.
                 _ => cformat!(tr("Ask failed: %s"), if detail.is_empty() { key } else { detail }),
             }

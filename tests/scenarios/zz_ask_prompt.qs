@@ -5,7 +5,8 @@
 # Ask prompt boxes (fork: Ask, editor/ask.rs, ai_prompts.rs): the sheet's Draw a prompt box row closes it and starts
 # box mode; the pen's drag is the box's two corners (a drag under 5 mm a side makes none); the box is painted
 # over the page, dashed, with a "?" tag; the handwritten words in it are asked with the Handwritten query, the
-# box then painted lighter with the answer's badge at its corner; a finger's tap on the box opens its menu,
+# box then painted lighter with the answer's badge at its corner; a finger's tap on the box's tag opens its menu
+# (a tap inside it, away from the tag and the border, leaves what is under it alone),
 # where the words Gemini read can be saved as a preset of the reader's own, which the Query row then cycles to.
 wait 300
 tap library notebook.spain
@@ -56,8 +57,11 @@ expect editor.pages is 5
 expect editor.page is 1
 expect editor.ask.boxes is 1
 shot asked
-# A finger's tap in the box opens its menu: asked, and Gemini read the words, so they can be saved.
+# A finger's tap inside the box, away from its tag and border, opens nothing; one on its tag opens its menu:
+# asked, and Gemini read the words, so they can be saved.
 tap 700 1000
+expect editor.ask.state is closed
+tap 420 820
 expect editor.ask.state is open
 expect editor.ask.view is box-menu
 expect editor.ask.menu.ask is Ask again

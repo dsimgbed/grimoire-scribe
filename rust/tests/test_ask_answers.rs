@@ -219,6 +219,8 @@ fn sample_state() -> NotebookAnswers {
     a.answer_pages.insert(10, 7);
     a.pictures.insert(0x1234);
     a.pictures.insert(0xabcdef);
+    a.continuations.insert(10);
+    a.continuations.insert(77);
     a.next_n = 4;
     a
 }

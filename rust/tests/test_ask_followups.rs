@@ -161,6 +161,8 @@ fn anchor_skips_continuation_pages() {
         let mut a = state(&[(20, 2), (21, 2), (22, 2)]);
         a.items.push(item(1, 2, 20));
         a.items.push(item(2, 2, 22));
+        // 21 goes on with the answer of 20 (recorded when it was put in)
+        a.continuations.insert(21);
         a
     };
     let pages = [2, 20, 21, 22, 3];
@@ -174,6 +176,51 @@ fn anchor_skips_continuation_pages() {
     let mut b = a.clone();
     b.answer_pages.insert(40, 20);
     check!(followup_anchor(&b, &[2, 20, 21, 40, 22, 3], 20) == 21);
+    // a recorded answer of several pages is skipped whole
+    let mut c = state(&[(20, 2), (21, 2), (22, 2)]);
+    c.items.push(item(1, 2, 20));
+    c.continuations.extend([21, 22]);
+    check!(followup_anchor(&c, &[2, 20, 21, 22, 3], 20) == 22);
+}
+
+fn anchor_stops_at_a_page_output_answer() {
+    // [2, 20 (marks), 30 (a brief of page 2: no mark either, but an answer of its own), 3]
+    let mut a = state(&[(20, 2), (30, 2)]);
+    a.items.push(item(1, 2, 20));
+    check!(followup_anchor(&a, &[2, 20, 30, 3], 20) == 20);
+    // a brief put before the document answers page 0: never a continuation
+    let b = state(&[(20, 0), (30, 0)]);
+    check!(followup_anchor(&b, &[20, 30, 2], 20) == 20);
+    // a Marks answer of two pages followed by a brief: the follow-up lands after the second page, before the brief
+    let mut c = state(&[(20, 2), (21, 2), (30, 2)]);
+    c.items.push(item(1, 2, 20));
+    c.continuations.insert(21);
+    check!(followup_anchor(&c, &[2, 20, 21, 30, 3], 20) == 21);
+}
+
+fn anchor_guesses_for_a_state_with_no_record() {
+    // a state written before continuations were recorded: the old rule, a following page of the same answer with no mark
+    let mut a = state(&[(20, 2), (21, 2), (22, 2)]);
+    a.items.push(item(1, 2, 20));
+    a.items.push(item(2, 2, 22));
+    a.legacy_continuations = true;
+    check!(followup_anchor(&a, &[2, 20, 21, 22, 3], 20) == 21);
+    check!(followup_anchor(&a, &[2, 20, 21, 22, 3], 22) == 22);
+    check!(guess_continuations(&a, &[2, 20, 21, 22, 3]) == [21].into_iter().collect());
+    // a file with no [continuations] section loads as one
+    let ai = tmp("legacy-anchor");
+    check!(answers_save(&ai, "spain", &a) == 0);
+    let path = ai.join("answers/spain.ini");
+    let text = std::fs::read_to_string(&path).unwrap();
+    check!(text.contains("[continuations]"));
+    std::fs::write(&path, text.split("\n[continuations]").next().unwrap()).unwrap();
+    let l = answers_load(&ai, "spain");
+    check!(l.legacy_continuations && l.continuations.is_empty());
+    check!(followup_anchor(&l, &[2, 20, 21, 22, 3], 20) == 21);
+    // and a file with the section (even an empty one) is recorded
+    check!(answers_save(&ai, "spain", &l) == 0);
+    let l = answers_load(&ai, "spain");
+    check!(!l.legacy_continuations && followup_anchor(&l, &[2, 20, 21, 22, 3], 20) == 20);
 }
 
 fn answer_page_with_ink_is_a_target() {
@@ -256,6 +303,11 @@ fn followup_text_names_the_chain() {
     let plan = plan_ask(&nb, 3, &preset(), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &none);
     let t = text_of(&build_parts(&nb, &plan, &preset(), &none, &root.join("w3")).unwrap());
     check!(!t.contains("answer page Grimoire printed"));
+    // a query that makes a page (no marks to answer) is not told to answer follow-up marks
+    let page_q = Preset { output: OutputKind::Page, ..preset() };
+    let plan = plan_ask(&nb, 3, &page_q, PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a1);
+    let t = text_of(&build_parts(&nb, &plan, &page_q, &a1, &root.join("w4")).unwrap());
+    check!(!t.contains("answer page Grimoire printed") && !t.contains("Answer them like other marks"));
 }
 
 /// A grey picture of the page size with a bar at `y`, as a typeset answer page's PNG.
@@ -308,6 +360,7 @@ fn followup_insert_goes_after_the_answer() {
     check!(store_add_page(&mut nb, 4, paper) == 0 && nb.page_ids == vec![1, 2, 3, 4, 5]);
     let mut st = state(&[(3, 2), (4, 2)]);
     st.items.push(MarkItem { n: 1, page_id: 2, box_k: [1, 2, 3, 4], answer_page_id: 3, quote: "q".into() });
+    st.continuations.insert(4);
     st.next_n = 2;
     check!(answers_save(&env.ai_dir, "spain", &st) == 0);
     let (pic1, pic2) = (root.join("w/a1.png"), root.join("w/a2.png"));
@@ -325,8 +378,36 @@ fn followup_insert_goes_after_the_answer() {
     check!(page_name(&nb, f1) == "Follow-up · p.3" && page_name(&nb, f2) == "Follow-up · p.3 (2)");
     // the follow-up's own chain goes back through the marked answer page to the book page
     check!(answer_chain(&st, f1) == vec![3, 2]);
+    // the second page of the follow-up is recorded as a continuation, the first is not
+    check!(st.continuations.contains(&4) && st.continuations.contains(&f2) && !st.continuations.contains(&f1));
     // and a later follow-up of the same answer goes after the continuation again (not after the first follow-up)
     check!(followup_anchor(&st, &nb.page_ids, 3) == 4);
+    // a follow-up on the first follow-up page goes after its own second page
+    check!(followup_anchor(&st, &nb.page_ids, f1) == f2);
+}
+
+fn legacy_state_is_recorded_on_apply() {
+    let (mut nb, root) = open_fixture("legacy-apply");
+    let env = env_for(&root);
+    let paper = nb.paper;
+    check!(store_add_page(&mut nb, 4, paper) == 0 && nb.page_ids == vec![1, 2, 3, 4, 5]);
+    let mut st = state(&[(3, 2), (4, 2)]);
+    st.items.push(MarkItem { n: 1, page_id: 2, box_k: [1, 2, 3, 4], answer_page_id: 3, quote: "q".into() });
+    st.next_n = 2;
+    check!(answers_save(&env.ai_dir, "spain", &st) == 0);
+    // written before continuations were recorded: no section
+    let path = env.ai_dir.join("answers/spain.ini");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.split("\n[continuations]").next().unwrap()).unwrap();
+    let pic = root.join("w/a1.png");
+    write_pic(&pic, 100);
+    put_result(&env, &[(3, &pic, "Follow-up · p.{p:3}", "2,3,5,6,7,8")], &[3]);
+    let mut nb = reload("spain");
+    check!(ai_apply_pending(&mut nb, &env) == Ok(1));
+    // the guess (4 goes on with 3) was recorded, and the follow-up went after it
+    check!(nb.page_ids[..4] == [1, 2, 3, 4] && nb.page_ids.len() == 6);
+    let st = answers_load(&env.ai_dir, "spain");
+    check!(!st.legacy_continuations && st.continuations.contains(&4) && st.continuations.len() == 1);
 }
 
 const FOLLOWUP_ITEM: &str = r#"{"items":[
@@ -379,6 +460,9 @@ fn test_ask_followups() {
     run!(chain_survives_a_loop);
     run!(chain_with_missing_book_page);
     run!(anchor_skips_continuation_pages);
+    run!(anchor_stops_at_a_page_output_answer);
+    run!(anchor_guesses_for_a_state_with_no_record);
+    run!(legacy_state_is_recorded_on_apply);
     run!(answer_page_with_ink_is_a_target);
     run!(nearby_is_taken_around_the_book_page);
     run!(chain_is_cut_to_the_nearest_three);

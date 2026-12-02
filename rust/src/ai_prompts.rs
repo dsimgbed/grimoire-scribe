@@ -19,7 +19,8 @@ pub struct PromptBox { // fork: Ask
     pub box_k: [u16; 4],
     /// the box has been sent (it is painted lighter)
     pub asked: bool,
-    /// the reader's own question for this box (empty: none typed)
+    /// the handwriting in the box as the model transcribed it when the box was asked (empty: not asked yet, or
+    /// nothing was read); never a typed question
     pub text: String,
 }
 
@@ -145,15 +146,20 @@ pub fn prompt_at(p: &NotebookPrompts, page_id: u32, xk: i32, yk: i32) -> Option<
 }
 
 /// Paints a prompt box into `r` (pixels on `c`): a thick dashed outline with a white halo, a new box with long
-/// dashes and an asked box with short dots so it reads lighter while staying 1-bit, and a black 5 mm tag inside
-/// the top-left corner with a white bold `?` (the Ask button's sign). Clipped to the canvas's clip.
-pub fn prompt_box_paint(c: &mut Canvas, r: Rect, asked: bool, dpi: f32) { // fork: Ask
+/// dashes and an asked box with short dots so it reads lighter while staying 1-bit, and, with `tag`, a black 5 mm
+/// tag inside the top-left corner with a white bold `?` (the Ask button's sign). The screen has the tag (it is
+/// what the reader taps); the pictures sent to the model do not, as the tag would hide handwriting. Clipped to
+/// the canvas's clip.
+pub fn prompt_box_paint(c: &mut Canvas, r: Rect, asked: bool, tag: bool, dpi: f32) { // fork: Ask
     let px = |mm: f32| (mm_to_px(mm, dpi).round() as i32).max(1);
     let (on, off) = if asked { (px(0.7), px(2.0)) } else { (px(2.0), px(1.2)) };
     canvas_dash_rect(c, r, px(0.35), on, off, px(0.2));
+    if !tag {
+        return;
+    }
     let side = px(5.0).min(r.w).min(r.h);
     let inset = px(0.35);
-    let tag = Rect::new(r.x + inset, r.y + inset, (side - inset).max(1), (side - inset).max(1));
-    canvas_fill(c, tag, 0);
-    font_draw_centered(c, FontFace::Bold, tag.h as f32 * 0.8, tag, "?", 255);
+    let t = Rect::new(r.x + inset, r.y + inset, (side - inset).max(1), (side - inset).max(1));
+    canvas_fill(c, t, 0);
+    font_draw_centered(c, FontFace::Bold, t.h as f32 * 0.8, t, "?", 255);
 }

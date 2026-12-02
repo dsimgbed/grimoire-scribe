@@ -1122,11 +1122,19 @@ pub struct NotebookAnswers {
     pub pictures: HashSet<u32>,
     /// the notebook's prompt boxes (`prompts/<nb_id>.ini`): filled by `answers_load`, never written by `answers_save`
     pub prompts: crate::ai_prompts::NotebookPrompts, // fork: Ask
+    /// The answer pages that go on an answer of the page before them (the 2nd, 3rd .. page of a long answer):
+    /// `[continuations]` in the file, written by `ai_apply_pending` as it chains an insert on the one before.
+    /// `followup_anchor` skips these and nothing else. // fork: Ask
+    pub continuations: HashSet<u32>,
+    /// True for a state loaded from a file that has no `[continuations]` section (written before it existed):
+    /// `followup_anchor` then guesses the continuation pages (`guess_continuations`). `ai_apply_pending` turns
+    /// the guess into a recorded set the first time it changes such a state. // fork: Ask
+    pub legacy_continuations: bool,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() } }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false }
     }
 }
 
@@ -1226,19 +1234,36 @@ pub fn answer_chain(a: &NotebookAnswers, page_id: u32) -> Vec<u32> {
 
 /// Where the answer to a question marked on `marked` goes: after the last page of the answer that `marked`
 /// belongs to. A long answer is several pages, the first holding the marks' badges and the others (a
-/// continuation page) answering the same page with no mark of their own, so a follow-up on the first is put
-/// after them, not between them. Walks forward from `marked` while the next page is an answer page with the
-/// same `answer_pages` value as `marked` and no `MarkItem` has it as its `answer_page_id`. `marked` itself for
-/// a page that is no answer page or is not in `page_ids`.
+/// continuation page) going on with it, so a follow-up on the first is put after them, not between them.
+/// Walks forward from `marked` over the pages in `a.continuations` that answer the same page as `marked`
+/// (a state with no such record, `legacy_continuations`, guesses them: `guess_continuations`). Any other next
+/// page ends the walk: a Page-output answer (a brief, a quiz) has no mark either, but is an answer of its own.
+/// `marked` itself for a page that is no answer page or is not in `page_ids`.
 pub fn followup_anchor(a: &NotebookAnswers, page_ids: &[u32], marked: u32) -> u32 {
     let (Some(&of), Some(mut i)) = (a.answer_pages.get(&marked), page_ids.iter().position(|&p| p == marked)) else { return marked };
+    let guessed = if a.legacy_continuations { guess_continuations(a, page_ids) } else { HashSet::new() };
+    let conts = if a.legacy_continuations { &guessed } else { &a.continuations };
     while let Some(&next) = page_ids.get(i + 1) {
-        if a.answer_pages.get(&next) != Some(&of) || a.items.iter().any(|it| it.answer_page_id == next) {
+        if a.answer_pages.get(&next) != Some(&of) || !conts.contains(&next) {
             break;
         }
         i += 1;
     }
     page_ids[i]
+}
+
+/// The continuation pages of a state written before they were recorded: a page right after an answer page of
+/// the same answered page, with no `MarkItem` of its own.
+pub fn guess_continuations(a: &NotebookAnswers, page_ids: &[u32]) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for w in page_ids.windows(2) {
+        let (prev, next) = (w[0], w[1]);
+        let of = a.answer_pages.get(&next);
+        if of.is_some() && (a.answer_pages.get(&prev) == of) && !a.items.iter().any(|it| it.answer_page_id == next) {
+            out.insert(next);
+        }
+    }
+    out
 }
 
 const ANSWERED_GROW_K: i32 = 25;
@@ -1316,14 +1341,16 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
     let text = String::from_utf8_lossy(&bytes);
     let mut next_n = 1u32;
     let mut section = "";
+    let mut seen_continuations = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            seen_continuations |= name == "continuations";
             section = match name {
-                "fingerprints" | "items" | "answer_pages" | "stats" | "pictures" => name,
+                "fingerprints" | "items" | "answer_pages" | "stats" | "pictures" | "continuations" => name,
                 _ => "",
             };
             continue;
@@ -1350,6 +1377,11 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
                     a.pictures.insert(id);
                 }
             }
+            "continuations" => {
+                if let Ok(id) = k.parse::<u32>() {
+                    a.continuations.insert(id);
+                }
+            }
             "answer_pages" => {
                 if let (Ok(id), Ok(of)) = (k.parse::<u32>(), v.parse::<u32>()) {
                     a.answer_pages.insert(id, of);
@@ -1370,6 +1402,7 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
             _ => {}
         }
     }
+    a.legacy_continuations = !seen_continuations;
     let used = a.items.iter().map(|it| it.n).max().unwrap_or(0);
     a.next_n = next_n.max(used.saturating_add(1)).max(1);
     a
@@ -1416,6 +1449,12 @@ pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     let mut pics: Vec<&u32> = a.pictures.iter().collect();
     pics.sort();
     for id in pics {
+        out.push_str(&format!("{id}=1\n"));
+    }
+    out.push_str("\n[continuations]\n");
+    let mut conts: Vec<&u32> = a.continuations.iter().collect();
+    conts.sort();
+    for id in conts {
         out.push_str(&format!("{id}=1\n"));
     }
     crate::util::write_file_atomic(&path.to_string_lossy(), out.as_bytes())
