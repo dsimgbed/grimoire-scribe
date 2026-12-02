@@ -565,9 +565,19 @@ fn is_number_mark(c: char) -> bool {
     matches!(c, '.' | ',' | ':' | '/' | '\u{66B}' | '\u{66C}')
 }
 
-/// The paragraph reads right to left when its first letter is Arabic script; with no letter, left to right.
+/// The paragraph reads right to left when most of its letters are Arabic script; with no letter, or as many
+/// Latin letters, left to right. (Not UAX #9's first strong letter: an answer explains in English and often
+/// opens a sentence with a quoted Pashto word, which must not turn the English around.)
 fn paragraph_is_rtl(text: &[char]) -> bool {
-    text.iter().map(|&c| classify(c)).find(|b| matches!(b, Bidi::L | Bidi::R)) == Some(Bidi::R)
+    let (mut l, mut r) = (0usize, 0usize);
+    for &c in text {
+        match classify(c) {
+            Bidi::L => l += 1,
+            Bidi::R => r += 1,
+            _ => {}
+        }
+    }
+    r > l
 }
 
 /// The embedding level of each character of one paragraph (`rtl`: its direction). A small subset of UAX #9:

@@ -573,6 +573,19 @@ fn rtl_paragraph_right_aligned() {
     // an English paragraph stays at the left
     let c = ink_cols(&page_of("Plain English."), m, m + 200);
     check!((c.iter().position(|&b| b).unwrap() as i32) < m + 20 && (c.iter().rposition(|&b| b).unwrap() as i32) < W / 2);
+    // the paragraph's direction is its main script's, not its first letter's: an English explanation that opens
+    // with a quoted Pashto sentence (live: an example sentence) reads left to right, starting at the left margin
+    // with the quote's opening guillemet, the English after it in order
+    let md = format!("\u{ab}{MAFKURA} {GOOD}.\u{bb} (mafkura) \"Everyone has their own ideology.\"");
+    let p = page_of(&md);
+    let c = ink_cols(&p, m, m + 200);
+    check!((c.iter().position(|&b| b).unwrap() as i32) < m + 20);
+    let line = &c[c.iter().position(|&b| b).unwrap()..=c.iter().rposition(|&b| b).unwrap()];
+    check!(line.ends_with(&profile("ideology.\"")));
+    check!(find_at(line, &profile("(mafkura)")).is_some_and(|i| i > profile(&format!("\u{ab}{MAFKURA}")).len()));
+    // and a Pashto paragraph that opens with a Latin word is still right to left, right-aligned
+    let c = ink_cols(&page_of(&format!("PDF {SENTENCE}")), m, m + 200);
+    check!(c.iter().rposition(|&b| b).unwrap() as i32 >= W - m - 20);
 }
 
 fn mixed_line_order() {
@@ -841,7 +854,9 @@ fn write_sample(dir: &str) {
         "# 1. What does '{MAFKURA}' (mafk\u{16b}ra) mean?\n\n# {SENTENCE}\n\n**Meaning:** idea, thought. The word {MAFKURA} (mafk\u{16b}ra) is a feminine noun; the plural is mafk\u{16b}re.\n\n\
         {SENTENCE} {MAFKURA} (PDF) {GOOD} 2026\u{60c} \u{6f2}\u{6f0}\u{6f2}\u{6f6} {SENTENCE}\u{61f}\n\n{}\n\n\
         Example: {SENTENCE} means 'this is a good story'. The key letters: \u{101} \u{113} \u{12b} \u{14d} \u{16b} \u{259}; \u{1e6d} \u{1e0d} \u{159} \u{1e47}.\n\n\
-        1. Corrections: you wrote \u{62a} where \u{679} is needed ({MAFKURA}).\n2. Standard version: {SENTENCE}\n- {MAFKURA} (idea)",
+        1. Corrections: you wrote \u{62a} where \u{679} is needed ({MAFKURA}).\n2. Standard version: {SENTENCE}\n- {MAFKURA} (idea)\n\n\
+        In the phrase \u{ab}\u{685}\u{647} \u{645}\u{637}\u{644}\u{628} \u{62f}\u{6cc}\u{61f}\u{bb}, the question word comes first.\n\n\
+        \u{ab}\u{647}\u{631} \u{685}\u{648}\u{6a9} \u{62e}\u{67e}\u{644}\u{647} {MAFKURA} \u{644}\u{631}\u{64a}.\u{bb} (har ts\u{14d}k khp\u{259}la mafk\u{16b}ra lar\u{12b}.) \"Everyone has their own ideology / viewpoint\".",
         [SENTENCE; 8].join(" ")
     );
     let mut pb = parse_light_markdown(&strip_undrawable(&pashto));
