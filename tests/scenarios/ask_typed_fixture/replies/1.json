@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"items\": [{\"page\": 1, \"box\": [323, 215, 444, 538], \"quote\": \"\", \"question\": \"tldr\", \"answer\": \"In 1492 Isabella and Ferdinand finished the Reconquista and sent Columbus west.\", \"source_kind\": \"background\", \"sources\": []}], \"sources\": []}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 6200,
+  "candidatesTokenCount": 300,
+  "thoughtsTokenCount": 400
+ }
+}

@@ -523,6 +523,144 @@ fn taps_and_the_keyboard() {
     check!(!s.box_mode && !s.kb.open && probe(&s, "state") == "closed");
 }
 
+// ---- typed prompts ----
+
+/// The sheet on its Type a prompt view.
+fn open_type(f: &Fx, at: i32) -> AskSheet {
+    let mut s = open(f, at);
+    check!(ask_sheet_set(&mut s, "type", "") == AskResult::Changed);
+    s
+}
+
+fn type_row_opens_type_view() {
+    let f = fx("type-open", true, true);
+    let mut s = open(&f, 1);
+    check!(probe(&s, "view") == "main");
+    check!(ask_sheet_set(&mut s, "type", "") == AskResult::Changed);
+    check!(probe(&s, "view") == "type" && s.kb.open && probe(&s, "kb.title") == "Your prompt" && probe(&s, "kb.text") == "");
+    check!(probe(&s, "type.save") == "off");
+    check!(probe(&s, "line").starts_with("~") && probe(&s, "line").contains(" this month"));
+    // the toggle flips, by name and with a value
+    check!(ask_sheet_set(&mut s, "type.save", "") == AskResult::Changed && probe(&s, "type.save") == "on");
+    check!(ask_sheet_set(&mut s, "type.save", "off") == AskResult::Changed && probe(&s, "type.save") == "off");
+}
+
+fn type_view_asks_with_text() {
+    let f = fx("type-ask", true, true);
+    let mut s = open(&f, 1);
+    ask_sheet_set(&mut s, "context", "section");
+    ask_sheet_set(&mut s, "web", "on");
+    ask_sheet_set(&mut s, "type", "");
+    ask_sheet_set(&mut s, "kb.text", "compare this with chapter 2");
+    check!(probe(&s, "kb.text") == "compare this with chapter 2");
+    let r = ask_sheet_set(&mut s, "kb.done", "");
+    check!(r == AskResult::Ask(AskRequest { nb_id: "spain".into(), at_page_id: 2, preset_id: TYPED_ID.into(), pages: PagesSel::ThisPage, context: ContextLevel::Section, web: true, instruction: "compare this with chapter 2".into() }));
+    check!(probe(&s, "state") == "closed" && !s.kb.open);
+    // nothing was saved without the toggle
+    check!(my_presets_load(&f.env.ai_dir).is_empty());
+    // newlines and spaces at the ends are cleaned before they reach the request (the keyboard holds 95 bytes at most)
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "kb.text", "  line one\nline two  ");
+    let r = ask_sheet_set(&mut s, "kb.done", "");
+    check!(matches!(r, AskResult::Ask(r) if r.instruction == "line one line two"));
+}
+
+fn type_view_refuses_empty() {
+    let f = fx("type-empty", true, true);
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "kb.text", "   ");
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::Toast("Type a prompt first".into()));
+    check!(probe(&s, "view") == "type" && probe(&s, "state") == "open" && s.kb.open && probe(&s, "kb.text") == "   ");
+    ask_sheet_set(&mut s, "kb.text", "");
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::Toast("Type a prompt first".into()));
+}
+
+fn type_view_respects_cap() {
+    let f = fx("type-cap", true, true);
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), "2026-12-10T00:00:00Z\texplain-marks\tgemini-3.8-flash\t1\t0\t1\t0\t0\t7.999\n").unwrap();
+    let mut s = open_type(&f, 1);
+    check!(probe(&s, "line") == "Monthly limit reached ($8)");
+    ask_sheet_set(&mut s, "kb.text", "tldr");
+    check!(ask_sheet_set(&mut s, "kb.done", "") == AskResult::Toast("Monthly limit reached ($8)".into()));
+    check!(probe(&s, "view") == "type" && probe(&s, "state") == "open" && s.kb.open);
+}
+
+fn type_view_saves_preset_when_toggled() {
+    let f = fx("type-save", true, true);
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "type.save", "");
+    check!(probe(&s, "type.save") == "on");
+    let text = "compare this with chapter 2";
+    ask_sheet_set(&mut s, "kb.text", text);
+    check!(matches!(ask_sheet_set(&mut s, "kb.done", ""), AskResult::Ask(r) if r.preset_id == TYPED_ID && r.instruction == text));
+    let mine = my_presets_load(&f.env.ai_dir);
+    check!(mine.len() == 1 && mine[0].label == preset_name_from(text));
+    // a Cancel resets the toggle: a fresh Type view starts off
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "type.save", "on");
+    ask_sheet_set(&mut s, "kb.cancel", "");
+    ask_sheet_set(&mut s, "type", "");
+    check!(probe(&s, "type.save") == "off");
+}
+
+fn type_cancel_returns_to_main() {
+    let f = fx("type-cancel", true, true);
+    let mut s = open_type(&f, 1);
+    ask_sheet_set(&mut s, "type.save", "on");
+    ask_sheet_set(&mut s, "kb.text", "abc");
+    check!(ask_sheet_set(&mut s, "kb.cancel", "") == AskResult::Changed);
+    check!(probe(&s, "view") == "main" && !s.kb.open && probe(&s, "state") == "open");
+    check!(ask_sheet_set(&mut s, "type", "") == AskResult::Changed);
+    check!(probe(&s, "type.save") == "off" && probe(&s, "kb.text") == "");
+    // the sheet's Cancel does the same
+    check!(ask_sheet_set(&mut s, "cancel", "") == AskResult::Changed && probe(&s, "view") == "main");
+}
+
+fn type_view_lays_out_and_takes_taps() {
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let f = fx("type-draw", true, true);
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    let r = Rect::new(0, 0, 1860, 2480);
+    // six rows fit on the main view
+    let mut s = open(&f, 1);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    for n in ["query", "pages", "context", "web", "box", "type", "cancel", "ask"] {
+        check!(ask_sheet_control_point(&s, n).is_some());
+    }
+    let card = ask_sheet_draw(&mut s, &mut a, r);
+    check!(card.h > 0 && card.y >= 0 && card.y + card.h <= 2480);
+    check!(tap_ctl(&mut a, &mut s, "type") == AskResult::Changed && probe(&s, "view") == "type");
+    let all = ask_sheet_draw(&mut s, &mut a, r);
+    check!(s.kb.open && all.y + all.h <= 2480 && s.kb.area.y > s.rect.y);
+    check!(ask_sheet_control_point(&s, "type.save").is_some() && ask_sheet_control_point(&s, "ask").is_none());
+    check!(tap_ctl(&mut a, &mut s, "type.save") == AskResult::Changed && probe(&s, "type.save") == "on");
+    // keys by taps, then Done
+    let mut kr = Rect::default();
+    for ch in ['h', 'i'] {
+        check!(keyboard_key_rect(&s.kb, ch as u32, &mut kr));
+        check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::None);
+    }
+    check!(probe(&s, "kb.text") == "hi");
+    check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
+    check!(matches!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2), AskResult::Ask(r) if r.instruction == "hi" && r.preset_id == TYPED_ID));
+    check!(my_presets_load(&f.env.ai_dir).len() == 1);
+    // Done on spaces by a tap: refused, the keyboard is back
+    let mut s = open_type(&f, 1);
+    ask_sheet_draw(&mut s, &mut a, r);
+    s.kb.text.set_bytes(b"  ");
+    check!(keyboard_key_rect(&s.kb, KB_KEY_DONE, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::Toast("Type a prompt first".into()));
+    check!(s.kb.open && probe(&s, "view") == "type");
+    // the keyboard's Cancel goes back to the main view
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(keyboard_key_rect(&s.kb, KB_KEY_CANCEL, &mut kr));
+    check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::Changed && probe(&s, "view") == "main");
+}
+
 #[test]
 fn test_ask_sheet() {
     run!(defaults_and_resets);
@@ -537,5 +675,12 @@ fn test_ask_sheet() {
     run!(save_card_saves_preset);
     run!(views_lay_out_and_draw);
     run!(taps_and_the_keyboard);
+    run!(type_row_opens_type_view);
+    run!(type_view_asks_with_text);
+    run!(type_view_refuses_empty);
+    run!(type_view_respects_cap);
+    run!(type_view_saves_preset_when_toggled);
+    run!(type_cancel_returns_to_main);
+    run!(type_view_lays_out_and_takes_taps);
     done();
 }

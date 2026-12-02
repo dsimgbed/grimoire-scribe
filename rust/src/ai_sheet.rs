@@ -15,7 +15,7 @@
 use crate::ai_answers::{answers_load, NotebookAnswers};
 use crate::ai_context::{ask_options, plan_ask, AskOptions, AskPlan};
 use crate::ai_job::{ai_env, cap_allows, month_spend, AiEnv, AskRequest};
-use crate::ai_presets::{ai_load_or_init, my_preset_delete, my_preset_save, my_presets_load, preset_is_own, preset_name_from, AiSettings, ContextLevel, OutputKind, PagesSel, Preset, HANDWRITTEN_ID};
+use crate::ai_presets::{ai_load_or_init, clean_instruction, my_preset_delete, my_preset_save, my_presets_load, preset_is_own, preset_name_from, typed_preset, AiSettings, ContextLevel, OutputKind, PagesSel, Preset, HANDWRITTEN_ID, TYPED_ID};
 use crate::ai_prompts::{prompts_live, prompts_remove, prompts_save, NotebookPrompts, PromptBox};
 use crate::prelude::*;
 use std::path::PathBuf;
@@ -32,11 +32,13 @@ const AS_MENU_ASK: i32 = 9;
 const AS_MENU_SAVE: i32 = 10;
 const AS_MENU_DELETE: i32 = 11;
 const AS_CONFIRM: i32 = 12;
+const AS_TYPE: i32 = 13;
+const AS_TYPE_SAVE: i32 = 14;
 
 /// The sheet's controls by the names scripts and tests tap (`tap panel ask.query`). Each belongs to one view:
-/// the first seven and `box`, `delete` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
-/// the delete confirmation.
-const AS_NAMES: [(i32, &str); 12] = [
+/// the first seven and `box`, `type`, `delete` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
+/// the delete confirmation, `type.save` to the Type a prompt view.
+const AS_NAMES: [(i32, &str); 14] = [
     (AS_QUERY, "query"),
     (AS_PAGES, "pages"),
     (AS_CONTEXT, "context"),
@@ -49,6 +51,8 @@ const AS_NAMES: [(i32, &str); 12] = [
     (AS_MENU_SAVE, "menu.save"),
     (AS_MENU_DELETE, "menu.delete"),
     (AS_CONFIRM, "confirm"),
+    (AS_TYPE, "type"),
+    (AS_TYPE_SAVE, "type.save"),
 ];
 
 /// Which card the sheet shows.
@@ -62,6 +66,8 @@ pub enum AskView {
     Save(u32),
     /// "Delete the preset ...?" for the own preset chosen
     ConfirmDelete,
+    /// a prompt typed on the keyboard docked under the card, asked about this page (typed prompts)
+    Type,
 }
 
 /// What a tap on the sheet asks the editor to do.
@@ -96,7 +102,7 @@ pub struct AskSheet {
     /// the editor is drawing a prompt box (it sets this after closing the sheet for `AskResult::DrawBox`;
     /// closing or opening the sheet clears it, so closing the notebook ends box mode)
     pub box_mode: bool,
-    /// the save card's keyboard, docked under the card
+    /// the save card's and the Type view's keyboard, docked under the card
     pub kb: Keyboard,
     nb: NotebookInfo,
     at: i32,
@@ -112,6 +118,11 @@ pub struct AskSheet {
     web: bool,
     plan: Option<AskPlan>,
     over_cap: bool,
+    /// the Type view: Also save as a preset is on
+    type_save: bool,
+    /// the Type view's This-page estimate (the typed query, no words yet), for its cost line
+    type_est: f64,
+    type_over_cap: bool,
     /// A box whose Ask again was tapped: counted as new while the sheet is up, but it is marked not asked in
     /// the file only when Ask is pressed on the Handwritten query (Cancel leaves it as it was).
     reask: Option<u32>,
@@ -153,6 +164,9 @@ impl Default for AskSheet {
             web: false,
             plan: None,
             over_cap: false,
+            type_save: false,
+            type_est: 0.0,
+            type_over_cap: false,
             reask: None,
             spend: 0.0,
             now: 0,
@@ -226,6 +240,24 @@ fn replan(s: &mut AskSheet) {
     let est = s.plan.as_ref().map_or(0.0, |p| p.est_cost);
     let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
     s.over_cap = !cap_allows(&env, &s.settings, est, s.now);
+}
+
+/// The estimate for a typed prompt about this page (the sheet's context), and whether the month's cap allows it.
+fn type_plan_cap(s: &AskSheet, instruction: &str) -> (f64, bool) {
+    let est = plan_ask(&s.nb, s.at, &typed_preset(instruction), PagesSel::ThisPage, s.context, &s.settings, &s.answers).est_cost;
+    let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
+    (est, cap_allows(&env, &s.settings, est, s.now))
+}
+
+fn type_replan(s: &mut AskSheet) {
+    let (est, ok) = type_plan_cap(s, "");
+    s.type_est = est;
+    s.type_over_cap = !ok;
+}
+
+fn cap_text(s: &AskSheet) -> String {
+    // TRANSLATORS: the Ask sheet's line (about 1500 px at 44 px): Ask is off because this month's Gemini budget would be passed; %s is that budget, in dollars.
+    cformat!(tr("Monthly limit reached (%s)"), cap_money(s.settings.monthly_cap).as_str())
 }
 
 fn is_handwritten(s: &AskSheet) -> bool {
@@ -321,6 +353,7 @@ fn act(s: &mut AskSheet, id: i32) -> AskResult {
         AskView::Main => act_main(s, id),
         AskView::BoxMenu(b) => act_menu(s, id, b),
         AskView::ConfirmDelete => act_confirm(s, id),
+        AskView::Type => act_type(s, id),
         // (the save card's controls are the keyboard's: Cancel on the sheet is the keyboard's)
         AskView::Save(b) => {
             if id == AS_CANCEL {
@@ -344,6 +377,14 @@ fn act_main(s: &mut AskSheet, id: i32) -> AskResult {
         AS_BOX => {
             s.open = false;
             return AskResult::DrawBox;
+        }
+        AS_TYPE => {
+            s.type_save = false;
+            type_replan(s);
+            // TRANSLATORS: the title of the on-screen keyboard that asks for a prompt (about 700 px at 44 px): the question the reader types to ask Gemini about this page.
+            keyboard_open(&mut s.kb, tr("Your prompt"), b"");
+            s.view = AskView::Type;
+            return AskResult::Changed;
         }
         AS_DELETE if preset(s).is_some_and(preset_is_own) => {
             s.view = AskView::ConfirmDelete;
@@ -444,6 +485,69 @@ fn act_confirm(s: &mut AskSheet, id: i32) -> AskResult {
     }
 }
 
+fn act_type(s: &mut AskSheet, id: i32) -> AskResult {
+    match id {
+        AS_TYPE_SAVE => {
+            s.type_save = !s.type_save;
+            AskResult::Changed
+        }
+        AS_CANCEL => type_result(s, KbResult::Cancel),
+        _ => AskResult::None,
+    }
+}
+
+/// The keyboard reopens with its text as it was after a refused Done (a Done key closed it).
+fn kb_reopen(s: &mut AskSheet) {
+    s.kb.open = true;
+    s.kb.pressed_key = -1;
+    s.kb.repeat_at = 0;
+}
+
+/// What the Type view's keyboard ended with: Done asks Gemini about this page with the words typed (cleaned: one
+/// line, at most 1000 characters), and with the toggle on saves them as a preset first; an empty prompt or a
+/// month's cap passed is refused with a toast and the keyboard stays. Cancel goes back to the main view.
+fn type_result(s: &mut AskSheet, r: KbResult) -> AskResult {
+    match r {
+        KbResult::Done => {
+            let text = clean_instruction(s.kb.text.as_str());
+            if text.is_empty() {
+                kb_reopen(s);
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the reader tapped Done on the keyboard without typing a prompt to ask Gemini.
+                return AskResult::Toast(tr("Type a prompt first").to_string());
+            }
+            if !type_plan_cap(s, &text).1 {
+                kb_reopen(s);
+                return AskResult::Toast(cap_text(s));
+            }
+            if s.type_save {
+                // (the ask goes on if the preset cannot be saved)
+                if let Err(e) = my_preset_save(&s.ai_dir, &preset_name_from(&text), &text) {
+                    qlog!("ask: could not save the typed prompt as a preset: %s", e.as_str());
+                }
+            }
+            keyboard_close(&mut s.kb);
+            s.open = false;
+            AskResult::Ask(AskRequest { nb_id: s.nb.id.as_str().to_string(), at_page_id: s.at_page_id, preset_id: TYPED_ID.to_string(), pages: PagesSel::ThisPage, context: s.context, web: s.web, instruction: text })
+        }
+        KbResult::Cancel => {
+            keyboard_close(&mut s.kb);
+            s.type_save = false;
+            s.view = AskView::Main;
+            AskResult::Changed
+        }
+        _ => AskResult::None,
+    }
+}
+
+/// What the keyboard of the save card or the Type view ended with.
+fn kb_end(s: &mut AskSheet, r: KbResult) -> AskResult {
+    match s.view {
+        AskView::Save(box_id) => kb_result(s, r, box_id),
+        AskView::Type => type_result(s, r),
+        _ => AskResult::None,
+    }
+}
+
 /// What the save card's keyboard ended with: Done saves the preset (the name as typed, the box's text as its
 /// instruction), Cancel goes back to the box's menu.
 fn kb_result(s: &mut AskSheet, r: KbResult, box_id: u32) -> AskResult {
@@ -461,9 +565,7 @@ fn kb_result(s: &mut AskSheet, r: KbResult, box_id: u32) -> AskResult {
                 }
                 Err(e) => {
                     // (a Done key closed the keyboard: it opens again with the text as it was, so the name can be fixed)
-                    s.kb.open = true;
-                    s.kb.pressed_key = -1;
-                    s.kb.repeat_at = 0;
+                    kb_reopen(s);
                     if e == "the name is empty" {
                         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the reader tapped Done on the keyboard without typing a name for the new preset.
                         return AskResult::Toast(tr("Give the preset a name").to_string());
@@ -571,7 +673,21 @@ fn cost_line(s: &AskSheet) -> String {
         }
         // TRANSLATORS: the Ask sheet's line asking whether to delete a preset the reader saved (about 1500 px at 44 px): %s is the preset's name.
         AskView::ConfirmDelete => cformat!(tr("Delete the preset \u{201c}%s\u{201d}?"), preset(s).map_or("", |q| q.label.as_str())),
+        AskView::Type => {
+            if s.type_over_cap {
+                cap_text(s)
+            } else {
+                cost_text(s, s.type_est)
+            }
+        }
     }
+}
+
+/// "~2¢ · $1.42 of $8 this month".
+fn cost_text(s: &AskSheet, est: f64) -> String {
+    // TRANSLATORS: the Ask sheet's line (about 1500 px at 44 px): what this question will cost, about (%s, like 2¢),
+    // then what this month has cost so far (%s, like $1.42) of the month's budget (%s, like $8).
+    cformat!(tr("~%s \u{b7} %s of %s this month"), est_money(est).as_str(), money(s.spend).as_str(), cap_money(s.settings.monthly_cap).as_str())
 }
 
 fn main_line(s: &AskSheet) -> String {
@@ -580,13 +696,9 @@ fn main_line(s: &AskSheet) -> String {
         Gate::NoPromptBox => tr("No prompt box on this page").to_string(),
         // TRANSLATORS: the Ask sheet's line (about 1500 px at 44 px): Ask is off because every page with marks was already answered.
         Gate::NoNewMarks => tr("No new marks to explain").to_string(),
-        // TRANSLATORS: the Ask sheet's line (about 1500 px at 44 px): Ask is off because this month's Gemini budget would be passed; %s is that budget, in dollars.
-        Gate::OverCap => cformat!(tr("Monthly limit reached (%s)"), cap_money(s.settings.monthly_cap).as_str()),
+        Gate::OverCap => cap_text(s),
         Gate::Open => {
-            let est = s.plan.as_ref().map_or(0.0, |p| p.est_cost);
-            // TRANSLATORS: the Ask sheet's line (about 1500 px at 44 px): what this question will cost, about (%s, like 2¢),
-            // then what this month has cost so far (%s, like $1.42) of the month's budget (%s, like $8).
-            let cost = cformat!(tr("~%s \u{b7} %s of %s this month"), est_money(est).as_str(), money(s.spend).as_str(), cap_money(s.settings.monthly_cap).as_str());
+            let cost = cost_text(s, s.plan.as_ref().map_or(0.0, |p| p.est_cost));
             if is_handwritten(s) {
                 let n = new_boxes(s);
                 // TRANSLATORS: the first line of the Ask sheet's line for the Handwritten prompt query (about 1500 px at 44 px): %d is how many prompt boxes, drawn on the pages it reads, have not been asked yet.
@@ -670,10 +782,11 @@ pub fn ask_sheet_close(s: &mut AskSheet) {
 /// What each view has: its rows, whether it has the Cancel / Ask buttons.
 fn view_parts(v: AskView) -> (i32, bool) {
     match v {
-        AskView::Main => (5, true),
+        AskView::Main => (6, true),
         AskView::BoxMenu(_) => (3, true),
         AskView::Save(_) => (0, false),
         AskView::ConfirmDelete => (0, true),
+        AskView::Type => (1, false),
     }
 }
 
@@ -700,7 +813,7 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
     let frame = ui_sheet_inner(Rect::new(0, 0, 1000, 10000), true);
     let mut card = crate::library::sheet_rect(aw, ah, body + 10000 - frame.h);
     let mut kb_area = RECT_EMPTY;
-    if let (AskView::Save(_), true) = (s.view, s.kb.open) {
+    if let (AskView::Save(_) | AskView::Type, true) = (s.view, s.kb.open) {
         // the card at the top, the keyboard docked right under it (where there is room the card stays clear of the clock)
         let screen = Rect::new(0, 0, aw, ah);
         let kb_h = keyboard_area(&s.kb, screen).h;
@@ -712,7 +825,8 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
     let inner = ui_sheet_inner(card, true);
     let mut y = inner.y;
     let ids: &[i32] = match s.view {
-        AskView::Main => &[AS_QUERY, AS_PAGES, AS_CONTEXT, AS_WEB, AS_BOX],
+        AskView::Main => &[AS_QUERY, AS_PAGES, AS_CONTEXT, AS_WEB, AS_BOX, AS_TYPE],
+        AskView::Type => &[AS_TYPE_SAVE],
         AskView::BoxMenu(_) => &[AS_MENU_ASK, AS_MENU_SAVE, AS_MENU_DELETE],
         _ => &[],
     };
@@ -759,12 +873,18 @@ fn view_title(s: &AskSheet) -> &'static str {
         AskView::BoxMenu(_) => tr("Prompt box"),
         AskView::Save(_) => menu_save_label(),
         AskView::ConfirmDelete => delete_label(),
+        AskView::Type => type_label(),
     }
 }
 
 fn menu_save_label() -> &'static str {
     // TRANSLATORS: a row of a prompt box's menu, and the title of the card that follows (about 1500 px at 44 px; about 1600 px at 64 px in bold there): saves what was written in the box as a preset, a named question the reader can ask again from the Query row.
     tr("Save as preset")
+}
+
+fn type_label() -> &'static str {
+    // TRANSLATORS: the Ask sheet's sixth row (about 1500 px at 44 px), and the title of the card that follows (about 1600 px at 64 px in bold): the reader types a question on the keyboard and Gemini is asked about this page with it.
+    tr("Type a prompt")
 }
 
 fn delete_label() -> &'static str {
@@ -792,7 +912,13 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
                 (AS_CONTEXT, IconKind::Next, context_row(s), ButtonStyle::Plain),
                 (AS_WEB, IconKind::Search, web_row(s), ButtonStyle::Plain),
                 (AS_BOX, IconKind::Plus, draw_box, ButtonStyle::Plain),
+                (AS_TYPE, IconKind::Rename, type_label().to_string(), ButtonStyle::Plain),
             ]
+        }
+        AskView::Type => {
+            // TRANSLATORS: the Type a prompt card's toggle row (about 1500 px at 44 px): when On, the words typed are also kept as a preset of the reader's own, a named question to ask again from the Query row.
+            let label = if s.type_save { tr("Also save as a preset: On") } else { tr("Also save as a preset: Off") };
+            vec![(AS_TYPE_SAVE, IconKind::Check, label.to_string(), ButtonStyle::Plain)]
         }
         AskView::BoxMenu(id) => {
             let b = box_of(s, id);
@@ -810,7 +936,7 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
     let (lr, rr) = (s.left_r, s.right_r);
     let ask_on = gate(s) == Gate::Open;
     let own_delete = hit_rect(s, AS_DELETE);
-    let draw_kb = matches!(s.view, AskView::Save(_)) && s.kb.open;
+    let draw_kb = matches!(s.view, AskView::Save(_) | AskView::Type) && s.kb.open;
     let c = &mut a.screen;
     ui_sheet(c, card, title);
     for (id, icon, label, style) in &rows {
@@ -848,7 +974,7 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
             ui_button(c, lr, IconKind::Close, tr("Cancel"), ButtonStyle::Plain);
             ui_button(c, rr, IconKind::Trash, delete_label(), ButtonStyle::Primary);
         }
-        AskView::Save(_) => {}
+        AskView::Save(_) | AskView::Type => {}
     }
     if draw_kb {
         let screen = Rect { x: 0, y: 0, w: a.w, h: a.h };
@@ -880,19 +1006,17 @@ pub fn ask_sheet_pointer(s: &mut AskSheet, a: &mut App, ev: &InEvent, dirty: &mu
         return AskResult::None;
     }
     // the save card's keyboard: its keys, and whatever began on one (as the Zotero sheet's search keyboard)
-    if let AskView::Save(box_id) = s.view {
-        if s.kb.open && !s.has_pressed && (s.kb.pressed_key >= 0 || s.kb.field_drag || a.kb_inject.is_some() || rect_contains(s.kb.area, ev.x as i32, ev.y as i32)) {
-            let mut kb = std::mem::take(&mut s.kb);
-            let (r, key_d) = app_keyboard_pointer_split(a, &mut kb, ph, ev);
-            s.kb = kb;
-            return match r {
-                KbResult::Done | KbResult::Cancel => kb_result(s, r, box_id),
-                _ => {
-                    app_invalidate(a, key_d, RefreshMode::Fast);
-                    AskResult::None
-                }
-            };
-        }
+    if matches!(s.view, AskView::Save(_) | AskView::Type) && s.kb.open && !s.has_pressed && (s.kb.pressed_key >= 0 || s.kb.field_drag || a.kb_inject.is_some() || rect_contains(s.kb.area, ev.x as i32, ev.y as i32)) {
+        let mut kb = std::mem::take(&mut s.kb);
+        let (r, key_d) = app_keyboard_pointer_split(a, &mut kb, ph, ev);
+        s.kb = kb;
+        return match r {
+            KbResult::Done | KbResult::Cancel => kb_end(s, r),
+            _ => {
+                app_invalidate(a, key_d, RefreshMode::Fast);
+                AskResult::None
+            }
+        };
     }
     if ph == 0 {
         press_begin(&mut s.press, ev.x, ev.y, ev.t_ms);
@@ -959,7 +1083,16 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
     if !s.open {
         return AskResult::None;
     }
-    if let AskView::Save(box_id) = s.view {
+    if s.view == AskView::Type && key == "type.save" {
+        match value.trim() {
+            "" => s.type_save = !s.type_save,
+            "on" => s.type_save = true,
+            "off" => s.type_save = false,
+            _ => return AskResult::None,
+        }
+        return AskResult::Changed;
+    }
+    if matches!(s.view, AskView::Save(_) | AskView::Type) {
         return match key {
             "kb.text" if s.kb.open => {
                 s.kb.text.set_bytes(value.as_bytes());
@@ -970,9 +1103,9 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
             "kb.done" if s.kb.open => {
                 // (as the Done key: it closes the keyboard before the sheet hears of it)
                 s.kb.open = false;
-                kb_result(s, KbResult::Done, box_id)
+                kb_end(s, KbResult::Done)
             }
-            "kb.cancel" | "cancel" | "close" => kb_result(s, KbResult::Cancel, box_id),
+            "kb.cancel" | "cancel" | "close" => kb_end(s, KbResult::Cancel),
             _ => AskResult::None,
         };
     }
@@ -989,6 +1122,7 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
         ("web", "") => return act(s, AS_WEB),
         ("ask", _) => return act(s, AS_ASK),
         ("box", _) => return act(s, AS_BOX),
+        ("type", _) => return act(s, AS_TYPE),
         ("delete", _) => return act(s, AS_DELETE),
         ("cancel", _) | ("close", _) => return act(s, AS_CANCEL),
         ("query", id) => choose_query(s, id),
@@ -1059,6 +1193,7 @@ pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
                 AskView::BoxMenu(_) => "box-menu",
                 AskView::Save(_) => "save",
                 AskView::ConfirmDelete => "confirm",
+                AskView::Type => "type",
             }
             .to_string(),
         ),
@@ -1070,6 +1205,7 @@ pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
             AskView::BoxMenu(id) => Some(if box_of(s, id).is_some_and(|b| !b.text.is_empty()) { "enabled" } else { "disabled" }.to_string()),
             _ => None,
         },
+        "type.save" if s.view == AskView::Type => Some(if s.type_save { "on" } else { "off" }.to_string()),
         "kb.title" if s.kb.open => Some(s.kb.title.as_str().to_string()),
         "kb.text" if s.kb.open => Some(s.kb.text.as_str().to_string()),
         "query" => Some(preset(s).map_or(String::new(), |q| q.id.clone())),
