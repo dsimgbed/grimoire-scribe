@@ -62,6 +62,22 @@ pub struct AskPlan {
     /// The targets are candidates for new marks, found by stat alone: `build_parts` reads each and drops
     /// the ones whose ink is what was recorded. (Set when the pages asked for are "pages with new marks".)
     pub confirm_new: bool,
+    /// one per target that is an answer page: what its follow-up question is about
+    pub followups: Vec<FollowUp>,
+}
+
+/// The most answer pages of a follow-up's chain that go along as context (the nearest ones).
+pub const FOLLOWUP_CHAIN_MAX: usize = 3;
+
+/// A target that is an answer page: ink on it is a follow-up question about the answer printed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUp {
+    /// the answer page that was written on
+    pub target: u32,
+    /// The pages it follows, nearest first: up to `FOLLOWUP_CHAIN_MAX` answer pages, then the book page last
+    /// (`answer_chain`). Pages the notebook no longer has are left out, so it is empty for an answer whose
+    /// page was deleted.
+    pub chain: Vec<u32>,
 }
 
 /// What `build_parts` says when a plan that is not a search for new marks has no page to send.
@@ -177,6 +193,10 @@ impl Book {
         self.ids.len() as i32
     }
 
+    fn index_of(&self, pid: u32) -> Option<i32> {
+        self.ids.iter().position(|&p| p == pid).map(|i| i as i32)
+    }
+
     fn label(&self, i: i32) -> String {
         match self.names.iter().find(|(j, _)| *j == i) {
             Some((_, name)) => format!("p.{} ({})", i + 1, name),
@@ -229,15 +249,13 @@ pub fn empty_page_file_len() -> u64 {
 }
 
 /// The page ids that may hold new marks, by a stat of each page file alone (nothing is opened, so this is
-/// safe on the UI thread): a page is left out when it is an answer page, when its file is not there or no
-/// bigger than an empty page's, or when its file still has the length and time recorded with its fingerprint.
+/// safe on the UI thread): a page is left out when its file is not there or no bigger than an empty page's
+/// (an answer page nobody wrote on is such a page), or when its file still has the length and time recorded
+/// with its fingerprint. An answer page with ink is a candidate: a follow-up question.
 fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
     let empty = empty_page_file_len();
     let mut out = HashSet::new();
     for &pid in &nb.page_ids {
-        if a.answer_pages.contains_key(&pid) {
-            continue;
-        }
         let Some((len, mtime)) = file_stat(Path::new(&store_page_file_path(nb, pid))) else { continue };
         if len <= empty {
             continue;
@@ -413,25 +431,33 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
     }
     tix.sort_unstable();
     tix.dedup();
+    // a target that is an answer page is a follow-up: the answers before it and the book page go along
+    let followups: Vec<FollowUp> = tix.iter().filter(|&&i| a.answer_pages.contains_key(&book.ids[i as usize])).map(|&i| followup_of(&book, a, book.ids[i as usize])).collect();
+    // the page the context is taken around: for a follow-up, the book page its chain ends in
+    let centre = |i: i32| -> i32 { followups.iter().find(|f| f.target == book.ids[i as usize]).and_then(|f| f.chain.last()).filter(|&&p| !a.answer_pages.contains_key(&p)).and_then(|&p| book.index_of(p)).unwrap_or(i) };
     let source_pdf = zotero_pdf(nb);
     let want_whole_book = ctx == ContextLevel::WholeBook;
     let whole_book = if want_whole_book { source_pdf.clone() } else { None };
     let mut cix: Vec<i32> = Vec::new();
     // (the whole book with no known PDF reads the nearby pages instead, until the child finds one)
     if whole_book.is_none() {
-        let by_section = (ctx == ContextLevel::Section).then(|| book.section(at)).flatten();
+        let by_section = (ctx == ContextLevel::Section).then(|| book.section(centre(at))).flatten();
         match by_section {
             Some((lo, hi)) => cix = book.plain_in(lo, hi),
             None => {
                 for &t in &tix {
-                    cix.extend(book.around(t, s.nearby_radius as i32));
+                    cix.extend(book.around(centre(t), s.nearby_radius as i32));
                 }
             }
         }
-        cix.sort_unstable();
-        cix.dedup();
-        cix.retain(|i| !tix.contains(i));
     }
+    // (the chain's pages are read with the whole book too: the PDF holds no earlier answer)
+    for f in &followups {
+        cix.extend(f.chain.iter().filter_map(|&p| book.index_of(p)));
+    }
+    cix.sort_unstable();
+    cix.dedup();
+    cix.retain(|i| !tix.contains(i));
     let mut est_images = tix.len() as u32 + cix.len() as u32;
     if whole_book.is_some() {
         // a PDF page is about half a picture's tokens
@@ -446,7 +472,23 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
         source_pdf,
         want_whole_book,
         confirm_new: pages == PagesSel::NewMarks,
+        followups,
     }
+}
+
+/// What the follow-up question on the answer page `target` is about: `answer_chain` with the answer pages cut
+/// to the nearest `FOLLOWUP_CHAIN_MAX`, the book page (the chain's last page when it is no answer page) kept
+/// last, and the pages the notebook does not have left out.
+fn followup_of(book: &Book, a: &NotebookAnswers, target: u32) -> FollowUp {
+    let mut chain = answer_chain(a, target);
+    let book_page = chain.last().copied().filter(|p| !a.answer_pages.contains_key(p));
+    if book_page.is_some() {
+        chain.pop();
+    }
+    chain.truncate(FOLLOWUP_CHAIN_MAX);
+    chain.extend(book_page);
+    chain.retain(|&p| book.index_of(p).is_some());
+    FollowUp { target, chain }
 }
 
 /// What the Ask sheet may offer for a notebook, found without opening a page file: the section the page
@@ -480,7 +522,9 @@ pub fn resolve_source_pdf_cached(nb: &NotebookInfo, plan: &mut AskPlan, docs_dir
     }
     if plan.want_whole_book && plan.whole_book.is_none() && plan.source_pdf.is_some() {
         plan.whole_book = plan.source_pdf.clone();
-        plan.context_pages.clear();
+        // (the nearby pages stood in for the book; a follow-up's chain is not in the PDF and stays)
+        let chain: Vec<u32> = plan.followups.iter().flat_map(|f| f.chain.iter().copied()).collect();
+        plan.context_pages.retain(|r| chain.contains(&r.page_id));
     }
 }
 
@@ -798,6 +842,21 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
     }
     for (k, i) in imgs.iter().enumerate() {
         text.push_str(&format!("Image {} is {}{}.\n", k + 1, i.r.label, if i.target { "" } else { " (context)" }));
+    }
+    // a follow-up: the printed text of the answer page is an earlier answer, not the reader's writing
+    let label_of = |pid: u32| plan.targets.iter().chain(&plan.context_pages).find(|r| r.page_id == pid).map(|r| r.label.as_str());
+    for f in &plan.followups {
+        let Some(me) = imgs.iter().find(|i| i.target && i.r.page_id == f.target) else { continue };
+        let book_page = f.chain.last().filter(|&&p| !a.answer_pages.contains_key(&p)).copied();
+        let earlier: Vec<&str> = f.chain.iter().filter(|&&p| Some(p) != book_page).filter_map(|&p| label_of(p)).collect();
+        text.push_str(&format!("{} is an answer page Grimoire printed: its printed text is an earlier answer. The reader's pen marks on it are follow-up questions about that answer", me.r.label));
+        if let Some(book_label) = book_page.and_then(label_of) {
+            text.push_str(&format!(", which is about {book_label}"));
+        }
+        if !earlier.is_empty() {
+            text.push_str(&format!(", after the earlier answers on {}", earlier.join(", ")));
+        }
+        text.push_str(". Answer them like other marks.\n");
     }
     if p.output == OutputKind::Marks {
         // which images hold the marks to answer, and what was answered already (the greying alone is not enough:

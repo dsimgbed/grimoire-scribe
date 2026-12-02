@@ -1197,13 +1197,48 @@ pub fn clamp_box(b: [i32; 4]) -> [u16; 4] {
 }
 
 /// The pages worth sending: those whose ink differs from the recorded fingerprint (or has none recorded),
-/// in the order given. Answer pages and pages without ink are never candidates.
+/// in the order given. Pages without ink are never candidates. An answer page is one like any other: ink on
+/// it is a follow-up question about the answer (an answer page nobody wrote on has no ink and no candidate).
 pub fn pages_with_new_marks(a: &NotebookAnswers, pages: &[(u32, u64)]) -> Vec<u32> {
-    pages
-        .iter()
-        .filter(|(id, fp)| *fp != EMPTY_INK_FINGERPRINT && !a.answer_pages.contains_key(id) && a.fingerprints.get(id) != Some(fp))
-        .map(|(id, _)| *id)
-        .collect()
+    pages.iter().filter(|(id, fp)| *fp != EMPTY_INK_FINGERPRINT && a.fingerprints.get(id) != Some(fp)).map(|(id, _)| *id).collect()
+}
+
+/// The longest chain `answer_chain` walks.
+const ANSWER_CHAIN_STEPS: usize = 16;
+
+/// The pages `page_id` answers, nearest first, the book page last: for an answer page of an answer page,
+/// `[the page it answers, the page that answers, .., the book page]`. Empty for a page that is no answer page
+/// (a book page). Stops at a page already seen (a damaged state that loops) or after 16 steps. A page that
+/// answers page 0 (a brief put before the document) answers no page.
+pub fn answer_chain(a: &NotebookAnswers, page_id: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut cur = page_id;
+    while chain.len() < ANSWER_CHAIN_STEPS {
+        let Some(&of) = a.answer_pages.get(&cur) else { break };
+        if of == 0 || of == page_id || chain.contains(&of) {
+            break;
+        }
+        chain.push(of);
+        cur = of;
+    }
+    chain
+}
+
+/// Where the answer to a question marked on `marked` goes: after the last page of the answer that `marked`
+/// belongs to. A long answer is several pages, the first holding the marks' badges and the others (a
+/// continuation page) answering the same page with no mark of their own, so a follow-up on the first is put
+/// after them, not between them. Walks forward from `marked` while the next page is an answer page with the
+/// same `answer_pages` value as `marked` and no `MarkItem` has it as its `answer_page_id`. `marked` itself for
+/// a page that is no answer page or is not in `page_ids`.
+pub fn followup_anchor(a: &NotebookAnswers, page_ids: &[u32], marked: u32) -> u32 {
+    let (Some(&of), Some(mut i)) = (a.answer_pages.get(&marked), page_ids.iter().position(|&p| p == marked)) else { return marked };
+    while let Some(&next) = page_ids.get(i + 1) {
+        if a.answer_pages.get(&next) != Some(&of) || a.items.iter().any(|it| it.answer_page_id == next) {
+            break;
+        }
+        i += 1;
+    }
+    page_ids[i]
 }
 
 const ANSWERED_GROW_K: i32 = 25;

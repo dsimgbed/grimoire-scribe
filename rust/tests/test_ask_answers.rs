@@ -303,8 +303,12 @@ fn new_marks_by_fingerprint() {
     a.fingerprints.insert(2, 222);
     a.answer_pages.insert(50, 1);
     let pages = [(1, 111), (2, 999), (3, 333), (50, 777)];
-    // page 1 matches, 2 changed, 3 never seen, 50 is an answer page
+    // page 1 matches, 2 changed, 3 never seen, 50 is an answer page with new ink (a follow-up question)
+    check!(pages_with_new_marks(&a, &pages) == vec![2, 3, 50]);
+    // an answer page whose ink was seen is no candidate, and one with no ink never is
+    a.fingerprints.insert(50, 777);
     check!(pages_with_new_marks(&a, &pages) == vec![2, 3]);
+    check!(pages_with_new_marks(&a, &[(50, EMPTY_INK_FINGERPRINT)]).is_empty());
     // an empty page is never a candidate, seen or not
     check!(pages_with_new_marks(&a, &[(4, EMPTY_INK_FINGERPRINT)]).is_empty());
     let p = page_new(W, H, PAPER_MEDIUM);

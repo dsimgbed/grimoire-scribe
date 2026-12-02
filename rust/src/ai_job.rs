@@ -887,8 +887,14 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
                 n += 1;
             }
             let blocks = ai_marks_blocks(&shown, &answer.sources, &answer.queries);
-            // TRANSLATORS: the name of the page an answer is put on, in the page list; %d is the page it answers (a number)
-            let name = tr("Answers · p.%d").replacen("%d", &page_token(page.index + 1), 1);
+            let name = if answers.answer_pages.contains_key(&page.page_id) {
+                // TRANSLATORS: the name of the page a follow-up answer is put on, in the page list; %d is the answer page it follows (a number)
+                tr("Follow-up · p.%d")
+            } else {
+                // TRANSLATORS: the name of the page an answer is put on, in the page list; %d is the page it answers (a number)
+                tr("Answers · p.%d")
+            }
+            .replacen("%d", &page_token(page.index + 1), 1);
             inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);
         }
     } else {
@@ -1103,14 +1109,15 @@ fn png_looks_made(b: &[u8]) -> bool {
 const PNG_MAX: u64 = 32 << 20;
 
 /// Where an insert goes in `nb.page_ids`: right after `prev`'s page when that was this insert's group too (a
-/// long answer stays in order), else after the page `after` names (the end when it is gone), else (0) before
+/// long answer stays in order), else after the page `anchor` names (the end when it is gone; `after` itself,
+/// or the last page of the answer `after` is on, for a follow-up: `followup_anchor`), else (`after` 0) before
 /// the first document page (the start when the notebook has none).
-fn insert_at(nb: &NotebookInfo, papers: &[PaperKind], after: u32, prev: Option<(u32, usize)>) -> usize {
+fn insert_at(nb: &NotebookInfo, papers: &[PaperKind], after: u32, anchor: u32, prev: Option<(u32, usize)>) -> usize {
     if let Some((_, at)) = prev.filter(|(a, _)| *a == after) {
         return at + 1;
     }
     if after != 0 {
-        return nb.page_ids.iter().position(|&p| p == after).map_or(nb.page_ids.len(), |i| i + 1);
+        return nb.page_ids.iter().position(|&p| p == anchor).map_or(nb.page_ids.len(), |i| i + 1);
     }
     papers.iter().position(|&p| paper_is_document(p)).unwrap_or(0)
 }
@@ -1124,7 +1131,9 @@ enum Applied {
 /// The answer picture of `ins` in the notebook's bg/ (its id claimed by content, the PNG copied as it is) and
 /// a page on it: the page the notebook already has on that picture (an earlier, unfinished run put it there)
 /// or a new one at `at`.
-fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, ins: &PendingInsert, prev: Option<(u32, usize)>) -> Result<Applied, String> {
+///
+/// `anchor` is the page the new page goes after (`followup_anchor` of the page the insert is after).
+fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, ins: &PendingInsert, anchor: u32, prev: Option<(u32, usize)>) -> Result<Applied, String> {
     let name = |e: &dyn std::fmt::Display| format!("{}: {e}", ins.png.display());
     let bytes = match std::fs::metadata(&ins.png).and_then(|m| if m.len() <= PNG_MAX { std::fs::read(&ins.png) } else { Err(std::io::ErrorKind::InvalidData.into()) }) {
         Ok(b) => b,
@@ -1171,7 +1180,7 @@ fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, in
     if let Some(at) = papers.iter().position(|&p| p == paper) {
         return Ok(Applied::Page { at, added: false, paper });
     }
-    let at = insert_at(nb, papers, ins.after_page_id, prev);
+    let at = insert_at(nb, papers, ins.after_page_id, anchor, prev);
     // (the notebook's own paper as the page is made: what a page added after an answer page gets, store_new_page_paper)
     if store_add_page(nb, at as i32, nb.paper) != 0 {
         return Err("cannot add a page".to_string());
@@ -1222,7 +1231,10 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     let (mut added, mut failure) = (0u32, None);
     let mut prev: Option<(u32, usize)> = None;
     for ins in &inserts {
-        match apply_one(nb, &mut papers, &bgdir, ins, prev) {
+        // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
+        // run are in it, so a follow-up never lands between them)
+        let anchor = followup_anchor(&state, &nb.page_ids, ins.after_page_id);
+        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
             Ok(Applied::Skipped) => {}
             Ok(Applied::Page { at, added: new, paper }) => {
                 let pid = nb.page_ids[at];
