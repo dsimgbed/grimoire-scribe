@@ -679,6 +679,11 @@ fn type_view_lays_out_and_takes_taps() {
 
 #[test]
 fn test_ask_sheet() {
+    // The simulator build (--features sim) presents a tap's press feedback into the display's own buffer, which
+    // is empty until the display is open (headless here): taps_and_the_keyboard would index into nothing.
+    std::env::set_var("GRIMOIRE_SCRIPT", "/dev/null");
+    let (mut dw, mut dh, mut ddpi) = (0, 0, 0.0);
+    let _ = display_open(&mut dw, &mut dh, &mut ddpi);
     run!(defaults_and_resets);
     run!(rows_skip_what_cannot_work);
     run!(ask_is_off_when_it_cannot_run);
@@ -699,5 +704,7 @@ fn test_ask_sheet() {
     run!(type_view_saves_preset_when_toggled);
     run!(type_cancel_returns_to_main);
     run!(type_view_lays_out_and_takes_taps);
+    display_close();
+    std::env::remove_var("GRIMOIRE_SCRIPT");
     done();
 }
