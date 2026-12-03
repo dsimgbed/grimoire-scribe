@@ -10,7 +10,8 @@
 # settings: side_button=3
 # rust-only
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
@@ -69,7 +70,7 @@ expect editor.tool is highlighter
 expect editor.strokes is 1
 expect toast is
 # Held over the Display sheet (under the pin now)
-pentap panel display
+action display
 wait 200
 expect editor.modal is display
 side on

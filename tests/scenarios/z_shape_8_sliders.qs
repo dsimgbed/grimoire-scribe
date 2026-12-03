@@ -14,7 +14,7 @@
 # press or drag had set; a finger outside the menu, cancelled when the pen comes down, closes nothing,
 # and the pen drags the slider.
 wait 300
-tap 200 400
+tap library card.1
 wait 300
 pen leave
 wait 1100
@@ -97,15 +97,15 @@ pen leave
 wait 100
 expect editor.shapes_menu is 1
 expect editor.strokes is 0
-# Sideways: the menu at 826,41, the rows centred at y 755 and 891, the tracks from x 1415.
+# Sideways: the menu at 826,126, the rows centred at y 840 and 976, the tracks from x 1415.
 rotate 1
 wait 300
-expect editor.tools_rect is 826 41 1116 1212
+expect editor.tools_rect is 826 126 1116 1212
 shot 04-menu-sideways
-touch down 1530 755
+touch down 1530 840
 expect settings.shape_corner is 25
-touch up 1530 755
-tap 1553 891
+touch up 1530 840
+tap 1553 976
 expect settings.shape_min_mm is 14
 shot 05-sideways-set
 rotate 0

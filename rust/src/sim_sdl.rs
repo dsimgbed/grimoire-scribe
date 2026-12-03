@@ -146,6 +146,10 @@ struct State {
     pen_mode: bool,
     presents: [SimPresent; SIM_PRESENTS_KEPT],
     npresents: i32,
+    /// display_unasked: the next refresh is one nobody asked for
+    unasked_next: bool,
+    /// the refreshes sent that way since the script last checked "display.unasked"
+    unasked_presents: i32,
 
     // Simulated front light (the simulator has no light to drive).
     light_i: i32,
@@ -280,6 +284,8 @@ impl Default for State {
             pen_mode: false,
             presents: [SimPresent::default(); SIM_PRESENTS_KEPT],
             npresents: 0,
+            unasked_next: false,
+            unasked_presents: 0,
             light_i: 12,
             light_w: 8,
             light_auto: 0,
@@ -984,6 +990,7 @@ fn sim_dither(v: u8, x: i32, y: i32) -> u8 {
 pub fn display_present(screen: &Canvas, r: Rect, mode: RefreshMode) {
     with(|st| {
         st.presented = true;
+        let unasked = std::mem::take(&mut st.unasked_next); // (it holds for this one present)
         let r = rect_intersect(r, Rect { x: 0, y: 0, w: st.w, h: st.h });
         // (the C also leaves for a mode outside 0..2, which a RefreshMode cannot be)
         if rect_is_empty(r) {
@@ -999,6 +1006,9 @@ pub fn display_present(screen: &Canvas, r: Rect, mode: RefreshMode) {
             st.presents[st.npresents as usize] = SimPresent { mode, r };
         }
         st.npresents += 1;
+        if unasked {
+            st.unasked_presents += 1;
+        }
         st.stats[mode as usize] += 1;
         if mode == RefreshMode::Fast && st.ink.on {
             st.ink_frames += 1;
@@ -1019,7 +1029,37 @@ pub fn display_present(screen: &Canvas, r: Rect, mode: RefreshMode) {
     });
 }
 
+/// The next present is a refresh nobody asked for (display.rs): counted in "display.unasked" when it goes out.
+pub fn display_unasked(on: bool) {
+    with(|st| st.unasked_next = on);
+}
+
+/// A display.* key as a script's check reads it (display_probe), for the other modules' unit tests; None for a
+/// key it does not know.
+#[cfg(test)]
+pub(crate) fn display_probe_read(key: &str) -> Option<String> {
+    let mut got = String::new();
+    with(|st| st.display_probe(key.as_bytes(), &mut got, GOT_CAP)).then_some(got)
+}
+
 pub fn display_wait() {}
+
+/// display.rs display_settle_area: the simulated panel is the record (it holds what each refresh left there, a fast
+/// one's grays dithered to black and white), compared level by level with the screen; r whole while there is no
+/// panel of the screen's size.
+pub fn display_settle_area(screen: &Canvas, r: Rect) -> Rect {
+    with(|st| {
+        let w = st.w;
+        if st.eink.is_empty() || screen.w != w || screen.h != st.h {
+            return r;
+        }
+        let (eink, invert) = (&st.eink, st.sim_invert);
+        settle_area_by(screen, r, |x, y| {
+            let e = eink[(y * w + x) as usize];
+            (if invert { 255 - e } else { e }) >> 4
+        })
+    })
+}
 
 pub fn display_set_orientation(quarter_turns: i32, w: &mut i32, h: &mut i32) {
     with(|st| {
@@ -1166,6 +1206,46 @@ pub fn sys_battery() -> Battery {
     with(|st| st.battery)
 }
 pub fn sys_battery_reap() {}
+/// Nothing, as on the Kindle, unless GRIMOIRE_SIM_SYSTEM_STATUS names what the platform's system tells
+/// (docs/SIM.md): `battery` (the script's `battery`), `wifi=1` or `wifi=0`, `bluetooth=1` or
+/// `bluetooth=0`, split by commas. A platform whose system owns the battery reading and the radios.
+///
+/// The variable is read once, at the first ask (the bar asks at every draw); a part it does not take is
+/// written to the log then, so a scenario's typo does not pass for a system that says nothing.
+pub fn sys_status() -> SystemStatus {
+    static SAID: std::sync::OnceLock<SystemSaid> = std::sync::OnceLock::new();
+    let &(battery, wifi, bluetooth) = SAID.get_or_init(|| {
+        let Ok(value) = std::env::var("GRIMOIRE_SIM_SYSTEM_STATUS") else {
+            return (false, None, None);
+        };
+        let (said, unknown) = system_status_said(&value);
+        for part in unknown {
+            qlog_str(&format!("sim: GRIMOIRE_SIM_SYSTEM_STATUS: \"{part}\" is not one of battery, wifi=0|1, bluetooth=0|1; left out"));
+        }
+        said
+    });
+    SystemStatus { battery: battery.then(|| with(|st| st.battery)), wifi, bluetooth }
+}
+
+/// What GRIMOIRE_SIM_SYSTEM_STATUS names: the battery (the script's), Wi-Fi and Bluetooth.
+type SystemSaid = (bool, Option<bool>, Option<bool>);
+
+/// GRIMOIRE_SIM_SYSTEM_STATUS's parts (`sys_status`): what it names, and the parts it does not take.
+fn system_status_said(value: &str) -> (SystemSaid, Vec<String>) {
+    let mut said = (false, None, None);
+    let mut unknown = Vec::new();
+    for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part {
+            "battery" => said.0 = true,
+            "wifi=1" => said.1 = Some(true),
+            "wifi=0" => said.1 = Some(false),
+            "bluetooth=1" => said.2 = Some(true),
+            "bluetooth=0" => said.2 = Some(false),
+            other => unknown.push(other.to_string()),
+        }
+    }
+    (said, unknown)
+}
 pub fn sys_wall_clock() -> i64 {
     with(|st| st.clock).unwrap_or_else(wall_time)
 }
@@ -1305,6 +1385,8 @@ impl State {
     // the refreshes sent since this key was last checked, each "fast", "ui", "full" or "clean" and its "x y w h",
     // joined by ", " ("fast 50 1510 1760 120, fast 138 1970 167 150"), with ", and N more" past the
     // eighth, empty for none; the check starts the count again, so a first one only clears it.
+    // "display.unasked" how many of the refreshes sent since this key was last checked went with
+    // display_unasked (a refresh nobody asked for), the count started again the same way.
     fn display_probe(&mut self, key: &[u8], out: &mut String, cap: usize) -> bool {
         if key == b"display.presents" {
             const NAMES: [&str; 4] = ["fast", "ui", "full", "clean"];
@@ -1333,6 +1415,9 @@ impl State {
                 out.push_str(&piece);
             }
             self.npresents = 0;
+        } else if key == b"display.unasked" {
+            csnprintf!(out, cap, "%d", self.unasked_presents);
+            self.unasked_presents = 0;
         } else if key == b"display.last_fast_rect" {
             let r = self.last_fast_rect;
             if self.last_fast < 0 {
@@ -1455,6 +1540,13 @@ fn display_stale(a: Option<&mut App>, key: &[u8], out: &mut String, cap: usize) 
     })
 }
 
+/// display_stale for a unit test, which has its App at hand: None where the key has no answer.
+#[cfg(test)]
+pub(crate) fn display_stale_read(a: &mut App, key: &str) -> Option<String> {
+    let mut got = String::new();
+    display_stale(Some(a), key.as_bytes(), &mut got, GOT_CAP).then_some(got)
+}
+
 /// The rect a probe key's tail names: exactly four numbers, X.Y.W.H (display.dark).
 fn probe_rect(rest: &[u8]) -> Option<Rect> {
     let v = std::str::from_utf8(rest).ok()?.split('.').map(|t| t.parse::<i32>().ok()).collect::<Option<Vec<i32>>>()?;
@@ -1572,15 +1664,31 @@ fn live_toast_stale(a: Option<&mut App>, key: &[u8], out: &mut String, cap: usiz
 
 /// "live.frame.stale": how many pixels of Live view's frame (what a browser is sent) differ from the app's
 /// screen, the editor's panel left out (the frame holds the page under it, the panel being a layer of its
-/// own): 0 when every change on the screen went out to the frame with its present; "none" while Live view
-/// is off.
+/// own) and a notebook's status bar taken off: the bar is a layer of its own too, the frame holds the screen
+/// as it was under the bar (app.rs live_push_under_status), and the count is against that screen, the bar's
+/// rows put back after. 0 when every change on the screen went out to the frame with its present; "none"
+/// while Live view is off.
 fn live_frame_stale(a: Option<&mut App>, key: &[u8], out: &mut String, cap: usize) -> bool {
     if key != b"live.frame.stale" {
         return false;
     }
     let Some(a) = a else { return false };
     let skip = if a.scr == ScreenId::Editor { editor_live_hole(a) } else { RECT_EMPTY };
-    match live_frame_differs(&a.screen, skip) {
+    let zone = rect_intersect(crate::status::status_live_zone(a), Rect::new(0, 0, a.screen.w, a.screen.h));
+    let (stride, w) = (a.screen.stride as usize, zone.w as usize);
+    let rows = |y: i32| (y as usize) * stride + zone.x as usize;
+    let mut bar = Vec::with_capacity(w * zone.h.max(0) as usize);
+    for y in zone.y..zone.y + zone.h {
+        bar.extend_from_slice(&a.screen.px[rows(y)..rows(y) + w]);
+    }
+    let under = !rect_is_empty(zone) && crate::globalui::gui_status_under_put(&mut a.screen, zone);
+    let differs = live_frame_differs(&a.screen, skip);
+    if under {
+        for (i, y) in (zone.y..zone.y + zone.h).enumerate() {
+            a.screen.px[rows(y)..rows(y) + w].copy_from_slice(&bar[i * w..][..w]);
+        }
+    }
+    match differs {
         Some(n) => csnprintf!(out, cap, "%lld", n),
         None => csnprintf!(out, cap, "%s", "none"),
     };
@@ -1617,11 +1725,12 @@ fn probe_app(a: Option<&mut App>, key: &[u8], out: &mut String, cap: usize) -> i
 }
 
 /// The keys whose check starts their count again (docs/SIM.md says so of each): display.presents,
-/// main.longest_unpumped_ms, pump.calls and keyboard.draws (here) and fshape.fired (editor_probe, under
-/// both its names). waitfor refuses them: it tries its check again and again, and each try would clear
-/// what it waits for. (sim_reset_on_read_keys_are_the_docs checks the list against docs/SIM.md.)
-const RESET_ON_READ: [&[u8]; 6] = [
+/// display.unasked, main.longest_unpumped_ms, pump.calls and keyboard.draws (here) and fshape.fired
+/// (editor_probe, under both its names). waitfor refuses them: it tries its check again and again, and each
+/// try would clear what it waits for. (sim_reset_on_read_keys_are_the_docs checks the list against docs/SIM.md.)
+const RESET_ON_READ: [&[u8]; 7] = [
     b"display.presents",
+    b"display.unasked",
     b"main.longest_unpumped_ms",
     b"pump.calls",
     b"keyboard.draws",
@@ -1786,6 +1895,9 @@ enum Step {
     /// `tap panel NAME` / `pentap panel NAME` (true: the pen): the panel's button NAME is found where the
     /// App is (script_step), then tapped like `tap` and `pentap` do, and the batch ends
     Panel(FixedStr<32>, bool),
+    /// `action NAME`: the action the Buttons and Gestures sheets call NAME, fired as a key press would (the
+    /// screen's centre for a zoom's anchor) in script_step, and the batch ends
+    Action(FixedStr<32>),
     MapNode(FixedStr<48>, bool),
     Library(FixedStr<96>,bool),
     Share(FixedStr<96>,bool),
@@ -2304,6 +2416,17 @@ fn script_step_in(st: &mut State) -> Step {
             scan_floats(s, 1, &mut v[..2]);
             st.tap_events(v[0], v[1], a == b"pentap");
             return Step::Batch; // one tap per batch, like a human
+        } else if a == b"action" {
+            // `action NAME`: what a key bound to it does. The buttons and the app's state are those the app
+            // drew from what is queued ahead of this line, so it ends the batch first.
+            if st.qh != st.qt {
+                st.unread = Some(line.clone());
+                st.line_no -= 1;
+                return Step::Batch;
+            }
+            let mut name = FixedStr::<32>::new();
+            name.set_bytes(b);
+            return Step::Action(name);
         } else if a == b"drag" {
             // drag pen|touch x0 y0 x1 y1 steps
             scan_floats(s, 2, &mut v[..5]);
@@ -2604,6 +2727,19 @@ fn script_step(mut a: Option<&mut App>) {
                 });
                 break;
             }
+            Step::Action(name) => {
+                // The App fires it as a key press would; a name that is no action fails the run like a failed check.
+                let ok = a.as_deref_mut().and_then(|a| {
+                    let action = shortcut_action(name.as_str());
+                    (action >= 0 && crate::editor::editor_shortcut(a, action)).then_some(())
+                });
+                with(|st| if ok.is_none() {
+                    err(&bformat("expect failed (line %d): no action %s\n", &[B::D(st.line_no), B::S(name.as_bytes())]));
+                    st.expect_total += 1;
+                    st.expect_failed += 1;
+                });
+                break;
+            }
             Step::Strokes(path,n,hold,from)=>{
                 let mut page=None;
                 let data=read_system_file(path.as_str());
@@ -2727,8 +2863,9 @@ pub fn input_open(screen_w: i32, screen_h: i32, dpi: f32, pen: Option<&InputCali
     }
     if std::env::var("GRIMOIRE_SIM_CLOCK").as_deref() == Ok("script") {
         // GRIMOIRE_SIM_UPTIME_MS: the scripted clock starts there, as on a machine up that long, in
-        // place of the host's own time since it started.
-        let start = std::env::var_os("GRIMOIRE_SIM_UPTIME_MS").map_or_else(real_now_ms, |v| atoi(v.as_bytes()).max(0) as u32);
+        // place of the host's own time since it started: anywhere in the u32 clock's range, so a script
+        // can run past 2^31 ms or across the wrap at 2^32.
+        let start = std::env::var_os("GRIMOIRE_SIM_UPTIME_MS").map_or_else(real_now_ms, |v| strtol10(v.as_bytes()).0.clamp(0, u32::MAX as i64) as u32);
         crate::util::sim_clock_set(Some(start));
     }
     if let Some(late) = std::env::var_os("GRIMOIRE_SIM_LATE_MS") {
@@ -3507,6 +3644,17 @@ fn scan_hex(b: &[u8], h: usize, neg: bool) -> (CNum<'_>, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_system_status_switch_takes_its_parts_and_names_the_rest() {
+        assert_eq!(system_status_said(""), ((false, None, None), vec![]));
+        assert_eq!(system_status_said("battery,wifi=1,bluetooth=0"), ((true, Some(true), Some(false)), vec![]));
+        assert_eq!(system_status_said(" wifi=0 , bluetooth=1 "), ((false, Some(false), Some(true)), vec![]));
+        // a typo is named, not taken for a system that says nothing
+        let (said, unknown) = system_status_said("battery,wifi=on,bluetoth=1");
+        assert_eq!(said, (true, None, None));
+        assert_eq!(unknown, vec!["wifi=on".to_string(), "bluetoth=1".to_string()]);
+    }
+
     fn fresh() {
         with(|st| *st = State::default());
     }
@@ -4044,11 +4192,11 @@ mod tests {
                 assert!(!with(|st| st.expect.pending), "{}", String::from_utf8_lossy(key));
             }
         }
-        assert_eq!(with(|st| (st.expect_total, st.expect_failed)), (14, 13));
+        assert_eq!(with(|st| (st.expect_total, st.expect_failed)), (16, 15));
         // An expect still reads them (the count starts again).
         with(|st| st.expect_read(b"expect display.presents is "));
         expect_check(None);
-        assert_eq!(with(|st| (st.expect_total, st.expect_failed)), (15, 13));
+        assert_eq!(with(|st| (st.expect_total, st.expect_failed)), (17, 15));
     }
 
     #[test]
@@ -4119,6 +4267,48 @@ mod tests {
         assert!(!SIM_STORAGE_FULL.load(Ordering::Relaxed));
     }
 
+    // display_settle_area (Ink edges, Solid: the settle after writing, 2.3, #320): empty where the panel shows every
+    // level the screen holds, a solid stroke's black and white frame included; the box of what differs, padded by
+    // SETTLE_MARGIN and clipped to the rect asked, after a gray one (dithered by DU) or a pixel made lighter; the rect
+    // whole with no panel of the screen's size.
+    #[test]
+    fn settle_area_is_what_the_panel_shows_otherwise() {
+        fresh();
+        with(|st| st.eink = white_panel(st.w, st.h).unwrap());
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1860, 2480), 0);
+        let r = Rect { x: 100, y: 100, w: 300, h: 200 };
+        assert_eq!(display_settle_area(&c, r), RECT_EMPTY);
+        // a solid stroke: only 0 on white, its fast frame shows it as it is
+        canvas_fill(&mut c, Rect { x: 150, y: 180, w: 120, h: 5 }, 0);
+        display_present(&c, Rect { x: 140, y: 170, w: 140, h: 25 }, RefreshMode::Fast);
+        assert_eq!(display_settle_area(&c, r), RECT_EMPTY);
+        // a gray within a level of the panel's is not sent
+        canvas_fill(&mut c, Rect { x: 300, y: 120, w: 4, h: 4 }, 250);
+        assert_eq!(display_settle_area(&c, r), RECT_EMPTY);
+        // a gray stroke's fast frame is dithered: the settle sends its box, with the margin
+        canvas_fill(&mut c, Rect { x: 200, y: 220, w: 50, h: 6 }, 128);
+        display_present(&c, Rect { x: 200, y: 220, w: 50, h: 6 }, RefreshMode::Fast);
+        let d = display_settle_area(&c, r);
+        assert!(rect_contains_rect(Rect { x: 197, y: 217, w: 56, h: 12 }, d) && d.w >= 50 && d.h >= 6, "{d:?}");
+        display_present(&c, d, RefreshMode::Ui);
+        assert_eq!(display_settle_area(&c, r), RECT_EMPTY);
+        // a pixel made lighter (the stroke taken back) counts too, clipped to the rect asked
+        canvas_fill(&mut c, Rect { x: 150, y: 180, w: 120, h: 5 }, 255);
+        assert_eq!(display_settle_area(&c, Rect { x: 0, y: 0, w: 200, h: 400 }), Rect { x: 147, y: 177, w: 53, h: 11 });
+        // inverted colors: the panel holds them inverted, the same answer
+        display_present(&c, Rect { x: 0, y: 0, w: 1860, h: 2480 }, RefreshMode::Ui);
+        display_set_invert(true);
+        display_present(&c, Rect { x: 0, y: 0, w: 1860, h: 2480 }, RefreshMode::Ui);
+        assert_eq!(display_settle_area(&c, r), RECT_EMPTY);
+        canvas_fill(&mut c, Rect { x: 110, y: 110, w: 1, h: 1 }, 0);
+        assert_eq!(display_settle_area(&c, r), Rect { x: 107, y: 107, w: 7, h: 7 });
+        display_set_invert(false);
+        // no panel of the screen's size: the rect whole
+        with(|st| st.eink = Vec::new());
+        assert_eq!(display_settle_area(&c, r), r);
+    }
+
     #[test]
     fn display_presents_lists_eight_and_counts_the_rest() {
         fresh();
@@ -4154,6 +4344,34 @@ mod tests {
         assert!(with(|st| st.display_probe(b"display.presents", &mut got, GOT_CAP)));
         assert_eq!(got, "clean 5 6 7 8");
         assert_eq!(with(|st| (st.stats[3], st.area[3])), (1, 56));
+    }
+
+    /// A present that display_unasked was said for is counted in display.unasked; the word holds for that one
+    /// present alone, and the check starts the count again.
+    #[test]
+    fn display_unasked_counts_the_present_it_was_said_for() {
+        fresh();
+        with(|st| st.eink = white_panel(st.w, st.h).unwrap());
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1860, 2480), 0);
+        let r = Rect { x: 10, y: 20, w: 300, h: 200 };
+        display_unasked(true);
+        display_present(&c, r, RefreshMode::Ui);
+        display_present(&c, r, RefreshMode::Ui); // (nothing said for this one)
+        display_unasked(false);
+        display_present(&c, r, RefreshMode::Ui);
+        let mut got = String::new();
+        assert!(with(|st| st.display_probe(b"display.unasked", &mut got, GOT_CAP)));
+        assert_eq!(got, "1");
+        assert!(with(|st| st.display_probe(b"display.unasked", &mut got, GOT_CAP)));
+        assert_eq!(got, "0");
+        assert!(with(|st| st.display_probe(b"display.presents", &mut got, GOT_CAP)));
+        assert_eq!(got, "ui 10 20 300 200, ui 10 20 300 200, ui 10 20 300 200");
+        // said for a present that shows nothing (off the panel): taken by it all the same
+        display_unasked(true);
+        display_present(&c, Rect { x: -500, y: 0, w: 100, h: 100 }, RefreshMode::Ui);
+        display_present(&c, r, RefreshMode::Ui);
+        assert_eq!(display_probe_read("display.unasked").as_deref(), Some("0"));
     }
 
     #[test]

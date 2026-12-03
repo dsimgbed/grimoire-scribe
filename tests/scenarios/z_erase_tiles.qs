@@ -1,6 +1,8 @@
 # settings: status_mode=1
 # settings: mirror_pdf=0
 # settings: eraser_mode=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # The stroke eraser draws the page again only in the tiles the strokes it takes off drew into
 # (page.rs page_render_tiles), not their whole boxes: a long stroke across a page of rows taken off
@@ -8,7 +10,8 @@
 # fresh drawing of its strokes (live_matches_render), and editor.erase_tiles shows the tiles drawn
 # again against the tiles of the boxes (all it drew before 2.0.0-rc.12).
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap library paper.0
 wait 100

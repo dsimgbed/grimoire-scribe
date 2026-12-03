@@ -91,6 +91,34 @@ pub fn rect_overlaps(a: Rect, b: Rect) -> bool {
     !rect_is_empty(rect_intersect(a, b))
 }
 
+/// What is left of r once every hole is taken out of it, as rects that do not overlap (none when the holes cover
+/// it). Each hole splits what meets it into the parts above it, below it, and beside it between those.
+pub fn rect_subtract(r: Rect, holes: &[Rect]) -> Vec<Rect> {
+    let mut left = if rect_is_empty(r) { Vec::new() } else { vec![r] };
+    for &h in holes {
+        if rect_is_empty(h) {
+            continue;
+        }
+        let mut next = Vec::with_capacity(left.len() + 3);
+        for p in left {
+            let q = rect_intersect(p, h);
+            if rect_is_empty(q) {
+                next.push(p);
+                continue;
+            }
+            let parts = [
+                Rect::new(p.x, p.y, p.w, q.y - p.y),
+                Rect::new(p.x, q.y + q.h, p.w, p.y + p.h - q.y - q.h),
+                Rect::new(p.x, q.y, q.x - p.x, q.h),
+                Rect::new(q.x + q.w, q.y, p.x + p.w - q.x - q.w, q.h),
+            ];
+            next.extend(parts.into_iter().filter(|r| !rect_is_empty(*r)));
+        }
+        left = next;
+    }
+    left
+}
+
 /// bbox, floor/ceil, padded
 pub fn rect_from_points(x0: f32, y0: f32, x1: f32, y1: f32, pad: f32) -> Rect {
     let lx = (if x0 < x1 { x0 } else { x1 }) - pad;
@@ -297,6 +325,17 @@ pub fn strlcpy_q(dst: &mut String, src: &str, cap: usize) -> usize {
     dst.len()
 }
 
+/// The most bytes of a message a screen shows that Grimoire did not write in full itself: why a package's module
+/// could not start or was stopped (a widget's frame, an app's toast), or why a package could not be installed,
+/// updated or listed (the package managers, the Package Store, Settings' updates). A longer one is cut between two
+/// characters (`message_shown`), as a toast is.
+pub const MESSAGE_SHOWN_MAX: usize = 256;
+
+/// `s` as a screen shows it: its first MESSAGE_SHOWN_MAX bytes at most, cut between two characters.
+pub fn message_shown(s: &str) -> &str {
+    cut_at_bytes(s, MESSAGE_SHOWN_MAX)
+}
+
 /// The longest prefix of s of at most max bytes that ends on a character boundary.
 pub fn cut_at_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -348,6 +387,25 @@ static K_AMPM: [&str; 2] = [
     // TRANSLATORS: the marker for the afternoon on the 12-hour clock (after noon).
     crate::i18n::nc_("date", "PM"),
 ];
+
+/// Just the clock part of `format_time_short` or `format_time_short_12h` (2.3): "14:32" or
+/// "2:32 PM", in the language's order. The top status bar draws its date separately, and both clock
+/// settings apply there (Settings > Sleep & Clock > Status bar).
+pub fn format_clock_short(t: i64, twelve: bool, buf: &mut String, cap: usize) {
+    let mut full = String::new();
+    if twelve {
+        format_time_short_12h(t, &mut full, 64);
+    } else {
+        format_time_short(t, &mut full, 64);
+    }
+    let mut date = String::new();
+    format_date_short(t, &mut date, 64);
+    // The date is a prefix in English and Spanish and can follow the clock in another language;
+    // removing it leaves the clock in either order, and the separator with it.
+    let clock = full.replace(&date, "");
+    let clock = clock.trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '，');
+    strlcpy_q(buf, clock, cap);
+}
 
 /// Format a unix time as "Oct 10, 2:32 PM" (local time) into buf: the clock's 12-hour text.
 pub fn format_time_short_12h(t: i64, buf: &mut String, cap: usize) {
@@ -1042,6 +1100,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_message_shown_is_at_most_256_bytes_cut_between_two_characters() {
+        assert_eq!(message_shown("short"), "short");
+        assert_eq!(message_shown(&"x".repeat(99_000)), "x".repeat(256));
+        assert_eq!(message_shown(&"\u{20ac}".repeat(100)), "\u{20ac}".repeat(85));
+    }
+
+    #[test]
     fn rects() {
         let a = Rect::new(0, 0, 10, 10);
         let b = Rect::new(5, 5, 10, 10);
@@ -1051,6 +1116,39 @@ mod tests {
         assert_eq!(rect_inflate(a, -6), Rect::new(6, 6, 0, 0));
         assert!(rect_contains_rect(a, RECT_EMPTY));
         assert_eq!(rect_from_points(1.5, 2.5, 0.2, 0.7, 1.0), Rect::new(-1, -1, 5, 6));
+    }
+
+    // A strip with a toolbar standing in it (from its top, or from a row inside it) and a popup beside that: what is
+    // left covers every pixel of the strip outside the holes once, and none inside them.
+    #[test]
+    fn a_rect_less_its_holes_is_every_pixel_outside_them_once() {
+        let strip = Rect::new(0, 0, 2480, 72);
+        let cases: [&[Rect]; 6] = [
+            &[],
+            &[Rect::new(1962, 41, 128, 1819)],
+            &[Rect::new(1962, 0, 128, 1734)],
+            &[Rect::new(1962, 41, 128, 1819), Rect::new(700, 10, 1200, 900)],
+            &[Rect::new(-10, -10, 3000, 100)],
+            &[RECT_EMPTY, Rect::new(100, 20, 10, 10), Rect::new(105, 25, 10, 10)],
+        ];
+        for holes in cases {
+            let parts = rect_subtract(strip, holes);
+            assert!(parts.iter().all(|p| !rect_is_empty(*p) && rect_contains_rect(strip, *p)), "{holes:?}: {parts:?}");
+            for y in 0..strip.h {
+                for x in (0..strip.w).step_by(3) {
+                    let n = parts.iter().filter(|p| rect_contains(**p, x, y)).count();
+                    let holed = holes.iter().any(|h| rect_contains(*h, x, y));
+                    assert_eq!(n, usize::from(!holed), "{holes:?}: ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(rect_subtract(strip, &[]), vec![strip]);
+        assert_eq!(rect_subtract(RECT_EMPTY, &[Rect::new(0, 0, 5, 5)]), Vec::<Rect>::new());
+        // a toolbar from row 41: the strip left of it, above it, and right of it
+        assert_eq!(
+            rect_subtract(strip, &[Rect::new(1962, 41, 128, 1819)]),
+            vec![Rect::new(0, 0, 2480, 41), Rect::new(0, 41, 1962, 31), Rect::new(2090, 41, 390, 31)]
+        );
     }
 
     #[test]

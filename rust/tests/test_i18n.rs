@@ -478,9 +478,13 @@ fn context_plurals() {
     check!(std::ptr::eq(i18n_getnc("studio", one, many, 1), one) && std::ptr::eq(i18n_getnc("studio", one, many, 2), many));
 }
 
+// Labels a language does not have yet, its translator's to give (the screens show them in English there meanwhile):
+// the Ink pen's, new in 2.3.0-beta.2. A language that has one comes off the list (the check below says so).
+const AWAITING: [(&str, &str); 2] = [("ja", "Ink pen"), ("pl", "Ink pen")];
+
 // The names of papers, tools and music parts are identifiers (/api/list.json, grimoire.log): English
 // in every language. Their labels, which the screens show, are in the language in use, and every
-// language has each of them.
+// language has each of them (but AWAITING's).
 fn labels_and_identifiers() {
     for l in 0..i18n_language_count() {
         i18n_set(i18n_language_code(l).unwrap());
@@ -498,9 +502,11 @@ fn labels_and_identifiers() {
         let newer = PaperKind(0x50000001);
         check!(if en { same(paper_label(custom), paper_name(custom)) } else { !same(paper_label(custom), paper_name(custom)) });
         check!(if en { same(paper_label(newer), paper_name(newer)) } else { !same(paper_label(newer), paper_name(newer)) });
+        let code = i18n_language_code(l).unwrap();
         for t in 0..TOOL_COUNT {
             let t = ToolKind(t as i32);
-            check!(if en { same(tool_label(t), tool_name(t)) } else { !same(tool_label(t), tool_name(t)) });
+            let awaiting = AWAITING.contains(&(code, tool_name(t)));
+            check!(if en || awaiting { same(tool_label(t), tool_name(t)) } else { !same(tool_label(t), tool_name(t)) });
         }
         for p in PART_TREBLE.0..PART_COUNT {
             let p = MusicPart(p);

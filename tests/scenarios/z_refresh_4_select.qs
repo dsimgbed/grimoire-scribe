@@ -1,4 +1,6 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # Issue #11, Select mode: a drag draws the selection's outline by fast (DU) frames, and its end draws every
 # place it went again in grays, not only where it began and ended (a drag that went round and came back to
@@ -12,7 +14,8 @@
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 1564 2254
 wait 200

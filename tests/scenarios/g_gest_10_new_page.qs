@@ -7,7 +7,8 @@
 # gesture never adds one; the owner asked for the reverse). settings.ini gesture_new_page, a row of the Display
 # sheet under Sideways and the gesture-new-page action turn it off: then the swipe only says it is the last page.
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 1564 2254
 wait 200
@@ -23,7 +24,7 @@ swipe 2 1300 1200 -400 0
 expect editor.pages is 3
 expect editor.page is 3
 # the Display sheet's row turns it off, and on again
-pentap panel display
+action display
 wait 300
 expect editor.modal is display
 tap panel display.newpage

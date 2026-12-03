@@ -1,9 +1,12 @@
 # settings: status_mode=1
 # settings: sleep_minutes=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # env: GRIMOIRE_SLEEP_MINUTE_MS=4000
 wait 100
 expect settings.shortcuts_enabled is 0
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254

@@ -1,5 +1,232 @@
 # Changelog
 
+## 2.3.1 (2026-12-01)
+
+- **Smaller screens** (#360). Grimoire fits a 1404x1872 screen at 300 dpi, the Supernote Nomad's, upright and
+  sideways, in English, Spanish, Japanese and Polish. Nothing changes at the Kindle Scribe's sizes but what is listed
+  under the next entry. New notebook's four buttons share their row where they do not fit, so Create is always there,
+  and held sideways its paper tiles run down the left with the name, Rename and the folder beside them; paper labels
+  never break a word (#361). Pen feel keeps its sliders at their full height: upright on two pages, sideways in a
+  column beside the curve and the test pad (#362). Custom music fits upright and sideways, its Cancel and Use layout on
+  the screen (#363). Calibration's text moves below the top targets, Gestures and Buttons groups that do not fit take
+  pages, the link strip ends beside the toolbar, Share's address takes a smaller size rather than losing its port, and
+  the home shows two rows of cards upright (#364). The toolbar goes to two columns where one would shrink its buttons,
+  a title takes a smaller size before it is cut, the Package Store's texts fit, and a word too long for a Files chip
+  takes two lines (#365).
+- **On the Kindle Scribe too.** Pen feel held sideways has the column of sliders (they were 40 to 52 px apart, their
+  knobs overlapping); calibration's note after a missed tap, in Spanish and Polish, no longer runs under the first
+  target; held sideways, the link strip no longer covers the toolbar's Library or Settings button; the Spanish and
+  Polish titles of Darker lines in imported PDFs and Polish Pen feel titles show whole; Package Store cards in Classic
+  and Japanese leave out their category where it did not fit; a selected Polish paper label shows whole in bold.
+- What's new for 2.3.1 (the owner's choice of text, 2026-12-01).
+- Polish and Japanese still show 54 of the 1,276 texts in English each; no new texts came with these fixes.
+- Housekeeping: a unit test that compares drawn status bars holds its clock (#371); the headless runner's fit check
+  prints its count also for a run whose checks failed, and probes for the rects these fixes are checked by
+  (docs/SIM.md).
+
+## 2.3.0 (2026-11-30)
+
+- The first stable release of 2.3: 2.3.0-beta.2, now on the stable channel too (KPM 2.3.9999; a preview
+  subscriber is offered it as well). A 2.2.0 install gets everything in the 2.3.0-beta.1 and 2.3.0-beta.2 sections
+  with it. Fixes come as 2.3.1, 2.3.2 and so on, new features as 2.4.
+- What's new for 2.3.0 is written for a 2.2.0 install: the 2.3 betas' notes in one list, the Ink pen first.
+- Polish and Japanese still show 54 of the 1,276 texts in English each (Empty trash's, the Ink pen's name and most of
+  the Package Store's newest steps among them); they come in a later update.
+
+## 2.3.0-beta.2 (2026-11-30)
+
+- **The Ink pen** (#350). A new pen of pressure-led ink: a hairline at the lightest touch, about a third of a
+  millimetre in ordinary writing and its full 0.55 mm pressed hard, so a stroke tapers wherever the pressure eases, at
+  its start, at its end and where the pen lifts. It is black all the way, and drawn Solid with Ink edges at Solid. It
+  takes the fineliner's place in the middle of the tool picker, on key 5 and in the Buttons and Gestures lists, has its
+  own tab in Pen feel, and is the default tool: a fresh start draws with it. Its quick sizes are 0.28, 0.4, 0.55, 0.8
+  and 1.1 mm. The fineliner is offered no more: a fineliner in use, on the tool button or pinned, and a key, button or
+  gesture set to it, move to the Ink pen when Grimoire starts, and everything written with the fineliner looks exactly
+  as it did. A page file holds an Ink pen stroke as the fineliner's with a tip variant (docs/FORMAT.md), so every
+  earlier version opens such a page and draws its strokes as this one does.
+- **Pen icons** (#355). The Fountain pen's icon is the whole pen, body and nib, at the same lean as the pens beside it,
+  and the Calligraphy pen's is the nib, since it is a broad-edge nib. The quill is gone from the Tools sheet.
+- **Spanish** (#351). Every text is in Spanish: 2.3's new screens (the home, the Package Store, Quick settings, the
+  status bar, folder icons, Empty trash) and the Ink pen, 1,276 of 1,276. Polish and Japanese still show 54 texts in
+  English each, Empty trash's and the Ink pen's name among them.
+- Housekeeping: where the device's own system tells the status bar whether Wi-Fi and Bluetooth are on, the bar keeps
+  a radio's place once it has been told of it, so the items beside a notebook's toolbar never move when that word comes
+  and goes; Grimoire's own Bluetooth helper keeps priority over the system's word, now tested as Wi-Fi's was (#348).
+
+## 2.3.0-beta.1 (2026-11-27)
+
+- **A new home** (#225, nebuff; #319, #332). The Library opens as a home screen: the status bar at the top, then the
+  Library's title with the Search and Settings buttons at the top right (Settings at the far right), a row of apps as
+  even squares, each icon in the middle of its square and its name under it (Files, the Package Store and Share first,
+  always in that order, then any app installed, most recently used first), with Show All the row's last square, the
+  All, Notebooks and Folders chips beside Sort (Name (A-Z), Name (Z-A), Newest first, Oldest first), both kept across
+  restarts, and the cards. A name too long for one line under its square takes a smaller size or a second line, so
+  Grimoire's own names are whole in every language. The parts are ruled apart as a printed page is: a rule under the
+  title and a rule over the foot, each across the whole width of the screen (#337), and between them, from margin to
+  margin, an ornament between the apps and the chips (a plain gray line in Classic) and a light gray rule under the
+  chips. Inside a folder Back and the folder's name are at the left. Settings is not in the row:
+  the button at the top right and Quick settings open it. The + button at the bottom right (a rounded rectangle in
+  Classic) makes a New notebook or a New folder, or opens Share (Import over Wi-Fi); the page arrows and "Page N of M"
+  stand level with it. A card's picture keeps to the card's corners. Search opens the keyboard and shows, as you type,
+  the notebooks and folders in every folder whose names hold what is typed. The top bar of New, Folder, Share,
+  Settings and Exit is gone: Exit is at the foot of Settings' left column.
+- **The Apps page and What's new** (#225, nebuff; #319, #332). Show All opens Apps: every app in the row's order,
+  in the row's squares, with What's new, About (Settings > System > About: device and storage) and Manage apps...
+  at its foot. What's new is a screen of its own, no longer a card under the bat: every version down the left,
+  newest first, and the notes of the one tapped at the right, set to fit. It opens from What's new on Apps, and it
+  still opens by itself once after each update, on this version's notes; its X or Esc closes it. The home has no
+  bat any more.
+- **Quick settings** (#225, nebuff). A one-finger pull down from the top of any screen, a notebook's or an app's
+  too, opens Brightness and Warmth, Settings, Rotation lock (the screen stays turned as it is) and Auto
+  brightness. A notebook's toolbar has no Display button any more: brightness and warmth are here, and the rest
+  of its sheet is Settings > Display > Display: brightness, warmth.
+- **A status bar** (#225, nebuff; #337). The clock and battery corner is replaced by a bar on every screen (an app may
+  hide it): the time and date at the left, Wi-Fi, Bluetooth and the battery's percent at the right, all its text at one
+  size, the time's. In a notebook it lies over the page's top margin with the page showing through, on by default; a
+  tap on it hides it, and a tap on the top strip brings it back, and the choice is kept for every notebook and after a
+  restart. The toolbar stays above the bar, even dragged up into it: the bar's items move aside to stay whole beside
+  it (or leave the bar while a menu the toolbar opens is over them), and its buttons there work by finger and pen.
+  Sheets open below the bar. There its minute's refresh waits while the pen is writing or near the screen, and comes
+  once the pen has left (#242). Settings > Sleep & Clock > Status bar (was Clock settings) has Hide status bar inside
+  Notebooks, Display time as 12 hour and its size: small (92% of medium, #319; the default, #329), medium or large;
+  the corner rows are gone. After the update from 2.2 or earlier the bar shows in notebooks, even where the clock and
+  battery corner was off, and a bar at medium (the size 2.0 to 2.2 start with) becomes small; small and large stay as
+  they were.
+- **Apps** (#225, nebuff; #238, #259). Full-screen programs packaged for Grimoire, installed from the Package
+  Store. One opens from the home's app row or Apps, and two fingers swiped up from the bottom of the screen to
+  the middle bring the home back in every app. Manage apps... at the foot of Apps has each app's settings page,
+  its update check and Remove. Grimoire runs an app's WebAssembly with no access to files or a shell: its file is
+  checked against its SHA-256 when it is installed and again each time it opens, it keeps state of its own only
+  when its manifest declares `storage:app-local`, and it makes requests, to http and https addresses alone, only
+  with `network:http`.
+- **The Package Store** (#225, #260, nebuff; #241). The home's Package Store is a catalog of apps and widgets
+  (Grimoire's is grimoire-notes/package-store-contents on GitHub): All, Apps, Widgets and Installed, a search, and
+  each package's page with its screenshots, description, license and repository. Install asks whether you trust
+  the author, then shows the license the package names to read and accept (#260, nebuff), again for an update
+  whose license has changed, and checks the download against the manifest's size and SHA-256 before anything is
+  written. An installed package's page has Uninstall, and Update to when the catalog has a newer version; the
+  arrow at the top installs a package from a GitHub repository (`user/repo`) or an https `.yaml` address. The last
+  catalog opens without a network. Icons and screenshots are decoded by the sandboxed worker that reads PDFs and
+  pictures, never by the Store itself (#241). Settings > General > Updates lists, under Package Updates, each
+  installed package the Store has a newer version of, each with its Update button.
+- **Widgets come from the Package Store** (#225, #260, nebuff). Settings > Packages is gone: widgets are installed
+  from the Package Store, and Manage widgets... at the foot of a notebook's Widgets popup opens their package
+  manager (each widget's settings, Update all, Install from repository... and Remove).
+- **For package authors: apps** (#225, nebuff; #238, #259). docs/APPS.md is the guide to a package of
+  `type: app`: its module draws the whole screen through the `grimoire` calls (Grimoire's own elements in the
+  theme in use, text, the status bar, saved state, its settings, a toast, the clock, the battery, Wi-Fi, HTTP),
+  each call held to limits (an instruction budget of 30,000,000 that pays for the host's work too, 4,096 drawing
+  commands, one memory of at most 48 MiB). A request follows at most five redirects, sends at most 2 MiB and takes
+  an answer of at most 8 MiB within 30 seconds. A repository cloned into `grimoire/packages/import/` is installed
+  when the Store opens, to try a package before it is published.
+- **For package authors: the package kit, level 1** (#267). Widgets and apps can import a second module,
+  `grimoire_kit`, whose calls mean the same in both: the theme's standard sizes, text by role, and Grimoire's own
+  elements (buttons, rows, chips, fields, selects, checkboxes, cards, a pager) at those sizes, so a package's
+  screen is drawn as Grimoire's own are, in Gothic and Classic and in each font. A module that imports a call this
+  Grimoire does not have is not started, and says so: "This widget needs a newer Grimoire (...)." or, for an app,
+  a toast. docs/KIT.md is the reference.
+- A notebook's PDF (over Share, or mirrored over USB) compresses its page images, and Share's zips the files they
+  deflate, in pieces of a fixed size, where they used one block that doubled as it grew and could be held twice
+  while it was moved, so a colour page takes less memory at its peak. The files are the same, byte for byte (#83).
+- Hardening (#252, nebuff): a copy into Grimoire's folders (From a file..., Add a font..., and Files' Use as
+  template, Use as photo and Add to fonts) checks that the file is still the one listed by its modification time
+  to the nanosecond, where it went to the second, so a file rewritten within the same second is not copied as
+  the one picked.
+- Housekeeping: package-check's size guard for the Kindle binary is now 14 MB (was 13 MB; the zip's stays 7 MB):
+  Apps, the Package Store and the package kit brought the binary past 13 MB (#253).
+- **Folder icons and pictures** (#230, nebuff). A folder's menu (its `...`) has Icon & picture...: pick one of 48 icons for
+  the folder's card, in two pages of ordinary uses (school, work, documents, photos, music, recipes, travel, pets
+  and more), or give it a picture from `grimoire/photos` (From a file... copies one in from anywhere on the Kindle).
+  Picking one clears the other: the card shows the picture in place of the icon, and the plain folder while the
+  picture's preview is made or if it goes. Kept in `grimoire/folder-looks.ini`, which older versions leave as it
+  is; renaming or moving a folder carries its look with it. The icons are drawn in outline, a line round each
+  shape with its details inside it, and the plain folder filled, as the folder in Files and the menus is (#331,
+  #339).
+- **Typing on a paired keyboard** (#266). While one of Grimoire's keyboards is open (a notebook's or a folder's
+  name, a rename, Find, a page number, a Wi-Fi password, a search, the Package Store's), a paired keyboard's
+  letters, digits, punctuation and Space type into it as its keys do (the US layout, with Shift), Backspace
+  deletes, Enter is Done and Esc is Cancel. With no keyboard open its keys do what they did. On the Kindle, as
+  for every key, Settings > Shortcuts > Enable shortcuts must be on.
+- **Kindle notebooks** (#196, nebuff). Copy a notebook's folder from the Kindle's `.notebooks/` into `grimoire/import/`
+  and Grimoire imports its ink: one page per page, strokes scaled to the Scribe's page, pressure kept, and
+  Amazon's brushes mapped to Grimoire's. It takes the Scribe's title where it has one, the folder's name
+  otherwise, and leaves out the blank `note_template_collection` templates. Text and other non-ink page content
+  are not imported. Settings > General > Import Kindle notebooks copies the Scribe's own notebooks in for you,
+  eight at a time, leaving `.notebooks/` untouched. It reads the Kindle's own `/mnt/us/.notebooks/` and
+  `ksdk.content.db` catalog, so it uses the Scribe's titles, skips a book's annotation folders, and says how
+  many notebooks are cloud-only (no `nbk` until opened once on the Kindle). The
+  reader and the format notes are in `rust/src/nbk.rs` and docs/KINDLE.md.
+- **Packages: keys for apps, and fewer refreshes after a touch** (#272). An open app now gets a paired keyboard's
+  keys and a controller's buttons before Grimoire's shortcuts, so a game can be played with them; only a key bound
+  to back (Esc) or home acts while an app is open, and leaves it. On the Kindle, as for every key, Settings >
+  Shortcuts > Enable shortcuts must be on. A tap on an app draws it once (it was twice), a
+  drag draws it at most every 120 ms, and only the part of the screen that changed is refreshed, in an app and in a
+  widget's frame alike (a tap refreshed the whole screen, or the whole frame); so is a pass an app asks for itself:
+  at full depth when it comes after a rest, fast when it comes back to back as an animation's frames do, and those
+  cleaned once they stop (#307). A held tap on a widget is still a tap.
+  Packages made with the package kit can also tell a tap from a long press and a drag, and are told when their
+  settings change. docs/KIT.md says how.
+- **A page a little smaller than the screen shows at 100%** (#303). A notebook made on a screen a little smaller
+  than this one (its page at least 96% of the screen's width and height, and larger on neither) rests at 100%,
+  centred, with a narrow band of the desk around the page, where it was enlarged by a few percent to fill the
+  screen's width. Its ink shows pixel for pixel as it was written, without the softening the enlargement gave it,
+  and zooming back out, by a pinch or Fit page, returns to that view. Turned sideways, and on a screen of its own
+  size or one further from it, a notebook opens as before.
+- **Even paper lines below 100%** (#308). Where a page shows smaller than 100% (the whole page sideways, a
+  notebook from a larger screen fitted to this one, or a page zoomed out to between 50% and 100%), the lines of
+  the ruled papers, Cornell notes, Graph paper, Cross grid, Seyes rule and the music papers are drawn at the
+  screen's own scale, every one as wide and as gray as at 100%, where until now each line came out at a weight of
+  its own (Seyes rule's inner lines in four shapes sideways). So the lines read darker sideways than they did.
+  Dot grid, Isometric, Hexagon and pages on a picture show as before.
+- **Darker paper lines** (#314). Narrow, Medium and Wide rule (with and without a margin), Cornell notes, Graph
+  paper, Dot grid, Cross grid, Isometric and Hexagon draw their lines darker, at least 2 px wide and on the panel's
+  own grays, as Seyes rule does, so they read as sharply on the Scribe: the rules 119 (were 175, where 0 is black
+  and 255 white), the header 85 and the margin 102, Cornell's cue and summary lines 68 and its headings 85, graph
+  paper 136 with every fifth line 85 (now whole where the lighter lines cross it), the dots 51, the crosses 85,
+  Isometric 136 and Hexagon 119. Seyes rule, Blank and the music papers are unchanged. After the update a page kept
+  drawn to open quickly is drawn once more, so it shows the new lines, and so are a notebook's previews in the
+  Pages view as the view opens and its card in the Library as the notebook is next opened and left.
+- **Ink edges** (#320, #329). Settings > Pen > Ink edges: Solid (the default) or Smooth (soft gray edges, as 2.2
+  and earlier drew). After the update from 2.2 the pens draw in Solid until Smooth is chosen. With Solid the
+  ballpoint, fineliner, fountain pen, marker and calligraphy pen draw their strokes in pure black with hard edges:
+  every pixel a stroke darkens by 16 levels or more (of 255, against what was there before it) becomes black, and
+  the rest is left as it was. The page shows while you write what it shows after, so on a black-and-white screen the
+  pause after writing sends no second redraw, zoomed in and sideways too, except a small one where a stroke crosses
+  gray ink (pencil, charcoal, a highlight) in such a view. With Solid, white ink or the precise eraser
+  takes a solid pen's stroke away whole wherever it covers it at all, however light the pass, with no half-erased
+  gray left. The pencils, charcoal, the highlighter and a pen turned down to a light gray or given grain or Tilt
+  lightens in Pen feel draw as before, and PDF and PNG exports, Share and the USB mirror always draw with Smooth.
+  Pages kept drawn to open quickly and the Pages view's previews are drawn again once after a change, as each is
+  next shown. A notebook's card in the Library follows the change when the notebook is next opened and left. In
+  Polish and Japanese its texts are in English until they are translated.
+- **Empty trash** (#330). Files > Trash has Empty trash at the top right: it asks first, saying how many entries
+  and how much space go, then deletes them for good in the background and says what was freed.
+- **Polish and Japanese** (#315, nebuff). The texts of the new home, Apps, the Package Store and the rest of 2.2's
+  and 2.3's screens are translated. In this beta 53 of 1,275 texts are still in English in each language: 35 of
+  the Package Store's (among them its search, installing from GitHub, updating, uninstalling and the license
+  steps), the package kit's two messages, Manage apps..., Settings > Updates' version line, Ink edges' six, Empty
+  trash's seven, and one a Kindle never shows (the Sleep settings switch of a device whose system owns sleep).
+  Spanish has 174 of them in English in this beta, most of 2.3's new screens; they come with 2.3.0.
+- Settings > Updates says "Version 2.2.0 to 2.3.0" where it had an arrow, which Classic's fonts do not have; and
+  the home's Sort select shows its value alone where the caption and value do not fit even small, as in Japanese
+  (#316).
+- **Quick settings without a front light** (#326). Where the device has no front light, the pull from the top
+  opens nothing: the panel's controls are mostly the light's, which had nothing to set there. Settings is still
+  on the home screen, Rotation lock is still an action for a button or gesture, and in a notebook a tap at the
+  top still hides or shows the status bar.
+- **The status bar's battery and radios from the device's own system** (#343). Where the device's system reads
+  the battery or runs Wi-Fi and Bluetooth, and Grimoire cannot read or run them itself, the status bar now
+  shows what that system says: the battery and its percent, and Wi-Fi and Bluetooth, on or off. On a Kindle
+  nothing changes: the bar reads the battery and Grimoire's own Wi-Fi and Bluetooth as before.
+- Housekeeping: the Buttons and Gestures lists offer an action only where it acts (#282). On a platform kept in
+  another crate whose system owns sleep (rust/PORTING.md), the Sleep settings page has one switch, Keep the screen
+  on while Grimoire is open, the sleep screen is the page, and Sleep now, Sleep screen and Sleep after are not
+  offered (nor Bluetooth controller or Update channel where the platform leaves pairing or updates to its system,
+  nor Light and Warmth without a front light). The Kindle keeps its lists and its Sleep settings page; the one
+  change there is that Warmth down / up on a Kindle whose light has no warmth says "This Kindle has no warmth
+  control." instead of "Light not ready.".
+- Fixes: the update-channel shortcut's message names the channel it sets; it named the other one (#312).
+
 ## 2.2.0 (2026-11-26)
 
 - **A new Settings menu** (#115, nebuff). Settings opens as a menu of six groups, General, Display, Sleep & Clock,

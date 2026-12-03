@@ -53,7 +53,7 @@ impl NotebookInfo {
     }
 }
 
-pub const SETTINGS_VERSION: i32 = 4;
+pub const SETTINGS_VERSION: i32 = 6;
 /// pens pinned to the editor's panel, at most
 pub const PANEL_PINS_MAX: usize = 3;
 
@@ -133,16 +133,22 @@ pub struct Settings {
     /// The pen in use when the eraser was last picked on the panel, a tool id or -1 for none: where
     /// a tap on the eraser in use goes back to while that pen is still on the panel.
     pub before_eraser: i32,
-    /// The clock and battery corner is on (settings.ini status_on; status.rs)
+    /// A notebook shows the shared status bar (settings.ini status_on; status.rs). A tap on the bar
+    /// hides it there, and another tap on the top strip brings it back; the state is saved. Settings
+    /// > Sleep & Clock > Status bar can also turn it back on. The other screens' bars are always shown.
     pub status_on: bool,
-    /// and how large it is: 0 small, 1 medium, 2 large (settings.ini status_size)
+    /// and how large it is: 0 small (the default since 2.3, #329), 1 medium, 2 large (settings.ini status_size). The
+    /// size scales the whole top status bar too, not just the corner clock (globalui.rs).
     pub status_size: i32,
     /// and in which corner of the page it sits: 0 top left (the default), 1 top right, 2 bottom right,
     /// 3 bottom left (settings.ini status_corner; the tap zone follows it)
     pub status_corner: i32,
     /// The clock shows the time on the 12-hour clock (settings.ini clock_12h): "2:32 PM" instead of
-    /// "14:32". The Display sheet's "Display time as 12 hour" row.
+    /// "14:32", in the top status bar. The Status bar page's "Display time as 12 hour" row.
     pub clock_12h: bool,
+    /// A notebook shows the shared status bar over its page (settings.ini status_in_notebooks, on by
+    /// default). Its background there is transparent, so ink under it still shows.
+    pub status_in_notebooks: bool,
     /// Rotation to hold while locked (settings.ini rotation_lock): 0 follows the Kindle, 1..=4
     /// hold the current rotation plus one. The app resolves the current orientation at lock time.
     pub rotation_lock: i32,
@@ -181,6 +187,12 @@ pub struct Settings {
     pub whatsnew_due: bool,
     /// One-time hints already shown, a bitmask (settings.ini hints; bit numbers: docs/FORMAT.md).
     pub hints: i32,
+    /// The apps in the order they were used, most recently used first (settings.ini `recent_apps`):
+    /// Files, Share, Settings, Package Store, and installed app packages as `pkg:<id>`, comma
+    /// separated. A core app missing from the line follows in the default order. The home app row
+    /// takes only the packages' order from it, after Files, Package Store and Share (library.rs
+    /// home_apps, #319); an app package the package index no longer has is ignored there.
+    pub recent_apps: FixedStr<512>,
     /// The eye: dotted boxes over the page where a finger tap follows a link (settings.ini link_areas).
     pub link_areas: bool,
     /// Memory only, never saved: settings.ini was an existing version 3 file without a gestures key,
@@ -197,6 +209,11 @@ pub struct Settings {
     pub files_sort: i32,
     pub files_show: i32,
     pub files_view: i32,
+    /// The Library's home view (2.3, issue #209): its filter chip (`home_filter`: 0 All, 1 Notebooks, 2 Folders) and
+    /// its sort (`home_sort`: 0 Name A-Z, 1 Name Z-A, 2 Newest first, 3 Oldest first). Both are absent from
+    /// settings.ini at their defaults (All, Name A-Z).
+    pub home_filter: i32,
+    pub home_sort: i32,
     /// The home folder (2.2, issue #160): where the main menu opens at each start, as settings.ini `home=` keeps
     /// it (home.rs: "" for Notebooks, the Library's top, which is no line in the file; `notebooks/<a Library
     /// folder>`; `files/<a folder of the Kindle's storage>`). Always a value `Home::parse` takes: the file's line
@@ -209,6 +226,11 @@ pub struct Settings {
     /// at, by `pdfwork::Gamma`'s index (settings.ini `pdf_gamma`, `Gamma::NAMES`: absent at Off, the default; a value
     /// this build does not have is Off and is written back as it was).
     pub pdf_gamma: i32,
+    /// Ink edges (2.3, #320): how the solid pens draw, by `InkEdges`' index (settings.ini `ink_edges`,
+    /// `InkEdges::NAMES`: absent at solid, the default (#329), so a file without the line, 2.2's among them, reads as
+    /// Solid; a value this build does not have is Smooth and is written back as it was). brush.rs reads it from
+    /// ink_edges(), which app_init and the Settings row set.
+    pub ink_edges: i32,
 }
 
 /// settings.ini files_sort's values, by Settings.files_sort (2.2).
@@ -217,6 +239,176 @@ pub const FILES_SORT_NAMES: [&str; 3] = ["name", "newest", "size"];
 pub const FILES_SHOW_NAMES: [&str; 2] = ["usable", "all"];
 /// files_view's: a list, or the previews in a grid (Covers, 2.2, issue #145).
 pub const FILES_VIEW_NAMES: [&str; 2] = ["list", "covers"];
+/// The four built-in home apps, by the names settings.ini writes for them.
+pub const APP_ORDER_NAMES: [&str; 4] = ["files", "share", "settings", "store"];
+/// The prefix that marks an installed app package in recent_apps. `:` cannot occur in a package id,
+/// so old files' unknown words remain ignored as before.
+pub const APP_PACKAGE_PREFIX: &str = "pkg:";
+
+fn package_token_id(part: &[u8]) -> Option<String> {
+    let rest = part.strip_prefix(APP_PACKAGE_PREFIX.as_bytes())?;
+    if rest.is_empty() || rest.len() > 128 {
+        return None;
+    }
+    let id = std::str::from_utf8(rest).ok()?;
+    if id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// recent_apps' tokens split into the built-in order and the installed packages, each once in
+/// the order the file names them.
+fn app_order_tokens(v: &[u8]) -> (Vec<i32>, Vec<String>) {
+    let mut core = Vec::new();
+    let mut packages = Vec::new();
+    for part in v.split(|&c| c == b',') {
+        if let Some(id) = APP_ORDER_NAMES.iter().position(|name| name.as_bytes() == part) {
+            let id = id as i32;
+            if !core.contains(&id) {
+                core.push(id);
+            }
+        } else if let Some(id) = package_token_id(part) {
+            if !packages.contains(&id) {
+                packages.push(id);
+            }
+        }
+    }
+    (core, packages)
+}
+
+/// recent_apps' order as this build has it: known core apps once each, then any it does not name
+/// in default order.
+fn app_order_from(v: &[u8]) -> [i32; 4] {
+    let (mut order, _) = app_order_tokens(v);
+    for id in 0..4 {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    [order[0], order[1], order[2], order[3]]
+}
+
+/// The file text settings_load keeps: every valid token once, in order, then missing core apps.
+fn app_order_canonical(v: &[u8]) -> String {
+    let (mut core, _packages) = app_order_tokens(v);
+    let mut parts: Vec<String> = Vec::new();
+    for part in v.split(|&c| c == b',') {
+        if let Some(id) = APP_ORDER_NAMES.iter().position(|name| name.as_bytes() == part) {
+            let name = APP_ORDER_NAMES[id];
+            if !parts.iter().any(|x| x == name) {
+                parts.push(name.to_string());
+            }
+        } else if let Some(id) = package_token_id(part) {
+            let token = format!("{APP_PACKAGE_PREFIX}{id}");
+            if !parts.iter().any(|x| *x == token) {
+                parts.push(token);
+            }
+        }
+    }
+    for id in 0..4 {
+        if !core.contains(&id) {
+            core.push(id);
+            parts.push(APP_ORDER_NAMES[id as usize].to_string());
+        }
+    }
+    parts.join(",")
+}
+
+/// The four built-in apps' tokens in recent_apps (Files, Share, Settings, Package Store), most
+/// recently used first. The home app row does not follow them since #319 (library.rs home_apps).
+pub fn settings_app_order(s: &Settings) -> [i32; 4] {
+    app_order_from(s.recent_apps.as_str().as_bytes())
+}
+
+/// One entry of recent_apps in the order the file names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecentApp {
+    Core(i32),
+    Package(String),
+}
+
+/// The recent app token order with unknown words dropped and missing core apps appended.
+pub fn settings_recent_apps(s: &Settings) -> Vec<RecentApp> {
+    let v = s.recent_apps.as_str().as_bytes();
+    let (core, _packages) = app_order_tokens(v);
+    let mut out = Vec::new();
+    for part in v.split(|&c| c == b',') {
+        if let Some(id) = APP_ORDER_NAMES.iter().position(|name| name.as_bytes() == part) {
+            let id = id as i32;
+            if core.contains(&id) && !out.iter().any(|x| matches!(x, RecentApp::Core(n) if *n == id)) {
+                out.push(RecentApp::Core(id));
+            }
+        } else if let Some(id) = package_token_id(part) {
+            if !out.iter().any(|x| matches!(x, RecentApp::Package(n) if *n == id)) {
+                out.push(RecentApp::Package(id));
+            }
+        }
+    }
+    for id in 0..4 {
+        let id = id as i32;
+        if core.contains(&id) && !out.iter().any(|x| matches!(x, RecentApp::Core(n) if *n == id)) {
+            out.push(RecentApp::Core(id));
+        }
+    }
+    out
+}
+
+/// The installed app package ids in recent-use order. The launcher filters ids the index no longer
+/// has and appends installed apps this line has not seen in name order.
+pub fn settings_package_order(s: &Settings) -> Vec<String> {
+    app_order_tokens(s.recent_apps.as_str().as_bytes()).1
+}
+
+fn rewrite_recent(s: &mut Settings, text: String) -> bool {
+    if text == s.recent_apps.as_str() {
+        return false;
+    }
+    s.recent_apps.set(&text);
+    true
+}
+
+/// Move a built-in `app` (0 Files, 1 Share, 2 Settings, 3 Package Store) to the front of
+/// recent_apps. Every other app keeps its place, including installed packages. The home app row
+/// keeps its pinned three wherever the token is (#319). Returns false when nothing changes.
+pub fn settings_app_used(s: &mut Settings, app: i32) -> bool {
+    if !(0..4).contains(&app) {
+        return false;
+    }
+    let mut parts = vec![APP_ORDER_NAMES[app as usize].to_string()];
+    for item in settings_recent_apps(s) {
+        match item {
+            RecentApp::Core(id) if id == app => {}
+            RecentApp::Core(id) => parts.push(APP_ORDER_NAMES[id as usize].to_string()),
+            RecentApp::Package(id) => parts.push(format!("{APP_PACKAGE_PREFIX}{id}")),
+        }
+    }
+    rewrite_recent(s, parts.join(","))
+}
+
+/// Move an installed app package to the front of recent_apps, and so to the front of the home
+/// app row's apps, after its pinned three. Every other app keeps its place, including the
+/// built-in apps. Returns false when unchanged.
+pub fn settings_package_app_used(s: &mut Settings, id: &str) -> bool {
+    if package_token_id(format!("{APP_PACKAGE_PREFIX}{id}").as_bytes()).is_none() {
+        return false;
+    }
+    let token = format!("{APP_PACKAGE_PREFIX}{id}");
+    let mut parts = vec![token.clone()];
+    for item in settings_recent_apps(s) {
+        match item {
+            RecentApp::Core(id) => parts.push(APP_ORDER_NAMES[id as usize].to_string()),
+            RecentApp::Package(old) if old != id => parts.push(format!("{APP_PACKAGE_PREFIX}{old}")),
+            RecentApp::Package(_) => {}
+        }
+    }
+    rewrite_recent(s, parts.join(","))
+}
 
 // ---- state ----
 
@@ -1938,6 +2130,7 @@ pub fn store_rename_folder(old: &str, new: &str) -> i32 {
         return -1;
     }
     graph_omit_renamed(old, new);
+    folder_looks_renamed(old, new);
     0
 }
 
@@ -2078,6 +2271,7 @@ pub fn store_merge_folder(old: &str, new: &str) -> i32 {
         return -1;
     }
     graph_omit_renamed(old, new);
+    folder_looks_renamed(old, new);
     0
 }
 
@@ -2089,6 +2283,9 @@ pub fn store_remove_folder(name: &str) -> i32 {
     if rc == 0 && store_graph_omit_folders().iter().any(|x| x == name) {
         // (an empty folder gone: its Graph line too, so a new folder of that name starts in the Graph)
         store_set_folder_graph_omit(name, false);
+    }
+    if rc == 0 {
+        folder_looks_forgot(name);
     }
     rc
 }
@@ -2343,6 +2540,210 @@ pub fn store_list_folders_from(nbs: &[NotebookInfo], out: &mut Vec<String>) -> i
     all.sort_by(|x, y| cmp_name(x.as_bytes(), y.as_bytes()));
     *out = all.iter().map(|f| f.as_str().to_string()).collect();
     0
+}
+
+// ---- folder looks (root/folder-looks.ini, 2.3, issue #230) ----
+//
+// # Grimoire: folder icons and pictures
+// folder=School
+// icon=school
+//
+// or picture=IMG_1234.jpg in its place (one of the two, never both). One block a folder with a look of its own:
+// the name of its icon (library.rs's FOLDER_ICONS) or the picture on its card, by a file name in grimoire/photos/.
+// Kept apart from folders.ini, whose every line older versions read as
+// a folder's name: an older Grimoire keeps this file as it is and writes a new folder's line beside it. No other
+// version reads it.
+
+const FOLDER_LOOKS_HEADER: &[u8] = b"# Grimoire: folder icons and pictures\n";
+/// folder-looks.ini is read up to this size; a bigger one is not this version's and names no look.
+pub const FOLDER_LOOKS_FILE_MAX: usize = 64 * 1024;
+
+/// What a folder's card looks like instead of the plain folder icon: an icon by name or a picture from
+/// grimoire/photos/, never both: a picture takes the icon's place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderLook {
+    /// its icon's name in library.rs's FOLDER_ICONS, "" for the plain folder icon
+    pub icon: String,
+    /// the file name of its picture in grimoire/photos/, "" for none
+    pub picture: String,
+}
+
+impl FolderLook {
+    pub fn is_empty(&self) -> bool {
+        self.icon.is_empty() && self.picture.is_empty()
+    }
+}
+
+fn folder_looks_path() -> String {
+    cformat!("%s/folder-looks.ini", &g_root())
+}
+
+/// A folder icon's name: lowercase ASCII letters, digits and '-', under 32 bytes (the shapes library.rs's
+/// FOLDER_ICONS has).
+pub fn folder_icon_valid(icon: &str) -> bool {
+    !icon.is_empty()
+        && icon.len() < 32
+        && icon.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// A folder picture's name: a file name in grimoire/photos/ (no folder part, no control character).
+pub fn folder_picture_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < STORE_NAME_LEN
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(|c| c.is_control())
+}
+
+fn load_folder_looks() -> Vec<(String, FolderLook)> {
+    let path = folder_looks_path();
+    if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() as usize > FOLDER_LOOKS_FILE_MAX) {
+        return Vec::new();
+    }
+    let Some(txt) = read_file(&path) else { return Vec::new() };
+    let mut out: Vec<(String, FolderLook)> = Vec::new();
+    let mut cur: Option<usize> = None;
+    for line in txt.split(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Only a '#' at the start of a line is a comment: a folder may well be called "#1".
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|&c| c == b'=') else { continue };
+        let (key, val) = (&line[..eq], &line[eq + 1..]);
+        let Ok(val) = std::str::from_utf8(val) else { continue };
+        match key {
+            b"folder" => {
+                cur = None;
+                if !store_folder_valid(val) {
+                    continue;
+                }
+                if let Some(i) = out.iter().position(|(f, _)| f == val) {
+                    cur = Some(i);
+                } else {
+                    out.push((val.to_string(), FolderLook::default()));
+                    cur = Some(out.len() - 1);
+                }
+            }
+            b"icon" => {
+                if let Some(i) = cur {
+                    if folder_icon_valid(val) {
+                        out[i].1.icon = val.to_string();
+                    }
+                }
+            }
+            b"picture" => {
+                if let Some(i) = cur {
+                    if folder_picture_valid(val) {
+                        out[i].1.picture = val.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A picture takes the icon's place, whichever line came first.
+    for (_, look) in out.iter_mut() {
+        if !look.picture.is_empty() {
+            look.icon.clear();
+        }
+    }
+    out.retain(|(_, look)| !look.is_empty());
+    out
+}
+
+fn save_folder_looks(looks: &[(String, FolderLook)]) -> i32 {
+    let path = folder_looks_path();
+    let mut b = FOLDER_LOOKS_HEADER.to_vec();
+    for (folder, look) in looks {
+        if look.is_empty() || !store_folder_valid(folder) {
+            continue;
+        }
+        b.extend_from_slice(b"folder=");
+        b.extend_from_slice(folder.as_bytes());
+        b.push(b'\n');
+        if look.picture.is_empty() && folder_icon_valid(&look.icon) {
+            b.extend_from_slice(b"icon=");
+            b.extend_from_slice(look.icon.as_bytes());
+            b.push(b'\n');
+        }
+        if folder_picture_valid(&look.picture) {
+            b.extend_from_slice(b"picture=");
+            b.extend_from_slice(look.picture.as_bytes());
+            b.push(b'\n');
+        }
+    }
+    if b.len() == FOLDER_LOOKS_HEADER.len() {
+        // (nothing is left to keep: as graph-omit.ini, the file goes)
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => -1,
+            _ => 0,
+        };
+    }
+    write_file_atomic(&path, &b)
+}
+
+/// Every folder's look (folder-looks.ini), in folder path order; empty when there is no such file.
+pub fn store_folder_looks() -> Vec<(String, FolderLook)> {
+    let mut looks = load_folder_looks();
+    looks.sort_by(|a, b| a.0.cmp(&b.0));
+    looks
+}
+
+/// One folder's look: its icon and picture, or one with neither when it has none.
+pub fn store_folder_look(path: &str) -> FolderLook {
+    load_folder_looks().into_iter().find(|(f, _)| f == path).map_or_else(FolderLook::default, |(_, look)| look)
+}
+
+/// Folder `path`'s look: its icon's name or its picture's file name, the other empty. Saved at once, and a
+/// picture clears the icon; a look with neither takes the folder's block out of folder-looks.ini. -1 when the
+/// folder's path or what it is given is not one of those shapes, or the file cannot be written.
+pub fn store_set_folder_look(path: &str, look: &FolderLook) -> i32 {
+    if !store_folder_valid(path)
+        || (!look.icon.is_empty() && !folder_icon_valid(&look.icon))
+        || (!look.picture.is_empty() && !folder_picture_valid(&look.picture))
+    {
+        return -1;
+    }
+    let mut look = look.clone();
+    if !look.picture.is_empty() {
+        look.icon.clear();
+    }
+    let mut looks = load_folder_looks();
+    looks.retain(|(f, _)| f != path);
+    if !look.is_empty() {
+        looks.push((path.to_string(), look));
+    }
+    looks.sort_by(|a, b| a.0.cmp(&b.0));
+    save_folder_looks(&looks)
+}
+
+// A folder renamed or moved (old to new, a subtree): its look and those of the folders inside it follow.
+fn folder_looks_renamed(old: &str, new: &str) {
+    let mut looks = load_folder_looks();
+    if !looks.iter().any(|(f, _)| store_folder_contains(old, f)) {
+        return;
+    }
+    for (f, _) in looks.iter_mut() {
+        if store_folder_contains(old, f) {
+            *f = format!("{}{}", new, &f[old.len()..]);
+        }
+    }
+    looks.retain(|(f, _)| store_folder_valid(f));
+    looks.sort_by(|a, b| a.0.cmp(&b.0));
+    looks.dedup_by(|a, b| a.0 == b.0);
+    if save_folder_looks(&looks) != 0 {
+        qlog!("store: folder-looks.ini not updated for a folder renamed");
+    }
+}
+
+// A folder gone: its look goes with it, so a folder made later with that path starts with none.
+fn folder_looks_forgot(path: &str) {
+    let mut looks = load_folder_looks();
+    let was = looks.len();
+    looks.retain(|(f, _)| f != path);
+    if looks.len() != was && save_folder_looks(&looks) != 0 {
+        qlog!("store: folder-looks.ini not updated for a folder gone");
+    }
 }
 
 // ---- pages ----
@@ -3547,8 +3948,13 @@ pub fn page_serialize(p: &Page, out: &mut Vec<u8>) -> i32 {
     }
     w_u32(&mut w, p.strokes.len() as u32);
     for s in p.strokes.iter() {
-        w_u8(&mut w, s.tool.0 as u8);
-        w.extend_from_slice(&s.ext); // as read (0 for strokes drawn here)
+        // (an Ink pen stroke as page files hold it: the fineliner's, tip variant TIP_FINELINER_INK; brush.rs)
+        let mut ext = s.ext; // as read (0 for strokes drawn here)
+        if s.tool == TOOL_INK_PEN {
+            ext[2] = (ext[2] & 0xF0) | TIP_FINELINER_INK;
+        }
+        w_u8(&mut w, if s.tool == TOOL_INK_PEN { TOOL_FINELINER.0 as u8 } else { s.tool.0 as u8 });
+        w.extend_from_slice(&ext);
         w_u32(&mut w, s.seed);
         // (each width within the range every reader clamps it to, FORMAT.md: a resized stroke's may be past it
         // in memory, lasso_scale_widths, and is drawn at the range's end)
@@ -3754,7 +4160,7 @@ fn page_parse(buf: &[u8], out: &mut Option<Box<Page>>, quiet: bool, pump: bool) 
             r.err = true;
             break;
         }
-        if tool as usize >= TOOL_COUNT {
+        if tool as usize >= PAGE_TOOLS {
             // A newer version's tool: the record is laid out the same, so the page reads on.
             // The stroke is left out (never drawn) and the page becomes read-only, so no save
             // here can drop it.
@@ -3770,6 +4176,11 @@ fn page_parse(buf: &[u8], out: &mut Option<Box<Page>>, quiet: bool, pump: bool) 
         let mut s = stroke_new(ToolKind(tool as i32), &prm, seed);
         if let Some(e) = ext {
             s.ext.copy_from_slice(e);
+        }
+        // The fineliner's tip variant TIP_FINELINER_INK is an Ink pen stroke (page_serialize writes it back so).
+        if s.tool == TOOL_FINELINER && stroke_tip(&s) == TIP_FINELINER_INK {
+            s.tool = TOOL_INK_PEN;
+            s.ext[2] &= 0xF0;
         }
         for _ in 0..np {
             // (the fields in the file's order: a struct expression reads them in the order written)
@@ -3983,11 +4394,30 @@ fn page_preview_files(nb: &NotebookInfo, pid: u32) -> Option<(String, String, St
     let cache = format!("{dir}/.page-previews");
     Some((source, format!("{cache}/p{pid}.pgm"), format!("{cache}/p{pid}.stamp")))
 }
+// What a preview, a card (editor.rs card_page_source) and a kept drawing are of: the page file (inode, size, times),
+// the previews' generation, and since 2.3.0 the renderer that draws them (page.rs page_render_fingerprint, 16 hex
+// digits after a colon; with the Ink edges setting in force, page_render_fingerprint_screen: Smooth's is that one,
+// Solid's another, so a picture drawn under one setting is not shown under the other, #320). A version that draws a
+// paper or ink otherwise (2.3.0's darker papers, #314) then takes none of the pictures another drew for its own, and
+// draws each again as it is next asked for: a preview as its Pages view opens, a card as its notebook is next left.
+// That holds for pictures an earlier version drew before the update and after it (moved back and forth between
+// versions), for a notebook back from the trash or a backup, and for a job an earlier version left running, with
+// nothing written to make it so and nothing done as the app starts.
 fn preview_stamp(source: &str) -> Option<String> {
     let st = std::fs::metadata(source).ok()?;
     let generation=std::path::Path::new(source).parent()?.join(".page-previews/generation");
     let gen=std::fs::metadata(generation).map(|g|format!("{}:{}:{}",g.ino(),g.mtime(),g.mtime_nsec())).unwrap_or_default();
-    Some(format!("{}:{}:{}:{}:{}:{gen}", st.ino(), st.size(), st.mtime(), st.mtime_nsec(), st.ctime_nsec()))
+    Some(format!("{}:{}:{}:{}:{}:{gen}{}", st.ino(), st.size(), st.mtime(), st.mtime_nsec(), st.ctime_nsec(), preview_renderer()))
+}
+// ":" and the renderer's fingerprint. Tests (the simulator): GRIMOIRE_SIM_PREVIEWS_CURRENT=1 leaves it out, so
+// stamps are as before 2.3.0 and a scenario's fixture can hold previews made as an earlier version made them
+// (tests/previews_fixture.py ghosts).
+fn preview_renderer() -> String {
+    #[cfg(feature = "sim")]
+    if std::env::var("GRIMOIRE_SIM_PREVIEWS_CURRENT").is_ok_and(|v| v == "1") {
+        return String::new();
+    }
+    format!(":{:016x}", page_render_fingerprint_screen())
 }
 fn preview_tag(path:&str)->Option<String> {
     use std::io::Read;
@@ -4022,8 +4452,8 @@ pub fn store_retag_compacted_preview(nb:&NotebookInfo,pid:u32,before:Option<&str
     let Some(before)=before else{return};
     let Some((source,_,stamp))=page_preview_files(nb,pid)else{return};
     let Some(now)=preview_stamp(&source)else{return};
-    // The final component is the explicit/background-image invalidation generation. A
-    // lossless QPG rewrite can keep its pixels, but must not acknowledge a newer generation.
+    // The rest after the page file's five fields is the explicit/background-image invalidation generation and
+    // the renderer. A lossless QPG rewrite can keep its pixels, but must not acknowledge a newer generation.
     if before.splitn(6,':').nth(5)!=now.splitn(6,':').nth(5){return;}
     if preview_tag(&stamp).as_deref()==Some(before)
         && read_file(&source).as_deref()==Some(data)
@@ -4237,7 +4667,7 @@ fn page_render_current(nb: &NotebookInfo, pid: u32) -> bool {
 // 28 s for the owner's two stress pages, saying "Loading page..."), and keeps its drawing again.
 const RENDER_TAG_VERSION: u32 = 2;
 fn render_tag(stamp: &str, w: i32, h: i32, layered: bool) -> String {
-    format!("{stamp}|{w}x{h}|{:016x}|k{RENDER_TAG_VERSION}{}", page_render_fingerprint(), if layered { "|L" } else { "" })
+    format!("{stamp}|{w}x{h}|{:016x}|k{RENDER_TAG_VERSION}{}", page_render_fingerprint_screen(), if layered { "|L" } else { "" })
 }
 // Whether a kept drawing's tag is one 2.0.0 or 2.0.1 wrote (store_retire_page_render): a stamp, |WxH| and a
 // fingerprint, then "|L" or nothing, with no kept drawings' version. Whatever the stamp, size or renderer.
@@ -4592,15 +5022,19 @@ static K_TOOL_KEYS: [&str; TOOL_COUNT] = [
     "marker",
     "charcoal",
     "calligraphy",
+    "inkpen",
 ];
+
+/// Sleep after's minutes in a new settings.ini (and where "Keep the screen on" is turned off again).
+pub const SLEEP_MINUTES_DEFAULT: i32 = 10;
 
 pub fn settings_default(s: &mut Settings) {
     *s = Settings::default();
     for t in 0..TOOL_COUNT {
         tool_params_default(ToolKind(t as i32), &mut s.tools[t]);
     }
-    s.current_tool = TOOL_PENCIL;
-    s.draw_tool = TOOL_PENCIL;
+    s.current_tool = TOOL_INK_PEN;
+    s.draw_tool = TOOL_INK_PEN;
     s.music_layout = music_default();
     s.panel_x = -1;
     s.panel_y = -1;
@@ -4611,14 +5045,15 @@ pub fn settings_default(s: &mut Settings) {
     s.theme = 0;
     s.font = 0; // Terminess
     s.sleep_mode = 0;
-    s.sleep_minutes = 10;
+    s.sleep_minutes = SLEEP_MINUTES_DEFAULT;
     s.http_port = 8765;
     s.language.set("auto");
     s.eraser_mode = 0; // whole strokes, as before 1.1
     s.white = false;
     s.before_eraser = -1;
     s.status_on = true;
-    s.status_size = 1;
+    s.status_in_notebooks = true;
+    s.status_size = 0; // small (2.3, #329; medium from 2.0.0-rc.12 to 2.2)
     s.status_corner = 0;
     s.clock_12h = false;
     s.rotation_lock = 0;
@@ -4637,7 +5072,9 @@ pub fn settings_default(s: &mut Settings) {
     s.shape_corner = 0;
     s.whatsnew_due = false;
     s.hints = 0;
+    s.recent_apps.set("files,share,settings,store");
     s.link_areas = false;
+    s.ink_edges = 1; // Solid (2.3, #329)
 }
 
 /// pen.panel / touch.panel: the panel the calibration was made on, "WxH" (1.1 on). A value that does
@@ -4999,6 +5436,7 @@ fn settings_cb(s: &mut Settings, k: &[u8], v: &[u8]) -> bool {
         b"white" => s.white = keep_bool("white", v),
         b"panel_tools" => pins_kv(s, "panel_tools", v),
         b"status_on" => s.status_on = keep_bool("status_on", v),
+        b"status_in_notebooks" => s.status_in_notebooks = keep_bool("status_in_notebooks", v),
         b"status_size" => s.status_size = keep_int("status_size", v, 0, 2),
         b"gestures" => s.gestures = keep_bool("gestures", v),
         b"landscape_fit" => s.landscape_fit = keep_bool("landscape_fit", v),
@@ -5009,8 +5447,16 @@ fn settings_cb(s: &mut Settings, k: &[u8], v: &[u8]) -> bool {
         b"files_sort" => s.files_sort = keep_named("files_sort", v, &FILES_SORT_NAMES),
         b"files_show" => s.files_show = keep_named("files_show", v, &FILES_SHOW_NAMES),
         b"files_view" => s.files_view = keep_named("files_view", v, &FILES_VIEW_NAMES),
+        // 2.3: the Library's home view (issue #209), its filter chip and sort
+        b"home_filter" => s.home_filter = keep_int("home_filter", v, 0, 2),
+        b"home_sort" => s.home_sort = keep_int("home_sort", v, 0, 3),
         // 2.2: darker lines in imported PDFs (issue #173), read strictly: only the three known values
         b"pdf_gamma" => s.pdf_gamma = keep_named("pdf_gamma", v, &crate::pdfwork::Gamma::NAMES),
+        // 2.3: Ink edges (#320), read strictly: smooth or solid
+        b"ink_edges" => s.ink_edges = keep_named("ink_edges", v, &InkEdges::NAMES),
+        b"recent_apps" => {
+            s.recent_apps.set(&app_order_canonical(v));
+        }
         // 2.2: the home folder (issue #160), read strictly (home.rs). A value that names no home is not used and
         // not kept: home is Notebooks, the Library says so once, and the next save leaves the line out. (The
         // value is never logged: it may hold a name.)
@@ -5070,6 +5516,32 @@ fn settings_cb(s: &mut Settings, k: &[u8], v: &[u8]) -> bool {
     true
 }
 
+/// The Ink pen took the fineliner's place (2.3, #350), and the fineliner is offered nowhere since. A fineliner in use,
+/// on the tool button, before the eraser or pinned moves to the Ink pen (a pin in its place, or gone where the Ink pen
+/// is pinned already), so no pen is left that cannot be picked again. This runs at every load, not once: a file at
+/// version 6 can name the fineliner too, saved by a 2.3.0-beta.1 or older build after this one wrote it, or written by
+/// hand. Its pen feel stays in the file, and its strokes draw as they always did. (Buttons and gestures set to it move
+/// by name: action_by_name.)
+fn settings_no_fineliner(s: &mut Settings) {
+    let moved = |t: ToolKind| if t == TOOL_FINELINER { TOOL_INK_PEN } else { t };
+    if s.current_tool == TOOL_FINELINER || s.draw_tool == TOOL_FINELINER || s.before_eraser == TOOL_FINELINER.0 {
+        qlog!("settings: the fineliner in use moved to the Ink pen");
+    }
+    s.current_tool = moved(s.current_tool);
+    s.draw_tool = moved(s.draw_tool);
+    s.before_eraser = moved(ToolKind(s.before_eraser)).0;
+    let n = (s.npins.max(0) as usize).min(PANEL_PINS_MAX);
+    if let Some(i) = s.pins[..n].iter().position(|&t| t == TOOL_FINELINER) {
+        qlog!("settings: the pinned fineliner moved to the Ink pen");
+        if s.pins[..n].contains(&TOOL_INK_PEN) {
+            s.pins.copy_within(i + 1..n, i);
+            s.npins = n as i32 - 1;
+        } else {
+            s.pins[i] = TOOL_INK_PEN;
+        }
+    }
+}
+
 /// Defaults that changed between versions. A saved value still equal to the old default was never
 /// tuned by the owner, so it moves to the new default; anything they changed stays as it is. Each
 /// change applies once, to files from before the version that brought it.
@@ -5103,6 +5575,22 @@ fn settings_upgrade(s: &mut Settings) {
     ];
     if s.version >= SETTINGS_VERSION {
         return;
+    }
+    // Version 5 (2.3, #329): the status bar is small by default. A file a Grimoire saved before it (it has
+    // settings_version) that holds medium, the default from 2.0.0-rc.12 to 2.2, moves to small; small and
+    // large stay. A file without settings_version keeps the size it names: every version that wrote status_size
+    // wrote settings_version too, so such a file was written by hand.
+    if (1..5).contains(&s.version) && s.status_size == 1 {
+        qlog!("settings: status bar size updated medium -> small");
+        s.status_size = 0;
+    }
+    // And a notebook's status bar is on the first time 2.3 starts (#337: the owner asked for it "still on the first
+    // time"): such a file has status_on=1 once, whatever it held (0 there was 2.2's clock and battery corner turned
+    // off). From then on the file is version 5, and keeps what a tap on the bar saves. status_in_notebooks (Hide
+    // status bar inside Notebooks) stays as it is, and so does a file without settings_version.
+    if (1..5).contains(&s.version) && !s.status_on {
+        qlog!("settings: status bar shown in notebooks once after the update");
+        s.status_on = true;
     }
     if s.version < 4 {
         for &(tool, lo, hi) in SIZES_V4.iter() {
@@ -5197,7 +5685,6 @@ pub fn settings_load(s: &mut Settings) -> i32 {
         // written back unchanged (an older version reading the file keeps its meaning), but this
         // version never sets it and never reads it here.
         s.whatsnew_due = s.version > 0 && s.whatsnew_seen.as_str() != GRIMOIRE_VERSION;
-        settings_upgrade(s);
     } else {
         s.version = SETTINGS_VERSION;
     }
@@ -5207,6 +5694,10 @@ pub fn settings_load(s: &mut Settings) -> i32 {
         _ => {}
     }
     s.status_mode = 1;
+    // The upgrades after the retired status_mode, so an old file's status_mode=2 does not hide the bar again after
+    // version 5 turned it on (#337). A file not read is at this version already: nothing to upgrade.
+    settings_upgrade(s);
+    settings_no_fineliner(s);
     if !s.whatsnew_due {
         s.whatsnew_seen.set(GRIMOIRE_VERSION);
     }
@@ -5263,8 +5754,9 @@ fn put_unless_default(b: &mut Vec<u8>, k: &str, v: &str, default: &str) {
     }
 }
 
-/// A settings.ini value that must be one of `names` exactly (2.2's Files keys): its index, else 0 (the
-/// default) with the value kept to be written back as it was.
+/// A settings.ini value that must be one of `names` exactly (2.2's Files keys): its index, else 0 (the first
+/// name, the default for every caller but ink_edges, whose unknown values read as Smooth) with the value kept to be
+/// written back as it was.
 fn keep_named(k: &str, v: &[u8], names: &[&str]) -> i32 {
     match names.iter().position(|n| n.as_bytes() == v) {
         Some(i) => {
@@ -5378,6 +5870,7 @@ pub fn settings_save(s: &Settings) -> i32 {
     // The newest keys come last of the known ones: a build without them keeps their lines as lines it
     // does not know. The clock and battery corner's (status.rs), then the gestures' (Index phase 1).
     put_int(&mut b, "status_on", s.status_on as i32);
+    put_int(&mut b, "status_in_notebooks", s.status_in_notebooks as i32);
     put_int(&mut b, "status_size", s.status_size);
     put_int(&mut b, "gestures", s.gestures as i32);
     put_int(&mut b, "landscape_fit", s.landscape_fit as i32);
@@ -5417,6 +5910,10 @@ pub fn settings_save(s: &Settings) -> i32 {
     put_unless_default(&mut b, "files_sort", named(&FILES_SORT_NAMES, s.files_sort), FILES_SORT_NAMES[0]);
     put_unless_default(&mut b, "files_show", named(&FILES_SHOW_NAMES, s.files_show), FILES_SHOW_NAMES[0]);
     put_unless_default(&mut b, "files_view", named(&FILES_VIEW_NAMES, s.files_view), FILES_VIEW_NAMES[0]);
+    // 2.3: the Library's home view (issue #209), a line each only away from its default (or a value this build
+    // does not have, written back as it was).
+    put_unless_default(&mut b, "home_filter", &cformat!("%d", s.home_filter), "0");
+    put_unless_default(&mut b, "home_sort", &cformat!("%d", s.home_sort), "0");
     // 2.2: the home folder (issue #160), a line only while home is not Notebooks. Written only when it still reads
     // as a home (whatever set the field), so the file never gains a value this build would refuse.
     if crate::home::Home::parse(s.home.as_bytes()).is_some() {
@@ -5426,6 +5923,15 @@ pub fn settings_save(s: &Settings) -> i32 {
     // have, written back as it was).
     let g = crate::pdfwork::Gamma::from_index(s.pdf_gamma);
     put_unless_default(&mut b, "pdf_gamma", g.name(), crate::pdfwork::Gamma::Off.name());
+    // The home apps' order, most recently used first (2.3).
+    if s.recent_apps.is_empty() {
+        put(&mut b, "recent_apps", "files,share,settings,store");
+    } else {
+        put(&mut b, "recent_apps", s.recent_apps.as_str());
+    }
+    // 2.3: Ink edges (#320), a line only at Smooth, Solid being the default (#329) (or a value this build does not
+    // have, written back as it was).
+    put_unless_default(&mut b, "ink_edges", InkEdges::from_index(s.ink_edges).name(), InkEdges::Solid.name());
     // Lines this build does not know, as they were; but a pen.panel or touch.panel this build could
     // not read goes once the calibration's panel is recorded (written above in its place).
     let unknown = with(|st| st.g_set_unknown.clone());
@@ -5535,6 +6041,27 @@ mod tests {
         }
         assert!(collided);
         let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // The app row is most recently used first, but using one app only moves that app: the others keep
+    // the order they had (a package does not go behind every built-in, or the other way around).
+    #[test]
+    fn using_an_app_moves_only_it_to_the_front() {
+        let mut s = Settings::default();
+        s.recent_apps.set("files,share,settings,store");
+        assert!(settings_package_app_used(&mut s, "com.example.wordle"));
+        assert_eq!(s.recent_apps.as_str(), "pkg:com.example.wordle,files,share,settings,store");
+        assert!(settings_app_used(&mut s, 2));
+        assert_eq!(s.recent_apps.as_str(), "settings,pkg:com.example.wordle,files,share,store");
+        assert!(!settings_app_used(&mut s, 2));
+        assert!(settings_app_used(&mut s, 0));
+        assert_eq!(s.recent_apps.as_str(), "files,settings,pkg:com.example.wordle,share,store");
+        assert!(settings_package_app_used(&mut s, "com.example.wordle"));
+        assert_eq!(s.recent_apps.as_str(), "pkg:com.example.wordle,files,settings,share,store");
+        assert!(!settings_package_app_used(&mut s, "com.example.wordle"));
+        assert!(settings_app_used(&mut s, 3));
+        assert_eq!(s.recent_apps.as_str(), "store,pkg:com.example.wordle,files,settings,share");
+        assert!(!settings_app_used(&mut s, 4));
     }
 
     #[test]
@@ -5681,6 +6208,52 @@ mod tests {
                 p.to_lowercase()
             })
             .collect()
+    }
+
+    // A folder's icon and picture are kept apart from folders.ini (2.3, issue #230): read back as written, a folder
+    // with neither has no block, a rename or merge carries the subtree's looks, and one gone takes its look.
+    #[test]
+    fn folder_looks_read_write_and_follow_renames() {
+        let r = merge_root("looks");
+        for f in ["School", "School/x", "Work"] {
+            assert_eq!(store_add_folder(f), 0);
+        }
+        let look = FolderLook { icon: "castle".into(), ..Default::default() };
+        assert_eq!(store_set_folder_look("School", &look), 0);
+        assert_eq!(store_set_folder_look("School/x", &FolderLook { icon: "music".into(), ..Default::default() }), 0);
+        assert_eq!(store_folder_look("School"), look);
+        assert_eq!(store_folder_look("Work"), FolderLook::default());
+        assert_eq!(store_folder_looks().len(), 2);
+        let ini = std::fs::read_to_string(r.join("folder-looks.ini")).unwrap();
+        assert!(ini.starts_with("# Grimoire: folder icons and pictures\n"), "{ini}");
+        let folders = std::fs::read_to_string(r.join("folders.ini")).unwrap();
+        assert!(!folders.contains("castle"), "folders.ini is left as it was: {folders}");
+        // a rename carries the look, the subtree's too
+        assert_eq!(store_rename_folder("School", "College"), 0);
+        assert_eq!(store_folder_look("College"), look);
+        assert_eq!(store_folder_look("College/x").icon, "music");
+        assert_eq!(store_folder_look("School"), FolderLook::default());
+        // a merge carries it too
+        assert_eq!(store_merge_folder("College", "Work"), 0);
+        assert_eq!(store_folder_look("Work"), look);
+        assert_eq!(store_folder_look("Work/x").icon, "music");
+        // a look with neither takes its block out; the folder that goes takes its own
+        assert_eq!(store_set_folder_look("Work", &FolderLook::default()), 0);
+        assert_eq!(store_folder_looks().len(), 1);
+        assert_eq!(store_remove_folder("Work/x"), 0);
+        assert!(store_folder_looks().is_empty());
+        assert!(!r.join("folder-looks.ini").exists(), "nothing is left to keep");
+        // a picture takes the icon's place: the two are never kept together
+        let pic = FolderLook { picture: "IMG 1.jpg".into(), ..Default::default() };
+        let both = FolderLook { icon: "music".into(), picture: "IMG 1.jpg".into() };
+        assert_eq!(store_set_folder_look("Work", &both), 0);
+        assert_eq!(store_folder_look("Work"), pic);
+        assert_eq!(store_set_folder_look("Work", &FolderLook::default()), 0);
+        // what is no look is refused
+        assert_eq!(store_set_folder_look("", &look), -1);
+        assert_eq!(store_set_folder_look("Work", &FolderLook { icon: "Castle!".into(), ..Default::default() }), -1);
+        assert_eq!(store_set_folder_look("Work", &FolderLook { picture: "a/b.jpg".into(), ..Default::default() }), -1);
+        let _ = std::fs::remove_dir_all(&r);
     }
 
     // Nested folders: every notebook.ini folder= and every folders.ini line under the old prefix takes the
@@ -5899,6 +6472,30 @@ mod tests {
         assert_eq!(store_init(r.to_str().unwrap()), 0);
         store_set_device(300.0, 600, 800);
         r
+    }
+
+    // The Library's home filter and sort (2.3) go to settings.ini, and come back on the next load; at their
+    // defaults (All, Name A-Z) neither line is written.
+    #[test]
+    fn the_home_view_survives_a_save_and_load() {
+        let r = plain_root("home-view");
+        let mut s = Settings::default();
+        settings_default(&mut s);
+        s.home_filter = 2;
+        s.home_sort = 3;
+        assert_eq!(settings_save(&s), 0);
+        let txt = std::fs::read_to_string(r.join("settings.ini")).unwrap();
+        assert!(txt.contains("home_filter=2\nhome_sort=3\n"), "both lines, in order: {txt}");
+        let mut t = Settings::default();
+        assert_eq!(settings_load(&mut t), 0);
+        assert_eq!((t.home_filter, t.home_sort), (2, 3));
+        // back at the defaults: both lines go
+        t.home_filter = 0;
+        t.home_sort = 0;
+        assert_eq!(settings_save(&t), 0);
+        let txt = std::fs::read_to_string(r.join("settings.ini")).unwrap();
+        assert!(!txt.contains("home_filter=") && !txt.contains("home_sort="), "nothing at the defaults: {txt}");
+        let _ = std::fs::remove_dir_all(&r);
     }
 
     // A settings.ini that was not read is moved aside before the save, and is back at its name when that save

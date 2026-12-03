@@ -4,14 +4,18 @@
 # The owner's rule of 2026-11-05: every update opens What's new once, and there is no Don't show this
 # again. A settings.ini that has the 2.0.0 betas' box ticked (whatsnew_hide=1, as the owner's Scribe
 # has it) and an older version's notes seen still opens the notes at the first start after the
-# update. Dismiss closes them with this version's recorded as seen, and whatsnew_hide stays as it was
-# for an older Grimoire that reads the file; z_about_4_hidden_after: the next start opens the Library
-# alone.
+# update, full screen with this version selected. Its X closes it with this version's recorded as
+# seen, and whatsnew_hide stays as it was for an older Grimoire that reads the file;
+# z_about_4_hidden_after: the next start opens the Library alone.
 # rust-only
 wait 300
 expect screen is library
 expect library.sheet is about
-expect library.about.full is 0
+expect library.about.view is browser
+expect library.about.full is 1
+expect library.about.rows is 10
+expect library.about.note is 2.3.1
+expect library.about.marked is 1
 expect settings.whatsnew_hide is 1
 shot 01-after-update
 tap library about.close

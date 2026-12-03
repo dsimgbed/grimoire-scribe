@@ -247,6 +247,48 @@ pub fn canvas_chamfer_rect(c: &mut Canvas, r: Rect, mut ch: i32, gray: u8, fille
     }
 }
 
+/// `gray` over each corner of r that lies outside a filled shape, `cover` giving the shape's coverage of the pixel
+/// centred at (px, py): only the four corner boxes `k` px a side are walked, the rest of r being inside the shape.
+fn corners_outside(c: &mut Canvas, r: Rect, k: i32, gray: u8, cover: impl Fn(f32, f32) -> f32) {
+    let k = k.min(r.w).min(r.h).max(0);
+    for (x0, y0) in [(r.x, r.y), (r.x + r.w - k, r.y), (r.x, r.y + r.h - k), (r.x + r.w - k, r.y + r.h - k)] {
+        let b = rect_intersect(Rect::new(x0, y0, k, k), c.clip);
+        for y in b.y..b.y + b.h {
+            let row = y as usize * c.stride as usize;
+            for x in b.x..b.x + b.w {
+                let a = 1.0 - cover(x as f32 + 0.5, y as f32 + 0.5);
+                if a > 0.0 {
+                    blend_px(&mut c.px[row + x as usize], gray, a);
+                }
+            }
+        }
+    }
+}
+
+/// The part of r outside the rounded rect canvas_round_rect fills there, painted gray, its edge antialiased as the
+/// shape's is: a picture blitted into r, then this with the paper's gray, shows nothing past the round corners.
+pub fn canvas_round_rect_outside(c: &mut Canvas, r: Rect, radius: i32, gray: u8) {
+    if rect_is_empty(r) {
+        return;
+    }
+    let radius = radius.min(r.w.min(r.h) / 2).max(0);
+    let rr = radius as f32;
+    corners_outside(c, r, radius + 1, gray, |px, py| rr_alpha(r, rr, px, py, true, 0));
+}
+
+/// The part of r outside the rect with cut corners canvas_chamfer_rect fills there (ch px), painted gray, as
+/// canvas_round_rect_outside does for round corners.
+pub fn canvas_chamfer_rect_outside(c: &mut Canvas, r: Rect, ch: i32, gray: u8) {
+    if rect_is_empty(r) {
+        return;
+    }
+    let ch = ch.min(r.w.min(r.h) / 2).max(0);
+    let (hw, hh) = (r.w as f32 * 0.5, r.h as f32 * 0.5);
+    let (cx, cy) = (r.x as f32 + hw, r.y as f32 + hh);
+    let k = hw + hh - ch as f32;
+    corners_outside(c, r, ch + 1, gray, |px, py| ch_alpha(cx, cy, hw, hh, k, px, py, true, 0));
+}
+
 /// Filled diamond of "radius" r (center to tip).
 pub fn canvas_lozenge(c: &mut Canvas, cx: f32, cy: f32, r: f32, gray: u8) {
     let s = (r * 2.0).round_ties_even() as i32;
@@ -805,6 +847,36 @@ pub fn canvas_downsample_keep_lines(dst: &mut Canvas, src: &Canvas, weight: f32)
     }
 }
 
+/// The smallest rect that holds every pixel of `at` in which `now` differs from `was`, in `now`'s pixels: `was` is what
+/// that part of `now` held before (a copy of the part, as kithost.rs kit_keep makes one, or of the whole canvas when
+/// `at` is all of it). Empty when nothing differs; the whole of `at` when `was` is not the part's size or the part is
+/// not inside `now`. (What a frame drawn again changed of the one before it, or of a part of it.)
+pub fn canvas_changed_rect(was: &Canvas, now: &Canvas, at: Rect) -> Rect {
+    let (w, h) = (at.w.max(0) as usize, at.h.max(0) as usize);
+    let (ws, ns) = (was.stride.max(0) as usize, now.stride.max(0) as usize);
+    let inside = at.x >= 0 && at.y >= 0 && at.x as i64 + at.w as i64 <= now.w as i64 && at.y as i64 + at.h as i64 <= now.h as i64;
+    if (was.w, was.h) != (at.w, at.h) || !inside || ws < w || ns < at.x as usize + w || was.px.len() < ws * h || now.px.len() < ns * (at.y as usize + h) {
+        return at;
+    }
+    let (ax, ay) = (at.x as usize, at.y as usize);
+    let before = |y: usize| &was.px[y * ws..y * ws + w];
+    let after = |y: usize| &now.px[(ay + y) * ns + ax..(ay + y) * ns + ax + w];
+    let differs = |y: &usize| before(*y) != after(*y);
+    let Some(y0) = (0..h).find(differs) else { return RECT_EMPTY };
+    let y1 = (y0..h).rev().find(differs).unwrap_or(y0);
+    let (mut x0, mut x1) = (w, 0);
+    for y in y0..=y1 {
+        let (ra, rb) = (before(y), after(y));
+        if let Some(x) = (0..x0).find(|&x| ra[x] != rb[x]) {
+            x0 = x;
+        }
+        if let Some(x) = (x1..w).rev().find(|&x| ra[x] != rb[x]) {
+            x1 = x;
+        }
+    }
+    Rect { x: at.x + x0 as i32, y: at.y + y0 as i32, w: (x1 + 1 - x0) as i32, h: (y1 + 1 - y0) as i32 }
+}
+
 /// Scales src into box keeping its aspect (box filter down, nearest up), centered in box.
 pub fn canvas_blit_fit(dst: &mut Canvas, src: &Canvas, box_: Rect) {
     let sc = (box_.w as f32 / src.w as f32).min(box_.h as f32 / src.h as f32);
@@ -970,6 +1042,45 @@ mod tests {
         let mut c = Canvas::default();
         assert_eq!(canvas_init(&mut c, w, h), 0);
         c
+    }
+
+    // What changed between two frames: nothing; one pixel; the box around pixels far apart; the edges; and the
+    // whole of the second when the two are not the same size. And what changed in a part of a frame.
+    #[test]
+    fn the_changed_rect_holds_every_changed_pixel_and_no_more() {
+        let a = canvas(40, 30);
+        let all = Rect { x: 0, y: 0, w: 40, h: 30 };
+        let mut b = a.clone();
+        assert_eq!(canvas_changed_rect(&a, &b, all), RECT_EMPTY);
+        b.px[(7 * b.stride + 5) as usize] = 0;
+        assert_eq!(canvas_changed_rect(&a, &b, all), Rect { x: 5, y: 7, w: 1, h: 1 });
+        b.px[(20 * b.stride + 31) as usize] = 9;
+        assert_eq!(canvas_changed_rect(&a, &b, all), Rect { x: 5, y: 7, w: 27, h: 14 });
+        b.px[(12 * b.stride + 2) as usize] = 9;
+        assert_eq!(canvas_changed_rect(&a, &b, all), Rect { x: 2, y: 7, w: 30, h: 14 });
+        assert_eq!(canvas_changed_rect(&b, &a, all), Rect { x: 2, y: 7, w: 30, h: 14 });
+        let mut c = a.clone();
+        c.px[0] = 1;
+        c.px[(29 * c.stride + 39) as usize] = 1;
+        assert_eq!(canvas_changed_rect(&a, &c, all), Rect { x: 0, y: 0, w: 40, h: 30 });
+        canvas_fill(&mut c, Rect { x: 0, y: 0, w: 40, h: 30 }, 255);
+        canvas_fill(&mut c, Rect { x: 10, y: 4, w: 6, h: 3 }, 100);
+        assert_eq!(canvas_changed_rect(&a, &c, all), Rect { x: 10, y: 4, w: 6, h: 3 });
+        assert_eq!(canvas_changed_rect(&canvas(40, 31), &a, all), Rect { x: 0, y: 0, w: 40, h: 30 });
+        assert_eq!(canvas_changed_rect(&Canvas::default(), &Canvas::default(), RECT_EMPTY), RECT_EMPTY);
+        // a part of the canvas, at an offset: `was` a copy of that part; what changed outside it is not counted, and a
+        // part that is not inside the canvas, or a copy of another size, is the whole part
+        let part = Rect { x: 8, y: 3, w: 12, h: 9 };
+        let mut kept = canvas(12, 9);
+        canvas_blit(&mut kept, &c, part, 0, 0);
+        assert_eq!(canvas_changed_rect(&kept, &c, part), RECT_EMPTY);
+        c.px[(5 * c.stride + 19) as usize] = 7;
+        c.px[(0 * c.stride + 0) as usize] = 7;
+        assert_eq!(canvas_changed_rect(&kept, &c, part), Rect { x: 19, y: 5, w: 1, h: 1 });
+        c.px[(11 * c.stride + 8) as usize] = 7;
+        assert_eq!(canvas_changed_rect(&kept, &c, part), Rect { x: 8, y: 5, w: 12, h: 7 });
+        assert_eq!(canvas_changed_rect(&kept, &c, Rect { x: 30, y: 25, w: 12, h: 9 }), Rect { x: 30, y: 25, w: 12, h: 9 });
+        assert_eq!(canvas_changed_rect(&canvas(12, 8), &c, part), part);
     }
 
     fn at(c: &Canvas, x: i32, y: i32) -> u8 {
