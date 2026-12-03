@@ -1018,7 +1018,7 @@ sys.exit(2)
 
     fn open_view(a: &mut App) {
         assert_eq!(probe(a, "screen"), "library");
-        tap(a, "zotero");
+        tap(a, "app.zotero");
         assert_eq!(zv(a, "open"), "1", "the Zotero view opens from the top bar");
     }
 
@@ -1058,10 +1058,10 @@ sys.exit(2)
         // Without the bridge there is no top-bar button; with it there is.
         bridge_set_dir(Some(&bridge.with_extension("absent").to_string_lossy()));
         app_switch(a, ScreenId::Library);
-        check!(library_control_point(a, "zotero").is_none());
+        check!(library_control_point(a, "app.zotero").is_none());
         bridge_set_dir(Some(&bridge.to_string_lossy()));
         app_switch(a, ScreenId::Library);
-        check!(library_control_point(a, "zotero").is_some());
+        check!(library_control_point(a, "app.zotero").is_some());
 
         // No library_index.json yet: opening the view exports one in the background.
         check!(!bridge.join(LIBRARY_INDEX_FILE).exists());
@@ -1290,7 +1290,7 @@ sys.exit(2)
             CUTS.lock().unwrap().clear();
             app_switch(a, ScreenId::Library);
             app_flush(a);
-            check!(library_control_point(a, "zotero").is_some());
+            check!(library_control_point(a, "app.zotero").is_some());
             fits(theme, "Library home");
 
             open_view(a);
