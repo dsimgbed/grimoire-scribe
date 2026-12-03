@@ -9,6 +9,13 @@ targets = ["armv7-unknown-linux-musleabihf", "aarch64-apple-darwin", "x86_64-unk
 [advisories]
 version = 2
 yanked = "deny"
+# Ask's Pashto shaping (rustybuzz and its ttf-parser) is flagged unmaintained, not vulnerable. Both are
+# pure Rust, read only the bundled Noto Naskh font, and work as they are; revisit if a successor
+# (harfrust) is adopted or a real vulnerability is published.
+ignore = [
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; shapes the bundled font only" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; parses the bundled font only" },
+]
 
 [licenses]
 version = 2
