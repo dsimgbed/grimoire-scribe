@@ -7,11 +7,13 @@
 # root: z_1_precise_eraser
 # settings: white=1
 # settings: side_button=2
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
 expect settings.white is 1
 expect settings.side_button is 2
-tap 326 608
+tap library card.1
 wait 500
 expect screen is editor
 expect editor.page is 1

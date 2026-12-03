@@ -4,7 +4,8 @@
 # settings: shortcuts_enabled=1
 # copy: tests/fixtures/gestures/actions .
 wait 200
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 1564 2254
 wait 200
@@ -17,6 +18,17 @@ key 30 0
 expect settings.sleep_minutes is 15
 key 31 0
 expect settings.updates is 1
+# The toast names the channel settings.ini now holds (1 stable, 2 preview, 0 automatic).
+expect toast is Canal de actualizaciones: Estable
+key 31 0
+expect settings.updates is 2
+expect toast is Canal de actualizaciones: Beta
+key 31 0
+expect settings.updates is 0
+expect toast is Canal de actualizaciones: Automático
+key 31 0
+expect settings.updates is 1
+expect toast is Canal de actualizaciones: Estable
 # Gestures also remains assignable to a key while shortcuts are enabled.
 key 22 0
 expect settings.gestures is 0
@@ -44,7 +56,7 @@ wake
 wait 200
 tap panel library
 wait 200
-tap 1535 95
+tap library settings
 wait 100
 expect library.ui_at.329.830 is settings.cat.4
 tap 329 830

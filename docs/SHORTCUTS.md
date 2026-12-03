@@ -100,7 +100,7 @@ key and action twice is one line. Up and Down do nothing but in the Graph.
 | the Pages view | Left/Right its screens, Ctrl+N, Ctrl+F, Ctrl+A `select-all`, Ctrl+Z and Ctrl+Shift+Z its own Undo and Redo, P, G |
 | the Graph | the arrows `pan-*`, - and +, Ctrl+0, V `graph-view`, Ctrl+A, G |
 | Pen feel | 1 to 9 that pen's tab, 0 and E the eraser's |
-| a keyboard up (a name, Find, a page number) | Left/Right the caret a letter, Home/End to the start and end (with Shift they select), Ctrl or Cmd with A, C, X and V select all, copy, cut and paste the typed text (2.1.0-beta.2); these come before any shortcut and cannot be rebound; not on the count pad |
+| a keyboard up (a name, Find, a page number) | Left/Right the caret a letter, Home/End to the start and end (with Shift they select), Ctrl or Cmd with A, C, X and V select all, copy, cut and paste the typed text (2.1.0-beta.2); the letters, digits, punctuation and Space type as its keys do (the US layout, with Shift; #266), Backspace deletes, Enter is Done and Esc is Cancel; these come before any shortcut and cannot be rebound; the count pad takes its own keys |
 
 **Esc** (`back`) eats one layer a press, the first there is: a field or pad (its Cancel), a dialog or card
 (its No or Cancel), a drag, a selection (the lasso's, then Select mode; the Pages view's ticks; the Graph's), a
@@ -118,7 +118,7 @@ Down do nothing there). Esc goes back one layer: from a version's notes to the l
 Left and Right (`previous-page`, `next-page`) turn the list's and the notes' pages, as their arrows.
 
 **Space** (`two-finger-up`) does what two fingers swiped up do there (gestures.ini `touch.2.up`, built in the
-Links bar; with gestures off, the Links bar), and nothing while a keyboard is up (Find, a name). **Ctrl+S**
+Links bar; with gestures off, the Links bar), and types a space while a keyboard is up (Find, a name). **Ctrl+S**
 writes the page and
 its notebook now (in the Library, a setting waiting), with no toast. **R** opens the page's naming keyboard,
 back to the page after.
@@ -178,8 +178,8 @@ row learns them.
 ## shortcuts.ini
 
 The default keyboard is the scheme above: 1–9 for the nine drawing tools in the tool picker's order
-(left to right, then down: pencil, mechanical pencil, charcoal, ballpoint, fineliner, marker, fountain pen,
-calligraphy pen, highlighter), 0 and E for the eraser, W for white ink, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y for
+(left to right, then down: pencil, mechanical pencil, charcoal, ballpoint, Ink pen, marker, fountain pen,
+calligraphy pen, highlighter; key 5 was the fineliner's until 2.3.0-beta.2), 0 and E for the eraser, W for white ink, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y for
 undo/redo, left/right and PageUp/PageDown for pages, [ and ] for tool cycling (before 2.0.0-beta.2
 PageUp/PageDown cycled tools), and Shift+[ and Shift+] for the pen's size (2.2).
 Gamepad defaults use the Linux gamepad convention: South undo, East eraser, North redo, West white,
@@ -211,10 +211,12 @@ Actions, in the Buttons sheet's groups:
   erasing), `eraser-mode` (Whole strokes and Precise in turn, which a toast says), `white` (white
   ink on and off), `clear-page` (as the toolbar's broom: no question, one undo step; from a key,
   button or gesture a toast says "Page cleared. Undo brings it back.").
-- **Tools**: `tool:pencil`, `tool:mech`, `tool:charcoal`, `tool:ballpoint`, `tool:fineliner`,
+- **Tools**: `tool:pencil`, `tool:mech`, `tool:charcoal`, `tool:ballpoint`, `tool:inkpen`,
   `tool:marker`, `tool:fountain`, `tool:calligraphy`, `tool:highlighter`, `previous-tool`,
   `next-tool`, `picker-previous`, `picker-next` (the Buttons sheet's Previous / next in the picker),
   `size-smaller` and `size-larger` (Smaller / larger size, below), `quick-size` (no row: bind it by name).
+  `tool:fineliner`, the retired fineliner's name (the Ink pen took its place in 2.3.0-beta.2), is read
+  as `tool:inkpen` wherever it is bound, and written so at the next save.
 - **Pages**: `previous-page`, `next-page`, `first-page`, `last-page`, `new-page` (a page on the
   notebook's own paper right after the open one, which opens; the Pages view's New page adds one there too, but
   leaves the view up), `new-pages` (the count pad the toolbar's + opens when held: how many blank pages to add
@@ -261,8 +263,8 @@ all nine, from the highlighter round to the pencil and back. With only the tool 
 pinned (the button shows a grid), the first press brings the picker's next or previous pen onto the
 tool button, and from then on they go between those two, as with any two pens on the toolbar. The
 eraser is not among them: from the eraser they step from the pen it goes back to (with the fountain
-pen on the tool button and the highlighter and the fineliner pinned: highlighter, eraser, next tool:
-the fineliner); the eraser's own button goes back to that pen itself. They do nothing while the tool
+pen on the tool button and the highlighter and the Ink pen pinned: highlighter, eraser, next tool:
+the Ink pen); the eraser's own button goes back to that pen itself. They do nothing while the tool
 picker is open.
 
 `picker-previous` and `picker-next` step through the tool picker's nine pens in its order. While
@@ -464,10 +466,10 @@ Every registered action accepts PEN. Pan and zoom accept only a pen drag.
 | `tool:eraser` | Cycle | Editing | Key, pad, touch, shape, pen |
 | `tool:highlighter` | Cycle | Tools | Key, pad, touch, shape, pen |
 | `tool:fountain` | Cycle | Tools | Key, pad, touch, shape, pen |
-| `tool:fineliner` | Cycle | Tools | Key, pad, touch, shape, pen |
 | `tool:marker` | Cycle | Tools | Key, pad, touch, shape, pen |
 | `tool:charcoal` | Cycle | Tools | Key, pad, touch, shape, pen |
 | `tool:calligraphy` | Cycle | Tools | Key, pad, touch, shape, pen |
+| `tool:inkpen` | Cycle | Tools | Key, pad, touch, shape, pen |
 | `undo` | OneShot | Editing | Key, pad, touch, shape, pen |
 | `redo` | OneShot | Editing | Key, pad, touch, shape, pen |
 | `previous-page` | Step | Pages | Key, pad, touch, shape, pen |
@@ -572,6 +574,14 @@ leave the live map unchanged; an unreadable file can be replaced only with Reset
 cycles four existing choices: page, pinned page, Kindle screensaver, KOReader wallpaper (value
 3 already existed). The light and warmth actions use cached controls; no input handler waits
 for a device read. Theme, language and invert deliberately request a Full refresh.
+
+The Buttons and Gestures lists offer an action only where it acts (actions.rs, `action_offered`):
+`light-down`, `light-up`, `warmth-down` and `warmth-up` with a front light, `bluetooth-controller`
+where Grimoire pairs controllers, `update-channel` where it looks after updates, and `sleep-screen`,
+`sleep` and `sleep-after` where the device sleeps when Grimoire asks (light.rs, `Services`). A Kindle
+offers all of them. A line written by hand for one that is not offered does nothing, except the
+light's: they toast that there is no front light. `warmth-down` and `warmth-up` on a light without
+warmth stay listed and toast that the Kindle has no warmth control.
 
 ## Live view keys
 

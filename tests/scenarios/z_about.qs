@@ -1,80 +1,96 @@
 # settings: status_mode=1
-# What's new: the bat (or the name beside it) opens the card, with Read all and Dismiss and no box
-# (the owner's rule of 2026-11-05). The card shows this version's notes and ends at the last of them
-# that fits whole above the signature and the Library's pager (2.2.0's notes: the first 14 of 16 upright, the first 9 sideways and the rest Read all's;
-# 2.1.0's: all 12 upright, the first 9 sideways;
-# 2.1.0-beta.2's: all 11 upright, the first 10 sideways;
-# 2.0.0's 11 showed all upright and the first 9 sideways, the rest Read all's; 2.1.0: sideways
-# the first 10 reached over the pager's left button and the P of its Page 1 of 1). Read all opens the list of every version's notes (2.1.0; z_about_list.qs),
-# and its row for this version shows the whole notes on the sheet, on one page (the owner, 2026-11-07:
-# "fit all"), with no page arrows: 2.0.0's notes, two pages both ways at 44 px, keep 44 px upright set
-# closer (the leading 1.22 since #115 shortened them, 1.19 before; the gaps smaller), and sideways, where even the closest look at 44 px takes
-# two pages, are set in Jersey 10's next size down (from 43 px) at the leading they always had (2.1.0,
-# the owner: "The note reading itself isn't polished enough"). Dismiss closes the card and the sheet.
-# The counts are the notes' (card_notes, card_blocks, body_px, lead, the row's version): every
-# release's new notes set them again (docs/RELEASING.md, The bump commit).
+# env: TZ=UTC
+# What's new is a full-screen browser in the Settings frame: the title and X at the top, every
+# version down the left, and the selected version's notes in the reader at the right. Opening it
+# selects this version. The Apps page has What's new and About as its two buttons at the foot:
+# About opens Settings > System > About, and its Back returns to Settings. The notes are set to fit
+# the reader (body_px, lead), upright and sideways. The numbers are this release's notes' again
+# (docs/RELEASING.md, The bump commit).
+# (the status bar's clock held still, in UTC: 01-browser.png is docs/screens/whatsnew.png's source
+# and is the same on every run)
 # rust-only
+clock 1700000000
 wait 200
 expect screen is library
 expect library.sheet is none
-expect library.ui_at.120.95 is about
-expect library.ui_at.400.95 is about
-tap 120 95
+expect library.ui_has.apps is 1
+tap library apps
+wait 50
+shot 00-apps
+# The two foot buttons, left to right.
+expect library.ui_at.240.2375 is app.whats-new
+expect library.ui_at.644.2375 is app.about
+# About links straight to Settings > System > About; Back is Settings.
+tap library app.about
+wait 100
+expect library.sheet is about-device
+expect library.device.name is This computer
+shot 00-about
+tap library about-device.back
+wait 100
+expect library.sheet is settings
+tap library done
+wait 100
+expect library.sheet is none
+# This version's notes in the reader, every version in the sidebar.
+tap library apps
+tap library app.whats-new
 wait 100
 expect library.sheet is about
-expect library.about.full is 0
-expect library.about.card_notes is 16
-expect library.about.card_blocks is 14
-expect library.about.card_cut is 0
-shot 01-card
-rotate 1
-wait 200
-expect library.sheet is about
-expect library.about.full is 0
-expect library.about.card_blocks is 9
-expect library.about.card_cut is 0
-shot 02-card-sideways
-rotate 0
-wait 200
-expect library.about.card_blocks is 14
-tap library about.more
-wait 100
-expect library.about.view is list
+expect library.about.view is browser
 expect library.about.full is 1
-expect library.about.card_blocks is 0
-tap library about.row.2.0.0
-wait 100
-expect library.about.view is note
-expect library.about.note is 2.0.0
-expect library.about.full is 1
+expect library.about.entries is 10
+expect library.about.rows is 10
+expect library.about.note is 2.3.1
+expect library.about.marked is 1
 expect library.about.pages is 1
 expect library.about.page is 1
 expect library.about.body_px is 44
-expect library.about.lead is 1.22
+expect library.about.lead is 1.3
 expect library.about.signature is 1
-expect library.ui_has.about.next is 0
-expect library.ui_has.about.prev is 0
-shot 03-all
+expect library.ui_has.about.close is 1
+expect library.ui_has.about.back is 0
+shot 01-browser
 rotate 1
 wait 200
 expect library.sheet is about
+expect library.about.rows is 10
+expect library.about.note is 2.3.1
+expect library.about.pages is 1
+expect library.about.signature is 1
+shot 02-browser-sideways
+rotate 0
+wait 200
+# Another version: the sidebar marks it and the reader shows its notes.
+tap library about.row.2.0.0
+wait 100
+expect library.about.note is 2.0.0
+expect library.about.marked is 9
 expect library.about.pages is 1
 expect library.about.page is 1
 expect library.about.body_px is 43
 expect library.about.lead is 1.3
 expect library.about.signature is 1
 expect library.ui_has.about.next is 0
-shot 04-all-sideways
+expect library.ui_has.about.prev is 0
+shot 03-version
+rotate 1
+wait 200
+expect library.about.note is 2.0.0
+expect library.about.pages is 1
+expect library.about.signature is 1
+shot 04-version-sideways
 rotate 0
 wait 200
 tap library about.close
 wait 100
 expect library.sheet is none
-tap 400 95
+# Esc closes the browser directly.
+tap library apps
+tap library app.whats-new
 wait 100
 expect library.sheet is about
-expect library.about.full is 0
-tap library about.close
+key 1 0
 wait 100
 expect library.sheet is none
 quit

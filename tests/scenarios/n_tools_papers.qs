@@ -2,7 +2,8 @@
 # Tool picker + new pens, sheet music notebook
 # rust-only
 wait 200
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 shot 01-new-sheet-papers
 expect library.sheet is new
@@ -28,7 +29,7 @@ expect editor.tool is marker
 pen curve 300 900 40 70 0.7 4
 pentap panel tool-picker
 pentap 1188 561
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pen curve 300 1200 40 70 0.7 4
 wait 700
 shot 03-pens-on-music

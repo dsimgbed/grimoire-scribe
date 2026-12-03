@@ -5,7 +5,8 @@
 # settings: mirror_pdf=0
 # rust-only
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap library paper.1
 tap 1564 2254
@@ -27,11 +28,11 @@ expect size is 2480x1860
 expect editor.modal is tools
 expect editor.pin_mode is 1
 shot 01-pin-mode-sideways
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
-expect editor.pins is fineliner
+expect editor.pins is inkpen
 expect editor.modal is tools
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
 expect editor.pins is
 rotate 0
@@ -117,7 +118,7 @@ expect editor.modal is none
 expect editor.paper is 9
 # The Display sheet: turned, its new-page row there (and back), asleep and awake, its X (the sleep screen row
 # is on Settings' Sleep settings page since the new Settings menu, #115)
-pentap panel display
+action display
 wait 200
 expect editor.modal is display
 rotate 1

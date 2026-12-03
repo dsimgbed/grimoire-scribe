@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 # The size keys' row (2.2), "Smaller / larger size", last of the Tools group's twelve on both pages of the Settings
 # menu: Buttons learns a controller's two buttons for it, the smaller size's first, as every paired row does, and

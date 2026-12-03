@@ -36,9 +36,15 @@ pub struct App {
     pub dpi: f32,
     /// mirrors the panel
     pub screen: Canvas,
-    /// The Settings → Packages → Widgets page (widgetpkgui.rs), over whatever screen is behind it.
+    /// The Settings → Packages → Widgets/Apps page (widgetpkgui.rs), over whatever screen is behind it.
     pub pkg: WidgetPkgUi,
+    /// The Package Store (packagestore.rs), the Library's catalog of apps and widgets.
+    pub store: PackageStoreUi,
+    /// The full-screen app in front, if any (apphost.rs). Apps are launched from the Library/Apps page.
+    pub app_view: AppRun,
     pub settings: Settings,
+    /// The quick settings panel (quick.rs): the app's, so its pull works on every screen, app included.
+    pub quick: crate::quick::Quick,
     /// the default shortcuts: shortcuts.ini and controller.ini, which every keyboard and controller uses
     /// but one with shortcuts of its own
     pub shortcuts: Shortcuts,
@@ -95,6 +101,9 @@ pub struct App {
     /// what waits to be flushed is only what fills in by itself (app_invalidate_filling): its Ui is never the one
     /// promoted to the cleaning Full
     pub dirty_filling: bool,
+    /// what waits to be flushed is only what nobody asked for (app_invalidate_filling, app_invalidate_unasked):
+    /// its present goes out with display_unasked, as long as it is a Ui
+    pub dirty_unasked: bool,
     /// what fast refreshes left on the panel that only a flash wipes (display.rs, issue #11): the
     /// editor adds to it and cleans it; every Full, and a Clean over it, wipes it here at the flush
     pub du_wear: DuWear,
@@ -169,10 +178,10 @@ pub struct App {
     /// the main loop's last batch ended because no event was left queued (not at its 64 events or
     /// 8 ms): the editor's prefetch and the Links bar's hold timer wait for this
     pub input_drained: bool,
-    /// What a hardware key does to the open on-screen keyboard (Esc: its Cancel; the arrows, Home, End and Ctrl or
-    /// Cmd with A, C, X and V: keyboard_key_input), taken by app_keyboard_pointer at the release app_type_text
-    /// sends (set over its touch-down too, which the keyboard then takes as a contact on no key; None the rest of
-    /// the time).
+    /// What a hardware key does to the open on-screen keyboard (a character, Backspace, Enter its Done, Esc its
+    /// Cancel, the arrows, Home, End and Ctrl or Cmd with A, C, X and V: keyboard_key_input), taken by
+    /// app_keyboard_pointer at the release app_type_text sends (set over its touch-down too, which the keyboard
+    /// then takes as a contact on no key; None the rest of the time).
     pub kb_inject: Option<KbInput>,
     /// The question on the screen that asks before something is deleted (app_ask), and how far its frame is:
     /// drawn, or on the panel since when. A contact answers it only once it has been shown (app_asked_seen).
@@ -501,8 +510,13 @@ pub fn app_request_handoff_exit(a: &mut App, h: &crate::zotero_bridge::Handoff) 
 
 // The sleep screen to use. Hosted, KOReader keeps the Kindle UI paused for its whole session and
 // the launcher never wakes it, so the Kindle's own screensaver (mode 2) cannot show: the page
-// does instead.
+// does instead. Where the device's system owns sleep (Services, sleep) the sleep screen is not
+// Grimoire's to choose: the page, whatever settings.ini says, so a mode 2 left in it hands nothing
+// over to a system that takes nothing back.
 fn sleep_mode(a: &App) -> i32 {
+    if !sys_services().sleep {
+        return 0;
+    }
     if a.native_pin {
         return 2;
     }
@@ -743,6 +757,8 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     settings_load(&mut a.settings);
     // (darker lines in imported PDFs: the imports this process queues are drawn at the setting, 2.2)
     crate::pdfimport::set_darker(crate::pdfwork::Gamma::from_index(a.settings.pdf_gamma));
+    // (Ink edges: how every brush this thread begins draws the solid pens, 2.3)
+    ink_edges_set(InkEdges::from_index(a.settings.ink_edges));
     let mut shortcuts_path = String::new();
     csnprintf!(&mut shortcuts_path, 600, "%s/shortcuts.ini", &store_root());
     // A starter map nobody edited becomes this build's (grimoire.log says so; no toast); edited files stay.
@@ -768,6 +784,9 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     bt_init(&store_root(), getenv("GRIMOIRE_BT_SCRIPT").as_deref(), standin.as_deref(),
     );
     wifi_init(getenv("GRIMOIRE_WIFI_SCRIPT").as_deref());
+    // The status bar's Wi-Fi glyph needs the radio's state before Settings or Share asks for it
+    // (the rest of the reads stay with those screens).
+    wifi_request(WifiAction::Status);
     // Settings > Updates (update.h): the launcher says where update.sh and the request file are.
     let mut request = String::new();
     let asked = getenv("GRIMOIRE_UPDATE_REQUEST");
@@ -807,6 +826,8 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
         );
     }
     ui_init(dpi);
+    crate::globalui::gui_status_style(a.settings.status_size, a.settings.clock_12h);
+    crate::globalui::gui_status_shown(a.settings.status_on);
     if font_init() != 0 {
         return -1;
     }
@@ -816,6 +837,14 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     // before the first screen is drawn, so that screen is the one the guard waits for.
     crate::userfonts::userfonts_apply(a);
     display_set_invert(a.settings.invert);
+    // The renderer's fingerprint, taken here once for the process and the jobs it forks: before any screen reads a
+    // Pages preview, a Library card or a kept drawing (their stamps name it, store.rs preview_stamp: pictures another
+    // renderer drew are drawn again, #314), and after the fonts just loaded and the panel's density, which its papers
+    // draw Cornell's headings, the clefs and Seyes with. It writes nothing and reads no notebook.
+    let _ = page_render_fingerprint();
+    // (and the one of the Ink edges setting in force, which the screen's pictures are stamped with: page.rs
+    // page_render_fingerprint_screen)
+    let _ = page_render_fingerprint_screen();
     for op in K_SCREENS.iter() {
         (op.init)(a);
     }
@@ -894,6 +923,7 @@ pub fn app_shutdown(a: &mut App) {
     // open notebook (leaving straight from the editor) queues its mirror PDF.
     bg_detach_rest();
     canvas_free(&mut a.koreader_wallpaper);
+    crate::quick::quick_free(a);
     canvas_free(&mut a.toast_under);
     canvas_free(&mut a.chip_under);
     canvas_free(&mut a.screen);
@@ -1019,9 +1049,10 @@ pub fn app_type_text(a: &mut App, input: KbInput) -> bool {
     true
 }
 
-/// A hardware keyboard's key on the open on-screen keyboard, when it is one that edits text (keyboard_key_input):
-/// applied through app_type_text, so it draws and refreshes as the keyboard's own keys do. False when it is not
-/// such a key, or no keyboard took it.
+/// A hardware keyboard's key on the open on-screen keyboard, when it is one that types or edits text
+/// (keyboard_key_input: a character, Backspace, Enter, Esc, an arrow, Home, End, an edit key): applied through
+/// app_type_text, so it draws and refreshes as the keyboard's own keys do. False when it is not such a key, or no
+/// keyboard is open or took it.
 fn app_text_key(a: &mut App, ev: &InEvent) -> bool {
     match keyboard_key_input(ev.value, ev.key_mods) {
         Some(input) => app_keyboard_area(a).is_some() && app_type_text(a, input),
@@ -1029,9 +1060,22 @@ fn app_text_key(a: &mut App, ev: &InEvent) -> bool {
     }
 }
 
+/// The shortcuts that still act while an app is open: the ways out of it. A key bound to `back` (Esc, in the keys
+/// Grimoire writes) or to `home` closes the app, as the two-finger swipe does, and does nothing more (the Library is
+/// where the app was opened from); every other key goes to the app (apphost_key), and no other shortcut acts.
+pub const APP_LEAVE_ACTIONS: [i32; 2] = [SHORTCUT_BACK, SHORTCUT_HOME];
+
 /// Shared keyboard/controller/Live view dispatch. Callers own enablement, wake gating and
 /// press/release identity; the editor owns modal/stroke guards. Status actions work on every screen.
+/// While an app is open only the shortcuts that leave it act (APP_LEAVE_ACTIONS).
 fn app_shortcut_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
+    if crate::apphost::apphost_open(a) {
+        if !APP_LEAVE_ACTIONS.contains(&action) {
+            return false;
+        }
+        crate::apphost::apphost_close(a);
+        return true;
+    }
     if action == SHORTCUT_STATUS {
         status_toggle(a);
         return true;
@@ -1087,6 +1131,17 @@ fn live_keys_tick(a: &mut App) {
     live_block(false);
 }
 
+/// A key that, with the shortcuts on, is bound in the open app's place to one of the shortcuts that leave an app
+/// (APP_LEAVE_ACTIONS): it acts (app_shortcut_action closes the app). False for every other key, which is the app's.
+fn app_leave_key(a: &mut App, ev: &InEvent) -> bool {
+    if !app_shortcuts_on(a) {
+        return false;
+    }
+    let src = if ev.gamepad { ActionSrc::Pad } else { ActionSrc::Key };
+    let action = shortcuts_lookup_at(app_key_map(a, ev), src, ev.value, ev.key_mods as i32, app_place(a));
+    APP_LEAVE_ACTIONS.contains(&action) && app_shortcut_action(a, action, src)
+}
+
 fn app_event_screens(a: &mut App, ev: &InEvent) {
     // Keys, the power button, sleep and wake do work that pumps the pens too (a shortcut turns the
     // page): no quick ink from what it reads before that work is done, as for a screen's own UI
@@ -1108,15 +1163,28 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
             note_input(a);
             return;
         }
-        // A Library dialog with keys of its own (Exit Grimoire?, New notebook's Enter) takes them first.
-        if !a.asleep && !ev.gamepad && crate::library::library_modal_key(a, ev.value) {
+        // A keyboard that types a name, a page, Find, a password or a search takes the keys that type and edit text
+        // (the characters, Space, Backspace, Enter its Done, Esc its Cancel, the arrows, Home and End, and Ctrl or
+        // Cmd with A, C, X and V) before any shortcut or the sheet it is over: none of them reaches what is under it.
+        // (On the Kindle a keyboard is read only while Settings > Shortcuts is on.)
+        if !a.asleep && !ev.gamepad && app_text_key(a, ev) {
             note_input(a);
             return;
         }
-        // A keyboard that types a name, a page or Find takes the keys that edit text (the arrows, Home and End, and
-        // Ctrl or Cmd with A, C, X and V) before any shortcut: none of them reaches what is under it. (On the Kindle
-        // a keyboard is read only while Settings > Shortcuts is on.)
-        if !a.asleep && !ev.gamepad && app_text_key(a, ev) {
+        // An open app takes the keys before Grimoire's shortcuts and the Library under it (a controller's buttons too):
+        // `app_key` and the package kit's KEY event (apphost.rs). Only a key bound to one of the shortcuts that leave the
+        // app (APP_LEAVE_ACTIONS) acts, and leaves it, with the shortcuts on. (On the Kindle a keyboard or a controller is
+        // read only while Settings > Shortcuts is on: an app gets keys while it is on, and none with it off. A keyboard
+        // of Grimoire's open over the app took the keys that type, above.)
+        if !a.asleep && crate::apphost::apphost_open(a) {
+            note_input(a);
+            if !app_leave_key(a, ev) {
+                crate::apphost::apphost_key(a, ev.value, ev.key_mods as i32, true);
+            }
+            return;
+        }
+        // A Library dialog with keys of its own (Exit Grimoire?, New notebook's Enter) takes them before any shortcut.
+        if !a.asleep && !ev.gamepad && crate::library::library_modal_key(a, ev.value) {
             note_input(a);
             return;
         }
@@ -1158,6 +1226,10 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         if a.hold_code != 0 && ev.value == a.hold_code && ev.gamepad == a.hold_pad {
             a.hold_code = 0;
             editor_hold_eraser(a, !a.live_holds.is_empty());
+        }
+        // (an open app is told a key was let go, as it is told one was pressed)
+        if !a.asleep && crate::apphost::apphost_open(a) {
+            crate::apphost::apphost_key(a, ev.value, ev.key_mods as i32, false);
         }
         return;
     }
@@ -1287,6 +1359,12 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
     // off; the screen sees the touch as it always does.
     if !a.asleep {
         status_touch(a, ev);
+    }
+    // The system quick settings panel is over every screen: its pull and its contacts come before
+    // the screen's own, and it is drawn again by app_flush.
+    if crate::quick::quick_event(a, ev) {
+        live_block(false);
+        return;
     }
     // A pump inside UI work must not preview the old page or tool before that work finishes.
     let mut before = LiveStyle::default();
@@ -1432,16 +1510,19 @@ pub enum NoticeKey {
     Book,
     /// a PDF import (2.1.0-beta.2)
     Import,
+    /// Files' Empty trash at work (2.3, issue #330), while Files is up
+    Trash,
 }
 
 impl NoticeKey {
-    const ALL: [NoticeKey; 6] = [
+    const ALL: [NoticeKey; 7] = [
         NoticeKey::FontCheck,
         NoticeKey::Loading,
         NoticeKey::Previews,
         NoticeKey::Zotero,
         NoticeKey::Book,
         NoticeKey::Import,
+        NoticeKey::Trash,
     ];
 
     /// its name for the runner's notice.key
@@ -1453,6 +1534,7 @@ impl NoticeKey {
             NoticeKey::Zotero => "zotero",
             NoticeKey::Book => "book",
             NoticeKey::Import => "import",
+            NoticeKey::Trash => "trash",
         }
     }
 }
@@ -1464,7 +1546,7 @@ pub const NOTICE_EVERY_MS: u32 = 2000;
 /// panel shows of it. Drawn like a toast: overlaid for its presents, never stored in App.screen.
 #[derive(Default)]
 pub struct Notice {
-    asked: [(FixedStr<256>, ScreenId); 6],
+    asked: [(FixedStr<256>, ScreenId); 7],
     /// the key and text on the panel, and where (empty: nothing of it is on the panel)
     shown: Option<NoticeKey>,
     shown_text: FixedStr<256>,
@@ -1501,7 +1583,7 @@ fn notice_pick(a: &App) -> Option<NoticeKey> {
         let (text, asker) = &a.notice.asked[k as usize];
         !text.is_empty()
             && match k {
-                NoticeKey::FontCheck | NoticeKey::Loading | NoticeKey::Previews | NoticeKey::Zotero => a.scr == *asker,
+                NoticeKey::FontCheck | NoticeKey::Loading | NoticeKey::Previews | NoticeKey::Zotero | NoticeKey::Trash => a.scr == *asker,
                 NoticeKey::Book => true,
                 NoticeKey::Import => a.scr == ScreenId::Library && !crate::library::library_import_place_up(a),
             }
@@ -1623,7 +1705,8 @@ fn notice_live(a: &App) {
 /// screen guard leaves it out of its comparison.
 pub fn app_overlay_rect(a: &App) -> Rect {
     let toast = if a.toast_visible { a.toast_rect } else { RECT_EMPTY };
-    rect_union(toast, a.notice.rect)
+    let quick = if a.quick.open { a.quick.rect } else { RECT_EMPTY };
+    rect_union(rect_union(toast, a.notice.rect), quick)
 }
 
 /// Same, with the refresh to use (waking uses a no-flash refresh: faster to get back to work).
@@ -1725,6 +1808,35 @@ fn live_raw_sync() {
     live_set_raw_map(if ok { Some(&m) } else { None });
 }
 
+/// A rect of a.screen presented, with the shared status bar left out of its page tiles: the bar is
+/// LIVE_LAYER_STATUS, and the tiles take the screen as it was under it (globalui's saved bar), so a
+/// browser that hides the bar's layer sees the page where it covered.
+pub(crate) fn live_push_under_status(a: &mut App, r: Rect) {
+    let zone = crate::status::status_live_zone(a);
+    let under = rect_intersect(r, zone);
+    if rect_is_empty(under) {
+        live_push(&a.screen, r);
+        return;
+    }
+    // The layer is the bar as the screen holds it, sent before the tiles take the saved page under it.
+    crate::live::live_layer(crate::live::LIVE_LAYER_STATUS, &a.screen, zone);
+    let stride = a.screen.stride as usize;
+    let mut bar = Vec::with_capacity((under.w as usize) * (under.h as usize));
+    for y in under.y..under.y + under.h {
+        let at = (y as usize) * stride + under.x as usize;
+        bar.extend_from_slice(&a.screen.px[at..at + under.w as usize]);
+    }
+    let put = crate::globalui::gui_status_under_put(&mut a.screen, under);
+    live_push(&a.screen, r);
+    if put {
+        let w = under.w as usize;
+        for (i, y) in (under.y..under.y + under.h).enumerate() {
+            let at = (y as usize) * stride + under.x as usize;
+            a.screen.px[at..at + w].copy_from_slice(&bar[i * w..][..w]);
+        }
+    }
+}
+
 // A rect of a.screen presented, into Live view's frame (live_push): in the editor, the page under its
 // panel instead of the panel (composed again without it, editor_live_under_panel), and the panel as
 // its own layer (live_layer), for the browser to show or not.
@@ -1743,7 +1855,7 @@ fn live_push_screen(a: &mut App, r: Rect) {
         with(|s| s.live_panel = panel);
     }
     if rect_is_empty(under) {
-        live_push(&a.screen, r);
+        live_push_under_status(a, r);
     } else {
         editor_live_under_panel(a, under, r);
     }
@@ -1863,8 +1975,10 @@ fn app_sleep(a: &mut App) {
     if a.scr == ScreenId::Share {
         share_sleep(a);
     }
-    qlog!("sleep: mode %d", a.settings.sleep_mode);
     let mode = sleep_mode(a);
+    // (the sleep screen drawn, then settings.ini's: they differ under the native PIN, hosted by
+    // KOReader, and where the device's system owns sleep)
+    qlog!("sleep: mode %d (settings %d)", mode, a.settings.sleep_mode);
     with(|s| s.sleep_shown = mode);
     display_sleep();
     if mode == 2 {
@@ -2778,6 +2892,16 @@ fn poll_jobs(a: &mut App) -> i32 {
         // (a file's preview: Files' Covers view looks at its tiles' jobs at each tick; never the PDF's toast)
         return 0;
     }
+    if done == BgKind::PackagePictures as i32 {
+        // (a package's picture: the screens that asked look at their jobs at each tick; never the PDF's toast)
+        return 0;
+    }
+    if done == BgKind::EmptyTrash as i32 {
+        // Files' Empty trash ended (2.3, issue #330; its last run, done or failed): what it deleted and freed is said
+        // wherever the user is, and Files, when it is up, reads the trash again. Never the PDF's toast.
+        crate::library::library_trash_emptied(a);
+        return 0;
+    }
     if done == BgKind::FontCheck as i32 {
         // The Font sheet's rows fill in; the font settings.ini asks for, if it waited for this, draws from now
         // on (only while the Library is in front: never in the middle of a page).
@@ -2898,7 +3022,7 @@ fn app_tick_screens(a: &mut App, now: u32) {
     if bg != 0 {
         let mut msg = String::new();
         // TRANSLATORS: a PDF saved in the background, and where (the Kindle's folder of them).
-        if bg > 0 { csnprintf!(&mut msg, 256, tr("PDF saved to %s"), "grimoire/PDFs"); }
+        if bg > 0 { csnprintf!(&mut msg, 256, tr("PDF saved to %s"), crate::pdfimport::own_folder_shown("PDFs").as_str()); }
         app_toast(a, if bg > 0 { msg.as_str() } else { tr("Couldn't save PDF") }, 2500,
         );
     }
@@ -2957,10 +3081,12 @@ fn app_tick_screens(a: &mut App, now: u32) {
         a.wake_redraw_at = 0;
         app_invalidate_all(a, RefreshMode::Ui); // the screen is already right: just push it again
     }
-    // Sleep after a while without input, the same way the power button does.
+    // Sleep after a while without input, the same way the power button does (where the device sleeps
+    // when asked: elsewhere its own timer decides, and "never" is the one setting that acts).
     if !a.asleep
         && !a.sleep_requested
         && a.settings.sleep_minutes > 0
+        && sys_services().sleep
         && now.wrapping_sub(a.last_input) as i32 >= a.settings.sleep_minutes.wrapping_mul(sleep_minute_ms())
         && !(a.scr == ScreenId::Editor && editor_busy(a))
         && a.scr != ScreenId::Share
@@ -2998,6 +3124,7 @@ pub fn app_invalidate(a: &mut App, r: Rect, m: RefreshMode) {
         return;
     }
     a.dirty_filling = false; // (whatever else is waiting, this refresh is one something asked for)
+    a.dirty_unasked = false;
     invalidate_in(a, r, m);
 }
 
@@ -3005,13 +3132,29 @@ pub fn app_invalidate(a: &mut App, r: Rect, m: RefreshMode) {
 /// previews arrive): a Ui refresh of `r` like any other, and counted like any other, but never the one that
 /// becomes the cleaning Full (app_flush: every 30th Ui), which would flash the whole panel in the middle of a
 /// screen that is still arriving. The count runs on, and the next refresh that anything else asks for (a page
-/// turn, a tap) is the Full instead. Only while nothing else waits to be flushed with it.
+/// turn, a tap) is the Full instead. Its present tells the platform that nobody asked for it (display_unasked).
+/// Only while nothing else waits to be flushed with it.
 pub fn app_invalidate_filling(a: &mut App, r: Rect) {
     let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
     if rect_is_empty(r) {
         return;
     }
     a.dirty_filling = rect_is_empty(a.dirty) || a.dirty_filling;
+    a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
+    invalidate_in(a, r, RefreshMode::Ui);
+}
+
+/// A part of the screen that redraws by itself when its time comes, nobody having touched anything (a widget
+/// frame's timed redraw): a Ui refresh of `r` counted like any other and promoted like any other (its 30th is
+/// the cleaning Full), whose present tells the platform that nobody asked for it (display_unasked), as a filling
+/// refresh's does. Only while nothing else waits to be flushed with it.
+pub fn app_invalidate_unasked(a: &mut App, r: Rect) {
+    let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
+    if rect_is_empty(r) {
+        return;
+    }
+    a.dirty_filling = false; // (counted and promoted as app_invalidate's: only the hint is its own)
+    a.dirty_unasked = rect_is_empty(a.dirty) || a.dirty_unasked;
     invalidate_in(a, r, RefreshMode::Ui);
 }
 
@@ -3043,6 +3186,12 @@ fn app_flush_in(a: &mut App) {
     if a.asleep {
         return; // the sleep screen stays up until wake
     }
+    // A notebook bar's groups moved since the screen took them (the toolbar put down near one, a popup opened over
+    // one, #337): drawn again where they were and where they are, and refreshed in grays with this present.
+    let healed = crate::editor::editor_bar_heal(a);
+    if !rect_is_empty(healed) {
+        app_invalidate(a, healed, RefreshMode::Ui);
+    }
     live_chip_sync(a);
     if rect_is_empty(a.dirty) && rect_is_empty(with(|s| s.self_dirty)) {
         live_presented(a.live_processed, a.live_processed_ms);
@@ -3052,6 +3201,16 @@ fn app_flush_in(a: &mut App) {
     }
     toast_follow(a); // (a screen that moves its floor redraws, so there is something to flush)
     let mut m = a.dirty_mode;
+    // The quick panel is overlaid for this present, like the toast: its pixels are put back after.
+    let quick_covered = {
+        let mut d = a.dirty;
+        let covered = crate::quick::quick_cover(a, &mut d);
+        a.dirty = d;
+        covered
+    };
+    if quick_covered && m.strength() < RefreshMode::Ui.strength() {
+        m = RefreshMode::Ui;
+    }
     let self_dirty = with(|s| s.self_dirty);
     if !rect_is_empty(self_dirty) {
         if rect_is_empty(a.dirty) || m.strength() < RefreshMode::Ui.strength() {
@@ -3062,6 +3221,8 @@ fn app_flush_in(a: &mut App) {
     }
     // (a refresh of what fills in by itself, alone: counted, and never promoted: app_invalidate_filling)
     let filling = std::mem::take(&mut a.dirty_filling) && rect_is_empty(self_dirty);
+    // (and of what nobody asked for, alone, filling or redrawn on its own time: display_unasked says so)
+    let unasked = std::mem::take(&mut a.dirty_unasked) && rect_is_empty(self_dirty);
     if m == RefreshMode::Ui {
         a.ui_refreshes_since_full += 1;
         if a.ui_refreshes_since_full >= 30 && !filling {
@@ -3106,6 +3267,10 @@ fn app_flush_in(a: &mut App) {
         }
     }
     live_toast_sync(a, overlay, reached, noticed.is_some());
+    // (never the cleaning Full, nor a refresh with anything asked for in it)
+    // (said only with its present: a flush that sends nothing, as after a settle with nothing to send, says nothing;
+    // a Solid settle held back a pass for its stroke's frames, settle_waits_for_flush, says nothing until it is taken)
+    display_unasked(unasked && m == RefreshMode::Ui);
     display_present(&a.screen, a.dirty, m);
     du_wear_presented(&mut a.du_wear, a.dirty, m);
     if a.asked == Asked::Drawn {
@@ -3126,6 +3291,9 @@ fn app_flush_in(a: &mut App) {
         canvas_blit(&mut a.screen, &a.chip_under, Rect { x: 0, y: 0, w: chip.w, h: chip.h ,
             }, chip.x, chip.y,
         );
+    }
+    if quick_covered {
+        crate::quick::quick_uncover(a);
     }
     status_presented(a, a.dirty);
     a.dirty = RECT_EMPTY;
@@ -3161,6 +3329,7 @@ fn live_toast_sync(a: &App, drawn: bool, reached: bool, noticed: bool) {
 /// calls leave/enter and redraws fully (REFRESH_FULL)
 pub fn app_switch(a: &mut App, s: ScreenId) {
     // (the C returns for a ScreenId out of range; a Rust ScreenId cannot be)
+    crate::quick::quick_close_silent(a);
     live_reset();
     a.live_processed = 0;
     a.live_processed_ms = 0;
@@ -3413,6 +3582,9 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if cap == 0 {
         return -1;
     }
+    if key == "quick" || key.starts_with("quick.") {
+        return crate::quick::quick_probe(a, key, out, cap);
+    }
     if let Some(k) = key.strip_prefix("annotate.") {
         return annotate_app_probe(a, k, out, cap);
     }
@@ -3469,7 +3641,7 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     }
     // Settings, under their settings.ini names.
     let st = &a.settings;
-    let nums: [(&str, i32); 39] = [
+    let nums: [(&str, i32); 40] = [
         ("settings.invert", st.invert as i32),
         ("settings.mirror_pdf", st.mirror_pdf as i32),
         ("settings.follow_rotation", st.follow_rotation as i32),
@@ -3485,6 +3657,7 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
         ("settings.controller", st.controller as i32),
         ("settings.updates", st.updates),
         ("settings.status_on", st.status_on as i32),
+        ("settings.status_in_notebooks", st.status_in_notebooks as i32),
         ("settings.clock_12h", st.clock_12h as i32),
         ("settings.status_mode", st.status_mode),
         ("settings.shapes", st.shapes as i32),
@@ -3720,6 +3893,12 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     } else if key == "settings.pdf_gamma" {
         // darker lines in imported PDFs as settings.ini says it (2.2): 1.0, 1.5 or 2.0
         csnprintf!(out, cap, "%s", crate::pdfwork::Gamma::from_index(st.pdf_gamma).name());
+    } else if key == "settings.ink_edges" {
+        // Ink edges as settings.ini says it (2.3): smooth or solid
+        csnprintf!(out, cap, "%s", InkEdges::from_index(st.ink_edges).name());
+    } else if key == "ink_edges" {
+        // the setting the brushes follow now (brush.rs ink_edges): smooth or solid
+        csnprintf!(out, cap, "%s", ink_edges().name());
     } else if key == "settings.home" {
         // the home folder as settings.ini keeps it (2.2): empty for Notebooks, notebooks/<folder>, files/<path>
         csnprintf!(out, cap, "%s", st.home.as_str());
@@ -3800,6 +3979,7 @@ pub fn app_probe_music(m: Option<&MusicLayout>, out: &mut String, cap: usize) {
 pub fn app_probe_tool(t: ToolKind) -> Option<&'static str> {
     const K: [&str; TOOL_COUNT] =
         ["pencil", "mech", "ballpoint", "eraser", "highlighter", "fountain", "fineliner", "marker", "charcoal", "calligraphy",
+         "inkpen",
     ];
     if t.0 >= 0 && (t.0 as usize) < TOOL_COUNT {
         Some(K[t.0 as usize])
@@ -3925,6 +4105,32 @@ mod tests {
         assert_eq!(kb.text.as_str(), "349", "the finger still on del deletes nothing more");
     }
 
+    // ---- the keys of an open app ----
+
+    // While an app is open only the shortcuts that leave it act, wherever an action comes from (a key, a controller's
+    // button, Live view's keys): `back` and `home` close the app and do no more, and any
+    // other does nothing (the theme stays, no notebook is made).
+    #[test]
+    fn while_an_app_is_open_only_the_shortcuts_that_leave_it_act() {
+        let mut a = notice_app();
+        crate::library::library_init(&mut a);
+        a.scr = ScreenId::Library;
+        let theme = a.settings.theme;
+        for action in [SHORTCUT_THEME, SHORTCUT_NEW_NOTEBOOK, SHORTCUT_SETTINGS, SHORTCUT_INVERT] {
+            a.app_view.open = true;
+            assert!(!app_shortcut_action(&mut a, action, ActionSrc::Key), "{action}");
+            assert!(a.app_view.open, "{action}");
+        }
+        assert_eq!((a.settings.theme, a.settings.invert), (theme, false), "nothing acted under the app");
+        for action in APP_LEAVE_ACTIONS {
+            a.app_view.open = true;
+            assert!(app_shortcut_action(&mut a, action, ActionSrc::Key), "{action}");
+            assert!(!a.app_view.open, "{action} leaves the app");
+        }
+        crate::library::library_free(&mut a);
+        canvas_free(&mut a.screen);
+    }
+
     // ---- the staying notice ----
 
     fn notice_app() -> App {
@@ -4042,6 +4248,142 @@ mod tests {
         // nothing of it off the screen
         app_invalidate_filling(&mut a, Rect { x: -500, y: 0, w: 100, h: 100 });
         assert!(!a.dirty_filling && rect_is_empty(a.dirty));
+    }
+
+    /// The presents since the last call that went with display_unasked, as the simulator counts them; None where
+    /// no platform hears of it (the host build's tests).
+    #[cfg(feature = "sim")]
+    fn unasked_sent() -> Option<String> {
+        crate::sim_sdl::display_probe_read("display.unasked")
+    }
+    #[cfg(not(feature = "sim"))]
+    fn unasked_sent() -> Option<String> {
+        None
+    }
+
+    /// What nobody asked for, flushed alone as a Ui, goes out with display_unasked: a part that fills in by itself
+    /// (app_invalidate_filling, Files' Covers tiles) and a part redrawn when its time comes (app_invalidate_unasked,
+    /// a widget frame's timed redraw). A refresh with anything asked for in it, before or after, goes without, as
+    /// does the cleaning Full. The timed redraw is counted and promoted as any Ui (its 30th is the Full), where a
+    /// filling refresh is never the Full.
+    #[test]
+    fn what_nobody_asked_for_goes_out_with_the_hint() {
+        let mut a = notice_app();
+        let r = Rect { x: 100, y: 500, w: 400, h: 300 };
+        let other = Rect { x: 900, y: 900, w: 50, h: 50 };
+        let sent = |want: &str| {
+            if let Some(got) = unasked_sent() {
+                assert_eq!(got, want);
+            }
+        };
+        let _ = unasked_sent();
+        // a Covers tile, alone
+        app_invalidate_filling(&mut a, r);
+        assert!(a.dirty_unasked && a.dirty_filling);
+        app_flush(&mut a);
+        assert!(!a.dirty_unasked);
+        sent("1");
+        // a widget's timed redraw, alone: a Ui, counted, and no filling one
+        a.ui_refreshes_since_full = 0;
+        app_invalidate_unasked(&mut a, r);
+        assert!(a.dirty_unasked && !a.dirty_filling && a.dirty_mode == RefreshMode::Ui && a.dirty == r);
+        app_flush(&mut a);
+        assert!(!a.dirty_unasked && rect_is_empty(a.dirty));
+        assert_eq!(a.ui_refreshes_since_full, 1);
+        sent("1");
+        // something asked for (a tap, a page turn): no hint
+        app_invalidate(&mut a, other, RefreshMode::Ui);
+        assert!(!a.dirty_unasked);
+        app_flush(&mut a);
+        sent("0");
+        // the two in one flush, in either order: an asked one, no hint
+        for asked_first in [false, true] {
+            if asked_first {
+                app_invalidate(&mut a, other, RefreshMode::Ui);
+            }
+            app_invalidate_unasked(&mut a, r);
+            app_invalidate_filling(&mut a, r);
+            if !asked_first {
+                app_invalidate(&mut a, other, RefreshMode::Ui);
+            }
+            assert!(!a.dirty_unasked && !a.dirty_filling && a.dirty == rect_union(r, other));
+            app_flush(&mut a);
+            sent("0");
+        }
+        // the 30th: a timed redraw is the cleaning Full, as before, and the Full goes without the hint; a filling
+        // refresh stays a Ui and has it
+        a.ui_refreshes_since_full = 29;
+        app_invalidate_unasked(&mut a, r);
+        app_flush(&mut a);
+        assert_eq!(a.ui_refreshes_since_full, 0, "promoted");
+        sent("0");
+        a.ui_refreshes_since_full = 29;
+        app_invalidate_filling(&mut a, r);
+        app_flush(&mut a);
+        assert_eq!(a.ui_refreshes_since_full, 30, "never promoted");
+        sent("1");
+        // a fast refresh asked for after it (a stroke's): something asked for, no hint
+        app_invalidate_unasked(&mut a, r);
+        app_invalidate(&mut a, r, RefreshMode::Fast);
+        assert!(!a.dirty_unasked, "anything asked for takes it away");
+        app_flush(&mut a);
+        sent("0");
+        // the app's own repaint (a toast shown or hidden, self_dirty) flushed with it: no hint
+        a.ui_refreshes_since_full = 0;
+        app_invalidate_filling(&mut a, r);
+        with(|s| s.self_dirty = other);
+        app_flush(&mut a);
+        assert!(!a.dirty_unasked && rect_is_empty(with(|s| s.self_dirty)));
+        assert_eq!(a.ui_refreshes_since_full, 1, "a Ui");
+        sent("0");
+        // nothing of it off the screen
+        app_invalidate_unasked(&mut a, Rect { x: -500, y: 0, w: 100, h: 100 });
+        assert!(!a.dirty_unasked && rect_is_empty(a.dirty));
+        canvas_free(&mut a.screen);
+    }
+
+    /// The hint goes to the platform only with the present it is for (display_unasked right before display_present,
+    /// in app_flush and nowhere else), so none is ever left with the platform for a later present. A flush with
+    /// nothing to send says nothing: the settle of a solid word that finds the panel showing the page already
+    /// invalidates nothing (editor.rs settle_solid, Ink edges at Solid), and a refresh sent straight to the display
+    /// after it (a tap's pressed look) goes without the hint. A flush held back (the pen down on an action, or
+    /// asleep) says nothing either, and keeps the word with what waits, for that present.
+    #[test]
+    fn the_hint_goes_only_with_its_own_present() {
+        let mut a = notice_app();
+        let r = Rect { x: 100, y: 500, w: 400, h: 300 };
+        let other = Rect { x: 900, y: 900, w: 50, h: 50 };
+        let sent = |want: &str| {
+            if let Some(got) = unasked_sent() {
+                assert_eq!(got, want);
+            }
+        };
+        let _ = unasked_sent();
+        // a widget's timed redraw goes out with the hint; a flush with nothing to send after it says nothing, and
+        // a tap's pressed look, sent straight to the display, goes without
+        app_invalidate_unasked(&mut a, r);
+        app_flush(&mut a);
+        sent("1");
+        app_flush(&mut a);
+        app_press_feedback(&mut a, other);
+        sent("0");
+        // held back while the pen is down on an action: nothing sent, nothing said, and the word waits with the
+        // rect; a pressed look meanwhile goes without it, and the redraw's own present has it
+        for held in ["pen", "asleep"] {
+            app_invalidate_unasked(&mut a, r);
+            (a.pen_action_down, a.asleep) = (held == "pen", held == "asleep");
+            app_flush(&mut a);
+            assert!(a.dirty_unasked && a.dirty == r, "{held}: it waits");
+            app_press_feedback(&mut a, other);
+            sent("0");
+            (a.pen_action_down, a.asleep) = (false, false);
+            app_flush(&mut a);
+            assert!(!a.dirty_unasked && rect_is_empty(a.dirty), "{held}: sent");
+            sent("1");
+            app_press_feedback(&mut a, other);
+            sent("0");
+        }
+        canvas_free(&mut a.screen);
     }
 
     /// Shown at the next flush; drawn again only for a new text, at most once every 2 s; none of it counted
@@ -4179,6 +4521,77 @@ mod tests {
         assert!(import > 250 && import <= 600_000 / NOTICE_EVERY_MS + 1, "{import}");
         NOTICE_CLOCK.with(|c| c.set(None));
     }
+
+    // ---- the actions a device does not offer (actions.rs, action_offered) ----
+
+    /// Where the device's system owns sleep the sleep screen is the page, whatever settings.ini says (a mode 2
+    /// left there would hand the screen to a system that takes nothing).
+    #[test]
+    fn the_sleep_screen_is_the_page_where_the_system_owns_sleep() {
+        let mut a = App::default();
+        test_services(Some(Services::without("sleep")));
+        for mode in 0..4 {
+            a.settings.sleep_mode = mode;
+            assert_eq!(sleep_mode(&a), 0, "stored {mode}");
+        }
+        a.native_pin = true;
+        assert_eq!(sleep_mode(&a), 0, "native PIN");
+        a.native_pin = false;
+        test_services(None);
+        for mode in [0, 1, 3] {
+            a.settings.sleep_mode = mode;
+            assert_eq!(sleep_mode(&a), mode, "stored {mode}");
+        }
+    }
+
+    /// A binding written by hand for an action the lists leave out: Sleep now, Sleep screen, Sleep after without
+    /// sleep, Bluetooth controller without pairing and Update channel without updates do nothing, and Sleep now
+    /// never marks Grimoire asleep. The light's say why: no front light, or no warmth to it.
+    #[test]
+    fn actions_not_offered_do_nothing_when_bound_by_hand() {
+        let root = std::env::temp_dir().join(format!("grimoire-not-offered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut a = notice_app();
+        settings_default(&mut a.settings);
+        a.settings.sleep_minutes = 5;
+        let before = a.settings;
+        test_services(Some(Services::without("sleep,pairing,updates")));
+        for action in [SHORTCUT_SLEEP, SHORTCUT_SLEEP_SCREEN, SHORTCUT_SLEEP_AFTER, SHORTCUT_UPDATE_CHANNEL] {
+            assert!(app_global_action(&mut a, action, ActionSrc::Key), "{}", action_label(action));
+        }
+        assert!(app_global_action(&mut a, SHORTCUT_BLUETOOTH_CONTROLLER, ActionSrc::Touch));
+        assert!(!a.asleep && !a.sleep_requested && !a.toast_visible);
+        assert_eq!(
+            (a.settings.sleep_mode, a.settings.sleep_minutes, a.settings.updates, a.settings.controller),
+            (before.sleep_mode, before.sleep_minutes, before.updates, before.controller)
+        );
+        // With the services they act, as on the Kindle.
+        test_services(None);
+        assert!(app_global_action(&mut a, SHORTCUT_SLEEP_SCREEN, ActionSrc::Key));
+        assert!(app_global_action(&mut a, SHORTCUT_SLEEP_AFTER, ActionSrc::Key));
+        assert!(app_global_action(&mut a, SHORTCUT_UPDATE_CHANNEL, ActionSrc::Key));
+        assert_eq!((a.settings.sleep_mode, a.settings.sleep_minutes, a.settings.updates), (1, 10, 1));
+
+        // The light: none at all (the host's build), else one without warmth, then one with.
+        if !light_available() {
+            for action in [SHORTCUT_LIGHT_UP, SHORTCUT_WARMTH_DOWN] {
+                assert!(app_global_action(&mut a, action, ActionSrc::Key));
+                assert_eq!(a.toast.as_str(), "Front light controls are not available here.");
+            }
+        } else {
+            test_light_cached(10, -1);
+            assert!(app_global_action(&mut a, SHORTCUT_WARMTH_UP, ActionSrc::Key));
+            assert_eq!(a.toast.as_str(), "This Kindle has no warmth control.");
+            assert_eq!(light_cached(), (10, -1));
+            assert!(app_global_action(&mut a, SHORTCUT_LIGHT_UP, ActionSrc::Key));
+            assert_eq!(a.toast.as_str(), "Light 11 of 24");
+            test_light_cached(-1, -1);
+            assert!(app_global_action(&mut a, SHORTCUT_WARMTH_UP, ActionSrc::Key));
+            assert_eq!(a.toast.as_str(), "Light not ready.");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 /// The existing screen lifecycle applied after a language or theme change.
 pub fn app_relayout(a: &mut App) {
@@ -4226,6 +4639,14 @@ pub fn app_toggle_controller(a: &mut App) {
 /// Settings actions shared by the editor and Library. Callers apply their modal/stroke guards.
 pub fn app_global_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
     if !(SHORTCUT_INVERT..=SHORTCUT_UPDATE_CHANNEL).contains(&action) || action_sources(action) & src.mask() == 0 { return false; }
+    let light_step = matches!(action, SHORTCUT_LIGHT_DOWN | SHORTCUT_LIGHT_UP | SHORTCUT_WARMTH_DOWN | SHORTCUT_WARMTH_UP);
+    if !light_step && !action_offered(action) {
+        // A binding written by hand (shortcuts.ini, gestures.ini) for an action the lists leave out here
+        // (actions.rs, action_offered): it does nothing (the light's say why, below). Sleep now would mark
+        // Grimoire asleep on a screen that stays awake, with pen and touch set aside until the system
+        // sleeps and wakes.
+        return true;
+    }
     let mut msg = String::new();
     let mut relayout = false;
     match action {
@@ -4237,7 +4658,19 @@ pub fn app_global_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
         }
         SHORTCUT_LIGHT_DOWN | SHORTCUT_LIGHT_UP | SHORTCUT_WARMTH_DOWN | SHORTCUT_WARMTH_UP => {
             let warm = action == SHORTCUT_WARMTH_DOWN || action == SHORTCUT_WARMTH_UP;
+            if !light_available() {
+                // TRANSLATORS: also a toast, when a light or warmth action bound by hand is used on a
+                // device without a front light; 1700 px at 44 px.
+                app_toast(a, tr("Front light controls are not available here."), 2000);
+                return true;
+            }
             let (light, warmth) = light_cached();
+            if warm && light >= 0 && warmth < 0 {
+                // TRANSLATORS: also a toast, when Warmth down or up (a key or gesture) is used on a front
+                // light without warmth; 1700 px at 44 px.
+                app_toast(a, tr("This Kindle has no warmth control."), 2000);
+                return true;
+            }
             let level = if warm { warmth } else { light };
             if level < 0 {
                 // TRANSLATORS: light action before its cached level is known; toast, 1700 px at 44 px.
@@ -4326,8 +4759,10 @@ pub fn app_global_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
         }
         SHORTCUT_UPDATE_CHANNEL => {
             a.settings.updates = (a.settings.updates + 1) % 3;
+            // In the order settings.ini keeps them (store.rs `updates`: 1 stable, 2 preview), which
+            // Settings > Updates reads too (library.rs `upd_preview`).
             // TRANSLATORS: update channels, used in a toast with Update channel: %s; 1700 px at 44 px.
-            const CHANNELS: [&str; 3] = [n_("Automatic"), n_("Preview"), n_("Stable")];
+            const CHANNELS: [&str; 3] = [n_("Automatic"), n_("Stable"), n_("Preview")];
             // TRANSLATORS: selected update channel, %s is its name; toast, 1700 px at 44 px bold.
             msg = cformat!(tr("Update channel: %s"), tr(CHANNELS[a.settings.updates as usize]));
         }
