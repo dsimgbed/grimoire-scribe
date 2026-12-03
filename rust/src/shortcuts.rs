@@ -131,14 +131,15 @@ macro_rules! scheme_everywhere {
         "# Everywhere\nkey.Escape=back\nkey.Ctrl+s=save\n"
     };
 }
+// The picker's fifth pen on key 5 is `pen5`: the fineliner through 2.3.0-beta.1, the Ink pen since.
 macro_rules! scheme_library_and_page {
-    () => {
+    ($pen5:literal) => {
         concat!(
             "# The Library\n",
             "key.Ctrl+n=new-notebook\nkey.Ctrl+f=new-folder\nkey.s=share\nkey.o=settings\n",
             "# A notebook page. 1 to 9: the tool picker's pens in its order, left to right and down; 0 and E: the eraser.\n",
             "key.1=tool:pencil\nkey.2=tool:mech\nkey.3=tool:charcoal\nkey.4=tool:ballpoint\n",
-            "key.5=tool:fineliner\nkey.6=tool:marker\nkey.7=tool:fountain\nkey.8=tool:calligraphy\n",
+            "key.5=tool:", $pen5, "\nkey.6=tool:marker\nkey.7=tool:fountain\nkey.8=tool:calligraphy\n",
             "key.9=tool:highlighter\nkey.0=tool:eraser\nkey.e=tool:eraser\nkey.w=white\n",
             "key.Ctrl+z=undo\nkey.Ctrl+Shift+z=redo\nkey.Ctrl+y=redo\n",
             "key.Left=previous-page\nkey.Right=next-page\nkey.PageUp=previous-page\nkey.PageDown=next-page\n",
@@ -174,16 +175,17 @@ macro_rules! scheme_size_keys {
     };
 }
 // The starter map below its first line, which names the menu (a macro, as concat! reads only literals). A page's
-// lines that a later starter adds come after the page's own: `page` (none for the starters before 2.2).
+// lines that a later starter adds come after the page's own: `page` (none for the starters before 2.2). Key 5's pen
+// is `pen5` (scheme_library_and_page): the fineliner when not given, as every starter before 2.3.0-beta.2 had it.
 macro_rules! starter_body {
-    ($($page:tt)*) => {
+    (pen5 = $pen5:literal; $($page:tt)*) => {
         concat!(
             "# key.NAME or key.Ctrl+NAME=ACTION (an Apple keyboard's Cmd is Ctrl here); codeN is a Linux evdev key code;\n",
             "# pad.NUMBER is a Linux evdev gamepad button code.\n",
             "# A key may have one action in each place (the Library, a notebook page, the Pages view, the Graph,\n",
             "# Pen feel): each action acts in its own places (docs/SHORTCUTS.md).\n",
             scheme_everywhere!(),
-            scheme_library_and_page!(),
+            scheme_library_and_page!($pen5),
             $($page)*
             scheme_zoom_pages_graph!(),
             "# Generic evdev gamepad defaults; controllers may report different codes.\n",
@@ -193,6 +195,9 @@ macro_rules! starter_body {
             dpad_lines!(),
         )
     };
+    ($($page:tt)*) => {
+        starter_body!(pen5 = "fineliner"; $($page)*)
+    };
 }
 // Its first line, naming the menu as 2.0.0-beta.2 has it, Settings > Shortcuts (the owner's ruling of 2026-11-04).
 macro_rules! starter_head {
@@ -201,8 +206,9 @@ macro_rules! starter_head {
     };
 }
 /// The Kindle's starter shortcuts.ini (written when shortcuts are first enabled, and read in memory with no
-/// file): the scheme for a paired keyboard with the size keys (2.2), and the controller's lines.
-const DEFAULTS: &str = concat!(starter_head!(), starter_body!(scheme_size_keys!(),));
+/// file): the scheme for a paired keyboard with the size keys (2.2), the Ink pen on key 5 (2.3.0-beta.2), and the
+/// controller's lines.
+const DEFAULTS: &str = concat!(starter_head!(), starter_body!(pen5 = "inkpen"; scheme_size_keys!(),));
 
 /// The starter map: what a missing shortcuts.ini reads as, and what Enable shortcuts writes.
 pub fn shortcuts_starter() -> &'static str {
@@ -213,9 +219,9 @@ pub fn shortcuts_starter() -> &'static str {
 /// and rust/src/shortcuts.rs): the Kindle's of 1.1.0, of 1.2.0 (the D-pad), of 2.0.0 (Settings >
 /// Controller, the picker's order), of the 2.0.0-beta.2 builds before Settings > Shortcuts (the keyboard
 /// scheme, its first line naming "Settings > Controller and keys") and of the builds from then to 2.1 (before
-/// the size keys). Such a file nobody edited is replaced by this build's starter map at the next start
-/// (shortcuts_upgrade_starter); any other is kept.
-const OLD_STARTERS: [&str; 5] = [
+/// the size keys) and of 2.2 to 2.3.0-beta.1 (before the Ink pen). Such a file nobody edited is replaced by this
+/// build's starter map at the next start (shortcuts_upgrade_starter); any other is kept.
+const OLD_STARTERS: [&str; 6] = [
     concat!(
         "# Grimoire shortcuts. Enable in Settings > Shortcuts. Reload there after editing.\n",
         "# key.NAME or key.Ctrl+NAME; pad.NUMBER is a Linux evdev gamepad button code.\n",
@@ -246,10 +252,14 @@ const OLD_STARTERS: [&str; 5] = [
         starter_body!(),
     ),
     OLD_KINDLE_STARTER_2_1,
+    OLD_KINDLE_STARTER_2_2,
 ];
 /// The Kindle's starter map from Settings > Shortcuts (2.0.0-beta.2) to 2.1, before the size keys (live-keys.ini's
 /// starter of those builds came from it).
 pub(crate) const OLD_KINDLE_STARTER_2_1: &str = concat!(starter_head!(), starter_body!());
+/// The Kindle's starter map from 2.2 (the size keys) to 2.3.0-beta.1, the fineliner on key 5 (live-keys.ini's
+/// starter of those builds came from it).
+pub(crate) const OLD_KINDLE_STARTER_2_2: &str = concat!(starter_head!(), starter_body!(scheme_size_keys!(),));
 /// The Kindle's starter map from 2.0.0-beta.1 until this build (live-keys.ini's earlier starter came from it).
 pub(crate) const OLD_KINDLE_STARTER_2_0: &str = concat!(
     "# Grimoire shortcuts. Enable in Settings > Controller. Reload there after editing.\n",

@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Grimoire 1.0.0-beta\n"
 "Report-Msgid-Bugs-To: https://github.com/ganten1998/grimoire-scribe/issues\n"
-"POT-Creation-Date: 2026-11-17 14:38-0600\n"
+"POT-Creation-Date: 2026-11-30 08:19-0600\n"
 "PO-Revision-Date: 2026-10-20 08:02-0500\n"
 "Last-Translator: draft\n"
 "Language-Team: Spanish\n"
@@ -25,42 +25,11 @@ msgstr ""
 msgid "unreleased"
 msgstr "sin publicar"
 
-#. TRANSLATORS: the What's new card's title (520 px at 44 px in bold), and the title of Read all's
-#. list of every version's notes and of a version's notes that have no title of their own (the
-#. sheet's title type): what this version brings.
-#: rust/src/about.rs
+#. TRANSLATORS: the title of the What's new screen (the Settings frame's title type): every
+#. version's notes, with the versions down the left.
+#: rust/src/about.rs rust/src/library.rs
 msgid "What's new"
 msgstr "Novedades"
-
-#. TRANSLATORS: What's new's button that closes it, on the card, on Read all's list and on a
-#. version's notes (a word under an icon, at 34 px: 200 px). What's new opens by itself once after
-#. every update and from the bat in the Library's top bar; this only closes it until then (it is
-#. not "never again").
-#: rust/src/about.rs
-msgctxt "what's new"
-msgid "Dismiss"
-msgstr "Descartar"
-
-#. TRANSLATORS: the What's new card's button to the list of every version's notes (330 px at 44 px
-#. in bold).
-#: rust/src/about.rs
-msgid "Read all"
-msgstr "Leer todo"
-
-#. TRANSLATORS: What's new: the button on a version's notes back to the list of every
-#. version's notes (Read all), at the left of the sheet's foot (a word under an icon, at 34 px:
-#. 300 px).
-#. TRANSLATORS: the Templates sheet's button back to the papers, under its icon (348 px at
-#. 34 px).
-#: rust/src/about.rs rust/src/tplsheet.rs
-msgid "Back"
-msgstr "Volver"
-
-#. TRANSLATORS: What's new's list of versions (Read all): the mark beside the version running,
-#. white on a black box in its row (34 px in bold: at most 360 px).
-#: rust/src/about.rs
-msgid "This version"
-msgstr "Esta versión"
 
 #: rust/src/actions.rs
 msgid "Previous / next tool"
@@ -193,8 +162,8 @@ msgstr "Estilográfica"
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
-msgid "Fineliner"
-msgstr "Marcador fino"
+msgid "Ink pen"
+msgstr "Pluma de tinta"
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
@@ -219,11 +188,11 @@ msgstr "Deshacer"
 msgid "Redo"
 msgstr "Rehacer"
 
-#: rust/src/actions.rs
+#: rust/src/actions.rs rust/src/widgetpkgui.rs
 msgid "Previous page"
 msgstr "Página anterior"
 
-#: rust/src/actions.rs
+#: rust/src/actions.rs rust/src/widgetpkgui.rs
 msgid "Next page"
 msgstr "Página siguiente"
 
@@ -288,7 +257,7 @@ msgid "Fold the toolbar"
 msgstr "Plegar la barra de herramientas"
 
 #. TRANSLATORS: the share index's heading over the notebooks in no folder.
-#: rust/src/actions.rs rust/src/httpd.rs
+#: rust/src/actions.rs rust/src/httpd.rs rust/src/library.rs
 msgid "Library"
 msgstr "Biblioteca"
 
@@ -508,7 +477,7 @@ msgstr "Cuaderno nuevo"
 
 #. TRANSLATORS: (the keyboard shortcuts lists, about 1100 px at 44 px in bold) Ctrl+F in the Library: a new
 #. folder's name keyboard, as the top bar's Folder button.
-#: rust/src/actions.rs
+#: rust/src/actions.rs rust/src/library.rs
 msgid "New folder"
 msgstr "Carpeta nueva"
 
@@ -520,7 +489,7 @@ msgstr "Compartir"
 
 #. TRANSLATORS: (the keyboard shortcuts lists, about 1100 px at 44 px in bold) O in the Library: the
 #. Settings sheet, as the top bar's Settings button.
-#: rust/src/actions.rs rust/src/library.rs
+#: rust/src/actions.rs rust/src/library.rs rust/src/quick.rs
 msgid "Settings"
 msgstr "Ajustes"
 
@@ -875,6 +844,19 @@ msgstr "Página dañada sustituida por una en blanco (detalles en %s)"
 msgid "Couldn't save shortcuts.ini"
 msgstr "No se pudo guardar shortcuts.ini"
 
+#. TRANSLATORS: also a toast, when a light or warmth action bound by hand is used on a
+#. device without a front light; 1700 px at 44 px.
+#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "Front light controls are not available here."
+msgstr "Los controles de la luz frontal no están disponibles aquí."
+
+#. TRANSLATORS: also a toast, when Warmth down or up (a key or gesture) is used on a front
+#. light without warmth; 1700 px at 44 px.
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "This Kindle has no warmth control."
+msgstr "Este Kindle no tiene control de calidez."
+
 #. TRANSLATORS: light action before its cached level is known; toast, 1700 px at 44 px.
 #: rust/src/app.rs
 msgid "Light not ready."
@@ -996,21 +978,28 @@ msgstr "Reposo tras: %s"
 msgid "Automatic"
 msgstr "Automático"
 
+#: rust/src/app.rs rust/src/library.rs
+msgid "Stable"
+msgstr "Estable"
+
 #. TRANSLATORS: Settings > Updates, the branch the switch is on: Preview gets betas and releases,
 #. Stable only releases.
 #: rust/src/app.rs rust/src/library.rs
 msgid "Preview"
 msgstr "Beta"
 
-#: rust/src/app.rs rust/src/library.rs
-msgid "Stable"
-msgstr "Estable"
-
 #. TRANSLATORS: selected update channel, %s is its name; toast, 1700 px at 44 px bold.
 #: rust/src/app.rs
 #, c-format
 msgid "Update channel: %s"
 msgstr "Canal de actualizaciones: %s"
+
+#. TRANSLATORS: a toast: the app uses a call of Grimoire's that this version does not have (%s is the
+#. call's name, such as grimoire_kit.row).
+#: rust/src/apphost.rs
+#, c-format
+msgid "This app needs a newer Grimoire (%s)."
+msgstr "Esta app necesita una versión más reciente de Grimoire (%s)."
 
 #. TRANSLATORS: (also) a toast (one line of about 1000 px at 44 px in bold): the picture picked for Use as
 #. template, Use as photo or a sheet's From a file... is bigger than Grimoire takes as a template or a photo,
@@ -1047,6 +1036,23 @@ msgstr "Ruta demasiado larga."
 #: rust/src/bgwork_copy.rs
 msgid "Couldn't copy file. Is the storage full?"
 msgstr "No se pudo copiar el archivo. ¿Está lleno el almacenamiento?"
+
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) when Empty trash deleted nothing because it
+#. could not work on the trash (it could not be written, or another Empty trash was at work on it). One line
+#. of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+msgid "Couldn't empty the trash."
+msgstr "No se pudo vaciar la papelera."
+
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) once Empty trash has ended: %d is how many
+#. entries of the trash were deleted for good, %s the space that freed ("Deleted 12 entries, freed 3.4 MB."). One
+#. line of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+#, c-format
+msgid "Deleted %d entry, freed %s."
+msgid_plural "Deleted %d entries, freed %s."
+msgstr[0] "Se borró %d elemento; espacio liberado: %s."
+msgstr[1] "Se borraron %d elementos; espacio liberado: %s."
 
 #: rust/src/bgwork_template.rs
 msgid "Templates for Grimoire"
@@ -1157,6 +1163,8 @@ msgstr "Importar un PDF o imágenes"
 
 #. TRANSLATORS: (also) the title of the file picker the Templates and Photos sheets' From a file... tile
 #. opens, to pick a picture to copy in (the Library's header, about 1400 px at 56 px).
+#. TRANSLATORS: the folder picture sheet's button (348 px at 44 px inside Gothic's carved line): the file picker
+#. over it, for a picture anywhere on the Kindle to copy into grimoire/photos/.
 #. TRANSLATORS: New notebook's button (348 px at 44 px, or 34 px, or two lines of that): it opens the file picker
 #. to make a notebook of a PDF or a folder of pictures anywhere on the Kindle.
 #. TRANSLATORS: (also) the last tile of the Templates and Photos sheets, under its picture (a tile of about 250
@@ -1250,6 +1258,7 @@ msgid "Couldn't restore."
 msgstr "No se pudo restaurar."
 
 #. TRANSLATORS: a file's size in kilobytes, in the file picker's rows and cards (small text).
+#. TRANSLATORS: (also) Empty trash's question and its toast, for a size of nothing: "0 KB".
 #: rust/src/browser.rs
 #, c-format
 msgid "%d KB"
@@ -1273,7 +1282,7 @@ msgstr "%.1f GB"
 msgid "Free: %s of %s"
 msgstr "Libre: %s de %s"
 
-#: rust/src/browser.rs rust/src/notebookpicker.rs
+#: rust/src/browser.rs rust/src/library.rs rust/src/notebookpicker.rs
 msgid "Notebooks"
 msgstr "Cuadernos"
 
@@ -1361,7 +1370,7 @@ msgid "Waiting"
 msgstr "En espera"
 
 #. TRANSLATORS: a row of the Import place: this file became a notebook.
-#: rust/src/browser.rs
+#: rust/src/browser.rs rust/src/packagestore.rs
 msgid "Imported"
 msgstr "Importado"
 
@@ -1387,6 +1396,12 @@ msgstr "Cancelar"
 msgid "Go to"
 msgstr "Ir a"
 
+#. TRANSLATORS: the title of the question Files' Trash asks before Empty trash deletes its entries for good
+#. (the sheet's title, at most about 1400 px at 56 px in bold).
+#: rust/src/browser.rs
+msgid "Empty the trash?"
+msgstr "¿Vaciar la papelera?"
+
 #. TRANSLATORS: in Files too, the answers to the question before a file or folder of Grimoire's own folders
 #. is deleted: into the trash folder on the Kindle's storage (%s), from where Files' Trash can put it back,
 #. or keep it (1470 px at 44 px in bold).
@@ -1395,7 +1410,7 @@ msgstr "Ir a"
 msgid "Delete (moves it to %s)"
 msgstr "Borrar (lo mueve a %s)"
 
-#: rust/src/browser.rs rust/src/library.rs
+#: rust/src/browser.rs rust/src/library.rs rust/src/packagestore.rs
 msgid "Keep it"
 msgstr "Conservarlo"
 
@@ -1509,6 +1524,23 @@ msgstr "Movido a %s"
 msgid "Restored to %s."
 msgstr "Restaurado en %s."
 
+#. TRANSLATORS: Files' Trash: the chip on its path bar (one or two words of at most about 400 px at 34 px in
+#. bold), and the first answer of the question it opens (1470 px at 44 px in bold): every entry the Trash
+#. lists is deleted for good, it cannot be restored.
+#: rust/src/browser.rs
+msgid "Empty trash"
+msgstr "Vaciar papelera"
+
+#. TRANSLATORS: Files' Trash: the line under the title of the question Empty trash asks (on two lines at most
+#. of about 1400 px at 44 px): %d is how many entries it lists, %s their size ("12 entries (3.4 MB) will be
+#. deleted for good."); they cannot be restored after.
+#: rust/src/browser.rs
+#, c-format
+msgid "%d entry (%s) will be deleted for good."
+msgid_plural "%d entries (%s) will be deleted for good."
+msgstr[0] "%d elemento (%s) se borrará para siempre."
+msgstr[1] "%d elementos (%s) se borrarán para siempre."
+
 #. TRANSLATORS: the file picker's top line when the Kindle has under 200 MB free (one line, about 800 px at 44 px).
 #: rust/src/browser.rs
 msgid "Kindle storage nearly full."
@@ -1520,17 +1552,25 @@ msgstr "Almacenamiento del Kindle casi lleno."
 msgid "Showing the first %d."
 msgstr "Se muestran los primeros %d."
 
-#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px, centred).
-#: rust/src/browser.rs
-msgid "Nothing here to use."
-msgstr "Nada que usar aquí."
-
 #. TRANSLATORS: between the Library's page buttons (1320 px at 44 px).
+#. TRANSLATORS: between the home's page buttons, as before (1320 px at 44 px).
 #. TRANSLATORS: (also) between the Templates sheet's page buttons, in bold: 440 px at 44 px.
 #: rust/src/browser.rs rust/src/library.rs rust/src/tplsheet.rs
 #, c-format
 msgid "Page %d of %d"
 msgstr "Página %d de %d"
+
+#. TRANSLATORS: Files' Trash with no entry in it (after Empty trash, or before anything was deleted): one
+#. line, 44 px in bold, centred, at most about 1400 px.
+#: rust/src/browser.rs
+msgid "The trash is empty."
+msgstr "La papelera está vacía."
+
+#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px,
+#. centred).
+#: rust/src/browser.rs
+msgid "Nothing here to use."
+msgstr "Nada que usar aquí."
 
 #. TRANSLATORS: Files' Sort chip on its path bar while the newest files come first (one word of about
 #. 220 px at 34 px in bold; a tap sorts by size, the largest first).
@@ -1597,11 +1637,22 @@ msgstr "Nombre"
 msgid "Loading..."
 msgstr "Cargando..."
 
+#. TRANSLATORS: the staying notice while Empty trash deletes the entries of Files' Trash for good (one line,
+#. about 700 px at 44 px).
+#: rust/src/browser.rs
+msgid "Emptying the trash..."
+msgstr "Vaciando la papelera..."
+
 #. TRANSLATORS: the staying notice while Files makes the previews of the files on screen in its Covers view
 #. (one line, about 700 px at 44 px).
 #: rust/src/browser.rs
 msgid "Making previews..."
 msgstr "Creando vistas previas..."
+
+#: rust/src/brush.rs
+msgctxt "tool"
+msgid "Fineliner"
+msgstr "Marcador fino"
 
 #: rust/src/brush.rs
 msgctxt "tool"
@@ -1733,48 +1784,29 @@ msgstr "Lápiz listo."
 msgid "Calibration saved"
 msgstr "Calibración guardada"
 
-#. TRANSLATORS: the Clock settings page's row for how large the clock and battery on a notebook page
-#. are, which a tap moves to the next size. Two lines of about 365 px at 34 px.
+#. TRANSLATORS: the Status bar settings page's row for how large the shared status bar is, which a
+#. tap moves to the next size. Two lines of about 365 px at 34 px.
 #: rust/src/dispmenu.rs
-msgid "Clock size: small"
-msgstr "Tamaño del reloj: pequeño"
+msgid "Size: small"
+msgstr "Tamaño: pequeño"
 
 #: rust/src/dispmenu.rs
-msgid "Clock size: medium"
-msgstr "Tamaño del reloj: mediano"
+msgid "Size: medium"
+msgstr "Tamaño: mediano"
 
 #: rust/src/dispmenu.rs
-msgid "Clock size: large"
-msgstr "Tamaño del reloj: grande"
-
-#. TRANSLATORS: the Clock settings page's row under the clock's size: which corner of a notebook page
-#. the clock and battery sit in, which a tap moves to the next (clockwise). Two lines of about 365 px
-#. at 34 px.
-#: rust/src/dispmenu.rs
-msgid "Clock corner: top left"
-msgstr "Esquina del reloj: arriba a la izquierda"
-
-#: rust/src/dispmenu.rs
-msgid "Clock corner: top right"
-msgstr "Esquina del reloj: arriba a la derecha"
-
-#: rust/src/dispmenu.rs
-msgid "Clock corner: bottom right"
-msgstr "Esquina del reloj: abajo a la derecha"
-
-#: rust/src/dispmenu.rs
-msgid "Clock corner: bottom left"
-msgstr "Esquina del reloj: abajo a la izquierda"
+msgid "Size: large"
+msgstr "Tamaño: grande"
 
 #. TRANSLATORS: Live view's slider in the browser, under Warmth: the picture's light from dim
 #. to full, this browser's own (the Kindle's light is unchanged). About 12 characters.
-#: rust/src/dispmenu.rs rust/src/httpd.rs
+#: rust/src/dispmenu.rs rust/src/httpd.rs rust/src/quick.rs
 msgid "Brightness"
 msgstr "Brillo"
 
 #. TRANSLATORS: Live view's slider in the browser: the picture's light from white to warm,
 #. following the Kindle's front light warmth until it is moved ("As on the Kindle" again).
-#: rust/src/dispmenu.rs rust/src/httpd.rs
+#: rust/src/dispmenu.rs rust/src/httpd.rs rust/src/quick.rs
 msgid "Warmth"
 msgstr "Calidez"
 
@@ -1799,28 +1831,33 @@ msgstr "Fijar esta página"
 msgid "Sleep settings"
 msgstr "Ajustes de reposo"
 
-#. TRANSLATORS: the row that opens the clock settings' page: the clock and battery on a
-#. notebook page.
+#. TRANSLATORS: the row that opens the status bar's page: its size and its 12-hour clock.
 #: rust/src/dispmenu.rs rust/src/settingsmenu.rs
-msgid "Clock settings"
-msgstr "Ajustes del reloj"
-
-#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
-#: rust/src/dispmenu.rs
-msgid "Front light controls are not available here."
-msgstr "Los controles de la luz frontal no están disponibles aquí."
+msgid "Status bar"
+msgstr "Barra de estado"
 
 #: rust/src/dispmenu.rs
-msgid "This Kindle has no warmth control."
-msgstr "Este Kindle no tiene control de calidez."
+msgid "Auto brightness (follow the room's light)"
+msgstr "Brillo automático (según la luz ambiente)"
 
 #: rust/src/dispmenu.rs
 msgid "Sideways, show the whole page"
 msgstr "De lado, ver la página entera"
 
+#. TRANSLATORS: the Sleep settings page's one row on a device whose system owns sleep (its
+#. own timer and sleep picture): on keeps the screen from sleeping while Grimoire is open
+#. (Sleep after: never), off leaves it to the device. About 1500 px at 44 px, beside its switch.
+#: rust/src/dispmenu.rs
+msgid "Keep the screen on while Grimoire is open"
+msgstr "Mantener la pantalla encendida mientras Grimoire está abierto"
+
 #: rust/src/dispmenu.rs
 msgid "Sleep screen: Kindle PIN (native unlock)"
 msgstr "Al dormir: PIN del Kindle (desbloqueo nativo)"
+
+#: rust/src/dispmenu.rs
+msgid "Hide status bar inside Notebooks"
+msgstr "Ocultar la barra de estado en los cuadernos"
 
 #: rust/src/dispmenu.rs
 msgid "Display time as 12 hour"
@@ -1932,6 +1969,15 @@ msgstr "Portaminas"
 msgctxt "tool"
 msgid "Calligraphy"
 msgstr "Caligrafía"
+
+#. TRANSLATORS: the widget popup's title, beside the toolbar's Widgets button.
+#: rust/src/editor.rs rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Widgets"
+msgstr "Widgets"
+
+#: rust/src/editor.rs
+msgid "Manage widgets..."
+msgstr "Gestionar widgets..."
 
 #: rust/src/editor.rs
 msgid "Smart shapes: On"
@@ -2133,7 +2179,7 @@ msgstr "No se pudo deshacer: páginas en uso."
 msgid "Couldn't redo."
 msgstr "No se pudo rehacer."
 
-#: rust/src/editor.rs
+#: rust/src/editor.rs rust/src/library.rs
 msgid "Couldn't read notebooks."
 msgstr "No se pudieron leer los cuadernos."
 
@@ -2330,9 +2376,15 @@ msgctxt "eraser"
 msgid "Whole strokes"
 msgstr "Trazos enteros"
 
-#. TRANSLATORS: in a toast (about 1700 px at 44 px in bold, or two lines): a template picked
-#. on the Templates sheet could not become the page's paper (or the new notebook's); %s is
-#. the log file that says why.
+#. TRANSLATORS: the staying notice while a notebook's page is drawn as the open page's template (the
+#. Templates sheet's From a notebook..., issue #195): a few seconds on a dense page.
+#: rust/src/editor.rs
+msgid "Making template..."
+msgstr "Creando la plantilla..."
+
+#. TRANSLATORS: in a toast (about 1700 px at 44 px in bold, or two lines): a template picked on the Templates
+#. sheet (or a page of a notebook, issue #195) could not become the page's paper; %s is the log file that says
+#. why.
 #: rust/src/editor.rs rust/src/library.rs
 #, c-format
 msgid "Couldn't use template (see %s)."
@@ -3102,6 +3154,34 @@ msgctxt "key"
 msgid "space"
 msgstr "espacio"
 
+#: rust/src/library.rs rust/src/packagestore.rs
+msgid "Package Store"
+msgstr "Tienda de paquetes"
+
+#: rust/src/library.rs rust/src/mapview.rs rust/src/packagestore.rs
+msgid "All"
+msgstr "Todo"
+
+#: rust/src/library.rs
+msgid "Folders"
+msgstr "Carpetas"
+
+#: rust/src/library.rs
+msgid "Name (A-Z)"
+msgstr "Nombre (A-Z)"
+
+#: rust/src/library.rs
+msgid "Name (Z-A)"
+msgstr "Nombre (Z-A)"
+
+#: rust/src/library.rs
+msgid "Newest first"
+msgstr "Más recientes"
+
+#: rust/src/library.rs
+msgid "Oldest first"
+msgstr "Más antiguos"
+
 #: rust/src/library.rs
 #, c-format
 msgid "%d notebook"
@@ -3116,18 +3196,74 @@ msgid_plural "%d pages, %s"
 msgstr[0] "%d página, %s"
 msgstr[1] "%d páginas, %s"
 
+#. TRANSLATORS: the sheet a folder's menu opens (a row of 1470 px at 44 px in bold, Icon & picture...), where
+#. its card gets an icon or a picture: its title, about 1400 px at 56 px.
 #: rust/src/library.rs
-msgid "Exit"
-msgstr "Salir"
+msgid "Folder icon"
+msgstr "Icono de la carpeta"
 
-#. TRANSLATORS: the Library's top bar (see Exit): makes a new folder.
+#. TRANSLATORS: at the top of the folder icon sheet (%s: the folder's name): whose card is being changed.
 #: rust/src/library.rs
-msgid "Folder"
-msgstr "Carpeta"
+#, c-format
+msgid "Folder: %s"
+msgstr "Carpeta: %s"
+
+#. TRANSLATORS: the folder icon sheet's line about its picture, when it has none (about 1000 px at 34 px).
+#. TRANSLATORS: the folder icon sheet's button: its card goes back to the plain folder.
+#. TRANSLATORS: the folder picture sheet's button: its card goes back to the plain folder.
+#: rust/src/library.rs
+msgid "No picture"
+msgstr "Sin imagen"
+
+#. TRANSLATORS: the folder icon sheet's line about its picture (%s: its file name in grimoire/photos/).
+#: rust/src/library.rs
+#, c-format
+msgid "Picture: %s"
+msgstr "Imagen: %s"
+
+#. TRANSLATORS: the folder icon sheet's button (348 px at 44 px inside Gothic's carved line): the pictures its
+#. card can show.
+#: rust/src/library.rs
+msgid "Picture..."
+msgstr "Imagen..."
+
+#. TRANSLATORS: the sheet the folder icon sheet's Picture... button opens: the pictures in grimoire/photos/ its
+#. card can show (about 1400 px at 56 px).
+#: rust/src/library.rs
+msgid "Folder picture"
+msgstr "Imagen de la carpeta"
+
+#. TRANSLATORS: the folder picture sheet, with no picture there: where its pictures are copied in.
+#: rust/src/library.rs
+msgid "No pictures in grimoire/photos."
+msgstr "No hay imágenes en grimoire/photos."
+
+#. TRANSLATORS: the Templates sheet's button back to the papers, under its icon (348 px at
+#. 34 px).
+#: rust/src/library.rs rust/src/tplsheet.rs
+msgid "Back"
+msgstr "Volver"
+
+#. TRANSLATORS: a toast (about 1700 px at 44 px in bold) when a folder's icon or picture could not be saved.
+#. TRANSLATORS: a toast (about 1700 px at 44 px in bold) after a notebook's or a folder's menu row that
+#. leaves its pages out of the Graph of all notebooks, or shows them there again: the change could
+#. not be saved.
+#: rust/src/library.rs
+msgid "Couldn't save change."
+msgstr "No se pudo guardar el cambio."
 
 #: rust/src/library.rs
-msgid "New"
-msgstr "Nuevo"
+msgid "Show All"
+msgstr "Ver todo"
+
+#: rust/src/library.rs
+msgid "Sort"
+msgstr "Ordenar"
+
+#. TRANSLATORS: the home's search found nothing, above the hint under it.
+#: rust/src/library.rs
+msgid "No matches"
+msgstr "Sin resultados"
 
 #: rust/src/library.rs
 msgid "This folder is empty"
@@ -3137,9 +3273,15 @@ msgstr "Esta carpeta está vacía"
 msgid "No notebooks yet"
 msgstr "Aún no hay cuadernos"
 
+#. TRANSLATORS: under "No matches": what to do (change the search).
 #: rust/src/library.rs
-msgid "Tap New to start one."
-msgstr "Toca Nuevo para empezar uno."
+msgid "Try another search."
+msgstr "Prueba con otra búsqueda."
+
+#. TRANSLATORS: under the empty Library (or folder): the + button makes one.
+#: rust/src/library.rs
+msgid "Tap + to start one."
+msgstr "Toca + para empezar uno."
 
 #. TRANSLATORS: the new notebook's name, then its Rename button (268 px at 29 px, under its
 #. icon, inside Gothic's carved line), then the folder it goes in, or the Library itself.
@@ -3576,46 +3718,105 @@ msgstr "Olvidado."
 msgid "Couldn't forget controller"
 msgstr "No se pudo olvidar el mando"
 
+#: rust/src/library.rs
+msgid "App update"
+msgstr "Actualización de app"
+
+#: rust/src/library.rs
+msgid "Widget update"
+msgstr "Actualización de widget"
+
+#: rust/src/library.rs
+msgid "Updating..."
+msgstr "Actualizando..."
+
+#: rust/src/library.rs rust/src/packagestore.rs
+msgid "Update"
+msgstr "Actualizar"
+
 #: rust/src/library.rs rust/src/settingsmenu.rs
 msgid "Updates"
 msgstr "Actualizaciones"
 
 #: rust/src/library.rs
-msgid "Checking for updates..."
-msgstr "Buscando actualizaciones..."
+msgid "System Updates"
+msgstr "Actualizaciones del sistema"
 
 #: rust/src/library.rs
-msgid "Updates come through KPM, which is not here."
-msgstr "Las actualizaciones llegan por KPM, que no está aquí."
+msgid "System updates use KPM, which isn't installed."
+msgstr "Las actualizaciones del sistema usan KPM, que no está instalado."
 
-#. TRANSLATORS: Settings > Updates' button when the check found a newer Grimoire (%s): a tap
-#. closes Grimoire, KPM installs it, and Grimoire starts again.
+#: rust/src/library.rs
+msgid "Checking for system updates..."
+msgstr "Buscando actualizaciones del sistema..."
+
+#. TRANSLATORS: (Settings > Font, a row of Your fonts) the font file is being checked in the background
+#. before Grimoire uses it. Each of these row notes: about 900 px at 34 px, one line.
+#: rust/src/library.rs
+msgid "Checking..."
+msgstr "Comprobando..."
+
+#. TRANSLATORS: Settings > Updates, the system update's version change (%s is the version
+#. installed, %s the one the update branch offers). No arrow: Atkinson Hyperlegible Next and
+#. Noto Sans have none, and every character of a text must be in every face (test_i18n).
 #: rust/src/library.rs
 #, c-format
-msgid "Update to %s"
-msgstr "Actualizar a %s"
+msgid "Version %s to %s"
+msgstr "De la versión %s a la %s"
 
+#. TRANSLATORS: Settings > Updates, when the system update branch has nothing newer (%s is
+#. the Grimoire version in use).
 #: rust/src/library.rs
 #, c-format
-msgid "Grimoire %s is the newest."
-msgstr "Grimoire %s es la versión más reciente."
+msgid "Grimoire %s is up to date."
+msgstr "Grimoire %s está actualizado."
 
 #: rust/src/library.rs
-msgid "Could not check. Is Wi-Fi on?"
-msgstr "No se pudo comprobar. ¿Está activado el Wi-Fi?"
+msgid "Couldn't check for system updates. Is Wi-Fi on?"
+msgstr ""
+"No se pudo buscar actualizaciones del sistema. ¿Está activado el Wi-Fi?"
+
+#. TRANSLATORS: starts the share server again.
+#: rust/src/library.rs rust/src/share.rs
+msgid "Retry"
+msgstr "Reintentar"
 
 #: rust/src/library.rs
-msgid "Could not check for updates."
-msgstr "No se pudo buscar actualizaciones."
+msgid "Couldn't check for system updates."
+msgstr "No se pudo buscar actualizaciones del sistema."
 
 #: rust/src/library.rs
-msgid "Check for updates"
-msgstr "Buscar actualizaciones"
+msgid "System update not checked yet."
+msgstr "Aún no se buscaron actualizaciones del sistema."
+
+#: rust/src/library.rs
+msgid "Check"
+msgstr "Buscar"
+
+#: rust/src/library.rs
+msgid "Grimoire"
+msgstr "Grimoire"
 
 #. TRANSLATORS: Settings > Updates, the row whose switch picks the branch updates come from.
 #: rust/src/library.rs
 msgid "Update branch"
 msgstr "Canal de actualizaciones"
+
+#: rust/src/library.rs
+msgid "Package Updates"
+msgstr "Actualizaciones de paquetes"
+
+#: rust/src/library.rs
+msgid "Checking the Package Store..."
+msgstr "Consultando la Tienda de paquetes..."
+
+#: rust/src/library.rs
+msgid "Looking for package updates..."
+msgstr "Buscando actualizaciones de paquetes..."
+
+#: rust/src/library.rs
+msgid "All your packages are up to date."
+msgstr "Todos tus paquetes están actualizados."
 
 #: rust/src/library.rs
 msgid "Enterprise"
@@ -3699,11 +3900,6 @@ msgstr "Wifi activado; conexión desconocida"
 #: rust/src/library.rs rust/src/share.rs
 msgid "Wi-Fi unavailable"
 msgstr "Wifi no disponible"
-
-#. TRANSLATORS: starts the share server again.
-#: rust/src/library.rs rust/src/share.rs
-msgid "Retry"
-msgstr "Reintentar"
 
 #: rust/src/library.rs rust/src/share.rs
 msgid "Turn off Wi-Fi"
@@ -3913,7 +4109,7 @@ msgstr "De un trazo, sin levantar el dedo. Dos giros o un bucle."
 msgid "Use"
 msgstr "Usar"
 
-#: rust/src/library.rs
+#: rust/src/library.rs rust/src/packagestore.rs
 msgid "Try again"
 msgstr "Otra vez"
 
@@ -3927,6 +4123,10 @@ msgstr "Desactivar"
 #, c-format
 msgid "Automatic (%s)"
 msgstr "Automático (%s)"
+
+#: rust/src/library.rs
+msgid "Exit"
+msgstr "Salir"
 
 #. TRANSLATORS: (Settings, Classic only) the row that opens the Font sheet, with the font in use
 #. by its short name, never translated ("Terminess", "Atkinson", "Noto Sans", "Literata"; one of
@@ -3955,16 +4155,17 @@ msgstr "Botón del lápiz: %s"
 msgid "Darker lines in imported PDFs: %s"
 msgstr "Líneas más oscuras en los PDF importados: %s"
 
+#. TRANSLATORS: Settings' Pen category row that opens the Ink edges choices, with the one in use
+#. ("Ink edges: Solid"): how the pens' strokes are drawn on the screen.
+#: rust/src/library.rs
+#, c-format
+msgid "Ink edges: %s"
+msgstr "Bordes de la tinta: %s"
+
 #: rust/src/library.rs
 #, c-format
 msgid "Mirror PDFs to %s (USB)"
 msgstr "Copiar los PDF a %s (USB)"
-
-#. TRANSLATORS: (Settings > Font, a row of Your fonts) the font file is being checked in the background
-#. before Grimoire uses it. Each of these row notes: about 900 px at 34 px, one line.
-#: rust/src/library.rs
-msgid "Checking..."
-msgstr "Comprobando..."
 
 #. TRANSLATORS: (a row of Your fonts) the font can be used, but lacks some letters of the
 #. language Grimoire is in: those are drawn in Terminess (the built-in font's name, kept).
@@ -4042,6 +4243,24 @@ msgid "Checking %d font..."
 msgid_plural "Checking %d fonts..."
 msgstr[0] "Comprobando %d fuente..."
 msgstr[1] "Comprobando %d fuentes..."
+
+#: rust/src/library.rs rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Apps"
+msgstr "Apps"
+
+#: rust/src/library.rs
+msgid "About"
+msgstr "Información"
+
+#. TRANSLATORS: the All apps page's button that opens the app package manager (as the widget
+#. popup's Manage widgets... opens the widget one).
+#: rust/src/library.rs
+msgid "Manage apps..."
+msgstr "Gestionar apps..."
+
+#: rust/src/library.rs
+msgid "Import over Wi-Fi"
+msgstr "Importar por Wi-Fi"
 
 #: rust/src/library.rs
 msgid "Searching... Put the controller in pairing mode."
@@ -4211,6 +4430,12 @@ msgstr "Quitar de la Biblioteca"
 msgid "Rename folder"
 msgstr "Renombrar la carpeta"
 
+#. TRANSLATORS: a folder's menu (see Rename folder): the icon on its card, and a picture from
+#. grimoire/photos/ in its place.
+#: rust/src/library.rs
+msgid "Icon & picture..."
+msgstr "Icono e imagen..."
+
 #. TRANSLATORS: a folder's menu (see Rename folder): to another folder or the top level,
 #. with everything in it.
 #: rust/src/library.rs
@@ -4292,6 +4517,11 @@ msgstr "Borrador"
 msgid "Darker lines in imported PDFs"
 msgstr "Líneas más oscuras en los PDF importados"
 
+#. TRANSLATORS: the title of the list of how the pens' strokes are drawn (Settings > Pen): Smooth or Solid.
+#: rust/src/library.rs
+msgid "Ink edges"
+msgstr "Bordes de la tinta"
+
 #: rust/src/library.rs
 msgid "Kindle"
 msgstr "Kindle"
@@ -4317,10 +4547,6 @@ msgstr "GitHub de Nebuff"
 #: rust/src/library.rs
 msgid "Ganten's GitHub"
 msgstr "GitHub de Ganten"
-
-#: rust/src/library.rs
-msgid "About"
-msgstr "Información"
 
 #: rust/src/library.rs
 #, c-format
@@ -4350,7 +4576,8 @@ msgstr "Enlaces"
 
 #. TRANSLATORS: Settings > System > About > a link, above the link's QR code.
 #. TRANSLATORS: also a web link's card, above the address's QR code (about 680 px at 34 px).
-#: rust/src/library.rs rust/src/linkcard.rs
+#: rust/src/library.rs rust/src/linkcard.rs rust/src/packagestore.rs
+#: rust/src/widgetpkgui.rs
 msgid "Scan with a phone's camera"
 msgstr "Escanea con la cámara de un teléfono"
 
@@ -4400,6 +4627,12 @@ msgstr "No se pudieron combinar las carpetas. No se cambió nada."
 msgid "Notebook %s"
 msgstr "Cuaderno %s"
 
+#. TRANSLATORS: Link to...'s tool button that finds a page by its number or name for the link (in caps
+#. at 34 px under its icon: about 540 px, or two lines; 860 px when there are two buttons).
+#: rust/src/library.rs rust/src/linkbar.rs
+msgid "Search"
+msgstr "Buscar"
+
 #. TRANSLATORS: a toast: the update could not be asked for (the storage is full, say).
 #: rust/src/library.rs
 msgid "Couldn't start update"
@@ -4415,12 +4648,54 @@ msgstr ""
 "No se pudo actualizar KOReader. ¿Conflicto de parches o error de "
 "almacenamiento?"
 
-#. TRANSLATORS: a toast (about 1700 px at 44 px in bold) after a notebook's or a folder's menu row that
-#. leaves its pages out of the Graph of all notebooks, or shows them there again: the change could
-#. not be saved.
+#. TRANSLATORS: a toast after Import Kindle notebooks: the Kindle's notebook folder was not found.
 #: rust/src/library.rs
-msgid "Couldn't save change."
-msgstr "No se pudo guardar el cambio."
+msgid "Couldn't find the Kindle's notebooks folder."
+msgstr "No se encontró la carpeta de cuadernos del Kindle."
+
+#. TRANSLATORS: a toast after Import Kindle notebooks: the Kindle's catalog lists notebooks that
+#. have no notebook file on disk yet. They stay in Amazon's cloud until opened on the device.
+#: rust/src/library.rs
+#, c-format
+msgid ""
+"%d Kindle notebooks are in the cloud only. Open them once in the Kindle app "
+"first."
+msgstr ""
+"%d cuadernos del Kindle solo están en la nube. Primero ábrelos una vez en la "
+"app del Kindle."
+
+#. TRANSLATORS: a toast after Import Kindle notebooks: the folders are there but hold no notebook
+#. file. The Kindle keeps a notebook in Amazon's cloud until it is opened on the device.
+#: rust/src/library.rs
+msgid "No Kindle notebooks on disk. Open them once in the Kindle app first."
+msgstr ""
+"No hay cuadernos del Kindle en el almacenamiento. Primero ábrelos una vez en "
+"la app del Kindle."
+
+#: rust/src/library.rs
+msgid "No new Kindle notebooks found."
+msgstr "No se encontraron cuadernos nuevos del Kindle."
+
+#: rust/src/library.rs
+msgid "Couldn't copy the Kindle notebooks."
+msgstr "No se pudieron copiar los cuadernos del Kindle."
+
+#. TRANSLATORS: a toast after Import Kindle notebooks: the first batch of the notebooks found is
+#. being imported; tapping it again imports the rest.
+#: rust/src/library.rs
+#, c-format
+msgid "Importing %d of %d Kindle notebooks."
+msgstr "Importando %d de %d cuadernos del Kindle."
+
+#: rust/src/library.rs
+msgid "Importing 1 Kindle notebook."
+msgstr "Importando 1 cuaderno del Kindle."
+
+#. TRANSLATORS: a toast after Import Kindle notebooks: how many are being imported.
+#: rust/src/library.rs
+#, c-format
+msgid "Importing %d Kindle notebooks."
+msgstr "Importando %d cuadernos del Kindle."
 
 #. TRANSLATORS: a toast after a file was picked to import while an import from an earlier run is
 #. still going (in the background): this one starts once that one is done. One line of about
@@ -4518,12 +4793,6 @@ msgstr "En otro lugar"
 msgid "Where does the link go?"
 msgstr "¿Adónde va el enlace?"
 
-#. TRANSLATORS: Link to...'s tool button that finds a page by its number or name for the link (in caps
-#. at 34 px under its icon: about 540 px, or two lines; 860 px when there are two buttons).
-#: rust/src/linkbar.rs
-msgid "Search"
-msgstr "Buscar"
-
 #. TRANSLATORS: Link to...'s tool button that opens the Pages view to tap the page the link goes to (in
 #. caps at 34 px under its icon: about 540 px, or two lines).
 #: rust/src/linkbar.rs
@@ -4594,10 +4863,6 @@ msgstr "Para cambiar uno, mantenlo pulsado en la página."
 #: rust/src/mapview.rs
 msgid "Adjacent"
 msgstr "Adyacentes"
-
-#: rust/src/mapview.rs
-msgid "All"
-msgstr "Todo"
 
 #: rust/src/mapview.rs
 msgid "Not enough memory for the Graph."
@@ -4750,6 +5015,22 @@ msgstr "Usar este diseño"
 msgid "Notebook gone"
 msgstr "Cuaderno borrado"
 
+#. TRANSLATORS: the title of the pick the Templates sheet's From a notebook... tile opens (issue
+#. #195), while the notebook whose page it takes is picked.
+#: rust/src/notebookpicker.rs
+msgid "From a notebook"
+msgstr "Desde un cuaderno"
+
+#. TRANSLATORS: the line under the title of the pick From a notebook... opens (small text, nearly
+#. the screen's width): first while picking the notebook, then over its pages.
+#: rust/src/notebookpicker.rs
+msgid "Tap the page to use as this page's template."
+msgstr "Toca la página que será la plantilla de la página abierta."
+
+#: rust/src/notebookpicker.rs
+msgid "Pick the notebook whose page it takes."
+msgstr "Elige el cuaderno del que tomar la página."
+
 #. TRANSLATORS: Copy to notebook...'s button over the picked notebook's pages (about 400 px,
 #. 44 px text): the copies go after its last page.
 #: rust/src/notebookpicker.rs
@@ -4769,6 +5050,373 @@ msgstr "Elige el cuaderno al que copiar."
 #: rust/src/notebookpicker.rs
 msgid "No notebooks here."
 msgstr "No hay cuadernos aquí."
+
+#: rust/src/packagestore.rs
+msgid "No saved catalog. Connect to the Internet, then tap Refresh."
+msgstr "No hay catálogo guardado. Conéctate a Internet y toca Recargar."
+
+#: rust/src/packagestore.rs
+msgid "Showing the saved catalog."
+msgstr "Mostrando el catálogo guardado."
+
+#: rust/src/packagestore.rs
+msgid "Reading the Store..."
+msgstr "Cargando la Tienda..."
+
+#: rust/src/packagestore.rs
+msgid "Refreshing the Store..."
+msgstr "Recargando la Tienda..."
+
+#: rust/src/packagestore.rs
+msgid "Couldn't refresh the Store."
+msgstr "No se pudo recargar la Tienda."
+
+#: rust/src/packagestore.rs
+msgid "Downloading update..."
+msgstr "Descargando la actualización..."
+
+#: rust/src/packagestore.rs
+msgid "Imported from packages/import"
+msgstr "Importado de packages/import"
+
+#: rust/src/packagestore.rs
+msgid "Couldn't import"
+msgstr "No se pudo importar"
+
+#: rust/src/packagestore.rs
+msgid "Installed"
+msgstr "Instalado"
+
+#: rust/src/packagestore.rs
+msgid "Install"
+msgstr "Instalar"
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Reading package.yaml..."
+msgstr "Leyendo package.yaml..."
+
+#: rust/src/packagestore.rs
+msgid "Enter a GitHub repository or a .yaml address."
+msgstr "Escribe un repositorio de GitHub o una dirección .yaml."
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Looking up the repository..."
+msgstr "Buscando el repositorio..."
+
+#: rust/src/packagestore.rs
+msgid "The manifest names no artifact that can be downloaded."
+msgstr "El manifiesto no indica ningún archivo que se pueda descargar."
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Downloading the package..."
+msgstr "Descargando el paquete..."
+
+#: rust/src/packagestore.rs
+msgid "Downloading the package icon..."
+msgstr "Descargando el icono del paquete..."
+
+#: rust/src/packagestore.rs
+msgid "The package's manifest was lost."
+msgstr "Se perdió el manifiesto del paquete."
+
+#: rust/src/packagestore.rs
+msgid "That package is no longer in the Store."
+msgstr "Ese paquete ya no está en la Tienda."
+
+#: rust/src/packagestore.rs
+msgid "The Store does not know this package kind."
+msgstr "La Tienda no conoce este tipo de paquete."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid "Updated %s to %s."
+msgstr "Se actualizó %s a %s."
+
+#: rust/src/packagestore.rs
+msgid "The selected package is gone."
+msgstr "El paquete elegido ya no está."
+
+#: rust/src/packagestore.rs
+msgid "The manifest does not match its Store listing."
+msgstr "El manifiesto no coincide con su ficha de la Tienda."
+
+#: rust/src/packagestore.rs
+msgid "The manifest's version does not match its Store listing."
+msgstr "La versión del manifiesto no coincide con su ficha de la Tienda."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid ""
+"The update changes the license from %s to %s. Open the package in the Store "
+"and accept it there."
+msgstr ""
+"La actualización cambia la licencia de %s a %s. Abre el paquete en la Tienda "
+"y acéptala allí."
+
+#: rust/src/packagestore.rs
+msgid "Updated"
+msgstr "Actualizado"
+
+#: rust/src/packagestore.rs
+msgid "That repository has no package.yaml."
+msgstr "Ese repositorio no tiene package.yaml."
+
+#: rust/src/packagestore.rs
+msgid "Connect to the Internet to read the license's text."
+msgstr "Conéctate a Internet para leer el texto de la licencia."
+
+#: rust/src/packagestore.rs
+msgid "The package names no license text the Store could read."
+msgstr ""
+"El paquete no indica ningún texto de licencia que la Tienda pueda leer."
+
+#: rust/src/packagestore.rs
+msgid "The repository has no license text the Store could read."
+msgstr ""
+"El repositorio no tiene ningún texto de licencia que la Tienda pueda leer."
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Reading the license..."
+msgstr "Leyendo la licencia..."
+
+#: rust/src/packagestore.rs
+msgid "Uninstalled"
+msgstr "Desinstalado"
+
+#: rust/src/packagestore.rs
+msgid "Search packages"
+msgstr "Buscar paquetes"
+
+#: rust/src/packagestore.rs
+msgid "GitHub repository"
+msgstr "Repositorio de GitHub"
+
+#: rust/src/packagestore.rs
+msgid "App"
+msgstr "App"
+
+#: rust/src/packagestore.rs
+msgid "Widget"
+msgstr "Widget"
+
+#: rust/src/packagestore.rs
+msgid "Featured"
+msgstr "Destacado"
+
+#: rust/src/packagestore.rs
+msgid "Search:"
+msgstr "Búsqueda:"
+
+#: rust/src/packagestore.rs
+msgid "No packages are installed."
+msgstr "No hay paquetes instalados."
+
+#: rust/src/packagestore.rs
+msgid "No packages match your search."
+msgstr "Ningún paquete coincide con la búsqueda."
+
+#: rust/src/packagestore.rs
+msgid "Nothing in the Store yet."
+msgstr "Aún no hay nada en la Tienda."
+
+#: rust/src/packagestore.rs
+msgid "Tap Refresh to check again."
+msgstr "Toca Recargar para comprobar de nuevo."
+
+#: rust/src/packagestore.rs
+msgid "Refresh"
+msgstr "Recargar"
+
+#: rust/src/packagestore.rs
+msgid "No screenshots yet."
+msgstr "Aún no hay capturas."
+
+#: rust/src/packagestore.rs
+msgid "Loading screenshot..."
+msgstr "Cargando la captura..."
+
+#: rust/src/packagestore.rs
+msgid "Screenshot"
+msgstr "Captura"
+
+#: rust/src/packagestore.rs
+msgid "By"
+msgstr "Por"
+
+#: rust/src/packagestore.rs
+msgid "Category:"
+msgstr "Categoría:"
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "License:"
+msgstr "Licencia:"
+
+#: rust/src/packagestore.rs
+msgid "GitHub:"
+msgstr "GitHub:"
+
+#: rust/src/packagestore.rs
+msgid "Homepage:"
+msgstr "Sitio web:"
+
+#: rust/src/packagestore.rs
+msgid "Tags:"
+msgstr "Etiquetas:"
+
+#: rust/src/packagestore.rs
+msgid "Added:"
+msgstr "Añadido:"
+
+#: rust/src/packagestore.rs
+msgid "Package"
+msgstr "Paquete"
+
+#: rust/src/packagestore.rs
+msgid "Update to"
+msgstr "Actualizar a"
+
+#: rust/src/packagestore.rs
+msgid "Uninstall"
+msgstr "Desinstalar"
+
+#: rust/src/packagestore.rs
+msgid "Repository URL"
+msgstr "URL del repositorio"
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "License"
+msgstr "Licencia"
+
+#: rust/src/packagestore.rs
+msgid "Show less"
+msgstr "Mostrar menos"
+
+#: rust/src/packagestore.rs
+msgid "Read more"
+msgstr "Leer más"
+
+#: rust/src/packagestore.rs
+msgid "Trust this package?"
+msgstr "¿Confiar en este paquete?"
+
+#: rust/src/packagestore.rs
+msgid "by"
+msgstr "por"
+
+#. TRANSLATORS: the Package Store's trust page. %s is the package kind (app or widget).
+#: rust/src/packagestore.rs
+#, c-format
+msgid ""
+"You MUST trust the author of this package. Grimoire does not review, vet, or "
+"verify %s code and is not responsible for any damage, data loss, or "
+"malfunction caused by installing or running it."
+msgstr ""
+"DEBES confiar en el autor de este paquete. Grimoire no revisa, examina ni "
+"verifica el código de %s y no se hace responsable de ningún daño, pérdida de "
+"datos o mal funcionamiento causado por instalarlo o ejecutarlo."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid ""
+"This update changes the license from %s to %s. Read it before you accept."
+msgstr ""
+"Esta actualización cambia la licencia de %s a %s. Léela antes de aceptar."
+
+#: rust/src/packagestore.rs
+msgid "I trust the author, continue"
+msgstr "Confío en el autor, continuar"
+
+#: rust/src/packagestore.rs
+msgid "Back to the package"
+msgstr "Volver al paquete"
+
+#: rust/src/packagestore.rs
+msgid "Accept the license"
+msgstr "Aceptar la licencia"
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid ""
+"The update changes the license from %s to %s. Read it and accept it to "
+"update %s."
+msgstr ""
+"La actualización cambia la licencia de %s a %s. Léela y acéptala para "
+"actualizar %s."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid "Read the license and accept it to install %s."
+msgstr "Lee la licencia y acéptala para instalar %s."
+
+#: rust/src/packagestore.rs
+msgid "I accept the license"
+msgstr "Acepto la licencia"
+
+#: rust/src/packagestore.rs
+msgid "Don't install"
+msgstr "No instalar"
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid "This update changes the license from %s to %s."
+msgstr "Esta actualización cambia la licencia de %s a %s."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid "The license %s is installed under."
+msgstr "La licencia con la que se instaló %s."
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid "The license %s is published under."
+msgstr "La licencia con la que se publica %s."
+
+#: rust/src/packagestore.rs
+msgid "Uninstall this package?"
+msgstr "¿Desinstalar este paquete?"
+
+#: rust/src/packagestore.rs
+#, c-format
+msgid ""
+"Uninstall %s? Its widget or app is closed and its files are deleted. Your "
+"layout is kept."
+msgstr ""
+"¿Desinstalar %s? Su widget o app se cierra y sus archivos se borran. Tu "
+"disposición se conserva."
+
+#: rust/src/packagestore.rs
+msgid "Install from GitHub"
+msgstr "Instalar desde GitHub"
+
+#: rust/src/packagestore.rs
+msgid ""
+"Type a GitHub repository as user/repo, or an https address ending in .yaml, "
+"on the keyboard below."
+msgstr ""
+"Escribe en el teclado de abajo un repositorio de GitHub como usuario/repo, o "
+"una dirección https que termine en .yaml."
+
+#: rust/src/packagestore.rs
+msgid "Tap Done to download it. Nothing is written until you trust the author."
+msgstr ""
+"Toca Listo para descargarlo. No se escribe nada hasta que confíes en el "
+"autor."
+
+#: rust/src/packagestore.rs rust/src/widgetpkgui.rs
+msgid "Repository"
+msgstr "Repositorio"
+
+#: rust/src/packagestore.rs
+msgid "Couldn't open the Store"
+msgstr "No se pudo abrir la Tienda"
+
+#: rust/src/packagestore.rs
+msgid "Something went wrong"
+msgstr "Algo salió mal"
+
+#: rust/src/packagestore.rs
+msgid "Back to the Store"
+msgstr "Volver a la Tienda"
 
 #. TRANSLATORS: under each page's picture in the Pages view (436 px at 44 px sideways), the
 #. open page in bold.
@@ -5222,6 +5870,18 @@ msgid ""
 "The eraser takes away only what it touches; harder pressure = bigger reach."
 msgstr "El borrador quita solo lo que toca; más presión = más alcance."
 
+#: rust/src/quick.rs
+msgid "Quick settings"
+msgstr "Ajustes rápidos"
+
+#: rust/src/quick.rs
+msgid "Rotation lock"
+msgstr "Bloqueo de rotación"
+
+#: rust/src/quick.rs
+msgid "Auto brightness"
+msgstr "Brillo automático"
+
 #. TRANSLATORS: Settings' Pen category, the row that opens the pen button's choices, with the
 #. choice in use: "Pen button: Nothing".
 #: rust/src/settingsmenu.rs
@@ -5295,6 +5955,29 @@ msgctxt "darker lines"
 msgid "Strong"
 msgstr "Fuerte"
 
+#. TRANSLATORS: Settings' Pen category, the row that opens the Ink edges choices, with the one in use ("Ink edges:
+#. Smooth"): how the pens' strokes are drawn, with soft gray edges or in hard black.
+#: rust/src/settingsmenu.rs
+msgctxt "ink edges"
+msgid "Smooth"
+msgstr "Suaves"
+
+#: rust/src/settingsmenu.rs
+msgctxt "ink edges"
+msgid "Solid"
+msgstr "Sólidos"
+
+#. TRANSLATORS: the Ink edges list's two choices (Settings > Pen), each one line: the strokes drawn with soft gray
+#. edges, which the screen draws again in grays once you stop writing; or the ballpoint, fineliner, fountain pen,
+#. marker and calligraphy pen in pure black with hard edges, which need no second drawing.
+#: rust/src/settingsmenu.rs
+msgid "Smooth: soft gray edges, redrawn after writing"
+msgstr "Suaves: bordes grises, redibujados al dejar de escribir"
+
+#: rust/src/settingsmenu.rs
+msgid "Solid: pens in hard black, no second redraw"
+msgstr "Sólidos: trazos en negro puro, sin redibujar"
+
 #: rust/src/settingsmenu.rs
 msgid "Style (Gothic)"
 msgstr "Estilo (Gótico)"
@@ -5310,6 +5993,12 @@ msgstr "Pantalla: brillo, calidez"
 #: rust/src/settingsmenu.rs
 msgid "General"
 msgstr "General"
+
+#. TRANSLATORS: Settings' General category row: imports the notebooks of the Kindle's own notebook app.
+#. (last, so the rows above it keep their places)
+#: rust/src/settingsmenu.rs
+msgid "Import Kindle notebooks"
+msgstr "Importar cuadernos del Kindle"
 
 #. TRANSLATORS: the row that turns Grimoire's dark mode (white on black) on or off.
 #: rust/src/settingsmenu.rs
@@ -5458,34 +6147,12 @@ msgstr "En reposo"
 msgid "Wake the Kindle to share again."
 msgstr "Despierta el Kindle para volver a compartir."
 
-#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the clock and battery were turned
-#. on with a shortcut where no notebook page is in front; they show on a page only.
-#: rust/src/status.rs
-msgid "Clock and battery on (shown on notebook pages)."
-msgstr "Reloj y batería activados (se ven en las páginas de cuaderno)."
-
-#. TRANSLATORS: a toast: the clock and battery were turned off with a shortcut.
-#: rust/src/status.rs
-msgid "Clock and battery off."
-msgstr "Reloj y batería desactivados."
-
-#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines) when the status-corner shortcut moves the
-#. clock and battery where no notebook page is in front: which corner of the page they sit in now.
-#: rust/src/status.rs
-msgid "Clock and battery: top left corner of page"
-msgstr "Reloj y batería: esquina superior izquierda de la página"
-
-#: rust/src/status.rs
-msgid "Clock and battery: top right corner of page"
-msgstr "Reloj y batería: esquina superior derecha de la página"
-
-#: rust/src/status.rs
-msgid "Clock and battery: bottom right corner of page"
-msgstr "Reloj y batería: esquina inferior derecha de la página"
-
-#: rust/src/status.rs
-msgid "Clock and battery: bottom left corner of page"
-msgstr "Reloj y batería: esquina inferior izquierda de la página"
+#. TRANSLATORS: (also) the tile after From a file... on the Templates sheet, under its picture (a tile of about
+#. 250 px, on two lines if need be): it opens a pick of a notebook and one of its pages, to use that page as the
+#. open page's template.
+#: rust/src/tplsheet.rs
+msgid "From a notebook..."
+msgstr "Desde un cuaderno..."
 
 #. TRANSLATORS: the heading of the Templates sheet when grimoire/templates has no picture to
 #. offer (1560 px at 64 px in bold, sideways 2180).
@@ -5683,6 +6350,108 @@ msgstr "%2$d %1$s, %3$d:%4$02d %5$s"
 msgctxt "date"
 msgid "%s %d"
 msgstr "%2$d %1$s"
+
+#: rust/src/widgetpkgui.rs
+msgid "Settings reset to defaults."
+msgstr "Se restablecieron los valores predeterminados."
+
+#: rust/src/widgetpkgui.rs
+msgid "Installing"
+msgstr "Instalando"
+
+#: rust/src/widgetpkgui.rs
+msgid "Install this app?"
+msgstr "¿Instalar esta app?"
+
+#: rust/src/widgetpkgui.rs
+msgid "Install this widget?"
+msgstr "¿Instalar este widget?"
+
+#: rust/src/widgetpkgui.rs
+msgid "License agreement"
+msgstr "Contrato de licencia"
+
+#: rust/src/widgetpkgui.rs
+msgid "Remove this package?"
+msgstr "¿Quitar este paquete?"
+
+#: rust/src/widgetpkgui.rs
+msgid "Update all"
+msgstr "Actualizar todo"
+
+#: rust/src/widgetpkgui.rs
+msgid "Install from repository..."
+msgstr "Instalar desde un repositorio..."
+
+#: rust/src/widgetpkgui.rs
+msgid "Author:"
+msgstr "Autor:"
+
+#: rust/src/widgetpkgui.rs
+msgid "Repository:"
+msgstr "Repositorio:"
+
+#: rust/src/widgetpkgui.rs
+msgid "Settings..."
+msgstr "Ajustes..."
+
+#: rust/src/widgetpkgui.rs
+msgid "Check for updates"
+msgstr "Buscar actualizaciones"
+
+#: rust/src/widgetpkgui.rs
+msgid "View license"
+msgstr "Ver la licencia"
+
+#: rust/src/widgetpkgui.rs
+msgid "View QR code"
+msgstr "Ver el código QR"
+
+#: rust/src/widgetpkgui.rs
+msgid "Remove..."
+msgstr "Quitar..."
+
+#: rust/src/widgetpkgui.rs
+msgid ""
+"Enter a GitHub repository as user/repo, or an https address ending in .yaml."
+msgstr ""
+"Escribe un repositorio de GitHub como usuario/repo, o una dirección https "
+"que termine en .yaml."
+
+#: rust/src/widgetpkgui.rs
+msgid "Tap Done on the keyboard to install."
+msgstr "Toca Listo en el teclado para instalar."
+
+#: rust/src/widgetpkgui.rs
+msgid "I trust this author, continue"
+msgstr "Confío en este autor, continuar"
+
+#: rust/src/widgetpkgui.rs
+msgid "No license text was found in the repository."
+msgstr "No se encontró el texto de la licencia en el repositorio."
+
+#: rust/src/widgetpkgui.rs
+msgid "I have read and agree"
+msgstr "He leído y acepto"
+
+#: rust/src/widgetpkgui.rs
+msgid "Changes are saved on this Kindle."
+msgstr "Los cambios se guardan en este Kindle."
+
+#: rust/src/widgetpkgui.rs
+msgid "Reset all to defaults"
+msgstr "Restablecer todos los valores predeterminados"
+
+#: rust/src/widgetpkgui.rs
+msgid "Remove"
+msgstr "Quitar"
+
+#. TRANSLATORS: in a widget's frame, in place of its body: the widget uses a call of Grimoire's that this
+#. version does not have (%s is the call's name, such as grimoire_kit.row).
+#: rust/src/widgetwasm.rs
+#, c-format
+msgid "This widget needs a newer Grimoire (%s)."
+msgstr "Este widget necesita una versión más reciente de Grimoire (%s)."
 
 #. TRANSLATORS: the studio's presets, each a whole look, on buttons.
 #: web/studio.js
@@ -6094,6 +6863,52 @@ msgctxt "studio"
 msgid "Copied"
 msgstr "Copiado"
 
+#~ msgctxt "what's new"
+#~ msgid "Dismiss"
+#~ msgstr "Descartar"
+
+#~ msgid "Read all"
+#~ msgstr "Leer todo"
+
+#~ msgid "This version"
+#~ msgstr "Esta versión"
+
+#~ msgid "Clock size: small"
+#~ msgstr "Tamaño del reloj: pequeño"
+
+#~ msgid "Clock corner: top left"
+#~ msgstr "Esquina del reloj: arriba a la izquierda"
+
+#~ msgid "Clock corner: top right"
+#~ msgstr "Esquina del reloj: arriba a la derecha"
+
+#~ msgid "Clock corner: bottom right"
+#~ msgstr "Esquina del reloj: abajo a la derecha"
+
+#~ msgid "Clock corner: bottom left"
+#~ msgstr "Esquina del reloj: abajo a la izquierda"
+
+#~ msgid "New"
+#~ msgstr "Nuevo"
+
+#~ msgid "Clock and battery on (shown on notebook pages)."
+#~ msgstr "Reloj y batería activados (se ven en las páginas de cuaderno)."
+
+#~ msgid "Clock and battery off."
+#~ msgstr "Reloj y batería desactivados."
+
+#~ msgid "Clock and battery: top left corner of page"
+#~ msgstr "Reloj y batería: esquina superior izquierda de la página"
+
+#~ msgid "Clock and battery: top right corner of page"
+#~ msgstr "Reloj y batería: esquina superior derecha de la página"
+
+#~ msgid "Clock and battery: bottom right corner of page"
+#~ msgstr "Reloj y batería: esquina inferior derecha de la página"
+
+#~ msgid "Clock and battery: bottom left corner of page"
+#~ msgstr "Reloj y batería: esquina inferior izquierda de la página"
+
 #~ msgid "Sleep"
 #~ msgstr "Reposo"
 
@@ -6109,9 +6924,6 @@ msgstr "Copiado"
 
 #~ msgid "Updates: releases only (tap for betas too)"
 #~ msgstr "Actualizaciones: solo versiones (toca para incluir betas)"
-
-#~ msgid "Update"
-#~ msgstr "Actualizar"
 
 #~ msgid "Holding the pen button while writing does nothing (tap to change)"
 #~ msgstr ""
@@ -6251,15 +7063,6 @@ msgstr "Copiado"
 
 #~ msgid "Page cleared"
 #~ msgstr "Se limpió la página"
-
-#, c-format
-#~ msgid "Deleted %d page (kept in %s)"
-#~ msgid_plural "Deleted %d pages (kept in %s)"
-#~ msgstr[0] "Se borró %d página (guardada en %s)"
-#~ msgstr[1] "Se borraron %d páginas (guardadas en %s)"
-
-#~ msgid "The copy has no links: they could not be saved."
-#~ msgstr "La copia no tiene enlaces: no se pudieron guardar."
 
 #, c-format
 #~ msgid "This page is a copy of page %d."
@@ -6447,9 +7250,6 @@ msgstr "Copiado"
 #~ msgid "Shown in the Graph again."
 #~ msgstr "De nuevo en el grafo."
 
-#~ msgid "Reset to defaults"
-#~ msgstr "Se restablecieron los valores predeterminados"
-
 #~ msgid "Around"
 #~ msgstr "Alrededor"
 
@@ -6514,9 +7314,6 @@ msgstr "Copiado"
 #~ msgid "Status display"
 #~ msgstr "Indicador de estado"
 
-#~ msgid "Status: bar"
-#~ msgstr "Estado: barra"
-
 #~ msgid "Status: corner"
 #~ msgstr "Estado: esquina"
 
@@ -6537,9 +7334,6 @@ msgstr "Copiado"
 
 #~ msgid "Link removed. Its ink stays on the page."
 #~ msgstr "Se quitó el enlace. Su tinta sigue en la página."
-
-#~ msgid "Remove link"
-#~ msgstr "Quitar enlace"
 
 #, c-format
 #~ msgid "The link goes to page %d. Tap another to change it."

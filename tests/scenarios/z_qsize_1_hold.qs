@@ -1,6 +1,11 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
-# settings: panel_tools=pencil,fineliner
+# settings: panel_tools=pencil,inkpen
+# settings: inkpen.size_min_mm=0.1000
+# settings: inkpen.size_max_mm=0.2800
+# settings: current_tool=0
+# settings: draw_tool=0
+# (the Ink pen at its first chip, 0.28 mm, as the fineliner these checks were first written for began at its first)
 # rust-only
 # Quick sizes (2.1, lane L1): a pen button on the toolbar held 600 ms (HOLD_MS) opens a card beside it with five
 # widths in millimetres. The hold also makes that pen the pen in use, as its tap would; the lift
@@ -12,25 +17,26 @@
 # corner held still, as its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 3600
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 200
 tap library paper.1
 tap 1564 2254
 wait 400
 expect screen is editor
-expect editor.pins is pencil,fineliner
+expect editor.pins is pencil,inkpen
 expect editor.tool_button is grid
-expect editor.at.tool:fineliner is 1768 574
+expect editor.at.tool:inkpen is 1768 574
 expect editor.at.eraser is 1768 682
 expect editor.quicksize is 0
 expect editor.modal is none
 expect editor.tool is pencil
-# A 300 ms press on the pinned fineliner is its tap: the pen in use, no card.
+# A 300 ms press on the pinned Ink pen is its tap: the pen in use, no card.
 touch down 1768 574
 wait 300
 touch up 1768 574
 wait 200
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 expect editor.quicksize is 0
 expect editor.modal is none
 # Held 700 ms on the pinned pencil but moved 40 px first: no card (the lift is its tap, as before).
@@ -59,7 +65,7 @@ expect editor.quicksize.chip.0 is 1 mm
 expect editor.quicksize.chip.4 is 12 mm
 expect editor.quicksize.rect is 782 632 912 416
 # (the button's press look, then the card with the whole toolbar, whose marks moved with the pen, in one Ui)
-expect display.presents is fast 1718 632 100 100, ui 782 220 1050 2058
+expect display.presents is fast 1718 632 100 100, ui 782 220 1050 1950
 shot 01-eraser-card
 # The lift after the hold acts as nothing: the card stays, the eraser is not put back to the pencil.
 touch up 1768 682

@@ -1,11 +1,14 @@
 # settings: status_mode=1
 # env: GRIMOIRE_CHECK_FIT=1
 # env: GRIMOIRE_SIM_ADDRS=wlan0=192.168.0.20
+# storage: 1
 # Every screen and sheet, upright and sideways, for the fit check: make l10n-check runs this in
 # every language, in Gothic and in Classic, with GRIMOIRE_CHECK_FIT=1, and a run that cuts any
 # text short to fit fails (its shots, build/shots/l10n/<lang>-<style>/, show translators every
 # screen); make scenarios runs it in English and Gothic. Its taps land in both styles, and it
-# checks only what does not depend on the language. It leaves every setting as it found it.
+# checks only what does not depend on the language. It leaves every setting as it found it. It runs on a
+# fixture storage root, its data root the folder grimoire in it as on the Kindle (make l10n-check's runs too), so
+# the texts that name one of Grimoire's folders read as there (grimoire/trash), not with the run's own name.
 # rust-only
 wait 100
 expect screen is library
@@ -13,7 +16,7 @@ expect library.items is 0
 expect library.hint is 1
 shot 01-library-empty
 # Phase 3: every Gestures group, with the record card in both orientations.
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.4
 wait 50
@@ -146,7 +149,7 @@ wait 50
 expect library.sheet is none
 # Settings: every row. The style row twice (the other style's sheet in between), the mirror,
 # turning and pinching rows twice, the pen button row through its four texts.
-tap 1535 95
+tap library settings
 wait 50
 expect library.sheet is settings
 shot 02-settings
@@ -310,7 +313,7 @@ wait 50
 tap library settings.close
 wait 50
 expect library.sheet is none
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.4
 wait 50
@@ -323,7 +326,7 @@ wait 50
 shot 02-pair
 tap library settings.close
 wait 50
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.4
 wait 50
@@ -334,7 +337,7 @@ wait 50
 expect settings.shortcuts_enabled is 0
 tap library settings.close
 wait 50
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.4
 wait 50
@@ -345,7 +348,7 @@ shot 02-pair-shortcuts-off
 tap library settings.close
 wait 50
 expect library.sheet is none
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.0
 wait 50
@@ -356,10 +359,10 @@ shot 02-updates-no-kpm
 tap library settings.close
 wait 50
 expect library.sheet is none
-tap 1535 95
+tap library settings
 wait 50
 expect library.sheet is settings
-tap library settings.cat.6
+tap library settings.cat.5
 wait 50
 tap library ko
 wait 50
@@ -368,7 +371,7 @@ shot 02-koreader-controls
 tap library settings.close
 wait 50
 expect library.sheet is none
-tap 1535 95
+tap library settings
 wait 50
 expect library.sheet is settings
 tap library settings.cat.1
@@ -378,7 +381,7 @@ wait 100
 shot 03-settings-other-style
 tap library theme
 wait 100
-tap library settings.cat.6
+tap library settings.cat.5
 wait 50
 tap library mirror
 wait 50
@@ -406,6 +409,27 @@ tap library pen-button
 wait 50
 tap library pen-button.2
 wait 50
+# Ink edges (2.3, #320): its list, upright and sideways, so its two lines are measured in every language; left with
+# Back, the setting as it was.
+tap library ink-edges
+wait 50
+expect library.sheet is ink-edges
+shot 05-settings-ink-edges-list
+tap library ink-edges.back
+wait 50
+expect library.sheet is settings
+rotate 1
+wait 100
+tap library ink-edges
+wait 50
+expect library.sheet is ink-edges
+shot 05-settings-ink-edges-list-sideways
+tap library ink-edges.back
+wait 50
+rotate 0
+wait 100
+expect library.sheet is settings
+expect settings.ink_edges is solid
 tap library settings.cat.1
 wait 50
 tap library rotate
@@ -440,7 +464,7 @@ expect library.sheet is language
 tap library language.back
 wait 50
 expect library.sheet is settings
-# Display; then Sleep settings, the sleep rows' page since #115: each of the four sleep screens; then Clock settings.
+# Display; then Sleep settings, the sleep rows' page since #115: each of the four sleep screens; then Status bar.
 tap library settings.cat.1
 wait 50
 tap library display
@@ -470,10 +494,10 @@ expect settings.sleep_mode is 0
 tap library display.back
 wait 50
 expect library.sheet is settings
-tap library clock-settings
+tap library status-bar
 wait 50
 expect library.sheet is display
-shot 09-clock-settings
+shot 09-status-bar
 tap library display.back
 wait 50
 expect library.sheet is settings
@@ -537,8 +561,6 @@ wait 100
 expect screen is library
 # Calibration: taps that make no sense (all in one place), then the corners with the center far
 # off, then right; touch skipped with the pen; the check, then Cancel (keep the old calibration).
-tap 1535 95
-wait 50
 tap library calibrate
 wait 100
 expect screen is calib
@@ -578,7 +600,8 @@ expect library.sheet is settings
 tap library done
 wait 50
 # Share (a made-up address under make l10n-check), then its Live view card and Stop.
-tap 1345 95
+tap library add
+tap library add.share
 wait 300
 expect screen is share
 shot 18-share
@@ -593,7 +616,8 @@ expect live.on is 0
 # New notebook, Custom music and its Cancel, More papers (the Templates sheet with no templates
 # yet: how to add some) and its Back, the name's keyboard with its accents page and its Cancel,
 # then Create.
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 50
 expect library.sheet is new
 shot 19-new
@@ -672,7 +696,7 @@ pen leave
 expect editor.quicksize is 0
 pentap panel tool-picker
 wait 100
-expect editor.tool is pencil
+expect editor.tool is inkpen
 pentap panel tool-picker
 wait 50
 tap panel picker.tool:mech
@@ -720,15 +744,15 @@ pen leave
 expect editor.quicksize is 0
 pentap panel tool-picker
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 100
 expect editor.modal is none
 touch down 1768 358
 wait 700
 touch up 1768 358
 wait 100
-expect editor.quicksize is fineliner
-shot 23-quick-sizes-fineliner
+expect editor.quicksize is inkpen
+shot 23-quick-sizes-inkpen
 pentap 400 1200
 wait 150
 pen leave
@@ -823,18 +847,18 @@ expect editor.pin_mode is 1
 shot 24-tools-pin-mode
 tap panel picker.tool:highlighter
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 50
 tap panel picker.tool:marker
 wait 50
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 tap panel picker.tool:calligraphy
 wait 50
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 shot 24-tools-pin-cap
 tap panel picker.tool:highlighter
 wait 50
-tap panel picker.tool:fineliner
+tap panel picker.tool:inkpen
 wait 50
 tap panel picker.tool:marker
 wait 50
@@ -884,7 +908,7 @@ expect editor.modal is paper
 tap 1562 2125
 wait 100
 expect editor.modal is none
-pentap panel display
+action display
 wait 100
 expect editor.modal is display
 shot 26-display-editor
@@ -989,13 +1013,13 @@ shot 28-link-linkto-top
 tap panel linkto.chip.1
 expect editor.kb_dock is top
 shot 28-link-newpage-keyboard
-tap 217 1058
+tap panel naming.key.cancel
 expect editor.linkto is pick
 tap panel linkto.search
 expect editor.find is pick
 expect editor.kb_dock is top
 shot 28-link-find-pick-top
-tap 217 1058
+tap panel find.key.cancel
 expect editor.find is 0
 tap panel linkto.chip.3
 expect editor.links is 2 2
@@ -1068,7 +1092,7 @@ wait 300
 expect settings.hints is 538
 expect editor.zoom not 1.00
 shot 31-zoom-pan
-tap 930 74
+tap 930 100
 expect editor.zoom not 1.00
 pinch 900 900 700 200 6
 wait 100
@@ -1090,7 +1114,7 @@ expect screen is library
 # holds a notebook, inside it and back; an empty folder ("B"): inside it, its menu, its Rename
 # keyboard and Cancel, then Remove folder.
 shot 33-library-card
-tap 548 1052
+tap library card-menu.1
 wait 50
 expect library.sheet is more
 shot 34-more
@@ -1098,7 +1122,7 @@ tap library more.pdf
 wait 50
 expect library.sheet is none
 shot 35-saving-pdf
-tap 548 1052
+tap library card-menu.1
 wait 50
 tap library more.delete
 wait 50
@@ -1108,7 +1132,8 @@ tap 930 1050
 wait 50
 expect library.sheet is none
 expect library.items is 1
-tap 1155 95
+tap library add
+tap library add.new-folder
 wait 50
 expect library.sheet is keyboard
 tap 175 2205
@@ -1117,7 +1142,7 @@ tap 1643 2365
 wait 100
 expect library.sheet is none
 expect library.items is 2
-tap 1151 1052
+tap library card-menu.2
 wait 50
 expect library.sheet is more
 tap library more.move
@@ -1128,37 +1153,38 @@ tap 930 945
 wait 100
 expect library.sheet is none
 expect library.items is 1
-tap 548 1052
+tap library card-menu.1
 wait 50
 expect library.sheet is folder-more
 shot 39-folder-more-holding
 tap library done
 wait 50
 expect library.sheet is none
-tap 326 608
+tap library card.1
 wait 100
 expect library.folder is A
 expect library.items is 1
 shot 40-in-folder
-tap 125 95
+tap library back
 wait 100
 expect library.folder is
-tap 1155 95
+tap library add
+tap library add.new-folder
 wait 50
 tap 175 2205
 tap 1101 2205
 tap 1643 2365
 wait 100
 expect library.items is 2
-tap 929 608
+tap library card.2
 wait 100
 expect library.folder is B
 expect library.items is 0
 expect library.hint is 1
 shot 41-empty-folder
-tap 125 95
+tap library back
 wait 100
-tap 1151 1052
+tap library card-menu.2
 wait 50
 expect library.sheet is folder-more
 shot 42-folder-more-empty
@@ -1169,7 +1195,7 @@ shot 43-rename-folder
 tap 217 2365
 wait 50
 expect library.sheet is none
-tap 1151 1052
+tap library card-menu.2
 wait 50
 tap library fmore.remove
 wait 100
@@ -1182,7 +1208,7 @@ rotate 1
 wait 200
 expect rotation is 1
 shot 44-library-landscape
-tap 2155 95
+tap library settings
 wait 100
 expect library.sheet is settings
 shot 45-settings-landscape
@@ -1235,7 +1261,7 @@ expect settings.shortcuts_enabled is 0
 tap library settings.close
 wait 50
 expect library.sheet is none
-tap 2155 95
+tap library settings
 wait 100
 expect library.sheet is settings
 tap library settings.cat.3
@@ -1262,7 +1288,8 @@ expect settings.side_button is 2
 tap library done
 wait 100
 expect library.sheet is none
-tap 1585 95
+tap library add
+tap library add.new-notebook
 wait 100
 expect library.sheet is new
 shot 46-new-landscape
@@ -1276,26 +1303,26 @@ expect library.sheet is new
 tap 570 1700
 wait 50
 expect library.sheet is none
-tap 267 530
+tap library card.1
 wait 100
 expect library.folder is A
 shot 47-in-folder-landscape
-tap 267 530
+tap library card.1
 wait 200
 expect screen is editor
 shot 48-editor-landscape
-touch down 2026 179
+touch down 2026 264
 wait 700
-touch up 2026 179
+touch up 2026 264
 wait 100
 expect editor.quicksize is ballpoint
 shot 48-quick-sizes-landscape
 tap 600 700
 wait 150
 expect editor.quicksize is 0
-touch down 2026 287
+touch down 2026 372
 wait 700
-touch up 2026 287
+touch up 2026 372
 wait 100
 expect editor.quicksize is eraser
 shot 48-quick-sizes-eraser-landscape
@@ -1415,7 +1442,7 @@ expect screen is library
 # calligraphy pen drawn with), calibration (each step, then Cancel), Share, and New notebook's
 # keyboard (both pages) and Custom music.
 expect library.folder is A
-tap 431 896
+tap library card-menu.1
 wait 50
 expect library.sheet is more
 shot 50-more-landscape
@@ -1427,7 +1454,7 @@ tap 1240 845
 wait 50
 expect library.sheet is none
 expect library.items is 1
-tap 431 896
+tap library card-menu.1
 wait 50
 tap library more.move
 wait 50
@@ -1436,21 +1463,21 @@ shot 52-move-landscape
 tap 1240 1055
 wait 50
 expect library.sheet is none
-tap 125 95
+tap library back
 wait 100
 expect library.folder is
-tap 431 896
+tap library card-menu.1
 wait 50
 expect library.sheet is folder-more
 shot 53-folder-more-landscape
-expect library.ui_at.1240.690 is fmore.move
-expect library.ui_at.1240.850 is fmore.graph
-expect library.ui_at.1240.1010 is fmore.home
-expect library.ui_at.1240.1330 is done
+expect library.ui_has.fmore.move is 1
+expect library.ui_has.fmore.graph is 1
+expect library.ui_has.fmore.home is 1
+expect library.ui_has.done is 1
 tap library done
 wait 50
 expect library.sheet is none
-tap 2155 95
+tap library settings
 wait 100
 expect library.sheet is settings
 tap library settings.cat.1
@@ -1480,10 +1507,10 @@ expect settings.sleep_mode is 0
 tap library display.back
 wait 50
 expect library.sheet is settings
-tap library clock-settings
+tap library status-bar
 wait 50
 expect library.sheet is display
-shot 54-clock-settings-landscape
+shot 54-status-bar-landscape
 tap library display.back
 wait 50
 expect library.sheet is settings
@@ -1503,7 +1530,7 @@ wait 100
 expect screen is penset
 tap 1834 289
 wait 50
-pen line 700 600 1500 700 40 0.2 1.0
+pen line 150 1250 900 1350 40 0.2 1.0
 wait 100
 shot 56-penfeel-landscape
 tap 2312 289
@@ -1512,8 +1539,6 @@ shot 56-penfeel-eraser-landscape
 tap 125 95
 wait 100
 expect screen is library
-tap 2155 95
-wait 50
 tap library calibrate
 wait 100
 expect screen is calib
@@ -1550,7 +1575,8 @@ expect settings.pen.valid is 0
 expect library.sheet is settings
 tap library done
 wait 50
-tap 1965 95
+tap library add
+tap library add.share
 wait 300
 expect screen is share
 shot 62-share-landscape
@@ -1562,7 +1588,8 @@ tap share stop
 wait 100
 expect screen is library
 expect live.on is 0
-tap 1585 95
+tap library add
+tap library add.new-notebook
 wait 50
 expect library.sheet is new
 tap 1950 1424
@@ -1597,10 +1624,10 @@ expect rotation is 0
 # is named, so the bar's chips show a number and a name; a peek, the eye with its tip, and Go to (Find) with a
 # number, a page there is not, names that match nothing and names that do. It checks only what does not depend
 # on the language: the rows, not their words.
-tap 326 608
+tap library card.1
 wait 100
 expect library.folder is A
-tap 326 608
+tap library card.1
 wait 300
 expect screen is editor
 expect editor.pages is 3
@@ -1608,7 +1635,7 @@ expect editor.page is 3
 expect editor.links is 1 1
 # the last page: with the Display sheet's "Swiping past the last page adds a page" row off, two fingers left turn
 # nowhere (no page is added) and say so
-pentap panel display
+action display
 wait 300
 expect editor.modal is display
 tap panel display.newpage
@@ -1647,8 +1674,8 @@ expect editor.link_mode is 1
 pen line 300 1500 900 1600 30 0.6 0.6
 wait 150
 # Link to... opens: Choose from the pages... picks in the Pages view
-expect editor.ui_at.930.539 is linkto.pages
-tap 930 539
+expect editor.linkto is pick
+tap panel linkto.pages
 expect editor.picking is new
 expect editor.pages_tab is pages
 tap 703 340
@@ -1781,7 +1808,7 @@ swipe 2 930 1300 0 -400
 wait 300
 expect editor.bar is 0
 # the Display sheet's sideways row, sideways: off (the width fills again), then on
-pentap panel display
+action display
 wait 150
 expect editor.modal is display
 shot 69-display-fit-landscape
@@ -1799,7 +1826,7 @@ expect editor.modal is none
 # upright, the same row says where it applies
 rotate 0
 wait 300
-pentap panel display
+action display
 wait 150
 expect editor.modal is display
 shot 69-display-fit
@@ -1841,7 +1868,7 @@ expect editor.map.mode is all
 shot 72-index-map
 expect editor.map.scope is all
 # No Notebook chip (the owner's ruling of 2026-11-03, "remove it"): the Graph is every notebook's.
-expect editor.map.ui_at.400.215 is
+expect editor.map.ui_at.400.293 is
 tap editor map.current
 shot 73-map-card
 rotate 1
@@ -1858,7 +1885,7 @@ expect editor.map.list is 1
 shot 77-index-counts
 tap panel map.graph
 expect editor.map is graph
-tap 100 95
+tap 100 170
 expect editor.map is 0
 pentap panel library
 wait 300
@@ -1868,7 +1895,8 @@ tap library back
 wait 100
 expect library.folder is
 expect library.folders is A
-tap 1155 95
+tap library add
+tap library add.new-folder
 wait 100
 tap 221 2045
 expect library.text is a
@@ -1900,34 +1928,47 @@ expect library.sheet is none
 expect library.folders is A, a
 tap library folder.A
 wait 100
-# What's new: the card, Read all's list of every version's notes (this version marked, the newest
-# unreleased) and a version's notes with Back and the page arrows, upright and sideways (from the top
-# level: a folder's bar has its name where the bat is).
+# The Apps page's foot buttons, then What's new: the full-screen browser with every version down
+# the left and the selected notes in the reader, upright and sideways; a version tapped in the
+# sidebar, and its X. The home's app row and the Apps page are seen sideways too, where a square's
+# step is narrower: a name that one line does not hold takes two (#332), and one cut short fails.
 tap library back
 wait 100
-tap library about
-wait 100
-expect library.sheet is about
-shot 78-whatsnew-card
+shot 77b-library-app-row
 rotate 1
 wait 100
-shot 79-whatsnew-card-sideways
-tap library about.more
-wait 100
-expect library.about.view is list
-shot 80-whatsnew-list-sideways
+shot 77c-library-app-row-sideways
 rotate 0
 wait 100
-shot 81-whatsnew-list
-tap library about.row.2.0.0
+tap library apps
 wait 100
-expect library.about.view is note
-expect library.about.pages is 1
-shot 82-whatsnew-notes
+shot 78-apps
 rotate 1
 wait 100
+shot 78b-apps-sideways
+rotate 0
+wait 100
+tap library app.whats-new
+wait 100
+expect library.sheet is about
+expect library.about.view is browser
+shot 79-whatsnew-browser
+rotate 1
+wait 100
+expect library.sheet is about
+shot 80-whatsnew-browser-sideways
+rotate 0
+wait 100
+tap library about.row.2.0.0
+wait 100
+expect library.about.note is 2.0.0
 expect library.about.pages is 1
-shot 83-whatsnew-notes-sideways
+shot 81-whatsnew-version
+rotate 1
+wait 100
+expect library.about.note is 2.0.0
+expect library.about.pages is 1
+shot 82-whatsnew-version-sideways
 rotate 0
 wait 100
 tap library about.close

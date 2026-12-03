@@ -1,9 +1,11 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # Holding and moving away gives exact, continuous adjustments, without an up-event jump.
 # env: GRIMOIRE_CHECK_FIT=1
 # rust-only (it opens Pen feel by its Settings row's name: the rows moved in 2.0.0-beta.2)
 wait 100
-tap 1535 95
+tap library settings
 tap library settings.cat.3
 tap library pen-feel
 expect screen is penset

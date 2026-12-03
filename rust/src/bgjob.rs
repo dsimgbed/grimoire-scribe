@@ -40,12 +40,12 @@ pub enum BgKind {
     /// the sandboxed worker (userfonts.rs, 2.1.0-beta.2). It ends 0, 3 (some files wait), 4 (no worker) or 5 (one font checked, more to do: the next job is queued
     /// with the path "next", behind exports and a PDF's slices).
     FontCheck = 8,
-    /// id: none, path: "<dev>.<ino>.<size>.<mtime>:<StoragePath>", a file as Files' Covers view listed it; its preview
+    /// id: none, path: "<dev>.<ino>.<size>.<mtime>.<mtime_nsec>:<StoragePath>", a file as Files' Covers view listed it; its preview
     /// made by the sandboxed worker into grimoire/.cache/files, or its "no preview" mark (bgwork_previews.rs, 2.2).
     /// One file a job, held to a few seconds, never one the user waits on by name: it runs behind exports, the PDF
     /// mirror, imports and font checks (`rank`); dropped at exit. Ends 0 or 1.
     FilePreviews = 9,
-    /// id: the folder it goes into ("templates", "photos" or "fonts"), path: "<dev>.<ino>.<size>.<mtime>:<StoragePath>",
+    /// id: the folder it goes into ("templates", "photos" or "fonts"), path: "<dev>.<ino>.<size>.<mtime>.<mtime_nsec>:<StoragePath>",
     /// the source as listed; a copy of a file into one of Grimoire's folders for the user's files, under the free
     /// space floor, to a temporary name and then a rename that replaces nothing (bgwork_copy.rs, 2.2). Ends 0, 1
     /// (not copied), or not copied for a cause the screen has a sentence for, bgwork_copy.rs's CopyFail: 2 (bigger
@@ -56,8 +56,20 @@ pub enum BgKind {
     /// notebook..., 2.2, issue #195), drawn in the child (bgwork_template.rs). Ends 0, or -1 (not made: the page does
     /// not read, its paper's picture is missing, or the id it was given is not in the notebook's bg/index.ini).
     PageTemplate = 11,
+    /// id: none, path: "<form>.<size>.<mtime>:<path from Grimoire's folder>", a package's picture as a screen asked
+    /// for it: an installed app's bundled icon or a Package Store icon or screenshot, made by the sandboxed worker
+    /// into grimoire/.cache/packages, or its "no picture" mark (pkgpics.rs, 2.3, issue #236). One file a job, held
+    /// to a few seconds, never one the user waits on by name: it runs with Files' previews (`rank`); dropped at
+    /// exit. Ends 0 or 1, or 4 when the sandbox refused its worker a step (the session is then broken here too, and
+    /// the pictures still queued are dropped).
+    PackagePictures = 12,
+    /// id: none, path: "trash"; Files' Empty trash (2.3, issue #330): the trash entries the Trash place listed when the
+    /// user confirmed, deleted inside the trash (bgwork_empty.rs, fsview.rs `FsStorage::empty_trash`), a slice of at
+    /// most a few seconds a run. It ends 0, 3 while names are left (queued again, behind whatever ranks higher, as a
+    /// PDF import's slice is), or 1 (the trash could not be opened as Grimoire's, or another Empty trash holds it).
+    EmptyTrash = 13,
     /// id: the notebook, path: the send dir; "Send to…" (send_job.rs) exports and uploads it. Ends 0 or 1.
-    SendGithub = 12, // fork: Send to GitHub
+    SendGithub = 14, // fork: Send to GitHub (12 and 13 are upstream's, 2.3)
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -184,6 +196,29 @@ pub fn bg_job_pending(kind:BgKind,id:&str,path:&str)->bool {
 fn bg_job_queued(kind:BgKind,id:&str,path:&str)->bool {
     with(|s|s.q.iter().any(|j|j.kind==kind&&j.id.as_str()==id&&j.dir.as_str()==path))
 }
+/// How many jobs of this kind are queued or running (a screen that asks for many holds itself to a few at a time).
+pub fn bg_kind_count(kind: BgKind) -> usize {
+    with(|s| (s.pid > 0 && s.running.kind == kind) as usize + (s.extra_pid > 0 && s.extra.kind == kind) as usize + s.q.iter().filter(|j| j.kind == kind).count())
+}
+/// Whether the queue is full: one more job queued now would push another out (bg_queue). What asks for work
+/// nobody waits on by name looks first, and asks later (pkgpics.rs).
+pub fn bg_queue_full() -> bool {
+    with(|s| s.q.len() >= BG_QUEUE)
+}
+/// For the unit tests of what asks for jobs (pkgpics.rs, packagestore.rs): while it is on, the first child counts
+/// as busy (a pid that is no process, running a job of no kind those tests ask for), so every job asked for stays
+/// in the queue, in its order, and no child is forked. Off: the child is free again and the queue is emptied.
+/// Nothing may poll the jobs while it is on (the poll would take that child as ended).
+#[cfg(test)]
+pub(crate) fn bg_test_hold(on: bool) {
+    with(|s| {
+        s.pid = if on { 999_996 } else { -1 };
+        s.running = Job::default();
+        if !on {
+            s.q.clear();
+        }
+    });
+}
 /// Whether a child runs a job of this kind now (not one that only waits in the queue).
 pub fn bg_kind_running(kind: BgKind) -> bool {
     with(|s| (s.pid > 0 && s.running.kind == kind) || (s.extra_pid > 0 && s.extra.kind == kind))
@@ -245,13 +280,21 @@ pub fn bg_poll_job(done_kind:Option<&mut i32>,mut done_id:Option<&mut FixedStr<S
             let code = if r == pid && libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { -1 };
             let (kind, notify, id, job) = with(|s| if extra { (s.extra.kind, s.extra.notify, s.extra.id, s.extra) } else { (s.running.kind, s.running_notify, s.running.id, s.running) });
             let is_pdf = kind == BgKind::PdfImport;
-            // (a template PDF's slice that left pages for the next, 2.2: queued again as an import's slice is)
-            let tpl_more = template_pdf(&job) && code == crate::bgwork_tplpdf::CODE_MORE;
+            // (a template PDF's slice that left pages for the next, 2.2, and Empty trash's slice that left names, 2.3:
+            // queued again as an import's slice is)
+            let tpl_more = (template_pdf(&job) && code == crate::bgwork_tplpdf::CODE_MORE) || (kind == BgKind::EmptyTrash && code == crate::bgwork_empty::CODE_MORE);
             // (a template PDF's worker refused a sandbox step, 2.2: the child's session is broken, and now this one's,
             // as an import's progress record and a font check's 4 tell it here, so no look queues the job again)
             if template_pdf(&job) && code == crate::bgwork_tplpdf::CODE_SANDBOX {
                 crate::sandbox::session_set_broken();
                 qlog!("bg: the sandbox refused a template PDF's worker a step: no worker is asked for again until Grimoire starts again");
+            }
+            // (a picture's worker refused a sandbox step, 2.3, issue #236: the same, so that no screen asks for a
+            // picture again in this session; the pictures still queued would each fork to find the same, and go)
+            if kind == BgKind::PackagePictures && code == crate::pkgpics::CODE_SANDBOX {
+                crate::sandbox::session_set_broken();
+                with(|s| s.q.retain(|j| j.kind != BgKind::PackagePictures));
+                qlog!("bg: the sandbox refused a package picture's worker a step: no worker is asked for again until Grimoire starts again");
             }
             // (a font check's 3: some files were still being copied and wait for the next look)
             let ok = code == 0 || (is_pdf && (code == 2 || code == 3)) || (kind == BgKind::FontCheck && (code == 3 || code == 5)) || tpl_more;
@@ -314,6 +357,15 @@ pub fn bg_detach_rest() {
     if previews > 0 {
         qlog!("bg: %d file preview(s) dropped (Grimoire ends)", previews as i32);
     }
+    // (nor a package's picture: the next look at its screen asks again)
+    let pictures = with(|s| {
+        let n = s.q.len();
+        s.q.retain(|j| j.kind != BgKind::PackagePictures);
+        n - s.q.len()
+    });
+    if pictures > 0 {
+        qlog!("bg: %d package picture(s) dropped (Grimoire ends)", pictures as i32);
+    }
     let pdf_pages = with(|s| {
         let n = s.q.len();
         s.q.retain(|j| !template_pdf(j));
@@ -324,8 +376,8 @@ pub fn bg_detach_rest() {
     }
     let (mut jobs, running) = with(|s| (s.q.clone(), s.pid));
     // A PDF import slice that is running goes on in the detached child too: its next slice is not queued
-    // yet, and Grimoire is no longer there to queue it.
-    let running_pdf = with(|s| (s.pid > 0 && s.running.kind == BgKind::PdfImport).then_some(s.running));
+    // yet, and Grimoire is no longer there to queue it. So does an Empty trash (2.3): the user confirmed it.
+    let running_pdf = with(|s| (s.pid > 0 && matches!(s.running.kind, BgKind::PdfImport | BgKind::EmptyTrash)).then_some(s.running));
     if let Some(j) = running_pdf {
         if !jobs.iter().any(|q| q.kind == j.kind && q.id.as_bytes() == j.id.as_bytes()) {
             jobs.insert(0, j);
@@ -357,7 +409,11 @@ pub fn bg_detach_rest() {
             while j.kind == BgKind::PdfImport && slices < 4 * crate::pdfimport::PDF_MAX_PAGES && run_job_guarded(j) == 3 {
                 slices += 1;
             }
-            if j.kind != BgKind::PdfImport {
+            // (Empty trash's slices too, until no name is left: each removes at least one thing; the bound is a guard)
+            while j.kind == BgKind::EmptyTrash && slices < 100_000 && run_job_guarded(j) == crate::bgwork_empty::CODE_MORE {
+                slices += 1;
+            }
+            if !matches!(j.kind, BgKind::PdfImport | BgKind::EmptyTrash) {
                 run_job_guarded(j);
             }
         }
@@ -389,8 +445,23 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 13] = // fork: Send to GitHub (13, "send")
-    ["export", "compaction", "template", "import", "map layout", "page previews", "library map layout", "PDF import", "font check", "file previews", "file copy", "page template", "send"];
+const K_KIND_NAMES: [&str; 15] = [
+    "export",
+    "compaction",
+    "template",
+    "import",
+    "map layout",
+    "page previews",
+    "library map layout",
+    "PDF import",
+    "font check",
+    "file previews",
+    "file copy",
+    "page template",
+    "package pictures",
+    "empty trash",
+    "send", // fork: Send to GitHub
+];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
 struct State {
@@ -505,6 +576,8 @@ fn run_job(j: &Job) -> i32 {
         BgKind::CopyFile => crate::bgwork_copy::bg_copy_file(j.id.as_str(), j.dir.as_str()),
         BgKind::PageTemplate => crate::bgwork_template::bg_page_template(j.id.as_str(), j.dir.as_str(), j.dpi),
         BgKind::FilePreviews => crate::bgwork_previews::bg_file_preview(j.dir.as_str()),
+        BgKind::PackagePictures => crate::pkgpics::bg_package_picture(j.dir.as_str()),
+        BgKind::EmptyTrash => crate::bgwork_empty::bg_empty_trash(j.dir.as_str()),
         BgKind::SendGithub => crate::send_job::send_job_run(j.id.as_str(), j.dir.as_str()), // fork: Send to GitHub
     }
 }
@@ -529,7 +602,7 @@ fn is_import(kind: BgKind) -> bool {
 fn child_setup(keep_lock: bool) {
     work_pump_set(None); // the pens are Grimoire's to read (common.h), never a child's
     input_forget_signal_pipe(); // (its numbers are closed below, and the jobs' files take them)
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "linux-kernel"))]
     // SAFETY: prctl(PR_SET_NAME) reads a NUL-terminated name of at most 16 bytes; the other
     // arguments are unused.
     unsafe {
@@ -583,11 +656,17 @@ fn rank(j: &Job) -> i32 {
         BgKind::ImportFolder | BgKind::PdfImport => 3,
         // (a font check after the first font of a look: one font a job, behind an export and a PDF's slice)
         BgKind::FontCheck => 3,
+        // (Empty trash's next slice, 2.3: its first is one the user waits on; the next go behind an export and the
+        // mirror, with the imports' slices, so a big trash never holds the one child ahead of them)
+        BgKind::EmptyTrash => 3,
         // Files' previews (2.2): the files of a Covers screen, whatever a folder holds. Behind every job above,
         // an import's next slice too (queued again as each ends), so a screen of slow files never holds the one
         // child ahead of an export, the mirror, an import or a font check; ahead of compaction and the idle
         // warm-ups, since someone looks at the screen. A full queue lets them go before those jobs, too.
         BgKind::FilePreviews => 4,
+        // A package's picture (2.3, issue #236): an icon or a Store picture of the screen in front, with Files'
+        // previews and by their rule (first queued, first run).
+        BgKind::PackagePictures => 4,
         // (an idle warm-up of the Pages view's previews: after anything asked for, with compaction)
         BgKind::PagePreviews => 5,
         _ => 5,
@@ -599,7 +678,7 @@ fn rank(j: &Job) -> i32 {
 fn job_of(j: &Job) -> &str {
     match (j.id.is_empty(), j.kind) {
         (false, _) => j.id.as_str(),
-        (true, BgKind::FilePreviews) => "a file",
+        (true, BgKind::FilePreviews | BgKind::PackagePictures) => "a file",
         (true, _) if template_pdf(j) => "a file",
         (true, _) => "a folder",
     }
@@ -788,11 +867,14 @@ fn start_job(j: Job, extra: bool) -> bool {
         // buffers. (A PDF import slice's 2 and 3 mean done with blank pages, and more to do; a font check's 3,
         // 4, 5 and 6, some files wait, no worker can be had, more fonts are left, and what it finds cannot be kept;
         // a copy's 2, 3 and 4, the file is bigger than its folder takes, is no longer the one listed, and has too
-        // long a path; a template PDF's 3 and 4, more pages are left, and the sandbox refused its worker a step.)
+        // long a path; a template PDF's 3 and 4, more pages are left, and the sandbox refused its worker a step; a
+        // package picture's 4, the same; Empty trash's 3, names are left.)
         let says_more = (j.kind == BgKind::PdfImport && (rc == 2 || rc == 3))
             || (j.kind == BgKind::FontCheck && (rc == 3 || rc == 4 || rc == 5 || rc == 6))
             || (j.kind == BgKind::CopyFile && (rc == 2 || rc == 3 || rc == 4))
-            || (template_pdf(&j) && (rc == crate::bgwork_tplpdf::CODE_MORE || rc == crate::bgwork_tplpdf::CODE_SANDBOX));
+            || (template_pdf(&j) && (rc == crate::bgwork_tplpdf::CODE_MORE || rc == crate::bgwork_tplpdf::CODE_SANDBOX))
+            || (j.kind == BgKind::EmptyTrash && rc == crate::bgwork_empty::CODE_MORE)
+            || (j.kind == BgKind::PackagePictures && rc == crate::pkgpics::CODE_SANDBOX);
         unsafe { libc::_exit(if rc == 0 { 0 } else if says_more { rc } else { 1 }) };
     }
     let beside = with(|s| {

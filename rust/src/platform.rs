@@ -47,9 +47,20 @@ pub trait Platform: Sync {
     fn display_fast_busy(&self) -> bool {
         false
     }
+    /// display_unasked: whether the next display_present is a refresh nobody asked for (a part of the screen
+    /// that fills in by itself, or redraws when its time comes, nobody having touched anything). It holds for
+    /// that one present. A platform that adds a cleaning flash of its own to large refreshes can leave it out
+    /// for this one. Nothing where a platform adds no flash of its own.
+    fn display_unasked(&self, _on: bool) {}
     /// display_last_fast_waiting: false where no refresh waits on the driver.
     fn display_last_fast_waiting(&self) -> bool {
         false
+    }
+    /// display_settle_area: r whole where the platform keeps no record of what it gave the panel (the settle then
+    /// refreshes all of r, as it always has).
+    fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+        let _ = screen;
+        r
     }
 
     // ---- input.rs ----
@@ -100,6 +111,13 @@ pub trait Platform: Sync {
     fn sys_wall_clock(&self) -> i64;
     fn sys_services(&self) -> Services;
     fn sys_device_name(&self) -> &'static str;
+    /// sys_status: what the platform's own system last said of the battery and the radios, for the
+    /// status bar where the core cannot read them itself (the kernel's power supply class, Grimoire's
+    /// own Wi-Fi and Bluetooth helpers). Answered from what is at hand, never waiting: the bar asks
+    /// while it draws. Nothing (each part None) where a platform leaves these to the core.
+    fn sys_status(&self) -> crate::status::SystemStatus {
+        crate::status::SystemStatus::default()
+    }
 }
 
 /// An in-tree platform: a unit type whose methods are its modules' functions. `$display`, `$input`
@@ -336,6 +354,10 @@ in_tree_platform!(
             crate::display_fbink::display_last_fast_waiting()
         }
         #[inline]
+        fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+            crate::display_fbink::display_settle_area(screen, r)
+        }
+        #[inline]
         fn input_touch_trace_event(&self, line: &str) {
             crate::input_evdev::input_touch_trace_event(line)
         }
@@ -347,8 +369,20 @@ in_tree_platform!(
     /// The headless runner.
     Sim, sim_sdl, sim_sdl, sim_sdl, {
         #[inline]
+        fn display_unasked(&self, on: bool) {
+            crate::sim_sdl::display_unasked(on)
+        }
+        #[inline]
         fn input_touch_trace_event(&self, line: &str) {
             crate::sim_sdl::input_touch_trace_event(line)
+        }
+        #[inline]
+        fn display_settle_area(&self, screen: &Canvas, r: Rect) -> Rect {
+            crate::sim_sdl::display_settle_area(screen, r)
+        }
+        #[inline]
+        fn sys_status(&self) -> crate::status::SystemStatus {
+            crate::sim_sdl::sys_status()
         }
     }
 );

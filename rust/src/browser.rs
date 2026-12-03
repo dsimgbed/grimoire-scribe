@@ -10,15 +10,16 @@
 //! user's files (import, templates, photos, fonts) a card renames a file or folder, with the rename keyboard, or
 //! moves it to the trash after asking as the Library asks before a notebook goes (the font Settings names is not
 //! deleted, and renamed it stays the font); the Trash place puts an entry back (Restore) and shows each entry's
-//! size and the trash's own (issue #144). After such a write the rows follow from the listing held: the folder
-//! shown is not read again (a font renamed has its check's results and its setting follow, and a notebook restored
-//! has the Library read: DESIGN.md says what each reads). A picture's card copies it into Grimoire's templates or
-//! photos (Use as template, Use as photo: the copy job, bgwork_copy.rs), and the Templates and Photos sheets' From
-//! a file... tile opens the picture pick (2.2, issue #146): pictures only, its card offering that sheet's copy. A
-//! font's card copies it into Grimoire's fonts the same way (Add to fonts), and the Font sheet's Add a font... opens
-//! the font pick (2.2, issue #161): fonts only, from the Kindle's own fonts folder first. A font is listed here by
-//! its name, size and date: nothing in this file opens one, and a font copied in is used only once its check has
-//! passed (userfonts.rs). Everything else is read only.
+//! size and the trash's own (issue #144), and its Empty trash chip deletes every entry it lists for good, after its
+//! question, in a background job (2.3, issue #330: bgwork_empty.rs). After such a write the rows follow from the
+//! listing held: the folder shown is not read again (a font renamed has its check's results and its setting follow, and
+//! a notebook restored has the Library read: DESIGN.md says what each reads). A picture's card copies it into
+//! Grimoire's templates or photos (Use as template, Use as photo: the copy job, bgwork_copy.rs), and the Templates and
+//! Photos sheets' From a file... tile opens the picture pick (2.2, issue #146): pictures only, its card offering that
+//! sheet's copy. A font's card copies it into Grimoire's fonts the same way (Add to fonts), and the Font sheet's Add a
+//! font... opens the font pick (2.2, issue #161): fonts only, from the Kindle's own fonts folder first. A font is
+//! listed here by its name, size and date: nothing in this file opens one, and a font copied in is used only once its
+//! check has passed (userfonts.rs). Everything else is read only.
 //!
 //! Everything it reads of the storage goes through fsview.rs: the walk (no link anywhere, one device, Grimoire's
 //! notebooks refused by identity, and in pick mode its PDFs and trash too), listings of names and kinds only in
@@ -30,6 +31,7 @@
 use crate::bgwork_copy::{copy_refusal, copy_request, CopyFail, CopyTo};
 use crate::bgwork_previews::{CoverTiles, TileShow, PREVIEW_H, PREVIEW_W};
 use crate::fsview::*;
+use crate::globalui::{gui_header, gui_margin};
 use crate::home::{home_folder_ok, Home};
 use crate::prelude::*;
 
@@ -75,6 +77,10 @@ const B_HOME_SET: i32 = B_HOME + 1;
 const B_HOME_RESET: i32 = B_HOME + 2;
 // A font's card (2.2, issue #161): Add to fonts. This work's ids are numbered from 90 (the runner taps `card.add`).
 const B_CARD_FONT: i32 = 90;
+// Empty trash (2.3, issue #330): the Trash place's chip, and its question's Empty trash. A block of their own, from 100
+// (the runner taps `empty` and `card.empty`).
+const B_EMPTY: i32 = 100;
+const B_EMPTY_YES: i32 = B_EMPTY + 1;
 
 /// What a task can pick, or Files lists as usable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,7 +355,8 @@ enum PlaceKind {
     All,
 }
 
-/// The root's places in order, each with its folder: in Grimoire's folder (`true`) or at the storage root.
+/// The root's places in order, each with its folder: in Grimoire's folder (`true`) or at the storage root (there by the
+/// Kindle's name, or off the Kindle by the one its variable gives: `place_path`).
 const PLACES: [(PlaceKind, bool, &str); 10] = [
     (PlaceKind::Import, true, "import"),
     (PlaceKind::Documents, false, "documents"),
@@ -479,6 +486,11 @@ struct Card {
     /// the Delete question in place of the row's card (issue #144): `Delete "name"?`, asked as the Library asks it
     /// of a notebook, after the card's Delete and before anything is moved
     confirm: bool,
+    /// the Empty trash question (2.3, issue #330), from the Trash place's chip: no row's; how many entries the place
+    /// lists and their bytes, as it opened
+    empty: bool,
+    empty_n: usize,
+    empty_bytes: u64,
     /// the question: the card row whose tap opened it (the card's Delete, where the finger was; empty when no tap
     /// did), which the question's Delete is never drawn under; and where the question was when the app was last
     /// told it had been drawn (app_ask: it takes no answer before it has been shown), empty before
@@ -596,6 +608,11 @@ pub struct Browser {
     /// (`home_follows`)
     home: Home,
     home_moved: Option<Home>,
+    /// Empty trash (2.3, issue #330): whether its chip was on the path bar as last drawn (it comes once the trash's
+    /// size is known, and goes while the job runs: the bar is drawn again then), and whether the staying notice says
+    /// the job is at work
+    empty_drawn: bool,
+    empty_notice: bool,
 }
 
 /// Covers: while a screen's previews are still coming, the tiles that changed are drawn together at most once this
@@ -656,6 +673,17 @@ pub fn size_label(b: u64) -> String {
     } else {
         // TRANSLATORS: a size in gigabytes with one decimal ("9.8 GB"), in the file picker's rows, cards and free space line.
         cformat!(tr("%.1f GB"), b as f64 / (1u64 << 30) as f64)
+    }
+}
+
+/// A size as Empty trash says it (2.3, issue #330), in its question and in its toast: 0 KB for nothing, where a size
+/// label rounds every size up to at least 1 KB; any other size as the rows show it.
+pub(crate) fn empty_size(b: u64) -> String {
+    if b == 0 {
+        // TRANSLATORS: (also) Empty trash's question and its toast, for a size of nothing: "0 KB".
+        cformat!(tr("%d KB"), 0)
+    } else {
+        size_label(b)
     }
 }
 
@@ -732,9 +760,10 @@ impl Browser {
         *self = Browser::default();
         self.prefs = prefs;
         let Some((root, grimoire)) = root_dir() else { return false };
-        // Files deletes into Grimoire's trash, which is cleaned over USB. A trash removed whole there is made again
-        // as Files opens, as every start makes it: without it each Delete (the Library's too) would fail until
-        // Grimoire started again. Made only where nothing stands (a link there is left alone, and refused later).
+        // Files deletes into Grimoire's trash, which its Trash place empties (or the owner over USB). A trash removed
+        // whole over USB is made again as Files opens, as every start makes it: without it each Delete (the Library's
+        // too) would fail until Grimoire started again. Made only where nothing stands (a link there is left alone,
+        // and refused later).
         if spec.mode == BrowseMode::Place {
             let _ = std::fs::create_dir(format!("{}/trash", grimoire.trim_end_matches('/')));
         }
@@ -889,11 +918,19 @@ impl Browser {
         self.place_path(PlaceKind::Import)
     }
 
-    /// A place's folder: in Grimoire's folder (when it is inside the storage) or at the storage root.
+    /// A place's folder: in Grimoire's folder (when it is inside the storage) or at the storage root, where Documents,
+    /// Downloads and the Kindle's fonts have the folder that GRIMOIRE_PLACE_DOCUMENTS, GRIMOIRE_PLACE_DOWNLOADS and
+    /// GRIMOIRE_PLACE_FONTS name off the Kindle, when set (None, no such place, when set empty:
+    /// `fsview_place_folder`). The labels and the runner's names stay the same.
     fn place_path(&self, k: PlaceKind) -> Option<StoragePath> {
         let &(_, own, name) = PLACES.iter().find(|p| p.0 == k)?;
         if !own {
-            return StoragePath::new(name.as_bytes());
+            return match k {
+                PlaceKind::Documents => fsview_place_folder("GRIMOIRE_PLACE_DOCUMENTS", name),
+                PlaceKind::Downloads => fsview_place_folder("GRIMOIRE_PLACE_DOWNLOADS", name),
+                PlaceKind::KindleFonts => fsview_place_folder("GRIMOIRE_PLACE_FONTS", name),
+                _ => StoragePath::new(name.as_bytes()),
+            };
         }
         StoragePath::new(format!("{}/{name}", self.storage.as_ref()?.grimoire_rel()?.to_string_lossy()).as_bytes())
     }
@@ -1230,7 +1267,7 @@ impl Browser {
             let old = self.card_row(&c).cloned();
             let same = |r: &Row| r.path == c.path && c.stat.zip(r.stat).is_none_or(|(a, b)| (a.dev, a.ino) == (b.dev, b.ino));
             match rows.iter().position(same) {
-                _ if c.goto => self.card = Some(c),
+                _ if c.goto || c.empty => self.card = Some(c),
                 Some(j) => {
                     if let Some(o) = old {
                         let stat = rows[j].stat.or(o.stat);
@@ -1254,9 +1291,10 @@ impl Browser {
         self.pressed_rect = None;
     }
 
-    /// The row the open card is for, while that row is still its file's.
+    /// The row the open card is for, while that row is still its file's (the Go to sheet and the Empty trash question
+    /// have none).
     fn card_row(&self, c: &Card) -> Option<&Row> {
-        self.rows.get(c.row).filter(|r| !c.goto && r.path == c.path)
+        self.rows.get(c.row).filter(|r| !c.goto && !c.empty && r.path == c.path)
     }
 
     /// One slice of stats for the rows being made ready (Sort by newest or size, at most `budget_ms`); once each has
@@ -1509,7 +1547,7 @@ impl Browser {
             RowKind::Place => match r.place {
                 Some(PlaceKind::Import) => format!("{}", String::from_utf8_lossy(r.path.as_bytes())),
                 Some(PlaceKind::All) => String::new(),
-                // (the trash's size beside its path, once its walk is through: it is cleaned over USB; an empty
+                // (the trash's size beside its path, once its walk is through: what its Empty trash frees; an empty
                 // trash has none to say, where a size label would round it up to "1 KB")
                 Some(PlaceKind::Trash) if r.size.is_some_and(|b| b > 0) => format!("{}, {}", r.path.to_string_lossy(), size_label(r.size.unwrap_or(0))),
                 _ => String::from_utf8_lossy(r.path.as_bytes()).into_owned(),
@@ -1870,11 +1908,15 @@ impl Browser {
         let mut rows: Vec<(String, StoragePath, IconKind, bool)> = Vec::new();
         let pick = self.pick();
         let Some(st) = self.storage.as_ref() else { return };
+        // (a top folder is no row of its own when a place is that folder, the whole path compared, or when it is
+        // Grimoire's own folder, one name, and a place of this mode is in it: never a folder that only holds
+        // Grimoire's, which is a folder of the storage as any other)
         let mut taken: Vec<Vec<u8>> = Vec::new();
         for &k in self.mode_places() {
             let Some(p) = self.place_path(k) else { continue };
-            if let Some(first) = p.components().next() {
-                taken.push(first.to_ascii_lowercase());
+            taken.push(p.as_bytes().to_ascii_lowercase());
+            if PLACES.iter().any(|q| q.0 == k && q.1) {
+                taken.extend(st.grimoire_rel().map(|g| g.as_bytes().to_ascii_lowercase()));
             }
             let always = matches!(k, PlaceKind::Import | PlaceKind::All);
             if always || st.stat(&p, pick).is_ok_and(|s| s.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32) {
@@ -1927,6 +1969,14 @@ impl Browser {
             // TRANSLATORS: the title of Files' Go to sheet, which a tap on the folder shown in its path bar opens: its
             // places and the Kindle's top folders, one a row (34 px, at the sheet's top).
             return (tr("Go to").to_string(), rows);
+        }
+        if card.empty {
+            // the Empty trash question (2.3, issue #330): its title, then (drawn under it) what goes and how much
+            // (`empty_text`), the act named for what it does, and Cancel
+            let rows = vec![(B_EMPTY_YES, 0, IconKind::Trash, Self::empty_word().to_string()), (B_CARD_CANCEL, 0, IconKind::Close, tr("Cancel").to_string())];
+            // TRANSLATORS: the title of the question Files' Trash asks before Empty trash deletes its entries for good
+            // (the sheet's title, at most about 1400 px at 56 px in bold).
+            return (tr("Empty the trash?").to_string(), rows);
         }
         let Some(r) = self.card_row(card) else { return (String::new(), Vec::new()) };
         let mut rows: Vec<(i32, i32, IconKind, String)> = Vec::new();
@@ -2002,8 +2052,8 @@ impl Browser {
                     rows.push((B_CARD_TEMPLATE, 0, IconKind::Paper, tr("Use as template").to_string()));
                 }
             }
-            // a trash entry's (2.2, issue #144): what it is, its size and date, and Restore alone (no Empty, no delete:
-            // the trash is cleaned over USB)
+            // a trash entry's (2.2, issue #144): what it is, its size and date, and Restore alone (no delete of one
+            // entry: the Trash place's Empty trash deletes them all, 2.3, issue #330)
             RowKind::Trashed => {
                 let sub = self.row_sub(r);
                 let label = self.row_label(r);
@@ -2183,9 +2233,11 @@ impl Browser {
         r.kind == RowKind::Trashed && r.trash.as_ref().is_some_and(|t| matches!(t.kind, TrashKind::File | TrashKind::Notebook))
     }
 
-    /// The trash, as the Delete row and its toast name it (Grimoire's own folder's, relative to the storage).
+    /// The trash, as the Delete row and its toast name it (Grimoire's own folder's, relative to the storage): the
+    /// Trash place's path, else the name the Library's Delete gives it (pdfimport::own_folder_shown), so the two
+    /// never name one folder two ways.
     fn trash_label(&self) -> String {
-        self.place_path(PlaceKind::Trash).map_or_else(|| "grimoire/trash".to_string(), |p| p.to_string_lossy())
+        self.place_path(PlaceKind::Trash).map_or_else(|| crate::pdfimport::own_folder_shown("trash"), |p| p.to_string_lossy())
     }
 
     /// The open card's item, checked again before an act: its path and its stat then. Err: what the toast says, and
@@ -2370,6 +2422,10 @@ impl Browser {
     /// the store when its name is taken); its row is gone from the Trash place's rows (`entry_changed`). The toast
     /// (none when the entry held nothing to put back), and the notebook put back, for the host.
     fn restore_card(&mut self) -> Result<(Option<String>, Option<String>), (String, Then)> {
+        // (never while Empty trash is at work on the rows: the screen offers no card then)
+        if crate::bgwork_empty::empty_pending() {
+            return Err((tr("Couldn't restore.").to_string(), Then::Relist));
+        }
         let (path, _) = self.card_item()?;
         let entry = path.split_last().map(|(_, n)| n.to_vec()).unwrap_or_default();
         let st = self.storage.as_ref().ok_or((tr("Couldn't restore.").to_string(), Then::Nothing))?;
@@ -2447,6 +2503,86 @@ impl Browser {
         read
     }
 
+    // ---- Empty trash (2.3, issue #330) ----
+
+    /// Whether the Trash place offers Empty trash now: Files, the Trash place read, an entry listed, the trash's size
+    /// known (the question says it), and no Empty trash queued or running (the rows are being deleted then). An empty
+    /// trash has none.
+    fn empty_offered(&self) -> bool {
+        self.mode == BrowseMode::Place
+            && self.in_trash_place()
+            && self.ready
+            && self.rows.iter().any(|r| r.kind == RowKind::Trashed)
+            && self.sizes.as_ref().is_some_and(|s| s.done)
+            && !crate::bgwork_empty::empty_pending()
+    }
+
+    /// The chip's word, and the question's act.
+    fn empty_word() -> &'static str {
+        // TRANSLATORS: Files' Trash: the chip on its path bar (one or two words of at most about 400 px at 34 px in
+        // bold), and the first answer of the question it opens (1470 px at 44 px in bold): every entry the Trash
+        // lists is deleted for good, it cannot be restored.
+        tr("Empty trash")
+    }
+
+    /// What the question says under its title: how many entries go, and their bytes.
+    fn empty_text(card: &Card) -> String {
+        let size = empty_size(card.empty_bytes);
+        // TRANSLATORS: Files' Trash: the line under the title of the question Empty trash asks (on two lines at most
+        // of about 1400 px at 44 px): %d is how many entries it lists, %s their size ("12 entries (3.4 MB) will be
+        // deleted for good."); they cannot be restored after.
+        let text = ng_("%d entry (%s) will be deleted for good.", "%d entries (%s) will be deleted for good.", card.empty_n as i64);
+        cformat!(text, card.empty_n as i32, size.as_str())
+    }
+
+    /// The chip's tap: the question, with the entries the place lists now and their bytes (the size walk's). Nothing
+    /// when Empty trash is not offered. False when it did nothing.
+    fn empty_ask(&mut self, opener: Rect) -> bool {
+        if !self.empty_offered() {
+            return false;
+        }
+        let names: Vec<&[u8]> = self.rows.iter().filter(|r| r.kind == RowKind::Trashed).map(|r| r.name.as_bytes()).collect();
+        let bytes = self.sizes.as_ref().and_then(|s| s.sum_of(names.iter().copied())).unwrap_or(0);
+        self.card = Some(Card { empty: true, empty_n: names.len(), empty_bytes: bytes, opener, ..Default::default() });
+        true
+    }
+
+    /// The question's Empty trash: the entries the place lists now, by name (the rows the question counted: nothing
+    /// else, and nothing that comes into the trash after), asked of the job (bgwork_empty.rs). The question closes;
+    /// the rows stay, with no card and no chip, until the job has ended (`trash_emptied`). False when nothing was
+    /// asked (not offered any more, or one is queued already).
+    fn empty_confirm(&mut self) -> bool {
+        self.card = None;
+        if !self.empty_offered() {
+            return false;
+        }
+        let names: Vec<Vec<u8>> = self.rows.iter().filter(|r| r.kind == RowKind::Trashed).map(|r| r.name.as_bytes().to_vec()).collect();
+        crate::bgwork_empty::empty_request(names)
+    }
+
+    /// Empty trash has ended (the host's, from the job's end, whatever screen Files is on): the trash's sizes are read
+    /// again, the free space, and the folder shown (the Trash place's rows, in its listing's slices; the root's Trash
+    /// row's size). Drawn when the Library is in front.
+    pub fn trash_emptied(&mut self, a: &mut App) {
+        if !self.open {
+            return;
+        }
+        self.sizes_again();
+        if let Some(st) = self.storage.as_ref() {
+            self.free = st.free_bytes().zip(st.total_bytes());
+        }
+        if self.in_trash_place() {
+            self.reread();
+        }
+        // (the root's Trash row says the trash's size again once the new walk is through)
+        for r in self.rows.iter_mut().filter(|r| r.place == Some(PlaceKind::Trash)) {
+            r.size = None;
+        }
+        if a.scr == ScreenId::Library && !a.asleep && !self.kb.open {
+            self.redraw_full(a);
+        }
+    }
+
     // ---- drawing ----
 
     /// The screen: header, path line, rows, pager, and the card when one is open.
@@ -2454,6 +2590,7 @@ impl Browser {
         hits_clear(&mut self.hits);
         self.row_rects.clear();
         self.drawn.clear();
+        self.empty_drawn = false;
         let (aw, ah) = (a.w, a.h);
         self.aw = aw;
         let per = self.per_page(ah);
@@ -2461,25 +2598,17 @@ impl Browser {
         self.screen = self.screen.min(self.rows.len().saturating_sub(1) / per);
         let c = &mut a.screen;
         canvas_fill(c, Rect::new(0, 0, aw, ah), 255);
-        let th = u(190.0);
-        let m = u(50.0);
-        let bh = u(150.0);
-        let by = (th - bh) / 2;
-        let back = Rect::new(m, by, bh, bh);
+        let m = gui_margin();
         // (no Back at the folder that is home, 2.2, issue #160: nothing is further up for it, as at the Library's
         // top, and the title stands where the Library's does; the path bar's parts still open the folders above)
         let home = self.at_home();
+        let (head, _) = gui_header(c, aw, self.title, !home, &[]);
         if !home {
-            ui_button(c, back, IconKind::Back, "", ButtonStyle::Plain);
-            hits_add(&mut self.hits, back, B_BACK, 0);
+            hits_add(&mut self.hits, head.back, B_BACK, 0);
         }
-        let title = self.title;
-        let tx = if home { m } else { back.x + back.w + u(40.0) };
-        ui_text(c, FontFace::Title, ui_title_size() * 1.2, ui_small_size(), Rect::new(tx, 0, aw - tx - m, th), title, 2, false, 0);
-        ui_rule(c, 0, aw, th, u(4.0), 0);
-        ui_frieze(c, 0, aw, th + u(9.0), u(28.0), 0);
+        let th = head.foot;
         // the band: Files and the free space at the root, else the path (in Files the path bar)
-        let band = Rect::new(m, th + u(40.0), aw - 2 * m, self.band_h());
+        let band = Rect::new(m, th + u(24.0), aw - 2 * m, self.band_h());
         self.path_bar = band;
         if self.at.is_some() && self.mode == BrowseMode::Place {
             self.draw_path_bar(c, band);
@@ -2514,9 +2643,8 @@ impl Browser {
         let first = self.screen * per;
         let y0 = band.y + band.h + u(10.0);
         let c = &mut a.screen;
-        if self.rows.is_empty() && self.ready {
-            // TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px, centred).
-            font_draw_centered(c, FontFace::Bold, ui_text_size(), Rect::new(m, y0 + u(120.0), aw - 2 * m, u(100.0)), tr("Nothing here to use."), 0);
+        if let Some(none) = self.none_text() {
+            font_draw_centered(c, FontFace::Bold, ui_text_size(), Rect::new(m, y0 + u(120.0), aw - 2 * m, u(100.0)), none, 0);
         }
         let covers = self.in_covers();
         // (Covers: what the tiles were drawn showing before this draw; the ones that changed are its stale ones)
@@ -2576,6 +2704,24 @@ impl Browser {
         }
     }
 
+    /// What the screen says in place of rows when the folder shown, read, has none: the Trash place that the trash is
+    /// empty (2.3, issue #330: after Empty trash, or before anything was deleted), any other folder that it holds
+    /// nothing to use. None while there are rows, or the folder is still being read.
+    fn none_text(&self) -> Option<&'static str> {
+        if !self.rows.is_empty() || !self.ready {
+            return None;
+        }
+        Some(if self.in_trash_place() {
+            // TRANSLATORS: Files' Trash with no entry in it (after Empty trash, or before anything was deleted): one
+            // line, 44 px in bold, centred, at most about 1400 px.
+            tr("The trash is empty.")
+        } else {
+            // TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px,
+            // centred).
+            tr("Nothing here to use.")
+        })
+    }
+
     /// The rename keyboard's area while it is up (where a hardware key's input goes, app_type_text), None otherwise.
     pub fn keyboard_area(&self) -> Option<Rect> {
         (self.open && self.kb.open && !rect_is_empty(self.kb.area)).then_some(self.kb.area)
@@ -2596,13 +2742,22 @@ impl Browser {
             ui_frame(c, r, u(16.0), 0, false, u(3.0));
             ui_icon(c, icon, Rect::new(r.x + u(24.0), r.y + (r.h - iw) / 2, iw, iw), 0);
             let tx = r.x + u(24.0) + iw + u(14.0);
-            // (a word, not a name: the fit check hears of one cut short)
-            font_draw_left(c, FontFace::Bold, small, Rect::new(tx, r.y, r.x + r.w - tx - u(20.0), r.h), label, 0);
+            // (a word, not a name: the fit check hears of one cut short; one too long for a third of a narrow
+            // screen's bar, #365, takes two lines)
+            ui_text(c, FontFace::Bold, small, small, Rect::new(tx, r.y, r.x + r.w - tx - u(20.0), r.h), label, 2, false, 0);
             r
         };
-        // (none in the trash: it keeps its own order, by the time in each name, and lists all it holds)
+        // (none in the trash: it keeps its own order, by the time in each name, and lists all it holds. Its one chip
+        // there is Empty trash, 2.3, issue #330, once there is an entry and the trash's size is known)
+        self.empty_drawn = self.empty_offered();
         let room_end = if self.in_trash_place() {
-            band.x + band.w
+            if self.empty_drawn {
+                let empty = chip(c, band.x + band.w, IconKind::Trash, Self::empty_word());
+                hits_add(&mut self.hits, empty, B_EMPTY, 0);
+                empty.x - u(30.0)
+            } else {
+                band.x + band.w
+            }
         } else {
             let show = chip(c, band.x + band.w, IconKind::Eye, self.show_label());
             let sort = chip(c, show.x - u(20.0), IconKind::Sort, self.sort_label());
@@ -2708,8 +2863,12 @@ impl Browser {
         }
     }
 
+    /// Whether row `i` has a card (its `...`, a tap or a hold opens it). A trash entry's (Restore) none while an Empty
+    /// trash is queued or running (2.3, issue #330): its rows are being deleted.
     fn has_card(&self, i: usize) -> bool {
-        self.rows.get(i).is_some_and(|r| matches!(r.kind, RowKind::Pdf | RowKind::Dir | RowKind::Picture | RowKind::Font | RowKind::Other) || Self::restorable(r))
+        self.rows.get(i).is_some_and(|r| {
+            matches!(r.kind, RowKind::Pdf | RowKind::Dir | RowKind::Picture | RowKind::Font | RowKind::Other) || (Self::restorable(r) && !crate::bgwork_empty::empty_pending())
+        })
     }
 
     /// A row's icon (a list row's, a Covers tile's without a preview).
@@ -2876,31 +3035,38 @@ impl Browser {
 
     fn draw_card(&mut self, a: &mut App) {
         let Some(card) = self.card.take() else { return };
-        if !card.goto && self.card_row(&card).is_none() {
+        if !card.goto && !card.empty && self.card_row(&card).is_none() {
             return; // (its file is not listed now: no card)
         }
         let (details, mut lines) = self.card_lines(&card);
         let (aw, ah) = (a.w, a.h);
-        if card.confirm {
-            // the Delete question, drawn as the Library draws it for a notebook: its sheet, its title, its two rows
+        if card.confirm || card.empty {
+            // the Delete question, drawn as the Library draws it for a notebook: its sheet, its title, its two rows;
+            // the Empty trash question (2.3, issue #330) the same, with what goes and how much under its title
             let (rh, gap) = (u(140.0), u(20.0));
-            let mut rect = crate::library::sheet_rect(aw, ah, u(120.0) + u(72.0) + lines.len() as i32 * (rh + gap));
+            let says = if card.empty { Self::empty_text(&card) } else { String::new() };
+            let says_h = if says.is_empty() { 0 } else { u(150.0) };
+            let mut rect = crate::library::sheet_rect(aw, ah, u(120.0) + u(72.0) + says_h + lines.len() as i32 * (rh + gap));
             // (its Delete, the first row, clear of the card row that opened it: question_dy)
             let first = ui_sheet_inner(rect, true);
-            rect.y += Self::question_dy(rect, Rect::new(first.x, first.y, first.w, rh), card.opener, ah);
+            rect.y += Self::question_dy(rect, Rect::new(first.x, first.y + says_h, first.w, rh), card.opener, ah);
             // Drawn for the first time, or at a new place (the screen turned): not shown yet, and no contact answers
             // it until it has been (card_pointer). Every draw of it is invalidated in the same call.
             if rect != card.asked {
                 app_ask(a);
             }
-            let name = self.card_row(&card).map_or(String::new(), |r| r.name.clone());
+            let title = if card.empty { details.clone() } else { Self::delete_title(&self.card_row(&card).map_or(String::new(), |r| r.name.clone()), rect.w - u(160.0)) };
             let c = &mut a.screen;
-            let inner = ui_sheet(c, rect, &Self::delete_title(&name, rect.w - u(160.0)));
+            let mut inner = ui_sheet(c, rect, &title);
+            if says_h > 0 {
+                ui_text(c, FontFace::Regular, ui_text_size(), ui_small_size(), Rect::new(inner.x, inner.y, inner.w, says_h - u(20.0)), &says, 2, false, 0);
+                inner.y += says_h;
+            }
             let mut hits = HitList::default();
             for (i, (id, arg, icon, label)) in lines.iter().enumerate() {
                 let r = Rect::new(inner.x, inner.y + i as i32 * (rh + gap), inner.w, rh);
                 ui_frame(c, r, u(16.0), 255, true, 0);
-                ui_frame(c, r, u(16.0), 0, false, if *id == B_DELETE_YES { u(6.0) } else { u(3.0) });
+                ui_frame(c, r, u(16.0), 0, false, if matches!(*id, B_DELETE_YES | B_EMPTY_YES) { u(6.0) } else { u(3.0) });
                 ui_icon(c, *icon, Rect::new(r.x + u(20.0), r.y + u(15.0), rh - u(30.0), rh - u(30.0)), 0);
                 font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(r.x + rh + u(10.0), r.y, r.w - rh - u(30.0), r.h), label, 0);
                 hits_add(&mut hits, r, *id, *arg);
@@ -2966,7 +3132,8 @@ impl Browser {
             return 0;
         }
         let (down, up) = (keep.y + keep.h - row.y, keep.y - (row.y + row.h));
-        let fits = |dy: i32| sheet.y + dy >= u(40.0) && sheet.y + sheet.h + dy <= ah - u(40.0);
+        // (never up into the status bar's rows, over its items: #337)
+        let fits = |dy: i32| sheet.y + dy >= crate::globalui::gui_sheet_top() && sheet.y + sheet.h + dy <= ah - u(40.0);
         match (fits(down), fits(up)) {
             (true, true) if down <= -up => down,
             (true, false) => down,
@@ -3071,6 +3238,12 @@ impl Browser {
                 self.redraw(a, RefreshMode::Ui);
                 return BrowserResult::Prefs;
             }
+            // the Trash place's Empty trash (2.3, issue #330): it asks first, in the question's sheet
+            B_EMPTY => {
+                if self.empty_ask(h.r) {
+                    self.show_card(a);
+                }
+            }
             B_SORT | B_SHOW => {
                 if h.id == B_SORT {
                     self.prefs.sort = (self.prefs.sort.clamp(0, 2) + 1) % 3;
@@ -3123,8 +3296,9 @@ impl Browser {
                         self.open_card(i);
                         self.show_card(a);
                     }
-                    // a trash entry Restore can put back: its card (a page, and a name of no known form, do nothing)
-                    RowKind::Trashed if Self::restorable(&row) => {
+                    // a trash entry Restore can put back: its card (a page, and a name of no known form, do nothing;
+                    // nor any entry while Empty trash is at work)
+                    RowKind::Trashed if self.has_card(i) => {
                         self.open_card(i);
                         self.show_card(a);
                     }
@@ -3153,10 +3327,10 @@ impl Browser {
             return BrowserResult::None;
         }
         let Some(card) = self.card.as_mut() else { return BrowserResult::None };
-        if ph == 0 && card.confirm && !app_asked_seen(a, ev) {
-            // The Delete question has not been shown, or only just: this contact came down on what was there before it
-            // (the second of two taps on the card's Delete). It answers nothing, down to its lift, wherever it
-            // landed: not Delete, not Keep it, and outside the sheet it does not close the question.
+        if ph == 0 && (card.confirm || card.empty) && !app_asked_seen(a, ev) {
+            // The Delete question (or Empty trash's) has not been shown, or only just: this contact came down on what
+            // was there before it (the second of two taps on the card's Delete). It answers nothing, down to its lift,
+            // wherever it landed: not Delete, not Keep it, and outside the sheet it does not close the question.
             self.swallow = true;
             return BrowserResult::None;
         }
@@ -3276,6 +3450,13 @@ impl Browser {
                     }
                     Err((msg, then)) => self.refused(a, &msg, then),
                 }
+                BrowserResult::None
+            }
+            // Empty trash's question answered (2.3, issue #330): the job asked for; the rows stay, with no card and
+            // no chip, and the staying notice says it is at work (`tick`) until its end reads the trash again
+            B_EMPTY_YES => {
+                self.empty_confirm();
+                self.redraw(a, RefreshMode::Ui);
                 BrowserResult::None
             }
             // Home (2.2, issue #160), each the host's to do and to draw: go home (the Go to sheet's first row); the
@@ -3548,6 +3729,7 @@ impl Browser {
             self.flush_toast(a);
         }
         self.previews_notice(a, now);
+        self.empty_tick(a);
         // (busy: a folder being read, or Files' rows being sorted by newest or size)
         let busy = !self.ready || self.next.is_some();
         // (the Loading notice goes once a folder is read, whichever: Back during a slow listing shows another)
@@ -3596,6 +3778,25 @@ impl Browser {
         }
         if !rect_is_empty(d) {
             app_invalidate(a, d, RefreshMode::Ui);
+        }
+    }
+
+    /// Empty trash at each tick (2.3, issue #330): the staying notice while its job is queued or running (between two
+    /// of its runs too), and the path bar drawn again when its chip comes (the trash's size is known now) or goes.
+    fn empty_tick(&mut self, a: &mut App) {
+        let working = crate::bgwork_empty::empty_pending();
+        if working && !self.empty_notice {
+            self.empty_notice = true;
+            // TRANSLATORS: the staying notice while Empty trash deletes the entries of Files' Trash for good (one line,
+            // about 700 px at 44 px).
+            app_notice(a, NoticeKey::Trash, tr("Emptying the trash..."));
+        } else if !working && self.empty_notice {
+            self.empty_notice = false;
+            app_notice_clear(a, NoticeKey::Trash);
+        }
+        if self.at.is_some() && self.mode == BrowseMode::Place && self.card.is_none() && !self.kb.open && self.empty_offered() != self.empty_drawn {
+            self.draw(a);
+            app_invalidate(a, rect_inflate(self.path_bar, u(4.0)), RefreshMode::Ui);
         }
     }
 
@@ -3676,6 +3877,7 @@ impl Browser {
             "card" => out.push_str(&match &self.card {
                 None => String::new(),
                 Some(c) if c.goto => "goto".to_string(),
+                Some(c) if c.empty => "empty".to_string(),
                 Some(c) if c.confirm && self.card_row(c).is_some() => "delete".to_string(),
                 Some(c) => match self.card_row(c).map(|r| r.kind) {
                     None => String::new(),
@@ -3700,6 +3902,16 @@ impl Browser {
                     out.push_str(&self.card_lines(c).1.iter().map(|l| l.3.clone()).collect::<Vec<_>>().join("|"));
                 }
             }
+            // Empty trash (2.3, issue #330): what its question says under its title, and whether its chip was on the
+            // path bar as last drawn
+            "card.text" => {
+                if let Some(c) = self.card.as_ref().filter(|c| c.empty) {
+                    out.push_str(&Self::empty_text(c));
+                }
+            }
+            "empty" => out.push_str(if self.empty_drawn { "1" } else { "0" }),
+            // (what the screen says in place of rows: "The trash is empty." in the Trash place)
+            "none" => out.push_str(self.none_text().unwrap_or("")),
             "sort" => out.push_str(FILES_SORT_NAMES[self.prefs.sort.clamp(0, 2) as usize]),
             "show" => out.push_str(FILES_SHOW_NAMES[self.prefs.show.clamp(0, 1) as usize]),
             "sorting" => out.push_str(if self.next.is_some() { "1" } else { "0" }),
@@ -3779,7 +3991,7 @@ impl Browser {
     /// rename, trash, restore and cancel; the Delete question's delete (its Keep it is cancel) and, while the
     /// question is up, opener: where the card's Delete that opened it was tapped (a second tap at the first's place).
     /// Home's rows: the Go to sheet's goto.home, and card.sethome and card.resethome (the sheet's and a folder's
-    /// card's).
+    /// card's). Empty trash: the Trash place's chip, empty, and its question's card.empty (its Cancel is cancel).
     pub fn point(&self, name: &str) -> Option<(f32, f32)> {
         let centre = |h: &Hit| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32);
         if let Some(c) = &self.card {
@@ -3802,6 +4014,7 @@ impl Browser {
                 "card.resethome" => B_HOME_RESET,
                 "goto.home" => B_HOME_GO,
                 "card.add" => B_CARD_FONT,
+                "card.empty" => B_EMPTY_YES,
                 _ => 0,
             };
             if id != 0 {
@@ -3820,6 +4033,7 @@ impl Browser {
             "sort" => find(B_SORT, 0),
             "show" => find(B_SHOW, 0),
             "view" => find(B_VIEW, 0),
+            "empty" => find(B_EMPTY, 0),
             _ => {
                 let (what, n) = name.split_once('.')?;
                 // the rows on screen, in order: their B_ROW hits
@@ -4335,6 +4549,121 @@ mod tests {
         assert!(b.rows.iter().all(|r| r.kind == RowKind::Trashed));
         let cards: Vec<bool> = (0..b.rows.len()).map(|i| b.has_card(i)).collect();
         assert_eq!(cards, [true, true, true, true, false, false]);
+    }
+
+    // Empty trash (2.3, issue #330) is offered in the Trash place only, with an entry listed and once the trash's size
+    // is known (its question says it): an empty trash has no Empty trash, nor does a trash whose walk is still to come,
+    // nor any other place.
+    #[test]
+    fn an_empty_trash_has_no_empty_trash() {
+        let (base, _g) = storage("emptyoffer");
+        let t = format!("{base}/grimoire/trash");
+        std::fs::create_dir_all(&t).unwrap();
+        let mut b = Browser::default();
+        assert!(b.open(PickSpec::place(), FilesPrefs { card: true, ..Default::default() }));
+        assert!(b.go(sp("grimoire/trash")));
+        for _ in 0..8 {
+            b.work(2480, now_ms());
+        }
+        assert!(b.ready && b.rows.is_empty() && b.sizes.as_ref().is_some_and(|s| s.done));
+        assert!(!b.empty_offered(), "an empty trash");
+        assert!(!b.empty_ask(RECT_EMPTY) && b.card.is_none());
+        // an entry, the place read again: not before its size is known, then offered
+        std::fs::write(format!("{t}/20261101-000000-0001-p3-1790000500"), vec![b'p'; 2048]).unwrap();
+        b.sizes_again();
+        b.relist(now_ms());
+        assert_eq!(b.rows.len(), 1);
+        assert!(!b.empty_offered(), "the trash's size is not known yet");
+        for _ in 0..8 {
+            b.work(2480, now_ms());
+        }
+        assert!(b.empty_offered());
+        // (never anywhere else: the root, another place)
+        b.show_root();
+        assert!(!b.empty_offered());
+        std::fs::create_dir_all(format!("{base}/grimoire/templates")).unwrap();
+        std::fs::write(format!("{base}/grimoire/templates/a.png"), b"x").unwrap();
+        assert!(b.go(sp("grimoire/templates")));
+        assert!(!b.empty_offered());
+    }
+
+    // Empty trash's question counts the entries the place lists and their bytes, and says so; closing it (its Cancel,
+    // or a tap outside, each once the question was shown) asks nothing of the job and deletes nothing. Its Empty trash
+    // asks the job for the names listed, and while that is queued the place offers no Empty trash and no entry's card
+    // (Restore). Everything is tapped as the user taps it: the chip, Cancel, outside, Empty trash. No child is forked:
+    // the first child counts as busy (bg_test_hold), so the job waits in the queue.
+    #[test]
+    fn cancel_deletes_nothing_and_the_job_is_asked_for_the_rows() {
+        let (base, _g) = storage("emptyask");
+        let t = format!("{base}/grimoire/trash");
+        std::fs::create_dir_all(format!("{t}/20261001-000000-0001-1793000000")).unwrap();
+        std::fs::write(format!("{t}/20261001-000000-0001-1793000000/notebook.ini"), vec![b'n'; 5 * 1024]).unwrap();
+        std::fs::write(format!("{t}/20261101-000000-0001-p3-1790000500"), vec![b'p'; 2048]).unwrap();
+        std::fs::write(format!("{t}/notes"), b"").unwrap();
+        i18n_set("en");
+        let mut a = screen_app();
+        #[cfg(feature = "sim")]
+        {
+            let (mut w, mut h) = (a.w, a.h);
+            crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
+        }
+        let mut b = Browser::default();
+        assert!(b.open(PickSpec::place(), FilesPrefs { card: true, ..Default::default() }));
+        assert!(b.go(sp("grimoire/trash")));
+        for _ in 0..8 {
+            b.work(2480, now_ms());
+        }
+        crate::bgjob::bg_test_hold(true);
+        b.draw(&mut a);
+        // (the chip opens the question; the question answers once it has been shown, as the Delete question does)
+        let ask = |b: &mut Browser, a: &mut App| -> u32 {
+            let chip = b.point("empty").expect("the chip");
+            tap_at(b, a, chip, now_ms(), 0);
+            assert!(b.card.as_ref().is_some_and(|c| c.empty), "the chip asks");
+            app_flush(a);
+            let Asked::Shown(shown) = a.asked else { panic!("the flush presents it: {:?}", a.asked) };
+            shown.wrapping_add(PEN_REOPEN_MS)
+        };
+        let seen = ask(&mut b, &mut a);
+        let card = b.card.clone().unwrap();
+        assert!(card.empty && card.empty_n == 3 && card.empty_bytes == 7 * 1024);
+        assert_eq!(Browser::empty_text(&card), "3 entries (7 KB) will be deleted for good.");
+        let (title, rows) = b.card_lines(&card);
+        assert_eq!(title, "Empty the trash?");
+        assert_eq!(rows.iter().map(|r| (r.0, r.3.as_str())).collect::<Vec<_>>(), [(B_EMPTY_YES, "Empty trash"), (B_CARD_CANCEL, "Cancel")]);
+        // Cancel: the question goes, and nothing else happens
+        let cancel = b.point("card.cancel").expect("its Cancel");
+        tap_at(&mut b, &mut a, cancel, seen, 0);
+        assert!(b.card.is_none(), "Cancel closes it");
+        assert_eq!(bg_kind_count(BgKind::EmptyTrash), 0);
+        assert_eq!(names_in(&t).len(), 3);
+        assert!(b.empty_offered() && b.has_card(0));
+        // a tap outside the question: the same
+        b.draw(&mut a);
+        let seen = ask(&mut b, &mut a);
+        tap_at(&mut b, &mut a, (930.0, 60.0), seen, 0);
+        assert!(b.card.is_none(), "a tap outside closes it");
+        assert_eq!(bg_kind_count(BgKind::EmptyTrash), 0);
+        assert_eq!(names_in(&t).len(), 3);
+        // Empty trash: the job, for the names listed, and the place waits on it
+        b.draw(&mut a);
+        let seen = ask(&mut b, &mut a);
+        let yes = b.point("card.empty").expect("its Empty trash");
+        tap_at(&mut b, &mut a, yes, seen, 0);
+        assert!(b.card.is_none());
+        assert_eq!(bg_kind_count(BgKind::EmptyTrash), 1);
+        assert!(!b.empty_offered() && !b.has_card(0));
+        b.draw(&mut a);
+        assert!(b.point("empty").is_none(), "no chip while it is queued");
+        assert!(!b.empty_ask(RECT_EMPTY) && !b.empty_confirm(), "one at a time");
+        crate::bgjob::bg_test_hold(false);
+        assert!(b.empty_offered() && b.has_card(0));
+        assert_eq!(names_in(&t).len(), 3);
+        canvas_free(&mut a.screen);
+    }
+
+    fn names_in(dir: &str) -> Vec<String> {
+        std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
     }
 
     // Show all in a folder of 6,000 links (the listing keeps 5,000 of their names): no more than 5,000 rows, and
@@ -5227,7 +5556,7 @@ mod tests {
                     let yes = c.hits.h.iter().find(|h| h.id == B_DELETE_YES).unwrap().r;
                     let at = format!("{w}x{h} {folder} row {i}");
                     assert!(!rect_overlaps(yes, rect_inflate(opener, u(30.0))), "{at}: Delete {yes:?} under the card's {opener:?}");
-                    assert!(c.rect.y >= u(40.0) && c.rect.y + c.rect.h <= h - u(40.0), "{at}: {:?}", c.rect);
+                    assert!(c.rect.y >= crate::globalui::gui_sheet_top() && c.rect.y + c.rect.h <= h - u(40.0), "{at}: {:?}", c.rect);
                     assert_eq!((c.rect.x, c.rect.w, c.rect.h), (place.x, place.w, place.h));
                     if c.rect.y != place.y {
                         let was = Rect { y: yes.y - (c.rect.y - place.y), ..yes };
@@ -5249,7 +5578,6 @@ mod tests {
             (1860, "grimoire/fonts", 0),
             (1860, "grimoire/fonts", 1),
             (1860, "grimoire/templates", 0),
-            (2480, "grimoire/fonts", 0),
             (2480, "grimoire/photos/Birds", 4),
         ];
         assert_eq!(moved, today);
@@ -5258,6 +5586,12 @@ mod tests {
         assert_eq!(Browser::question_dy(sheet, row, Rect::new(400, 200, 900, 130), 620), 0);
         assert_eq!(Browser::question_dy(sheet, row, RECT_EMPTY, 2480), 0);
         assert_eq!(Browser::question_dy(sheet, row, Rect::new(400, 500, 900, 130), 2480), 0, "clear as it is");
+        // never up into the status bar's rows (#337): a move up that would start the card above gui_sheet_top, though
+        // the shorter way and on the screen, gives way to the move down; one that starts it there exactly is taken
+        let top = crate::globalui::gui_sheet_top();
+        let (row, opener) = (Rect::new(110, top + 200, 1640, 140), Rect::new(400, top + 280, 900, 130));
+        assert_eq!(Browser::question_dy(Rect::new(70, top + 50, 1720, 512), row, opener, 2480), 240, "down, not into the bar");
+        assert_eq!(Browser::question_dy(Rect::new(70, top + 90, 1720, 512), row, opener, 2480), -90, "up, to the bar's gap");
     }
 
     // A picture's card copies it into Grimoire's templates or photos (2.2, #146). In Files: Use as template and Use as
@@ -5811,5 +6145,148 @@ mod tests {
         b.home_follows(&mut a);
         assert!(a.settings.home.is_empty());
         canvas_free(&mut a.screen);
+    }
+
+    // ---- a storage that names its places otherwise (issue #278) ----
+
+    // The place hooks (GRIMOIRE_PLACE_*, off the Kindle) set for one test, under its storage's lock, and unset again
+    // as it ends, passed or failed.
+    struct PlaceVars;
+
+    impl PlaceVars {
+        fn set(vars: &[(&str, &str)]) -> PlaceVars {
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+            PlaceVars
+        }
+    }
+
+    impl Drop for PlaceVars {
+        fn drop(&mut self) {
+            for k in ["GRIMOIRE_PLACE_DOCUMENTS", "GRIMOIRE_PLACE_DOWNLOADS", "GRIMOIRE_PLACE_FONTS"] {
+                std::env::remove_var(k);
+            }
+        }
+    }
+
+    // Off the Kindle a storage that names its folders otherwise gives Documents, Downloads and the Kindle's fonts the
+    // folders GRIMOIRE_PLACE_DOCUMENTS, GRIMOIRE_PLACE_DOWNLOADS and GRIMOIRE_PLACE_FONTS name: the same labels and
+    // runner names, their own folders (a folder of the Kindle's name is then a folder like any other, in Go to by its
+    // name); set empty, no such place, whatever is at the root. A value that is no one name is no place either, and
+    // unset the Kindle's names are back.
+    #[test]
+    fn the_storage_roots_places_take_the_folders_their_variables_name() {
+        let (base, _g) = storage("placevars");
+        for d in ["Document/Books", "Download", "documents", "fonts", "Notes"] {
+            std::fs::create_dir_all(format!("{base}/{d}")).unwrap();
+        }
+        std::fs::write(format!("{base}/fonts/Kindle.otf"), b"x").unwrap();
+        i18n_set("en");
+        let prefs = FilesPrefs { card: true, ..Default::default() };
+        let vars = PlaceVars::set(&[("GRIMOIRE_PLACE_DOCUMENTS", "Document"), ("GRIMOIRE_PLACE_DOWNLOADS", "Download"), ("GRIMOIRE_PLACE_FONTS", "")]);
+        let mut b = Browser::default();
+        assert!(b.open(PickSpec::place(), prefs));
+        assert_eq!(row_names(&b), ["Import", "documents", "Downloads", "Trash", "All storage"]);
+        let labels: Vec<String> = b.rows.iter().map(|r| b.row_label(r)).collect();
+        assert_eq!(labels[1..3], ["Documents", "Downloads"]);
+        assert_eq!(b.row_sub(&b.rows[1]), "Document");
+        assert_eq!(b.row_sub(&b.rows[2]), "Download");
+        assert!(b.go(sp("Document/Books")));
+        assert_eq!(b.crumbs(), "Files > Documents > Books");
+        // Go to: Document once, as the Documents place; the Kindle's names are folders by their own names
+        let rows = goto_rows(&mut b);
+        assert_eq!(rows, ["Home: Notebooks", "Import", "Documents", "Downloads", "Trash", "All storage", "documents", "fonts", "Notes", "Set as home", "Cancel"]);
+        assert!(b.goto[1].1 == sp("Document") && b.goto[1].3);
+        assert!(b.goto[5].1 == sp("documents") && !b.goto[5].3);
+        // the picks: no Kindle fonts row where the variable says there is none
+        let mut p = Browser::default();
+        assert!(p.open(PickSpec::font(), prefs));
+        assert_eq!(row_names(&p), ["documents", "Downloads", "All storage"]);
+        assert_eq!(p.row_sub(&p.rows[0]), "Document");
+        assert!(p.open(PickSpec::import(), prefs));
+        assert_eq!(row_names(&p), ["Import", "documents", "Downloads", "All storage"]);
+        // a value that is no one name: no place
+        for bad in ["Document/Books", ".", ".."] {
+            std::env::set_var("GRIMOIRE_PLACE_DOWNLOADS", bad);
+            assert!(p.open(PickSpec::import(), prefs));
+            assert_eq!(row_names(&p), ["Import", "documents", "All storage"], "{bad}");
+        }
+        // unset: the Kindle's names
+        drop(vars);
+        assert!(p.open(PickSpec::font(), prefs));
+        assert_eq!(row_names(&p), ["Kindle fonts", "documents", "All storage"]);
+        assert_eq!(p.row_sub(&p.rows[1]), "documents");
+    }
+
+    // Grimoire's folder two levels down in the storage (Shelf/Grimoire): the Go to sheet leaves out only what a place
+    // is, never the folder that holds Grimoire's, which is listed by its name as any other top folder; Grimoire's
+    // places are in its folder there.
+    #[test]
+    fn the_go_to_sheet_keeps_the_folder_that_holds_grimoires() {
+        let (base, _g) = storage("deepgoto");
+        let root = format!("{base}/Shelf/Grimoire");
+        std::fs::create_dir_all(format!("{root}/import")).unwrap();
+        assert_eq!(store_init(&root), 0);
+        std::fs::remove_dir_all(format!("{base}/grimoire")).unwrap();
+        for d in ["Shelf/Books", "documents", "Notes"] {
+            std::fs::create_dir_all(format!("{base}/{d}")).unwrap();
+        }
+        i18n_set("en");
+        let mut b = Browser::default();
+        assert!(b.open(PickSpec::place(), FilesPrefs { card: true, ..Default::default() }));
+        assert_eq!(b.rows[0].path, sp("Shelf/Grimoire/import"));
+        assert!(b.go(sp("documents")));
+        assert_eq!(goto_rows(&mut b), ["Home: Notebooks", "Import", "Documents", "Trash", "All storage", "Notes", "Shelf", "Set as home", "Cancel"]);
+        let shelf = b.goto.iter().find(|g| g.0 == "Shelf").unwrap();
+        assert!(shelf.1 == sp("Shelf") && !shelf.3);
+        assert!(b.go(sp("Shelf")));
+        assert_eq!(row_names(&b), ["Books", "Grimoire"]);
+        assert!(b.go(sp("Shelf/Grimoire/import")));
+        assert_eq!(b.crumbs(), "Files > Import");
+    }
+
+    // Both at once, the layout of a platform whose data root sits inside a larger storage: the Documents place's
+    // folder holds Grimoire's (GRIMOIRE_PLACE_DOCUMENTS=Document, Grimoire's folder Document/Grimoire). Go to lists
+    // that folder once, as the Documents place, and neither it nor Grimoire's folder as a top row, in Files and in a
+    // pick; Grimoire's places are in its folder there, and the Documents place lists Grimoire's folder as a folder.
+    // Without a Documents place the folder that holds Grimoire's is in Go to by its name.
+    #[test]
+    fn the_documents_place_may_hold_grimoires_folder() {
+        let (base, _g) = storage("docholds");
+        let root = format!("{base}/Document/Grimoire");
+        std::fs::create_dir_all(format!("{root}/import")).unwrap();
+        assert_eq!(store_init(&root), 0);
+        std::fs::remove_dir_all(format!("{base}/grimoire")).unwrap();
+        for d in ["Document/Books", "Notes"] {
+            std::fs::create_dir_all(format!("{base}/{d}")).unwrap();
+        }
+        i18n_set("en");
+        let _vars = PlaceVars::set(&[("GRIMOIRE_PLACE_DOCUMENTS", "Document")]);
+        let prefs = FilesPrefs { card: true, ..Default::default() };
+        let mut b = Browser::default();
+        assert!(b.open(PickSpec::place(), prefs));
+        assert_eq!(row_names(&b), ["Import", "documents", "Trash", "All storage"]);
+        assert_eq!(b.rows[0].path, sp("Document/Grimoire/import"));
+        assert_eq!(b.rows[1].path, sp("Document"));
+        assert!(b.go(sp("Notes")));
+        assert_eq!(goto_rows(&mut b), ["Home: Notebooks", "Import", "Documents", "Trash", "All storage", "Notes", "Set as home", "Cancel"]);
+        assert!(b.goto[1].1 == sp("Document") && b.goto[1].3);
+        assert!(b.go(sp("Document")));
+        assert_eq!(b.crumbs(), "Files > Documents");
+        assert_eq!(row_names(&b), ["Books", "Grimoire"]);
+        assert!(b.go(sp("Document/Grimoire/import")));
+        assert_eq!(b.crumbs(), "Files > Import");
+        // a pick's Go to: the same, with the pick's places
+        let mut p = Browser::default();
+        assert!(p.open(PickSpec::import(), prefs));
+        p.open_goto();
+        let names: Vec<&str> = p.goto.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(names, ["Import", "Documents", "All storage", "Notes"]);
+        // no Documents place (set empty): the folder that holds Grimoire's is a top folder by its name
+        std::env::set_var("GRIMOIRE_PLACE_DOCUMENTS", "");
+        assert!(b.open(PickSpec::place(), prefs));
+        assert!(b.go(sp("Notes")));
+        assert_eq!(goto_rows(&mut b), ["Home: Notebooks", "Import", "Trash", "All storage", "Document", "Notes", "Set as home", "Cancel"]);
     }
 }

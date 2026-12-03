@@ -6,7 +6,8 @@
 # screen's left edge; it goes while a menu, sheet, bar or the Pages view is in front (they draw over the panel);
 # the other screens (Share, Library) keep it in the top right corner.
 wait 300
-tap 1345 95
+tap library add
+tap library add.share
 wait 300
 tap share live
 wait 300
@@ -15,45 +16,46 @@ tap share done
 wait 300
 expect screen is library
 expect live.chip is 1814 4 42 42
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
 wait 400
 expect screen is editor
 expect live.on is 1
-# Beside the panel (the panel is 128 wide and 1842 tall at x 1704, y 220, its header 80 tall): left of it, level with the header.
-expect editor.panel_rect is 1704 220 128 1842
+# Beside the panel (the panel is 128 wide and 1734 tall at x 1704, y 220, its header 80 tall): left of it, level with the header.
+expect editor.panel_rect is 1704 220 128 1734
 expect live.chip is 1654 239 42 42
 shot 01-beside-the-panel
 # It follows the panel: dragged to the middle of the page, the chip comes along; dragged to the left edge it is on
 # the panel's right.
 drag touch 1737 260 933 760 5
 wait 400
-expect editor.panel_rect is 900 638 128 1842
-expect live.chip is 850 657 42 42
-drag touch 933 660 33 660 5
+expect editor.panel_rect is 900 720 128 1734
+expect live.chip is 850 739 42 42
+drag touch 933 740 33 740 5
 wait 400
-expect editor.panel_rect is 0 638 128 1842
-expect live.chip is 136 657 42 42
+expect editor.panel_rect is 0 720 128 1734
+expect live.chip is 136 739 42 42
 shot 02-left-edge
 # Folded, the panel is one box and the chip is level with it.
 tap panel collapse
 wait 400
 expect editor.panel is collapsed
-expect live.chip is 136 677 42 42
+expect live.chip is 136 759 42 42
 shot 03-folded
 tap panel expand
 wait 400
 # A menu in front: no chip while it is up, and it is back when it closes.
-tap panel display
+action display
 wait 400
 expect editor.modal is display
 expect live.chip is
-tap 70 70
+tap 70 150
 wait 400
 expect editor.modal is none
-expect live.chip is 136 657 42 42
+expect live.chip is 136 739 42 42
 # The Pages view covers everything: none there either.
 tap panel pages
 tap panel pages.graph
@@ -67,13 +69,14 @@ expect live.chip is
 tap 100 100
 wait 500
 expect editor.modal is none
-expect live.chip is 136 657 42 42
+expect live.chip is 136 739 42 42
 # Back on the Library it is in the top right corner again, and gone with Live view.
 tap panel library
 wait 600
 expect screen is library
 expect live.chip is 1814 4 42 42
-tap 1345 95
+tap library add
+tap library add.share
 wait 300
 expect screen is share
 expect live.pairing is 1

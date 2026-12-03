@@ -9,7 +9,7 @@
 tap library settings
 wait 100
 expect library.sheet is settings
-tap library settings.cat.6
+tap library settings.cat.5
 wait 100
 expect settings.pdf_gamma is 1.0
 shot 01-system
@@ -35,7 +35,7 @@ pdfimport z_pdf_darker_1_row/Documents/Planner.pdf
 waitbg
 wait 300
 expect library.items is 1
-tap 326 608
+tap library card.1
 wait 700
 expect screen is editor
 expect annotate.gamma is 1.5
@@ -46,7 +46,7 @@ wait 600
 expect screen is library
 tap library settings
 wait 100
-tap library settings.cat.6
+tap library settings.cat.5
 wait 100
 tap library darker-lines
 wait 100

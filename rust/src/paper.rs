@@ -373,40 +373,228 @@ fn thick(px300: f32, dpi: f32) -> i32 {
 // and `fmla(a, b, c)` here rounds it as the C build does on each target: PORTING.md, Floating point.
 // Of a sum of two products clang fuses the left one; a difference `c - a * b` is `fmla(-a, b, c)`.)
 
-fn ruled(c: &mut Canvas, pitch_mm: f32, dpi: f32, margin: bool) {
-    let w = c.w;
-    let h = c.h;
+// ---- the papers of rulings, on a page or through a view (#308) ----
+
+/// Where a view shows a page (the editor's resample of the page canvas): a page point (x, y) lands on the screen
+/// at ((x - ox) * zoom, (y - oy) * zoom), and `foot` is the screen pixels the resample takes from the page, its
+/// edge pixels included (around it is the desk).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaperView {
+    pub zoom: f32,
+    pub ox: f32,
+    pub oy: f32,
+    pub foot: Rect,
+}
+
+/// The papers of rulings: axis-aligned lines, with the labels, clefs, "TAB" and braces some carry (Cornell, the
+/// staves and tabs), which a view below 100% draws at its own scale (paper_render_view). The custom music
+/// layouts are of them too (paper_view_draws). Not the dots, the isometric and hex papers (round marks and
+/// slanted lines, at fractions of a pixel on the page itself), nor an image paper (a picture).
+pub const PAPER_VIEW_KINDS: [PaperKind; 17] = [
+    PAPER_NARROW,
+    PAPER_MEDIUM,
+    PAPER_WIDE,
+    PAPER_NARROW_NM,
+    PAPER_MEDIUM_NM,
+    PAPER_WIDE_NM,
+    PAPER_GRID,
+    PAPER_MUSIC,
+    PAPER_RETICLE,
+    PAPER_SEYES,
+    PAPER_CORNELL,
+    PAPER_GRAND,
+    PAPER_TAB,
+    PAPER_BASS4,
+    PAPER_BASS5,
+    PAPER_BASS6,
+    PAPER_BASS7,
+];
+
+/// A paper paper_render_view draws: one of PAPER_VIEW_KINDS, or a custom music layout.
+pub fn paper_view_draws(k: PaperKind) -> bool {
+    PAPER_VIEW_KINDS.contains(&k) || decode(k).is_some()
+}
+
+// What a paper of rulings is drawn on: the page canvas at page size (no view: each line and mark as it has
+// always been drawn, call for call), or a screen through a view. There every line lands on whole screen pixels
+// as wide and as gray as it is on the page, and the marks (labels, clefs, braces) are drawn at the view's scale,
+// as the page's resample showed them. A view below 100% used to shrink the page, lines and all, and each line
+// fell at its own fraction of a screen pixel: Seyes's inner lines came out in four shapes at 0.75, the heaviest a
+// third darker than the lightest once the panel cut them to 16 grays.
+struct Rules<'a> {
+    c: &'a mut Canvas,
+    /// the page's size (the canvas's on the page)
+    w: i32,
+    h: i32,
+    view: Option<PaperView>,
+}
+
+impl<'a> Rules<'a> {
+    fn page(c: &'a mut Canvas) -> Self {
+        let (w, h) = (c.w, c.h);
+        Rules { c, w, h, view: None }
+    }
+    // A page coordinate on the screen, by one rounding for all of them, so lines that meet or end on one
+    // another on the page do on the screen. The page's edges are the footprint's: a line across the page
+    // reaches the desk on both sides.
+    fn at(v: i32, n: i32, o: f32, zoom: f32, lo: i32, hi: i32) -> i32 {
+        if v <= 0 {
+            lo
+        } else if v >= n {
+            hi
+        } else {
+            (((v as f64 - o as f64) * zoom as f64).round() as i32).clamp(lo, hi)
+        }
+    }
+    fn x(&self, v: i32) -> i32 {
+        self.view.map_or(v, |m| Self::at(v, self.w, m.ox, m.zoom, m.foot.x, m.foot.x + m.foot.w))
+    }
+    fn y(&self, v: i32) -> i32 {
+        self.view.map_or(v, |m| Self::at(v, self.h, m.oy, m.zoom, m.foot.y, m.foot.y + m.foot.h))
+    }
+    // A page point of a mark, unrounded, and a mark's size (not a line's width: a line keeps its own)
+    fn fx(&self, v: f32) -> f32 {
+        self.view.map_or(v, |m| ((v as f64 - m.ox as f64) * m.zoom as f64) as f32)
+    }
+    fn fy(&self, v: f32) -> f32 {
+        self.view.map_or(v, |m| ((v as f64 - m.oy as f64) * m.zoom as f64) as f32)
+    }
+    fn size(&self, n: f32) -> f32 {
+        self.view.map_or(n, |m| n * m.zoom)
+    }
+    // A mark's rectangle on the screen: its corners placed as the lines' coordinates are
+    fn rect(&self, r: Rect) -> Rect {
+        if self.view.is_none() {
+            return r;
+        }
+        let (x0, y0) = (self.x(r.x), self.y(r.y));
+        Rect { x: x0, y: y0, w: self.x(r.x + r.w) - x0, h: self.y(r.y + r.h) - y0 }
+    }
+    // Whether a mark whose screen box is (at most) b can reach the clip: through a view, a part of the screen
+    // drawn again (a pen's dab) skips the marks far from it. On the page every mark is drawn, as ever.
+    fn reaches(&self, b: Rect) -> bool {
+        self.view.is_none() || rect_overlaps(b, self.c.clip)
+    }
+    fn hline(&mut self, x0: i32, x1: i32, y: i32, t: i32, gray: u8) {
+        let (x0, x1, y) = (self.x(x0), self.x(x1), self.y(y));
+        canvas_hline(self.c, x0, x1, y, t, gray);
+    }
+    fn vline(&mut self, x: i32, y0: i32, y1: i32, t: i32, gray: u8) {
+        let (x, y0, y1) = (self.x(x), self.y(y0), self.y(y1));
+        canvas_vline(self.c, x, y0, y1, t, gray);
+    }
+    // A vertical line dx px off x, down to dy px past y1: a barline at the right end of its staff (dx = -t), or
+    // one that reaches the far side of the staff line it ends on (dy = that line's width). The page draws it at
+    // x + dx down to y1 + dy as ever; through a view the offsets are added once x and y1 are placed, unscaled as
+    // the lines' widths are, so it still ends where the staff's lines end.
+    fn vline_by(&mut self, x: i32, dx: i32, y0: i32, y1: i32, dy: i32, t: i32, gray: u8) {
+        if self.view.is_none() {
+            canvas_vline(self.c, x + dx, y0, y1 + dy, t, gray);
+            return;
+        }
+        let (x, y0, y1) = (self.x(x) + dx, self.y(y0), self.y(y1) + dy);
+        canvas_vline(self.c, x, y0, y1, t, gray);
+    }
+    // A cross of arms `arm` px each way from (x, y): through a view its middle is placed and its arms scaled,
+    // each by one rounding, so every cross has the same shape.
+    fn cross(&mut self, x: i32, y: i32, arm: i32, t: i32, gray: u8) {
+        let (x, y, arm) = match self.view {
+            None => (x, y, arm),
+            Some(m) => (self.x(x), self.y(y), ((arm as f64) * m.zoom as f64).round() as i32),
+        };
+        canvas_hline(self.c, x - arm, x + arm + 1, y, t, gray);
+        canvas_vline(self.c, x, y - arm, y + arm + 1, t, gray);
+    }
+    fn fill(&mut self, r: Rect, gray: u8) {
+        let r = self.rect(r);
+        canvas_fill(self.c, r, gray);
+    }
+    fn line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, gray: u8) {
+        let (x0, y0, x1, y1, width) = (self.fx(x0), self.fy(y0), self.fx(x1), self.fy(y1), self.size(width));
+        canvas_line_aa(self.c, x0, y0, x1, y1, width, gray);
+    }
+    fn text(&mut self, f: FontFace, px: f32, x: i32, baseline: i32, s: &str, gray: u8) {
+        let (px, x, baseline) = (self.size(px), self.x(x), self.y(baseline));
+        // (a box no glyph of the face at px goes past)
+        let n = s.chars().count() as i32 + 2;
+        let e = px.ceil() as i32 + 2;
+        if self.reaches(Rect { x: x - e, y: baseline - 2 * e, w: e * (n + 1), h: 3 * e }) {
+            font_draw(self.c, f, px, x, baseline, s, gray);
+        }
+    }
+    fn icon(&mut self, f: FontFace, cp: u32, r: Rect, gray: u8) {
+        let r = self.rect(r);
+        // (its glyph fits r: font_draw_icon)
+        if self.reaches(Rect { x: r.x - 2, y: r.y - 2, w: r.w + 4, h: r.h + 4 }) {
+            font_draw_icon(self.c, f, cp, r, gray);
+        }
+    }
+}
+
+// The rulings of a paper paper_view_draws onto r; false, drawing nothing, for any other kind.
+fn lines(r: &mut Rules, k: PaperKind, dpi: f32) -> bool {
+    match k {
+        // Spread ~30% apart so the three are clearly different on screen (the stationery values,
+        // 6.35 / 7.14 / 8.73 mm, looked nearly identical between narrow and medium).
+        PAPER_NARROW => ruled(r, NARROW_MM, dpi, true),
+        PAPER_MEDIUM => ruled(r, MEDIUM_MM, dpi, true),
+        PAPER_WIDE => ruled(r, WIDE_MM, dpi, true),
+        PAPER_NARROW_NM => ruled(r, NARROW_MM, dpi, false),
+        PAPER_MEDIUM_NM => ruled(r, MEDIUM_MM, dpi, false),
+        PAPER_WIDE_NM => ruled(r, WIDE_MM, dpi, false),
+        PAPER_MUSIC => music(r, dpi),
+        PAPER_GRAND => grand(r, dpi),
+        PAPER_TAB => tab(r, dpi),
+        PAPER_GRID => grid(r, dpi),
+        PAPER_CORNELL => cornell(r, dpi),
+        PAPER_BASS4 => bass_tab(r, 4, dpi),
+        PAPER_BASS5 => bass_tab(r, 5, dpi),
+        PAPER_BASS6 => bass_tab(r, 6, dpi),
+        PAPER_BASS7 => bass_tab(r, 7, dpi),
+        PAPER_RETICLE => reticle(r, dpi),
+        PAPER_SEYES => seyes(r, dpi),
+        _ => match decode(k) {
+            Some(m) => music_custom(r, &m, dpi),
+            None => return false,
+        },
+    }
+    true
+}
+
+fn ruled(r: &mut Rules, pitch_mm: f32, dpi: f32, margin: bool) {
+    let w = r.w;
+    let h = r.h;
     let line_t = thick(2.0, dpi);
     let pitch = mm_to_px(pitch_mm, dpi);
     let first = mm_to_px(22.0, dpi);
     let bottom = h - px_mm(10.0, dpi);
-    // Header rule: slightly heavier.
-    canvas_hline(c, 0, w, lrintf(first), thick(3.0, dpi), 150);
+    // Header rule: darker and heavier.
+    r.hline(0, w, lrintf(first), thick(3.0, dpi), RULED_HEADER);
     let mut i = 1;
     loop {
         let y = lrintf(fmla(pitch, i as f32, first));
         if y > bottom {
             break;
         }
-        canvas_hline(c, 0, w, y, line_t, 175);
+        r.hline(0, w, y, line_t, RULED_RULE);
         i += 1;
     }
     if !margin {
         return;
     }
-    // Double hairline margin.
+    // Double margin line.
     let mx = px_mm(25.0, dpi);
-    canvas_vline(c, mx, 0, h, line_t, 140);
-    canvas_vline(c, mx + thick(7.0, dpi), 0, h, line_t, 140);
+    r.vline(mx, 0, h, line_t, RULED_MARGIN);
+    r.vline(mx + thick(7.0, dpi), 0, h, line_t, RULED_MARGIN);
 }
 
-fn music(c: &mut Canvas, dpi: f32) {
+fn music(r: &mut Rules, dpi: f32) {
     // 8 staves with roomy 2.7 mm staff spaces: written notes need far more room than printed.
     const STAVES: i32 = 8;
     // blank space between staves, in staff spaces
     const GAP_SPACES: f32 = 5.0;
-    let w = c.w;
-    let h = c.h;
+    let w = r.w;
+    let h = r.h;
     let top = mm_to_px(14.0, dpi);
     let bot = mm_to_px(12.0, dpi);
     let space = (h as f32 - top - bot) / fmla(STAVES as f32, 4.0, ((STAVES - 1) as f32) * GAP_SPACES);
@@ -418,22 +606,22 @@ fn music(c: &mut Canvas, dpi: f32) {
         let ytop = lrintf(y0);
         let ybot = lrintf(fmla(4.0f32, space, y0));
         for l in 0..5 {
-            canvas_hline(c, x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 90);
+            r.hline(x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 90);
         }
-        canvas_vline(c, x0, ytop, ybot + lt, lt, 90);
-        canvas_vline(c, x1 - lt, ytop, ybot + lt, lt, 90);
+        r.vline_by(x0, 0, ytop, ybot, lt, lt, 90);
+        r.vline_by(x1, -lt, ytop, ybot, lt, lt, 90);
     }
 }
 
 // Piano grand staff: 5 systems of a treble and a bass staff joined by a brace and a system
 // line, with clefs. Staff spaces come out around 2 mm: room to write.
-fn grand(c: &mut Canvas, dpi: f32) {
+fn grand(r: &mut Rules, dpi: f32) {
     const SYSTEMS: i32 = 5;
     // gaps in staff spaces: treble->bass, system->system
     const INNER: f32 = 5.0;
     const BETWEEN: f32 = 6.0;
-    let w = c.w;
-    let h = c.h;
+    let w = r.w;
+    let h = r.h;
     let top = mm_to_px(16.0, dpi);
     let bot = mm_to_px(12.0, dpi);
     let space = (h as f32 - top - bot) / fmla(SYSTEMS as f32, 8.0 + INNER, ((SYSTEMS - 1) as f32) * BETWEEN);
@@ -445,33 +633,33 @@ fn grand(c: &mut Canvas, dpi: f32) {
         // bass staff top line
         let yb = fmla(space, 4.0 + INNER, y0);
         for l in 0..5 {
-            canvas_hline(c, x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 90);
-            canvas_hline(c, x0, x1, lrintf(fmla(l as f32, space, yb)), lt, 90);
+            r.hline(x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 90);
+            r.hline(x0, x1, lrintf(fmla(l as f32, space, yb)), lt, 90);
         }
         let ytop = lrintf(y0);
         let ybot = lrintf(fmla(4.0f32, space, yb));
         // system line joins both staves
-        canvas_vline(c, x0, ytop, ybot + lt, thick(3.0, dpi), 70);
-        canvas_vline(c, x1 - lt, ytop, lrintf(fmla(4.0f32, space, y0)) + lt, lt, 90);
-        canvas_vline(c, x1 - lt, lrintf(yb), ybot + lt, lt, 90);
+        r.vline_by(x0, 0, ytop, ybot, lt, thick(3.0, dpi), 70);
+        r.vline_by(x1, -lt, ytop, lrintf(fmla(4.0f32, space, y0)), lt, lt, 90);
+        r.vline_by(x1, -lt, lrintf(yb), ybot, lt, lt, 90);
         // Brace: a bold bracket with curled ends left of the system line.
         let bx = x0 as f32 - mm_to_px(3.0, dpi);
-        canvas_line_aa(c, bx, ytop as f32 + space, bx, ybot as f32 - space, thick(5.0, dpi) as f32, 60);
-        canvas_line_aa(c, bx, ytop as f32 + space, bx + mm_to_px(2.0, dpi), ytop as f32, thick(4.0, dpi) as f32, 60);
-        canvas_line_aa(c, bx, ybot as f32 - space, bx + mm_to_px(2.0, dpi), ybot as f32, thick(4.0, dpi) as f32, 60);
+        r.line_aa(bx, ytop as f32 + space, bx, ybot as f32 - space, thick(5.0, dpi) as f32, 60);
+        r.line_aa(bx, ytop as f32 + space, bx + mm_to_px(2.0, dpi), ytop as f32, thick(4.0, dpi) as f32, 60);
+        r.line_aa(bx, ybot as f32 - space, bx + mm_to_px(2.0, dpi), ybot as f32, thick(4.0, dpi) as f32, 60);
         // Clefs (Material Design music glyphs from the UI font).
         let cw = lrintf(space * 3.2);
-        font_draw_icon(c, FontFace::Regular, 0xF0F70, Rect { x: x0 + space as i32, y: lrintf(fmla(-space, 1.6, y0)), w: cw, h: lrintf(space * 7.2) }, 110);
-        font_draw_icon(c, FontFace::Regular, 0xF0F6F, Rect { x: x0 + space as i32, y: lrintf(fmla(-space, 0.2, yb)), w: cw, h: lrintf(space * 3.6) }, 110);
+        r.icon(FontFace::Regular, 0xF0F70, Rect { x: x0 + space as i32, y: lrintf(fmla(-space, 1.6, y0)), w: cw, h: lrintf(space * 7.2) }, 110);
+        r.icon(FontFace::Regular, 0xF0F6F, Rect { x: x0 + space as i32, y: lrintf(fmla(-space, 0.2, yb)), w: cw, h: lrintf(space * 3.6) }, 110);
     }
 }
 
 // Guitar tablature: six-line staves with "TAB" at the start.
-fn tab(c: &mut Canvas, dpi: f32) {
+fn tab(r: &mut Rules, dpi: f32) {
     const STAVES: i32 = 9;
     const GAP: f32 = 4.0;
-    let w = c.w;
-    let h = c.h;
+    let w = r.w;
+    let h = r.h;
     let top = mm_to_px(14.0, dpi);
     let bot = mm_to_px(12.0, dpi);
     let space = (h as f32 - top - bot) / fmla(STAVES as f32, 5.0, ((STAVES - 1) as f32) * GAP);
@@ -481,55 +669,51 @@ fn tab(c: &mut Canvas, dpi: f32) {
     for s in 0..STAVES {
         let y0 = fmla((s as f32) * space, 5.0 + GAP, top);
         for l in 0..6 {
-            canvas_hline(c, x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 100);
+            r.hline(x0, x1, lrintf(fmla(l as f32, space, y0)), lt, 100);
         }
-        canvas_vline(c, x0, lrintf(y0), lrintf(fmla(5.0f32, space, y0)) + lt, lt, 100);
-        canvas_vline(c, x1 - lt, lrintf(y0), lrintf(fmla(5.0f32, space, y0)) + lt, lt, 100);
+        r.vline_by(x0, 0, lrintf(y0), lrintf(fmla(5.0f32, space, y0)), lt, lt, 100);
+        r.vline_by(x1, -lt, lrintf(y0), lrintf(fmla(5.0f32, space, y0)), lt, lt, 100);
         let fs = space * 1.75;
         const LETTERS: [&str; 3] = ["T", "A", "B"];
         for (i, letter) in LETTERS.iter().enumerate() {
-            font_draw(c, FontFace::FixedBold, fs, x0 + lrintf(space * 0.6), lrintf(fmla(space, fmla(1.6f32, i as f32, 1.6), y0)), letter, 60);
+            r.text(FontFace::FixedBold, fs, x0 + lrintf(space * 0.6), lrintf(fmla(space, fmla(1.6f32, i as f32, 1.6), y0)), letter, 60);
         }
     }
 }
 
 // ---- custom music layouts ----
 
-fn clef_glyph(c: &mut Canvas, cp: u32, x: i32, y: f32, w: f32, h: f32) {
-    font_draw_icon(c, FontFace::Regular, cp, Rect { x, y: lrintf(y), w: lrintf(w), h: lrintf(h) }, 110);
+fn clef_glyph(r: &mut Rules, cp: u32, x: i32, y: f32, w: f32, h: f32) {
+    r.icon(FontFace::Regular, cp, Rect { x, y: lrintf(y), w: lrintf(w), h: lrintf(h) }, 110);
 }
 
-fn draw_part(c: &mut Canvas, p: MusicPart, y0: f32, space: f32, x0: i32, x1: i32, dpi: f32) {
+fn draw_part(r: &mut Rules, p: MusicPart, y0: f32, space: f32, x0: i32, x1: i32, dpi: f32) {
     let lt = thick(2.0, dpi);
     let lines = part_lines(p);
     if p == PART_LYRICS {
-        canvas_hline(c, x0, x1, lrintf(y0), lt, 170);
+        r.hline(x0, x1, lrintf(y0), lt, 170);
         return;
     }
     let tab = p >= PART_TAB4 && p <= PART_TAB7;
     let g: u8 = if tab { 100 } else { 90 };
     let h = space * (lines - 1) as f32;
     for l in 0..lines {
-        canvas_hline(c, x0, x1, lrintf(fmla(l as f32, space, y0)), lt, g);
+        r.hline(x0, x1, lrintf(fmla(l as f32, space, y0)), lt, g);
     }
-    canvas_vline(c, x0, lrintf(y0), lrintf(y0 + h) + lt, lt, g);
-    canvas_vline(c, x1 - lt, lrintf(y0), lrintf(y0 + h) + lt, lt, g);
+    r.vline_by(x0, 0, lrintf(y0), lrintf(y0 + h), lt, lt, g);
+    r.vline_by(x1, -lt, lrintf(y0), lrintf(y0 + h), lt, lt, g);
     let cx = x0 + space as i32;
     match p {
-        PART_TREBLE => clef_glyph(c, 0xF0F70, cx, fmla(-space, 1.6, y0), space * 3.2, space * 7.2),
-        PART_BASS => clef_glyph(c, 0xF0F6F, cx, fmla(-space, 0.2, y0), space * 3.2, space * 3.6),
+        PART_TREBLE => clef_glyph(r, 0xF0F70, cx, fmla(-space, 1.6, y0), space * 3.2, space * 7.2),
+        PART_BASS => clef_glyph(r, 0xF0F6F, cx, fmla(-space, 0.2, y0), space * 3.2, space * 3.6),
         // The C clef centers on its line: the middle line (alto), the second from the top (tenor).
-        PART_ALTO => clef_glyph(c, 0xF0F6E, cx, fmla(-space, 0.2, y0), space * 4.4, space * 4.4),
-        PART_TENOR => clef_glyph(c, 0xF0F6E, cx, fmla(-space, 1.2, y0), space * 4.4, space * 4.4),
+        PART_ALTO => clef_glyph(r, 0xF0F6E, cx, fmla(-space, 0.2, y0), space * 4.4, space * 4.4),
+        PART_TENOR => clef_glyph(r, 0xF0F6E, cx, fmla(-space, 1.2, y0), space * 4.4, space * 4.4),
         PART_PERC => {
             // The neutral clef: two thick bars across the middle spaces.
             let bw = lrintf(space * 0.4);
             for b in 0..2 {
-                canvas_fill(
-                    c,
-                    Rect { x: cx + lrintf(space * fmla(0.9f32, b as f32, 0.6)), y: lrintf(y0 + space), w: bw, h: lrintf(space * 2.0) },
-                    80,
-                );
+                r.fill(Rect { x: cx + lrintf(space * fmla(0.9f32, b as f32, 0.6)), y: lrintf(y0 + space), w: bw, h: lrintf(space * 2.0) }, 80);
             }
         }
         _ => {
@@ -539,17 +723,17 @@ fn draw_part(c: &mut Canvas, p: MusicPart, y0: f32, space: f32, x0: i32, x1: i32
                 const LETTERS: [&str; 3] = ["T", "A", "B"];
                 for (i, letter) in LETTERS.iter().enumerate() {
                     let cy = y0 + h * (i as f32 + 0.5) / 3.0;
-                    font_draw(c, FontFace::FixedBold, fs, x0 + lrintf(space * 0.6), lrintf(fmla(fs, 0.34, cy)), letter, 60);
+                    r.text(FontFace::FixedBold, fs, x0 + lrintf(space * 0.6), lrintf(fmla(fs, 0.34, cy)), letter, 60);
                 }
             }
         }
     }
 }
 
-fn music_custom(c: &mut Canvas, m: &MusicLayout, dpi: f32) {
+fn music_custom(r: &mut Rules, m: &MusicLayout, dpi: f32) {
     let top = mm_to_px(MUSIC_TOP_MM, dpi);
     let bot = mm_to_px(MUSIC_BOT_MM, dpi);
-    let avail = c.h as f32 - top - bot;
+    let avail = r.h as f32 - top - bot;
     let su = system_units(m);
     let mut space = avail / fmla(m.systems as f32, su, ((m.systems - 1) as f32) * SYSTEM_GAP);
     let mut sgap = SYSTEM_GAP;
@@ -567,7 +751,7 @@ fn music_custom(c: &mut Canvas, m: &MusicLayout, dpi: f32) {
     }
     let joined = staffy > 1;
     let x0 = px_mm(if joined { 16.0 } else { 10.0 }, dpi);
-    let x1 = c.w - px_mm(10.0, dpi);
+    let x1 = r.w - px_mm(10.0, dpi);
     let mut y = top;
     for _s in 0..m.systems {
         let mut first = -1.0f32;
@@ -582,12 +766,12 @@ fn music_custom(c: &mut Canvas, m: &MusicLayout, dpi: f32) {
                 }
                 last = fmla(part_height(m.part[i]), space, y);
             }
-            draw_part(c, m.part[i], y, space, x0, x1, dpi);
+            draw_part(r, m.part[i], y, space, x0, x1, dpi);
             y = fmla(part_height(m.part[i]), space, y);
         }
         if joined {
             // The system line joins every staff and tab of the system.
-            canvas_vline(c, x0, lrintf(first), lrintf(last) + thick(2.0, dpi), thick(3.0, dpi), 70);
+            r.vline_by(x0, 0, lrintf(first), lrintf(last), thick(2.0, dpi), thick(3.0, dpi), 70);
             // A brace for each treble + bass pair (a piano part).
             for i in 0..(m.n - 1).max(0) as usize {
                 if m.part[i] != PART_TREBLE || m.part[i + 1] != PART_BASS {
@@ -596,9 +780,9 @@ fn music_custom(c: &mut Canvas, m: &MusicLayout, dpi: f32) {
                 let yt = py[i];
                 let yb = fmla(4.0f32, space, py[i + 1]);
                 let bx = x0 as f32 - mm_to_px(3.0, dpi);
-                canvas_line_aa(c, bx, yt + space, bx, yb - space, thick(5.0, dpi) as f32, 60);
-                canvas_line_aa(c, bx, yt + space, bx + mm_to_px(2.0, dpi), yt, thick(4.0, dpi) as f32, 60);
-                canvas_line_aa(c, bx, yb - space, bx + mm_to_px(2.0, dpi), yb, thick(4.0, dpi) as f32, 60);
+                r.line_aa(bx, yt + space, bx, yb - space, thick(5.0, dpi) as f32, 60);
+                r.line_aa(bx, yt + space, bx + mm_to_px(2.0, dpi), yt, thick(4.0, dpi) as f32, 60);
+                r.line_aa(bx, yb - space, bx + mm_to_px(2.0, dpi), yb, thick(4.0, dpi) as f32, 60);
             }
         }
         y = fmla(sgap, space, y);
@@ -607,11 +791,11 @@ fn music_custom(c: &mut Canvas, m: &MusicLayout, dpi: f32) {
 
 // Bass tab pages are custom layouts with a single tab part; the counts keep about 2 mm
 // between lines, like the guitar tab page.
-fn bass_tab(c: &mut Canvas, strings: i32, dpi: f32) {
+fn bass_tab(r: &mut Rules, strings: i32, dpi: f32) {
     const SYSTEMS: [i32; 4] = [10, 10, 9, 8];
     let mut m = MusicLayout { n: 1, systems: SYSTEMS[clampi(strings - 4, 0, 3) as usize], ..Default::default() };
     m.part[0] = MusicPart(PART_TAB4.0 + strings - 4);
-    music_custom(c, &m, dpi);
+    music_custom(r, &m, dpi);
 }
 
 // 5 mm dot grid. Only the dots inside the clip are visited.
@@ -637,46 +821,52 @@ fn dots(c: &mut Canvas, dpi: f32) {
             if x > c.w as f32 - pitch / 2.0 {
                 break;
             }
-            canvas_disc_aa(c, x, y, r, 90, 1.0);
+            canvas_disc_aa(c, x, y, r, DOT_GRAY, 1.0);
         }
     }
 }
 
-// 5 mm graph paper, every fifth line a little stronger.
-fn grid(c: &mut Canvas, dpi: f32) {
+// 5 mm graph paper, every fifth line darker and heavier. The other lines are drawn first and every fifth
+// line after them, so a fifth line is whole where the lighter lines cross it, down the page as across it
+// (until 2.3.0 the lighter rows were drawn over the fifth columns: a notch every 5 mm, #314).
+fn grid(r: &mut Rules, dpi: f32) {
     let pitch = mm_to_px(5.0, dpi);
-    let lt = thick(1.0, dpi);
-    let lt5 = thick(2.0, dpi);
-    let mut i = 0;
-    loop {
-        let x = lrintf(pitch * i as f32);
-        if x >= c.w {
-            break;
+    let (w, h) = (r.w, r.h);
+    for fifth in [false, true] {
+        let (t, g) = if fifth { (thick(3.0, dpi), GRID_FIFTH) } else { (thick(2.0, dpi), GRID_LINE) };
+        let mut i = 0;
+        loop {
+            let x = lrintf(pitch * i as f32);
+            if x >= w {
+                break;
+            }
+            if (i % 5 == 0) == fifth {
+                r.vline(x, 0, h, t, g);
+            }
+            i += 1;
         }
-        let h = c.h;
-        canvas_vline(c, x, 0, h, if i % 5 != 0 { lt } else { lt5 }, if i % 5 != 0 { 200 } else { 170 });
-        i += 1;
-    }
-    let mut j = 0;
-    loop {
-        let y = lrintf(pitch * j as f32);
-        if y >= c.h {
-            break;
+        let mut j = 0;
+        loop {
+            let y = lrintf(pitch * j as f32);
+            if y >= h {
+                break;
+            }
+            if (j % 5 == 0) == fifth {
+                r.hline(0, w, y, t, g);
+            }
+            j += 1;
         }
-        let w = c.w;
-        canvas_hline(c, 0, w, y, if j % 5 != 0 { lt } else { lt5 }, if j % 5 != 0 { 200 } else { 170 });
-        j += 1;
     }
 }
 
 // 5 mm cross grid (a reticle): a small cross at every crossing, placed as the dot grid's dots.
-fn reticle(c: &mut Canvas, dpi: f32) {
+fn reticle(r: &mut Rules, dpi: f32) {
     let pitch = mm_to_px(5.0, dpi);
     let arm = px_mm(0.9, dpi);
     let t = thick(2.0, dpi);
-    let ox = (c.w as f32 % pitch) / 2.0 + pitch / 2.0;
+    let ox = (r.w as f32 % pitch) / 2.0 + pitch / 2.0;
     let oy = mm_to_px(10.0, dpi);
-    let bottom = c.h as f32 - mm_to_px(8.0, dpi);
+    let bottom = r.h as f32 - mm_to_px(8.0, dpi);
     let mut j = 0;
     loop {
         let y = lrintf(fmla(j as f32, pitch, oy));
@@ -686,12 +876,10 @@ fn reticle(c: &mut Canvas, dpi: f32) {
         let mut i = 0;
         loop {
             let x = fmla(i as f32, pitch, ox);
-            if x > c.w as f32 - pitch / 2.0 {
+            if x > r.w as f32 - pitch / 2.0 {
                 break;
             }
-            let xi = lrintf(x);
-            canvas_hline(c, xi - arm, xi + arm + 1, y, t, 140);
-            canvas_vline(c, xi, y - arm, y + arm + 1, t, 140);
+            r.cross(lrintf(x), y, arm, t, RETICLE_GRAY);
             i += 1;
         }
         j += 1;
@@ -700,13 +888,14 @@ fn reticle(c: &mut Canvas, dpi: f32) {
 
 // Isometric paper: equilateral triangles of 5 mm sides, lines vertical and at 30 degrees both ways.
 // Every line is drawn over the whole page and the clip keeps what the region needs; one gray, so the
-// crossings come out the same whatever order or region draws them.
+// crossings come out the same whatever order or region draws them. 2 px wide (at 300 dpi), so in every
+// row and column a line crosses, a pixel is the line's gray itself, not a blend toward it.
 fn iso(c: &mut Canvas, dpi: f32) {
     let side = mm_to_px(5.0, dpi);
     let col = side * 0.866_025_4; // between vertical lines
     let (w, h) = (c.w as f32, c.h as f32);
-    let lw = thick(2.0, dpi) as f32 * 0.75;
-    let g = 190;
+    let lw = thick(2.0, dpi) as f32;
+    let g = ISO_LINE;
     let mut x = (w % col) / 2.0;
     while x < w {
         canvas_line_aa(c, x, 0.0, x, h, lw, g);
@@ -723,13 +912,14 @@ fn iso(c: &mut Canvas, dpi: f32) {
 }
 
 // Hexagon paper: flat-topped hexagons of 4 mm sides. Each hexagon draws its top, upper left and
-// lower left edges, which between them draw every edge of the tiling once.
+// lower left edges, which between them draw every edge of the tiling once. One gray and 2 px wide, as
+// the isometric paper's lines.
 fn hex(c: &mut Canvas, dpi: f32) {
     let a = mm_to_px(4.0, dpi);
     let hh = a * 0.866_025_4; // half a hexagon's height
     let (w, h) = (c.w as f32, c.h as f32);
-    let lw = thick(2.0, dpi) as f32 * 0.75;
-    let g = 175;
+    let lw = thick(2.0, dpi) as f32;
+    let g = HEX_LINE;
     let cols = (w / (1.5 * a)) as i32 + 2;
     let rows = (h / (2.0 * hh)) as i32 + 2;
     let x0 = (w - (cols - 1) as f32 * 1.5 * a) / 2.0;
@@ -781,9 +971,35 @@ const SEYES_VERTICAL: u8 = 119;
 // the margin line, darkest of all (it was 120, shown as 119: as dark as the strong lines now are)
 const SEYES_MARGIN: u8 = 34;
 
-fn seyes(c: &mut Canvas, dpi: f32) {
+// The other ordinary papers on Seyes's rules (2.3.0, issue #314; the owner, 2026-11-26: "can we darken all
+// the layouts except seyes? seyes is the only one really which looks that sharp of the normal non music
+// paper layouts"). Most of their lines were grays between two of the panel's, and some 1 or 1.5 px wide:
+// each is now one of the panel's 16 grays and at least 2 px wide (an anti-aliased line 2.0 px, so its
+// middle reaches its gray), none lighter than Seyes's faint lines (136), and a paper's strong lines (a
+// header, every fifth line, Cornell's cue and summary lines) about as dark as Seyes's strong ones (68).
+// Seyes, Blank and the music papers are unchanged.
+// Narrow, Medium and Wide rule (and Cornell's rules): the rules 2 px (were 175), the header 3 px (150),
+// the margin's two lines 2 px (140).
+const RULED_RULE: u8 = 119;
+const RULED_HEADER: u8 = 85;
+const RULED_MARGIN: u8 = 102;
+// Cornell's cue and summary lines, 3 px (were 120), and its labels (150).
+const CORNELL_LINE: u8 = 68;
+const CORNELL_LABEL: u8 = 85;
+// Graph paper: its lines 2 px (were 200 at 1 px), every fifth 3 px (170 at 2 px).
+const GRID_LINE: u8 = 136;
+const GRID_FIFTH: u8 = 85;
+// Dot grid's dots, 2.4 px in radius as before (were 90).
+const DOT_GRAY: u8 = 51;
+// Cross grid's crosses, 2 px (were 140).
+const RETICLE_GRAY: u8 = 85;
+// Isometric and Hexagon paper's lines, 2.0 px anti-aliased (were 190 and 175 at 1.5 px).
+const ISO_LINE: u8 = 136;
+const HEX_LINE: u8 = 119;
+
+fn seyes(r: &mut Rules, dpi: f32) {
     let dpi = dpi * seyes_scale();
-    let (w, h) = (c.w, c.h);
+    let (w, h) = (r.w, r.h);
     let step = mm_to_px(2.0, dpi);
     let first = mm_to_px(20.0, dpi);
     let bottom = h - px_mm(10.0, dpi);
@@ -798,10 +1014,10 @@ fn seyes(c: &mut Canvas, dpi: f32) {
             break;
         }
         if i % 4 == 0 {
-            canvas_hline(c, 0, w, y, strong, SEYES_STRONG);
+            r.hline(0, w, y, strong, SEYES_STRONG);
             last = y;
         } else {
-            canvas_hline(c, 0, w, y, faint, SEYES_FAINT);
+            r.hline(0, w, y, faint, SEYES_FAINT);
         }
         i += 1;
     }
@@ -813,26 +1029,27 @@ fn seyes(c: &mut Canvas, dpi: f32) {
         if x >= w {
             break;
         }
-        canvas_vline(c, x, top, last + 1, faint, SEYES_VERTICAL);
+        // (into the last strong line's first row)
+        r.vline_by(x, 0, top, last, 1, faint, SEYES_VERTICAL);
         k += 1;
     }
-    canvas_vline(c, margin, 0, h, strong, SEYES_MARGIN);
+    r.vline(margin, 0, h, strong, SEYES_MARGIN);
 }
 
 // Cornell notes: medium rule, a cue column on the left, a summary block at the bottom.
-fn cornell(c: &mut Canvas, dpi: f32) {
-    ruled(c, MEDIUM_MM, dpi, false);
+fn cornell(r: &mut Rules, dpi: f32) {
+    ruled(r, MEDIUM_MM, dpi, false);
     let lt = thick(3.0, dpi);
     let head = lrintf(mm_to_px(22.0, dpi));
-    let sum = c.h - px_mm(52.0, dpi);
+    let sum = r.h - px_mm(52.0, dpi);
     let cue = px_mm(55.0, dpi);
-    canvas_vline(c, cue, head, sum, lt, 120);
-    let w = c.w;
-    canvas_hline(c, 0, w, sum, lt, 120);
+    r.vline(cue, head, sum, lt, CORNELL_LINE);
+    let w = r.w;
+    r.hline(0, w, sum, lt, CORNELL_LINE);
     let fs = mm_to_px(2.6, dpi);
-    font_draw(c, FontFace::Fixed, fs, px_mm(4.0, dpi), head - px_mm(3.0, dpi), "Cues", 150);
-    font_draw(c, FontFace::Fixed, fs, cue + px_mm(4.0, dpi), head - px_mm(3.0, dpi), "Notes", 150);
-    font_draw(c, FontFace::Fixed, fs, px_mm(4.0, dpi), sum + px_mm(6.0, dpi), "Summary", 150);
+    r.text(FontFace::Fixed, fs, px_mm(4.0, dpi), head - px_mm(3.0, dpi), "Cues", CORNELL_LABEL);
+    r.text(FontFace::Fixed, fs, cue + px_mm(4.0, dpi), head - px_mm(3.0, dpi), "Notes", CORNELL_LABEL);
+    r.text(FontFace::Fixed, fs, px_mm(4.0, dpi), sum + px_mm(6.0, dpi), "Summary", CORNELL_LABEL);
 }
 
 // paper_render given an image paper: a caller that should have taken the page's paper from
@@ -845,6 +1062,32 @@ thread_local! {
 /// a caller that should have used page_paper_render. The tests hold page rendering to 0.
 pub fn paper_take_image_blank_count() -> i32 {
     G_IMAGE_BLANK.with(|g| g.replace(0))
+}
+
+/// Every drawing paper_render makes, for the renderer's fingerprint (page.rs page_render_fingerprint): each
+/// built-in kind, then two custom music layouts that between them have every part, and one of few systems
+/// (two of one staff), whose staff spaces take music_custom's cap and whose systems are spread down the page,
+/// as a layout of few systems is on a Scribe page (an image paper is drawn from its picture,
+/// page_paper_render, and has no lines here).
+pub fn paper_every_drawing() -> Vec<PaperKind> {
+    let staves = MusicLayout { systems: 1, n: 6, part: [PART_TREBLE, PART_BASS, PART_ALTO, PART_TENOR, PART_PERC, PART_STAFF] };
+    let tabs = MusicLayout { systems: 1, n: 6, part: [PART_LYRICS, PART_TAB4, PART_TAB5, PART_TAB6, PART_TAB7, PART_TAB8] };
+    let spread = MusicLayout { systems: 2, n: 1, part: [PART_TREBLE, PART_NONE, PART_NONE, PART_NONE, PART_NONE, PART_NONE] };
+    (0..PAPER_COUNT as u32).map(PaperKind).chain([music_encode(&staves), music_encode(&tabs), music_encode(&spread)]).collect()
+}
+/// The page (w, h) paper k is drawn on for the fingerprint, at 300 dpi: room for every kind of line it has
+/// (a ruled page's header, rules and margin, Seyes's strong and faint lines, verticals and margin, every
+/// staff of a music page), at a sixteenth of a Scribe page; Cornell's, a sixth, has its summary line below
+/// its header and its cue line 55 mm in; a custom layout's is 1000 px tall, room for two systems of one
+/// staff to take the staff spaces' cap.
+pub fn paper_fingerprint_page(k: PaperKind) -> (i32, i32) {
+    if k == PAPER_CORNELL {
+        (760, 1000)
+    } else if paper_is_custom(k) {
+        (480, 1000)
+    } else {
+        (480, 620)
+    }
 }
 
 /// Renders the background for `region` of a full page canvas (canvas size = page size).
@@ -868,40 +1111,52 @@ pub fn paper_render(c: &mut Canvas, k: PaperKind, region: Rect, dpi: f32) {
             qlog!("paper: an image paper drawn as blank paper, without its notebook's picture (page_paper_render draws it)");
         }
     }
-    match k {
-        // Spread ~30% apart so the three are clearly different on screen (the stationery values,
-        // 6.35 / 7.14 / 8.73 mm, looked nearly identical between narrow and medium).
-        PAPER_NARROW => ruled(c, NARROW_MM, dpi, true),
-        PAPER_MEDIUM => ruled(c, MEDIUM_MM, dpi, true),
-        PAPER_WIDE => ruled(c, WIDE_MM, dpi, true),
-        PAPER_NARROW_NM => ruled(c, NARROW_MM, dpi, false),
-        PAPER_MEDIUM_NM => ruled(c, MEDIUM_MM, dpi, false),
-        PAPER_WIDE_NM => ruled(c, WIDE_MM, dpi, false),
-        PAPER_MUSIC => music(c, dpi),
-        PAPER_GRAND => grand(c, dpi),
-        PAPER_TAB => tab(c, dpi),
-        PAPER_DOTS => dots(c, dpi),
-        PAPER_GRID => grid(c, dpi),
-        PAPER_CORNELL => cornell(c, dpi),
-        PAPER_BASS4 => bass_tab(c, 4, dpi),
-        PAPER_BASS5 => bass_tab(c, 5, dpi),
-        PAPER_BASS6 => bass_tab(c, 6, dpi),
-        PAPER_BASS7 => bass_tab(c, 7, dpi),
-        PAPER_RETICLE => reticle(c, dpi),
-        PAPER_ISO => iso(c, dpi),
-        PAPER_HEX => hex(c, dpi),
-        PAPER_SEYES => seyes(c, dpi),
-        _ => {
+    // (the papers of rulings first: the ruled kinds, Cornell, the staves and tabs, graph, the cross grid, Seyes and
+    // the custom music layouts)
+    if !lines(&mut Rules::page(c), k, dpi) {
+        match k {
+            PAPER_DOTS => dots(c, dpi),
+            PAPER_ISO => iso(c, dpi),
+            PAPER_HEX => hex(c, dpi),
             // anything else (a newer version's paper) stays blank
-            if let Some(m) = decode(k) {
-                music_custom(c, &m, dpi);
-            }
+            _ => {}
         }
     }
     c.clip = saved;
     // A whole page of paper is 10-40 ms on the Kindle, and the Paper sheet draws a dozen: the pens
     // are read after each (work_pump, common.h).
     work_pump();
+}
+
+/// paper_render through a view (PaperView, #308): the paper of kind k for a pgw x pgh page drawn onto the
+/// screen canvas c over region, inside view.foot, at the screen's scale. It is white there, each line lands on
+/// whole screen pixels, as wide and as gray as on the page, placed by one rounding of its page coordinates, and
+/// the marks (labels, clefs, braces) are drawn at the view's scale. A pure function of (kind, page size, dpi,
+/// view, screen pixel), as paper_render is of the page's pixel, so a region drawn again matches the whole. It
+/// draws the papers of rulings (paper_view_draws) and returns true; for any other kind it draws nothing and
+/// returns false. It draws inside c's bounds whatever c's clip, as the view's resample does, and leaves the clip
+/// as it was.
+pub fn paper_render_view(c: &mut Canvas, k: PaperKind, pgw: i32, pgh: i32, dpi: f32, view: PaperView, region: Rect) -> bool {
+    if !paper_view_draws(k) || pgw <= 0 || pgh <= 0 || view.zoom.is_nan() || view.zoom <= 0.0 {
+        return false;
+    }
+    let saved = c.clip;
+    canvas_set_clip(c, rect_intersect(region, view.foot));
+    if !rect_is_empty(c.clip) {
+        let clip = c.clip;
+        canvas_fill(c, clip, 255);
+        lines(&mut Rules { c, w: pgw, h: pgh, view: Some(view) }, k, dpi);
+    }
+    c.clip = saved;
+    true
+}
+
+/// (tests) Held by a test that sets the panel's density (paper_set_panel_ppi: process state, which Seyes is drawn
+/// at) or draws Seyes and counts on it: cargo test runs tests on threads side by side.
+#[cfg(test)]
+pub(crate) fn paper_panel_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -1016,12 +1271,13 @@ mod tests {
 
     #[test]
     fn seyes_inner_lines_are_darker_than_before_and_lighter_than_the_strong_ones() {
+        let _panel = paper_panel_lock();
         let dpi = 300.0;
         let (w, h) = (lrintf(mm_to_px(80.0, dpi)), lrintf(mm_to_px(60.0, dpi)));
         let mut c = Canvas::default();
         assert_eq!(canvas_init(&mut c, w, h), 0);
         canvas_fill(&mut c, Rect::new(0, 0, w, h), 255);
-        seyes(&mut c, dpi);
+        seyes(&mut Rules::page(&mut c), dpi);
         // the darkest value down a column between the verticals, in each 2 mm row band from the first line
         let x = (px_mm(30.0, dpi) + lrintf(mm_to_px(4.0, dpi))) as usize;
         let first = mm_to_px(20.0, dpi);
@@ -1037,9 +1293,287 @@ mod tests {
         assert!([SEYES_FAINT, SEYES_VERTICAL, SEYES_STRONG, SEYES_MARGIN].iter().all(|g| g % 17 == 0) && SEYES_MARGIN < SEYES_STRONG);
     }
 
+    // FNV-1a over a canvas's pixels
+    fn fnv(c: &Canvas) -> u64 {
+        c.px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    // The fonts up in this test's thread, in the default theme: the labels and clefs are drawn.
+    fn fonts() {
+        assert_eq!(font_init(), 0);
+        ui_set_theme(UiTheme::Gothic);
+    }
+
+    // The papers of rulings the tests draw: the fixed kinds, the default custom music layout, one with every
+    // other part (two C clefs, the neutral clef, lyrics, a plain staff, an 8-line tab), and piano systems.
+    fn ruling_kinds() -> Vec<PaperKind> {
+        let mut a = MusicLayout { systems: 2, n: 6, ..Default::default() };
+        a.part = [PART_ALTO, PART_TENOR, PART_PERC, PART_LYRICS, PART_STAFF, PART_TAB8];
+        let mut b = MusicLayout { systems: 4, n: 2, ..Default::default() };
+        b.part[0] = PART_TREBLE;
+        b.part[1] = PART_BASS;
+        let mut v = PAPER_VIEW_KINDS.to_vec();
+        v.extend([music_default(), music_encode(&a), music_encode(&b)]);
+        v
+    }
+
+    #[test]
+    fn the_papers_of_rulings_draw_a_page_as_they_always_did() {
+        // A page's paper at page size, whole, as the papers draw it without Rules (#308 drew it through Rules):
+        // pages, exports, previews and kept drawings are made from it. With the fonts up, so the labels and clefs
+        // count too. Recorded from 2.2.0's drawing, then the ruled kinds, graph, the cross grid and Cornell from
+        // main's once #314 drew them darker (graph's fifth lines last); the staves, tabs and Seyes are 2.2.0's.
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        fonts();
+        let want: [&[u64]; 2] = [
+            &[0xf339380e1571c675, 0xc451fc27ba2c5905, 0x7dc09262628797e5, 0xd11c4eccfbfecdb5, 0xabcffc92687cd305, 0xffdf67689a7d1025, 0xa1a577ec867b4f4d, 0x7d0a1f88d05a335d, 0x52396bab48026e79, 0x9dbffd4321094236, 0xedc263a54419970d, 0x2485b0b039a1df00, 0xac78f8b86a26e4f1, 0x68bdc0c37144fc2d, 0xb5945c44b0cbc9f2, 0x568cc9a05ff4ca05, 0x974594c5fb32a729, 0xf3cbe6c16d68763b, 0x3aef1d6ca4a158e0, 0x28f1f66fe03c1e14],
+            &[0xe7a84bdcbe8df3f5, 0x7cabbef0b348ddb5, 0x36639f5ade6ed1b5, 0xaddc14c7b3e70e25, 0xeb953c33fe352e25, 0xa82d9dbfce4a6e25, 0xa734503eb2647ec7, 0xd1b520db89e101c1, 0x55e70ace33180b25, 0xacab7d54913cdda5, 0xeb9971b1bb024af5, 0xa9d94b002c86da39, 0x11e2093e79902c30, 0x7f8663019d32db01, 0x4e4a4f3020f7a6f1, 0x6cb4710b9822f9d1, 0x7b73cdd82fb99ce6, 0x73ff25ba011a9164, 0x080472098184a848, 0xf284801ba8fa76d4],
+        ];
+        let kinds = ruling_kinds();
+        for (n, (w, h)) in [(1860, 2480), (1920, 2560)].into_iter().enumerate() {
+            assert_eq!(kinds.len(), want[n].len());
+            for (i, &k) in kinds.iter().enumerate() {
+                let mut c = Canvas::default();
+                assert_eq!(canvas_init(&mut c, w, h), 0);
+                paper_render(&mut c, k, Rect::new(0, 0, w, h), 300.0);
+                assert_eq!(fnv(&c), want[n][i], "kind {:#x} at {w}x{h}", k.0);
+            }
+        }
+    }
+
+    // The whole page sideways on a screen of 2560x1920 (0.77)
+    const SIDEWAYS: PaperView = PaperView { zoom: 1920.0 / 2480.0, ox: -723.333_3, oy: 0.0, foot: Rect { x: 560, y: 0, w: 1440, h: 1920 } };
+
+    // A paper through SIDEWAYS on a screen of 7s, and whether it was drawn
+    fn sideways(k: PaperKind) -> (Canvas, bool) {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 2560, 1920), 0);
+        canvas_fill(&mut c, Rect::new(0, 0, 2560, 1920), 7);
+        let drew = paper_render_view(&mut c, k, 1860, 2480, 300.0, SIDEWAYS, Rect::new(0, 0, 2560, 1920));
+        (c, drew)
+    }
+
+    #[test]
+    fn a_view_draws_the_papers_of_rulings_crisp_and_in_parts_as_whole() {
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        fonts();
+        let (sw, sh) = (2560, 1920);
+        let view = SIDEWAYS;
+        let mut kinds: Vec<PaperKind> = (0..PAPER_COUNT as u32).map(PaperKind).collect();
+        kinds.extend(ruling_kinds()[PAPER_VIEW_KINDS.len()..].iter().copied());
+        kinds.extend([paper_image(PAPER_ROLE_TEMPLATE, 1), PaperKind(PAPER_COUNT as u32), PaperKind(0x40000000)]);
+        for k in kinds {
+            let v = k.0;
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, sw, sh), 0);
+            canvas_fill(&mut c, Rect::new(0, 0, sw, sh), 7);
+            c.clip = Rect::new(0, 0, 10, 10);
+            let drew = paper_render_view(&mut c, k, 1860, 2480, 300.0, view, Rect::new(0, 0, sw, sh));
+            assert_eq!(c.clip, Rect::new(0, 0, 10, 10), "the clip is left as it was");
+            assert_eq!(drew, paper_view_draws(k), "kind {v:#x}");
+            assert_eq!(drew, PAPER_VIEW_KINDS.contains(&k) || paper_is_custom(k) && paper_is_known(k), "kind {v:#x}");
+            if !drew {
+                assert!(c.px.iter().all(|&g| g == 7), "kind {v:#x} drew nothing");
+                continue;
+            }
+            // Nothing outside the footprint. Inside it a paper of lines alone has only the grays its page has, none
+            // between; a paper with labels or clefs has them drawn at the view's scale, smoothed, but nothing
+            // darker than its page's darkest.
+            let mut page = Canvas::default();
+            assert_eq!(canvas_init(&mut page, 1860, 2480), 0);
+            paper_render(&mut page, k, Rect::new(0, 0, 1860, 2480), 300.0);
+            let mut grays = [false; 256];
+            page.px.iter().for_each(|&g| grays[g as usize] = true);
+            let darkest = page.px.iter().min().copied().unwrap();
+            let marks = ![PAPER_NARROW, PAPER_MEDIUM, PAPER_WIDE, PAPER_NARROW_NM, PAPER_MEDIUM_NM, PAPER_WIDE_NM, PAPER_GRID, PAPER_MUSIC, PAPER_RETICLE, PAPER_SEYES].contains(&k);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let g = c.px[(y * sw + x) as usize];
+                    if rect_contains(view.foot, x, y) {
+                        assert!(marks || grays[g as usize], "kind {v:#x} gray {g} at {x},{y}");
+                        assert!(g >= darkest, "kind {v:#x} gray {g} at {x},{y}");
+                    } else {
+                        assert_eq!(g, 7);
+                    }
+                }
+            }
+            // drawn again in parts of odd sizes, it is the same
+            let mut parts = Canvas::default();
+            assert_eq!(canvas_init(&mut parts, sw, sh), 0);
+            canvas_fill(&mut parts, Rect::new(0, 0, sw, sh), 7);
+            for y in (0..sh).step_by(301) {
+                for x in (0..sw).step_by(277) {
+                    assert!(paper_render_view(&mut parts, k, 1860, 2480, 300.0, view, Rect::new(x, y, 277, 301)));
+                }
+            }
+            assert!(parts.px == c.px, "kind {v:#x} in parts");
+            // and in small ones, as a pen's dabs draw the view again, around a label or a clef
+            let mut dabs = c.clone();
+            for (x, y) in [(560, 0), (611, 140), (700, 1700), (583, 909), (1990, 1910)] {
+                let r = Rect::new(x, y, 23, 17);
+                canvas_fill(&mut dabs, r, 7);
+                assert!(paper_render_view(&mut dabs, k, 1860, 2480, 300.0, view, r));
+            }
+            assert!(dabs.px == c.px, "kind {v:#x} in dabs");
+        }
+    }
+
+    #[test]
+    fn a_view_draws_the_labels_at_its_scale() {
+        // Cornell's "Cues", where nothing else is drawn: its ink box through the view is the page's at the view's
+        // scale, give or take the pixels the smaller size rounds to.
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        fonts();
+        let (dpi, w, h) = (300.0, 1860, 2480);
+        let base = lrintf(mm_to_px(22.0, dpi)) - px_mm(3.0, dpi);
+        let label = Rect::new(px_mm(4.0, dpi) - 8, base - 50, 260, 62);
+        let ink = |c: &Canvas, r: Rect| -> Rect {
+            let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    if c.px[(y * c.stride + x) as usize] < 230 {
+                        b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+                    }
+                }
+            }
+            assert!(b.0 < b.2, "ink in {r:?}");
+            Rect::new(b.0, b.1, b.2 - b.0, b.3 - b.1)
+        };
+        let mut page = Canvas::default();
+        assert_eq!(canvas_init(&mut page, w, h), 0);
+        paper_render(&mut page, PAPER_CORNELL, Rect::new(0, 0, w, h), dpi);
+        let on_page = ink(&page, label);
+        assert!(on_page.x > label.x && on_page.y > label.y && on_page.x + on_page.w < label.x + label.w && on_page.y + on_page.h < label.y + label.h, "{on_page:?}");
+        let m = SIDEWAYS;
+        let rules = Rules { c: &mut page, w, h, view: Some(m) };
+        let shown = ink(&sideways(PAPER_CORNELL).0, rules.rect(label));
+        let z = m.zoom;
+        for (a, b) in [(shown.w, on_page.w), (shown.h, on_page.h)] {
+            assert!((a as f32 - b as f32 * z).abs() <= 3.0, "{shown:?} against {on_page:?}");
+        }
+        assert!((shown.x as f32 - rules.fx(on_page.x as f32)).abs() <= 3.0 && (shown.y as f32 - rules.fy(on_page.y as f32)).abs() <= 3.0, "{shown:?} against {on_page:?}");
+    }
+
+    #[test]
+    fn a_view_ends_the_barlines_on_their_staffs_and_draws_every_cross_alike() {
+        // Through a view a line keeps its page width while the page's distances shrink: a barline drawn to "the
+        // staff's last line plus its width", or "the staff's end less its width", ends where the staff's lines end
+        // (Rules::vline_by), and every cross of the cross grid is one shape (Rules::cross). In views of several
+        // scales, the page at several fractions of a pixel across.
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        let (dpi, w, h) = (300.0, 1860, 2480);
+        for (n, zoom) in [0.75f32, 1920.0 / 2480.0, 0.6, 0.9, 0.969].into_iter().enumerate() {
+            let ox = -723.333_3 + 0.37 * n as f32;
+            let foot = Rect::new((-ox * zoom).round() as i32, 0, (w as f32 * zoom).round() as i32, (h as f32 * zoom).round() as i32);
+            let m = PaperView { zoom, ox, oy: 0.0, foot };
+            let draw = |k: PaperKind| {
+                let mut c = Canvas::default();
+                assert_eq!(canvas_init(&mut c, 2560, 2480), 0);
+                assert!(paper_render_view(&mut c, k, w, h, dpi, m, Rect::new(0, 0, 2560, 2480)));
+                c
+            };
+            let sx = |v: i32| Rules::at(v, w, m.ox, m.zoom, m.foot.x, m.foot.x + m.foot.w);
+            let sy = |v: i32| Rules::at(v, h, m.oy, m.zoom, m.foot.y, m.foot.y + m.foot.h);
+            let c = draw(PAPER_MUSIC);
+            let px = |x: i32, y: i32| c.px[(y * 2560 + x) as usize];
+            let top = mm_to_px(14.0, dpi);
+            let space = (h as f32 - top - mm_to_px(12.0, dpi)) / fmla(8.0, 4.0, 7.0 * 5.0);
+            let (lt, x0, x1) = (thick(2.0, dpi), px_mm(10.0, dpi), w - px_mm(10.0, dpi));
+            for s in 0..8 {
+                let y0 = fmla((s as f32) * space, 9.0, top);
+                let (ytop, ybot) = (sy(lrintf(y0)), sy(lrintf(fmla(4.0f32, space, y0))));
+                // down the left barline: dark from the top line's first row to the bottom line's last, not past it
+                let run: Vec<i32> = (ytop - 3..ybot + lt + 3).filter(|&y| px(sx(x0), y) < 255).collect();
+                assert_eq!(run, (ytop..ybot + lt).collect::<Vec<_>>(), "zoom {zoom} staff {s}");
+                // the right barline ends at the staff lines' end, which is x1's place
+                let end = |y: i32| (sx(x0)..m.foot.x + m.foot.w).rev().find(|&x| px(x, y) < 255).unwrap();
+                let mid = sy(lrintf(y0 + space / 2.0));
+                assert_eq!((end(ytop), end(mid)), (sx(x1) - 1, sx(x1) - 1), "zoom {zoom} staff {s}");
+                assert_eq!(px(sx(x1) - lt - 1, mid), 255, "zoom {zoom} staff {s}");
+            }
+            let c = draw(PAPER_RETICLE);
+            let pitch = mm_to_px(5.0, dpi);
+            let (cx0, cy0) = ((w as f32 % pitch) / 2.0 + pitch / 2.0, mm_to_px(10.0, dpi));
+            let arm = ((px_mm(0.9, dpi) as f32) * m.zoom).round() as i32;
+            let cross = |cx: i32, cy: i32| -> Vec<u8> {
+                (cy - arm - 2..cy + arm + 4).flat_map(|y| (cx - arm - 2..cx + arm + 4).map(move |x| (x, y))).map(|(x, y)| c.px[(y * 2560 + x) as usize]).collect()
+            };
+            let mut shapes = std::collections::HashSet::new();
+            let mut n = 0;
+            for j in 0.. {
+                let y = lrintf(fmla(j as f32, pitch, cy0));
+                if y as f32 > h as f32 - mm_to_px(8.0, dpi) {
+                    break;
+                }
+                for i in 0.. {
+                    let x = fmla(i as f32, pitch, cx0);
+                    if x > w as f32 - pitch / 2.0 {
+                        break;
+                    }
+                    shapes.insert(cross(sx(lrintf(x)), sy(y)));
+                    n += 1;
+                }
+            }
+            assert!(n > 1000 && shapes.len() == 1, "zoom {zoom}: {n} crosses in {} shapes", shapes.len());
+        }
+    }
+
+    #[test]
+    fn a_view_draws_graph_paper_as_the_page_with_its_fifth_lines_whole() {
+        // Graph paper through a view (#314's grays and order): every line keeps its page width and gray, so a view
+        // has as many columns and rows of each gray as the page, and every fifth line is drawn after the others, so
+        // it is its gray from end to end of the footprint, where the lighter lines cross it too. In views of
+        // several scales, the page at several fractions of a pixel across.
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        let (dpi, w, h) = (300.0, 1860, 2480);
+        let mut page = Canvas::default();
+        assert_eq!(canvas_init(&mut page, w, h), 0);
+        paper_render(&mut page, PAPER_GRID, Rect::new(0, 0, w, h), dpi);
+        let lines = |c: &Canvas, r: Rect, g: u8| -> (Vec<i32>, Vec<i32>) {
+            let at = |x: i32, y: i32| c.px[(y * c.stride + x) as usize];
+            let columns = (r.x..r.x + r.w).filter(|&x| (r.y..r.y + r.h).filter(|&y| at(x, y) == g).count() as i32 > r.h / 2).collect();
+            let rows = (r.y..r.y + r.h).filter(|&y| (r.x..r.x + r.w).filter(|&x| at(x, y) == g).count() as i32 > r.w / 2).collect();
+            (columns, rows)
+        };
+        let on_page = [GRID_LINE, GRID_FIFTH].map(|g| lines(&page, Rect::new(0, 0, w, h), g));
+        // (on the page: seven fifth lines down and nine across, 3 px wide)
+        assert_eq!((on_page[1].0.len(), on_page[1].1.len()), (21, 27));
+        for (n, zoom) in [0.75f32, 1920.0 / 2480.0, 0.6, 0.9, 0.969].into_iter().enumerate() {
+            let ox = -723.333_3 + 0.37 * n as f32;
+            let oy = -0.29 * n as f32;
+            let foot = Rect::new((-ox * zoom).round() as i32, (-oy * zoom).round() as i32, (w as f32 * zoom).round() as i32, (h as f32 * zoom).round() as i32);
+            let m = PaperView { zoom, ox, oy, foot };
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, 2560, 2480), 0);
+            assert!(paper_render_view(&mut c, PAPER_GRID, w, h, dpi, m, Rect::new(0, 0, 2560, 2480)));
+            let at = |x: i32, y: i32| c.px[(y * 2560 + x) as usize];
+            for (g, (pc, pr)) in [GRID_LINE, GRID_FIFTH].into_iter().zip(&on_page) {
+                let (vc, vr) = lines(&c, foot, g);
+                assert_eq!((vc.len(), vr.len()), (pc.len(), pr.len()), "zoom {zoom}: the columns and rows of {g}");
+                if g != GRID_FIFTH {
+                    continue;
+                }
+                for x in vc {
+                    let cut = (foot.y..foot.y + foot.h).find(|&y| at(x, y) != g);
+                    assert!(cut.is_none(), "zoom {zoom}: the fifth line's column {x} is {} at {cut:?}", at(x, cut.unwrap_or(0)));
+                }
+                for y in vr {
+                    let cut = (foot.x..foot.x + foot.w).find(|&x| at(x, y) != g);
+                    assert!(cut.is_none(), "zoom {zoom}: the fifth line's row {y} is {} at {cut:?}", at(cut.unwrap_or(0), y));
+                }
+            }
+        }
+    }
+
     #[test]
     fn seyes_is_laid_out_at_the_panels_density() {
-        // (the scale is process state: this test sets it and puts it back)
+        // (the scale is process state: this test sets it and puts it back, holding the lock)
+        let _panel = paper_panel_lock();
         assert_eq!(paper_set_panel_ppi(0.0, 300.0), 1.0);
         assert_eq!(paper_set_panel_ppi(400.0, 300.0), 1.0); // an odd driver size is ignored
         // the first row that is mostly strong-line gray (the verticals cross it here and there)
@@ -1051,7 +1585,7 @@ mod tests {
             let mut c = Canvas::default();
             assert_eq!(canvas_init(&mut c, 1860, 2480), 0);
             canvas_fill(&mut c, Rect::new(0, 0, 1860, 2480), 255);
-            seyes(&mut c, 300.0);
+            seyes(&mut Rules::page(&mut c), 300.0);
             c
         };
         let plain = first_strong(&render());
@@ -1061,5 +1595,272 @@ mod tests {
         assert!((k - 302.85 / 300.0).abs() < 0.001, "k {k}");
         // the first strong line, 20 mm down: 236.2 px at 300, 238.5 at 302.9
         assert!(scaled > plain && (scaled - plain) <= 3, "{plain} -> {scaled}");
+    }
+
+    // The ordinary papers, each with the grays of its lines: those 2.3.0 drew darker (#314), then Seyes.
+    const ORDINARY: [(PaperKind, &[u8]); 13] = [
+        (PAPER_NARROW, &[RULED_HEADER, RULED_RULE, RULED_MARGIN]),
+        (PAPER_MEDIUM, &[RULED_HEADER, RULED_RULE, RULED_MARGIN]),
+        (PAPER_WIDE, &[RULED_HEADER, RULED_RULE, RULED_MARGIN]),
+        (PAPER_NARROW_NM, &[RULED_HEADER, RULED_RULE]),
+        (PAPER_MEDIUM_NM, &[RULED_HEADER, RULED_RULE]),
+        (PAPER_WIDE_NM, &[RULED_HEADER, RULED_RULE]),
+        (PAPER_CORNELL, &[RULED_HEADER, RULED_RULE, CORNELL_LINE, CORNELL_LABEL]),
+        (PAPER_GRID, &[GRID_LINE, GRID_FIFTH]),
+        (PAPER_RETICLE, &[RETICLE_GRAY]),
+        (PAPER_DOTS, &[DOT_GRAY]),
+        (PAPER_ISO, &[ISO_LINE]),
+        (PAPER_HEX, &[HEX_LINE]),
+        (PAPER_SEYES, &[SEYES_STRONG, SEYES_FAINT, SEYES_VERTICAL, SEYES_MARGIN]),
+    ];
+
+    fn drawn(k: PaperKind, w: i32, h: i32) -> Canvas {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, w, h), 0);
+        paper_render(&mut c, k, Rect::new(0, 0, w, h), 300.0);
+        c
+    }
+
+    // Cornell's three labels, generously: what is inside is text, anti-aliased toward its gray.
+    fn cornell_labels(w: i32, h: i32) -> [Rect; 3] {
+        let dpi = 300.0;
+        let (head, sum, cue, fs) = (lrintf(mm_to_px(22.0, dpi)), h - px_mm(52.0, dpi), px_mm(55.0, dpi), mm_to_px(2.6, dpi) as i32);
+        let label = |x: i32, base: i32| Rect::new(x - 2, base - 2 * fs, px_mm(30.0, dpi).min(w - x), 3 * fs);
+        [label(px_mm(4.0, dpi), head - px_mm(3.0, dpi)), label(cue + px_mm(4.0, dpi), head - px_mm(3.0, dpi)), label(px_mm(4.0, dpi), sum + px_mm(6.0, dpi))]
+    }
+
+    #[test]
+    fn the_ordinary_papers_draw_on_the_panels_grays_at_least_two_px_wide() {
+        let _panel = paper_panel_lock(); // (Seyes is drawn at the panel's density)
+        assert_eq!(font_init(), 0); // (Cornell's labels)
+        let (w, h) = (1860, 2480);
+        // each one of the panel's 16 grays, none lighter than Seyes's faint lines
+        let all: Vec<u8> = ORDINARY.iter().flat_map(|(_, g)| g.iter().copied()).collect();
+        assert!(all.iter().all(|g| g % 17 == 0 && *g <= SEYES_FAINT), "{all:?}");
+        for (k, grays) in ORDINARY {
+            let c = drawn(k, w, h);
+            let name = paper_name(k);
+            let labels = if k == PAPER_CORNELL { cornell_labels(w, h).to_vec() } else { vec![] };
+            let text = |x: i32, y: i32| labels.iter().any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+            let mut seen = [false; 256];
+            for y in 0..h {
+                for x in 0..w {
+                    let g = c.px[(y * w + x) as usize];
+                    seen[g as usize] = true;
+                    let anti_aliased = k == PAPER_DOTS || k == PAPER_ISO || k == PAPER_HEX || text(x, y);
+                    assert!(g == 255 || grays.contains(&g) || anti_aliased, "{name}: gray {g} at {x},{y}");
+                    // (nothing darker than the paper's darkest line: a line's middle is its gray, never past it)
+                    assert!(g >= *grays.iter().min().unwrap(), "{name}: gray {g} at {x},{y}");
+                }
+            }
+            // every line gray is drawn, the anti-aliased lines' middles included
+            assert!(grays.iter().all(|&g| seen[g as usize]), "{name}");
+            // (and each of Cornell's labels is there, in its box)
+            for r in &labels {
+                let label = (r.y..r.y + r.h).any(|y| (r.x..r.x + r.w).any(|x| !grays.contains(&c.px[(y * w + x) as usize]) && c.px[(y * w + x) as usize] != 255));
+                assert!(label, "{name}: no label in {r:?}");
+            }
+            // no line narrower than 2 px: down every column and along every row, each run of line is 2 px or more
+            // (a line's crossings with another are part of one run)
+            if k == PAPER_DOTS || k == PAPER_ISO || k == PAPER_HEX {
+                continue;
+            }
+            let ink = |x: i32, y: i32| c.px[(y * w + x) as usize] != 255 && !text(x, y);
+            let down = |i: i32, j: i32| ink(j, i);
+            let along = |i: i32, j: i32| ink(i, j);
+            for (len, across, at) in [(h, w, &down as &dyn Fn(i32, i32) -> bool), (w, h, &along as &dyn Fn(i32, i32) -> bool)] {
+                for j in 0..across {
+                    let mut run = 0;
+                    for i in 0..=len {
+                        if i < len && at(i, j) {
+                            run += 1;
+                            continue;
+                        }
+                        assert!(run == 0 || run >= 2, "{name}: a line {run} px wide at {i},{j}");
+                        run = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_papers_fifth_lines_are_whole_both_ways() {
+        // A column or row that is mostly the fifth lines' gray is a fifth line: it is that gray from end to end,
+        // where the lighter lines cross it too. At both page sizes the Scribes have.
+        for (w, h) in [(1860, 2480), (1986, 2648)] {
+            let c = drawn(PAPER_GRID, w, h);
+            let at = |x: i32, y: i32| c.px[(y * w + x) as usize];
+            let (mut columns, mut rows) = (0, 0);
+            for x in 0..w {
+                let n = (0..h).filter(|&y| at(x, y) == GRID_FIFTH).count() as i32;
+                if n > h / 2 {
+                    columns += 1;
+                    let cut = (0..h).find(|&y| at(x, y) != GRID_FIFTH);
+                    assert!(cut.is_none(), "{w}x{h}: the fifth line's column {x} is {} at {cut:?}", at(x, cut.unwrap_or(0)));
+                }
+            }
+            for y in 0..h {
+                let n = (0..w).filter(|&x| at(x, y) == GRID_FIFTH).count() as i32;
+                if n > w / 2 {
+                    rows += 1;
+                    let cut = (0..w).find(|&x| at(x, y) != GRID_FIFTH);
+                    assert!(cut.is_none(), "{w}x{h}: the fifth line's row {y} is {} at {cut:?}", at(cut.unwrap_or(0), y));
+                }
+            }
+            // (one every 25 mm from the corner, 3 px wide: seven down and nine across, on either page)
+            assert!(columns == 21 && rows == 27, "{w}x{h}: {columns} columns, {rows} rows");
+        }
+    }
+
+    #[test]
+    fn the_anti_aliased_lines_reach_their_gray_all_along() {
+        // Isometric and Hexagon: 2.0 px lines, so every pixel a line touches has one of exactly the line's gray
+        // beside it (or is one): the middle of the line is its gray all along, at every angle. (At 1.5 px a
+        // slanted line's middle was a blend toward it.) Away from the page's edges, where a line's middle may
+        // be off the page.
+        let (w, h) = (1860, 2480);
+        for (k, g) in [(PAPER_ISO, ISO_LINE), (PAPER_HEX, HEX_LINE)] {
+            let c = drawn(k, w, h);
+            let at = |x: i32, y: i32| c.px[(y * w + x) as usize];
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    if at(x, y) == 255 {
+                        continue;
+                    }
+                    let near = (-1..=1).any(|dy| (-1..=1).any(|dx| at(x + dx, y + dy) == g));
+                    assert!(near, "{}: {} at {x},{y} with no {g} beside it", paper_name(k), at(x, y));
+                }
+            }
+        }
+        // Dot grid: every dot's middle is its gray (the dots placed as dots() places them).
+        let c = drawn(PAPER_DOTS, w, h);
+        let dpi = 300.0;
+        let pitch = mm_to_px(5.0, dpi);
+        let (ox, oy) = ((w as f32 % pitch) / 2.0 + pitch / 2.0, mm_to_px(10.0, dpi));
+        let mut dots = 0;
+        for j in 0.. {
+            let y = fmla(j as f32, pitch, oy);
+            if y > h as f32 - mm_to_px(8.0, dpi) {
+                break;
+            }
+            for i in 0.. {
+                let x = fmla(i as f32, pitch, ox);
+                if x > w as f32 - pitch / 2.0 {
+                    break;
+                }
+                let (xi, yi) = (x as i32, y as i32);
+                let darkest = (yi - 3..=yi + 3).flat_map(|py| (xi - 3..=xi + 3).map(move |px| (px, py))).map(|(px, py)| c.px[(py * w + px) as usize]).min();
+                assert_eq!(darkest, Some(DOT_GRAY), "the dot at {x},{y}");
+                dots += 1;
+            }
+        }
+        assert!(dots > 1000, "{dots}");
+    }
+
+    #[test]
+    fn a_page_drawn_in_regions_is_the_page_drawn_whole() {
+        // The editor draws the paper by region (its clip): for every paper 2.3.0 drew darker, any set of regions
+        // that covers the page gives the bytes of the page drawn whole, whatever their sizes and order, over
+        // whatever was there; and a region drawn again over the whole page changes nothing. (Isometric and Hexagon
+        // draw every line over the whole page and keep what the clip needs, one gray for all; the dots are walked
+        // by the clip.) At both page sizes the Scribes have. (Seyes, unchanged, is test_ink's: its scale is process
+        // state, which seyes_is_laid_out_at_the_panels_density changes.)
+        assert_eq!(font_init(), 0); // (Cornell's labels)
+        let mut seed = 0x314u32;
+        let mut rnd = move |n: i32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 8) % n.max(1) as u32) as i32
+        };
+        for (w, h) in [(1860, 2480), (1986, 2648)] {
+            for (k, _) in ORDINARY.into_iter().filter(|&(k, _)| k != PAPER_SEYES) {
+                let whole = drawn(k, w, h);
+                let name = paper_name(k);
+                // uneven tiles: cuts at random places, drawn in a random order over a page of another gray
+                for _ in 0..2 {
+                    let mut xs: Vec<i32> = (0..8).map(|_| 1 + rnd(w - 2)).chain([0, w]).collect();
+                    let mut ys: Vec<i32> = (0..10).map(|_| 1 + rnd(h - 2)).chain([0, h]).collect();
+                    xs.sort_unstable();
+                    ys.sort_unstable();
+                    let mut tiles: Vec<Rect> = Vec::new();
+                    for (y0, y1) in ys.iter().zip(&ys[1..]) {
+                        for (x0, x1) in xs.iter().zip(&xs[1..]) {
+                            tiles.push(Rect::new(*x0, *y0, x1 - x0, y1 - y0));
+                        }
+                    }
+                    for i in (1..tiles.len()).rev() {
+                        tiles.swap(i, rnd(i as i32 + 1) as usize);
+                    }
+                    let mut part = Canvas::default();
+                    assert_eq!(canvas_init(&mut part, w, h), 0);
+                    canvas_fill(&mut part, Rect::new(0, 0, w, h), 77);
+                    for t in &tiles {
+                        paper_render(&mut part, k, *t, 300.0);
+                    }
+                    assert!(part.px == whole.px, "{name} {w}x{h}: tiles {tiles:?}");
+                }
+                // strips 1 to 3 px wide, down and across, each through lines and their crossings
+                let mut part = Canvas::default();
+                assert_eq!(canvas_init(&mut part, w, h), 0);
+                canvas_fill(&mut part, Rect::new(0, 0, w, h), 0);
+                let mut x = 0;
+                while x < w {
+                    let sw = 1 + rnd(3);
+                    paper_render(&mut part, k, Rect::new(x, 0, sw, h / 2), 300.0);
+                    x += sw;
+                }
+                let mut y = h / 2;
+                while y < h {
+                    let sh = 1 + rnd(3);
+                    paper_render(&mut part, k, Rect::new(0, y, w, sh), 300.0);
+                    y += sh;
+                }
+                assert!(part.px == whole.px, "{name} {w}x{h}: strips");
+                // small regions drawn again over the page, as the editor redraws what changed
+                for _ in 0..60 {
+                    let r = Rect::new(rnd(w) - 20, rnd(h) - 20, 1 + rnd(240), 1 + rnd(240));
+                    paper_render(&mut part, k, r, 300.0);
+                }
+                assert!(part.px == whole.px, "{name} {w}x{h}: redrawn regions");
+            }
+        }
+    }
+
+    #[test]
+    fn the_renderers_fingerprint_draws_every_paper_with_every_line() {
+        let _panel = paper_panel_lock(); // (Seyes is drawn at the panel's density)
+        assert_eq!(font_init(), 0); // (Cornell's labels, the clefs)
+        // Every fixed kind, then custom layouts that have every part between them.
+        let every = paper_every_drawing();
+        assert!((0..PAPER_COUNT as u32).all(|k| every.contains(&PaperKind(k))));
+        let mut parts = [false; PART_COUNT as usize];
+        for k in &every {
+            let mut m = MusicLayout::default();
+            if music_decode(*k, &mut m) {
+                m.part[..m.n as usize].iter().for_each(|p| parts[p.0 as usize] = true);
+            }
+        }
+        assert!(parts[1..].iter().all(|&p| p), "{parts:?}");
+        // On its fingerprint page each paper draws every gray its lines have (so a change to any of them changes the
+        // fingerprint), and every other paper but Blank draws a line.
+        for (k, grays) in ORDINARY {
+            let (w, h) = paper_fingerprint_page(k);
+            let c = drawn(k, w, h);
+            assert!(grays.iter().all(|g| c.px.contains(g)), "{}", paper_name(k));
+        }
+        for k in every.iter().copied().filter(|&k| k != PAPER_BLANK) {
+            let (w, h) = paper_fingerprint_page(k);
+            assert!(drawn(k, w, h).px.iter().any(|&g| g < 200), "{:x}", k.0);
+        }
+        // A custom layout takes music_custom's cap on its staff spaces and spreads its systems (as two systems of a
+        // treble and a bass staff do on a Scribe page), and the others do not: both ways of laying out are drawn.
+        let capped = |k: PaperKind| {
+            let mut m = MusicLayout::default();
+            let (_, h) = paper_fingerprint_page(k);
+            let avail = h as f32 - mm_to_px(MUSIC_TOP_MM, 300.0) - mm_to_px(MUSIC_BOT_MM, 300.0);
+            music_decode(k, &mut m).then(|| avail / fmla(m.systems as f32, system_units(&m), ((m.systems - 1) as f32) * SYSTEM_GAP) > mm_to_px(MAX_SPACE_MM, 300.0) && m.systems > 1)
+        };
+        let custom: Vec<bool> = every.iter().filter_map(|&k| capped(k)).collect();
+        assert!(custom.contains(&true) && custom.contains(&false), "{custom:?}");
     }
 }

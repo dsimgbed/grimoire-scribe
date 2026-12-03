@@ -569,6 +569,38 @@ fn starter_maps_and_their_upgrade() {
     check!(!shortcuts_upgrade_starter(&path)); // (no file: nothing)
 }
 
+// The Ink pen on key 5 (2.3.0-beta.2, #350), in the fineliner's place in the picker: the starter map names it, and
+// the starter 2.2 to 2.3.0-beta.1 wrote (the fixture, byte for byte: this build's with the fineliner on key 5),
+// unedited, becomes this build's at the start. Edited, it is kept as it is, and its key 5 picks the Ink pen all the
+// same: the retired fineliner's name reads as the Ink pen's, in any shortcuts file.
+fn the_ink_pen_on_key_5() {
+    const KEY_5: i32 = 6; // (the Linux evdev code)
+    let ink = SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0;
+    let k = shortcuts_starter();
+    check!(k.contains("key.5=tool:inkpen\n") && !k.contains("fineliner"));
+    let mut m = Shortcuts::default();
+    shortcuts_load(&mut m, "/nonexistent/grimoire-shortcuts.ini");
+    check!(m.rejected == 0 && shortcuts_lookup_at(&m, false, KEY_5, 0, PL_PAGE) == ink);
+    check!(shortcuts_lookup_at(&m, false, KEY_5, 0, PL_PENFEEL) == ink);
+    let old22 = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/keys-2-2-starter/shortcuts.ini"));
+    check!(old22 == k.replace("key.5=tool:inkpen\n", "key.5=tool:fineliner\n") && old22 != k);
+    check!(shortcuts_is_starter(old22.as_bytes()));
+    let path = format!("{}/shortcuts-ink-pen.ini", tl_tmp());
+    let cp = format!("{}/controller-ink-pen.ini", tl_tmp());
+    for text in [old22.to_string(), old22.replace('\n', "\r\n")] {
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(shortcuts_upgrade_starter(&path));
+        check!(read_file(&path).as_deref() == Some(k.as_bytes()));
+    }
+    let edited = format!("{old22}key.q=undo\n");
+    check!(write_file_atomic(&path, edited.as_bytes()) == 0);
+    check!(!shortcuts_upgrade_starter(&path));
+    check!(read_file(&path).as_deref() == Some(edited.as_bytes()));
+    shortcuts_load_all(&mut m, &path, &cp);
+    check!(m.rejected == 0 && shortcuts_lookup_at(&m, false, KEY_5, 0, PL_PAGE) == ink);
+    unlink(&path);
+}
+
 // The size keys' starter keys (2.2): Shift+[ and Shift+] are size-smaller and size-larger on a page in the starter
 // map, and no other line of it binds those keys anywhere ([ and ] stay the tools'; quick-size has no key). The
 // starter 2.0.0-beta.2 to 2.1 wrote (the fixture, byte for byte), unedited, becomes this build's at the start and so
@@ -631,5 +663,6 @@ fn test_shortcuts() {
     run!(keys_by_place);
     run!(starter_maps_and_their_upgrade);
     run!(the_size_keys_starter_keys);
+    run!(the_ink_pen_on_key_5);
     done();
 }

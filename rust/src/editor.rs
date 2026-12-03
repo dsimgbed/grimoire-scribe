@@ -8,14 +8,16 @@
 //! compose(r) rebuilds a screen rect from those layers; show(page rect) is the page-side entry.
 
 use crate::browser::{Browser, BrowserResult, FilesPrefs, PickSpec};
+use crate::globalui::gui_status_h;
+use crate::kithost::{kit_keep, KitEvent};
 use crate::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 // The grayscale settle (see EditorState.settle): this long after a stroke with the pen still near,
 // or once the pen has been gone this long.
-const SETTLE_NEAR_MS: u32 = 1500;
-const SETTLE_LEFT_MS: i32 = 150;
+pub(crate) const SETTLE_NEAR_MS: u32 = 1500;
+pub(crate) const SETTLE_LEFT_MS: u32 = 150;
 // The band of the page an erased stroke counts as toward DU wear (stroke_wear_area): its ink and the
 // paper right around it, about the height of a small handwritten letter.
 const WEAR_BAND_MM: f32 = 4.0;
@@ -380,6 +382,10 @@ pub struct EditorState {
     step_pushes: u64,
     /// undos and redos done by swapping a patch back (a probe, editor.undo_patched)
     undo_patched: u32,
+    /// Ink edges at Solid: settles after writing that sent a refresh, and those that sent none, the panel showing
+    /// already what the page holds (settle_now_in; probes editor.settles_sent and editor.settles_quiet)
+    settles_sent: u32,
+    settles_quiet: u32,
     /// the stroke eraser's tiles (MASK_TILE) drawn again, and those the boxes of what it took off
     /// cover (a probe, editor.erase_tiles)
     erase_tiles: (u32, u32),
@@ -415,6 +421,13 @@ pub struct EditorState {
     open: bool,
     /// compose leaves the panel out (editor_live_under_panel: Live view's page under it)
     live_no_panel: bool,
+    /// where the screen holds the bar's two groups (#337): set where compose drew the whole bar; the flush draws the
+    /// groups again where they have moved since (editor_bar_heal)
+    bar_drawn: Option<crate::globalui::StatusGroups>,
+    /// the bridge's page number as the screen holds it (box and text, status.rs status_page_spot), set with
+    /// bar_drawn: the flush draws and refreshes its box again when the label or its place changed since
+    /// (a page added or removed, a page turn that did not redraw the strip)
+    page_drawn: Option<(Rect, String)>,
     pb: PenButtons,
     pb_pen: PbPen,
     pb_buttons: u8,
@@ -441,7 +454,9 @@ pub struct EditorState {
     // panel (a stroke that does keeps plain DU instead of the pen mode, display_fbink.c).
     /// page rect still showing dithered live ink
     settle: Rect,
-    settle_at: u32,
+    /// when the settle's wait began (a stroke ended): with the pen still near, the settle comes SETTLE_NEAR_MS after
+    /// it (a duration on the u32 clock, so the same at any uptime)
+    settle_from: u32,
     /// the pen is near the page (hovering or touching)
     pen_near: bool,
     /// when it last left
@@ -522,12 +537,14 @@ pub struct EditorState {
     zoom: f32,
     ox: f32,
     oy: f32,
-    /// the resting zoom: the page's width across the screen, or sideways with landscape_fit the whole page
+    /// the resting zoom: the page's width across the screen, or sideways with landscape_fit the whole page;
+    /// 100% for a page a little smaller than the screen (page_near_view)
     zoom_default: f32,
     zoom_min: f32,
     /// pinched in at most this far: four times the page's width across the screen, however it rests
     zoom_max: f32,
-    /// the offset the resting view has across (the whole page sideways is centred: negative)
+    /// the offset the resting view has across (the whole page sideways is centred: negative; so is a page a
+    /// little smaller than the screen, page_near_view)
     rest_ox: f32,
     /// screen size the view was set up for
     view_w: i32,
@@ -2076,7 +2093,14 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
     let bh = ui_px(84.0);
     let gap = ui_px(12.0);
     let margin_x = ui_px(28.0);
-    let top_y = ui_px(16.0).max(status_reserved(a) + ui_px(8.0));
+    // The shared status bar spans the top (2.3), and the bar stands under it, not over its groups: the top row
+    // starts below the bar when it is shown, so the candidates in it are really clear of it.
+    let status_z = status_zone(a);
+    let top_y = if rect_is_empty(status_z) {
+        ui_px(16.0).max(status_reserved(a) + ui_px(8.0))
+    } else {
+        ui_px(16.0).max(status_z.y + status_z.h + gap)
+    };
 
     let page_1based = ((s.index + 1).clamp(1, s.nb.npages().max(1))) as u32;
     let cite_label = format!("Cite p. {}", page_1based);
@@ -2101,7 +2125,6 @@ fn zotero_bar_layout_full(a: &App) -> Option<(Rect, Rect, Rect, Rect, String, St
         total_w += gap + sync_w;
     }
 
-    let status_z = status_zone(a);
     let panel_z = if rect_is_empty(s.panel) { RECT_EMPTY } else { rect_inflate(s.panel, ui_px(8.0)) };
     // The bar is drawn and hit-tested over widgets, so it gives way to them, or their title bars
     // and buttons would be out of reach (zotero_bar_follow repaints it when one changes).
@@ -2844,9 +2867,9 @@ fn with_find<R>(a: &mut App, f: impl FnOnce(&mut FindSheet, &mut App, &NotebookI
 // ---- layout ----
 
 // Panel metrics shrink (g_fit, panel.h) when the screen is too short for the full panel: the
-// Kindle turned sideways, with pens pinned.
+// Kindle turned sideways, with pens pinned; on a shorter screen still the buttons stand in two columns.
 thread_local! {
-    static G_FIT: Cell<PanelFit> = const { Cell::new(PanelFit { scale: 1.0, space: 1.0 }) };
+    static G_FIT: Cell<PanelFit> = const { Cell::new(PanelFit { scale: 1.0, space: 1.0, cols: 1 }) };
 }
 fn g_fit() -> PanelFit {
     G_FIT.with(|f| f.get())
@@ -2854,9 +2877,9 @@ fn g_fit() -> PanelFit {
 fn sc(v: f32) -> i32 {
     ui_px(v * g_fit().scale)
 }
-/// expanded width (icons only)
+/// expanded width (icons only): one column's, or two columns' (panel_width)
 fn pw() -> i32 {
-    panel_w()
+    panel_width(g_fit())
 }
 fn btn_h() -> i32 {
     panel_btn_h(g_fit())
@@ -3085,8 +3108,9 @@ fn draw_panel(a: &mut App) {
     ui_frame(c, p, ui_px(22.0), 255, true, 0);
     // (the floating clock's outline: the toolbar and the clock match, issue #194)
     ui_frame(c, p, ui_px(22.0), 0, false, ui_px(2.0));
-    let x = p.x + ui_px(14.0);
-    let w = p.w - ui_px(28.0);
+    let mut x = p.x + ui_px(14.0);
+    // (a column's width: the one column's panel less 14 px each side; two columns stand 14 px apart)
+    let w = panel_w() - ui_px(28.0);
     // Header: grip (drag) + collapse.
     let grip = Rect { x: p.x, y: p.y, w: p.w - ui_px(62.0), h: head_h() ,
     };
@@ -3103,6 +3127,7 @@ fn draw_panel(a: &mut App) {
     canvas_hline(c, p.x + ui_px(6.0), p.x + p.w - ui_px(6.0), y - ui_px(4.0), ui_px(3.0), 0,
     );
     y += gap();
+    let top = y; // (the second column's, with two)
     // The drawing tool (tap: the picker), the pens pinned under it, and the eraser. When the
     // drawing tool is one of the pins, its pin shows it: the tool button shows a grid instead.
     let dt = button_tool(st);
@@ -3200,8 +3225,14 @@ fn draw_panel(a: &mut App) {
     }
     s.panel_cells.push(rc);
     y += btn_h() + gap();
-    canvas_hline(c, x, x + w, y + div_h() / 2 - ui_px(6.0), ui_px(3.0), 160);
-    y += div_h();
+    if g_fit().cols == 2 {
+        // The pages and the rest head the second column, beside the pens (panel_fit).
+        x = p.x + panel_col2_dx();
+        y = top;
+    } else {
+        canvas_hline(c, x, x + w, y + div_h() / 2 - ui_px(6.0), ui_px(3.0), 160);
+        y += div_h();
+    }
     let rp = Rect { x, y, w, h: btn_h() ,
     };
     ui_button(c, rp, IconKind::Prev, "", if s.index > 0 { ButtonStyle::Plain } else { ButtonStyle::Disabled },
@@ -3237,11 +3268,10 @@ fn draw_panel(a: &mut App) {
     y += btn_h() + gap();
     canvas_hline(c, x, x + w, y + div_h() / 2 - ui_px(6.0), ui_px(3.0), 160);
     y += div_h();
-    // Widgets, Paper, Display, Settings and Library (icons only, like the rest of the panel).
-    let rest: [(IconKind, i32); 5] = [
+    // Widgets, Paper, Settings and Library (icons only, like the rest of the panel).
+    let rest: [(IconKind, i32); 4] = [
         (IconKind::Grid, P_WIDGETS),
         (IconKind::Paper, P_PAPER),
-        (IconKind::Brightness, P_DISPLAY),
         (IconKind::Gear, P_SETTINGS),
         (IconKind::Library, P_LIBRARY),
     ];
@@ -3308,7 +3338,18 @@ fn panel_name(h: &Hit) -> String {
 /// editor open, or the button is not there (a disabled Undo has no hit, as a human tap finds
 /// nothing). The hits go stale after a stroke until the settle, and a human tap settles first, so
 /// this does too.
+/// A keyboard's named key at its centre: .done, .del, .cancel, .dec, .inc, .shift, or a single character.
+fn kb_key_point(kb: &Keyboard, k: &str) -> Option<(f32, f32)> {
+    if !kb.open {return None;}
+    let code = match k {"done"=>KB_KEY_DONE,"del"=>KB_KEY_BKSP,"cancel"=>KB_KEY_CANCEL,"dec"=>KB_KEY_DEC,"inc"=>KB_KEY_INC,"shift"=>KB_KEY_SHIFT,c if c.chars().count()==1=>c.chars().next()? as u32,_=>return None};
+    let mut r = RECT_EMPTY;
+    keyboard_key_rect(kb, code, &mut r).then(||((r.x+r.w/2) as f32,(r.y+r.h/2) as f32))
+}
+
 pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
+    if let Some(n) = name.strip_prefix("quick.") {
+        return crate::quick::control_point(a, &format!("quick.{n}"));
+    }
     if crate::library::library_settings_active(a){return crate::library::library_control_point(a,name);}
     let s = a.ed.as_deref()?;
     if a.scr != ScreenId::Editor || !s.open {
@@ -3317,6 +3358,10 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     // The picture pick over the page (#146): files.* as the Library's; the sheet's From a file... tile and Back
     if let Some(n)=name.strip_prefix("files.") {return s.files.open.then(||s.files.point(n)).flatten();}
     if let Some(n)=name.strip_prefix("templates.") {return (s.ts.open && !s.files.open).then(||tplsheet_point(&s.ts,n)).flatten();}
+    // The card's keyboard while it types a name: card.key.shift, card.key.t, card.key.done.
+    if let Some(k)=name.strip_prefix("card.key.") {
+        return s.card.kb.open.then(|| kb_key_point(&s.card.kb, k)).flatten();
+    }
     // the long-press card's rows, and a web link's card's Done: card.rename ... card.close (while it is drawn)
     if let Some(n)=name.strip_prefix("card.") {return card_shows(s).then(||linkcard_point(&s.card,n)).flatten();}
     if name=="map.current" {return mapview_node_point(&s.map,&s.open_pid().to_string());}
@@ -3333,10 +3378,14 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     if let Some(n)=name.strip_prefix("pages."){return pagesview_control_point(&s.pv,n);}
     // The toolbar's count pad's keys while it is up: addpad.key.0 to addpad.key.9, .done, .del, .cancel, .dec, .inc.
     if let Some(k)=name.strip_prefix("addpad.key.") {
-        if !s.add_kb.open {return None;}
-        let code=match k {"done"=>KB_KEY_DONE,"del"=>KB_KEY_BKSP,"cancel"=>KB_KEY_CANCEL,"dec"=>KB_KEY_DEC,"inc"=>KB_KEY_INC,c if c.chars().count()==1=>c.chars().next()? as u32,_=>return None};
-        let mut r=RECT_EMPTY;
-        return keyboard_key_rect(&s.add_kb,code,&mut r).then(||((r.x+r.w/2) as f32,(r.y+r.h/2) as f32));
+        return kb_key_point(&s.add_kb, k);
+    }
+    // New page...'s naming keyboard (naming.key.done), and Find's picking keyboard (find.key.done).
+    if let Some(k)=name.strip_prefix("naming.key.") {
+        return (s.lm.state == LmState::Naming).then(|| kb_key_point(&s.lm.kb, k)).flatten();
+    }
+    if let Some(k)=name.strip_prefix("find.key.") {
+        return s.find.open.then(|| kb_key_point(&s.find.kb, k)).flatten();
     }
     if let Some(n)=name.strip_prefix("quicksize."){return quicksize_control_point(&s.qs,n);}
     if let Some(n)=name.strip_prefix("display."){return dispmenu_control_point(&s.dm,n);}
@@ -3500,10 +3549,11 @@ fn draw_paper_sheet(a: &mut App) {
     let s = ed.as_deref_mut().unwrap();
     hits_clear(&mut s.modal_hits);
     s.paper_rect = paper_rect;
-    let gap_ = ui_px(30.0);
-    let gridw = g.cols * g.tw + (g.cols - 1) * gap_;
     // TRANSLATORS: the title of the editor's paper sheet, which changes the open page's paper.
     let in_ = ui_sheet(c, s.paper_rect, tr("Paper for this page"));
+    // (30 px apart, or wider where the tiles are narrower than their labels need: sideways on a small screen)
+    let gap_ = crate::tplsheet::paper_label_gap(g.cols, g.tw, in_.w);
+    let gridw = g.cols * g.tw + (g.cols - 1) * gap_;
     let page_k = s.open_page().map(|p| p.paper);
     let page_custom = page_k.is_some_and(|k| paper_is_known(k) && paper_is_custom(k));
     let page_picture = page_k.is_some_and(paper_is_image);
@@ -3632,14 +3682,37 @@ fn view_clamp(a: &mut App) {
     }
     s.ox = if vw >= s.pgw as f32 { -(vw - s.pgw as f32) / 2.0 } else { clampf(s.ox, 0.0, s.pgw as f32 - vw) };
     s.oy = if vh >= s.pgh as f32 { -(vh - s.pgh as f32) / 2.0 } else { clampf(s.oy, 0.0, s.pgh as f32 - vh) };
-    // Snap to exactly 100% / no offset in portrait so the fast identity path is used.
-    if (s.zoom - 1.0).abs() < 0.01 && s.pgw == aw && s.pgh == ah {
-        s.zoom = 1.0;
-        s.ox = 0.0;
-        s.oy = 0.0;
+    // Snap to exactly 100% so the 1:1 paths draw it: a page of the view's size at no offset (the identity), one a
+    // little smaller centred on whole pixels (view_at_100).
+    if (s.zoom - 1.0).abs() < 0.01 {
+        if let Some((ox, oy)) = view_at_100(aw, ah, s.pgw, s.pgh) {
+            s.zoom = 1.0;
+            s.ox = ox;
+            s.oy = oy;
+        }
     }
     s.oy -= top as f32 / s.zoom;
     touch_context(a);
+}
+
+/// Whether a page of pgw x pgh is a little smaller than an aw x ah view: no larger on either axis, within 4% of it
+/// on both, and not its size (a notebook made on a screen a little smaller than this one). Such a page rests at
+/// 100%, centred (view_rest): it fits whole there, and a fit of a few percent would only resample every stroke,
+/// softer and a few percent larger than it was written. A page a little larger is fitted as any other: at 100%
+/// part of it would be off the screen.
+fn page_near_view(aw: i32, ah: i32, pgw: i32, pgh: i32) -> bool {
+    pgw <= aw && pgh <= ah && (pgw, pgh) != (aw, ah) && pgw * 25 >= aw * 24 && pgh * 25 >= ah * 24
+}
+
+/// Where a page sits at exactly 100% when that is where it rests (a page of the view's size, or one a little
+/// smaller, page_near_view): its offsets, centred on whole pixels so that blit_canvas copies it 1:1 ((0, 0) for a
+/// page of the view's size). None for any other page.
+fn view_at_100(aw: i32, ah: i32, pgw: i32, pgh: i32) -> Option<(f32, f32)> {
+    if (pgw, pgh) == (aw, ah) || page_near_view(aw, ah, pgw, pgh) {
+        Some(((-((aw - pgw) / 2)) as f32, (-((ah - pgh) / 2)) as f32))
+    } else {
+        None
+    }
 }
 
 /// What touchgest needs of the editor to tell a pan from a swipe, and to let a pinch zoom: whether the
@@ -3680,16 +3753,22 @@ fn touch_context(a: &App) {
 /// (100% upright for a page of this screen's size, the whole page for a notebook from another Scribe,
 /// theirs are 3:4 too); sideways with `fit` (settings.landscape_fit) the whole page shows instead,
 /// centred, and two fingers swipe anywhere. The least is the whole page either way, and the most four
-/// times the width's fit (the same expression and order it always was, so it is bit-identical).
+/// times the width's fit (the same expression and order it always was, so it is bit-identical). A page
+/// a little smaller than the screen (page_near_view) rests at 100% instead, centred, on any screen's
+/// shape and either way of `fit`; the whole page shows there, so 100% is its least too.
 fn view_rest(aw: i32, ah: i32, pgw: i32, pgh: i32, fit: bool) -> (f32, f32, f32) {
     let zoom_min = (aw as f32 / pgw as f32).min(ah as f32 / pgh as f32);
     let zoom = if fit && aw > ah { zoom_min } else { aw as f32 / pgw as f32 };
     let zoom_max = (aw as f32 / pgw as f32) * 4.0;
+    if page_near_view(aw, ah, pgw, pgh) {
+        return (1.0, 1.0, zoom_max);
+    }
     (zoom, zoom_min, zoom_max)
 }
 
 // The page at rest (view_rest): the width across upright, sideways the width too (pan with two fingers;
-// pinching out shows the whole page) or, with landscape_fit, the whole page.
+// pinching out shows the whole page) or, with landscape_fit, the whole page; a page a little smaller than
+// the screen at 100%, centred.
 fn view_reset(a: &mut App) {
     let top = status_reserved(a);
     let (aw, ah) = (a.w, a.h - top);
@@ -3755,25 +3834,659 @@ fn page_to_screen(a: &App, p: Rect) -> Rect {
 
 fn zoomed(a: &App) -> bool {
     let s = ed_ref(a);
-    // (The whole page sideways rests centred across, at a negative offset: rest_ox, 0 everywhere else.)
+    // (The whole page sideways rests centred across, at a negative offset: rest_ox, 0 everywhere else but a page a
+    // little smaller than the screen, centred both ways: its offset down is negative too, never scrolled.)
     (s.zoom - s.zoom_default).abs() > 0.01 || s.ox != s.rest_ox || s.oy + status_reserved(a) as f32 / s.zoom > 0.5
 }
 
-// Draws the visible page into a screen rect: bilinear sampling for grayscale frames, nearest-neighbor
-// during live fast (DU) pinch/pan previews, and a gray desk outside the page. Input is pumped every
-// 64 rows (work_pump, common.h).
+// Draws the visible page into a screen rect: bilinear sampling for grayscale frames (below 100% on a
+// paper of rulings, the paper drawn at the screen's scale and the ink sampled over it: view_rules),
+// nearest-neighbor during live fast (DU) pinch/pan previews, and a gray desk outside the page. Input is
+// pumped every 64 rows (work_pump, common.h).
+//
+// With Ink edges at Solid (#320) a grayscale frame of a view that is not 1:1 follows one rule (solid_px), in the
+// sampled view and the ruled one alike: a screen pixel that reads a solid stroke's ink is black where the ink has
+// half of the pixel's weight or more; elsewhere, with nothing but paper beside the ink, what the same view shows with
+// that stroke absent, and beside other ink the darker of that and the view's own pixel. So over its paper a solid
+// stroke changes screen pixels only to black, the rulings beside and under it are the view's own, and the frames
+// drawn while writing are the frame the settle composes; beside other ink nothing is lighter than without it.
 fn blit_view(a: &mut App, r: Rect) {
     let top = status_reserved(a);
     let r = rect_intersect(r, Rect { x: 0, y: top, w: a.w, h: a.h - top ,
         },
     );
+    let dpi = a.dpi;
+    let rules = if rect_is_empty(r) { None } else { view_rules(ed(a), dpi) };
+    // Ink edges at Solid (#320): the page's paper, which tells a solid stroke's black from the paper's own
+    // (solid_px); drawn once for a page's paper, as an erase stroke draws it (a ruled view has made it: view_rules).
+    // Not at 100% on whole pixels, where the page is copied and nothing is blended (view_copies).
+    let solid = {
+        let s = ed_ref(a);
+        ink_edges() == InkEdges::Solid && !s.fast_blit && !rect_is_empty(r) && !view_copies(s.zoom, s.ox, s.oy)
+    };
+    if solid {
+        let s = ed(a);
+        if s.open_page().is_some() && !s.page_canvas.px.is_empty() {
+            page_paper(s, dpi);
+        }
+    }
     let App { screen, ed, .. } = a;
     let s = ed.as_deref().unwrap();
     if s.fast_blit {
         blit_canvas_fast(screen, &s.page_canvas, s.zoom, s.ox, s.oy, r);
+    } else if let (Some(k), Some(paper)) = (rules, s.paper.px.as_deref()) {
+        blit_canvas_ruled(screen, &s.page_canvas, paper, s.paper.stride, k, dpi, s.zoom, s.ox, s.oy, r, solid);
     } else {
         blit_canvas(screen, &s.page_canvas, s.zoom, s.ox, s.oy, r);
+        if solid {
+            let pc = &s.page_canvas;
+            let paper = s.paper.px.as_deref().filter(|_| s.paper.w == pc.w && s.paper.h == pc.h).map(|p| (&p[..], s.paper.stride));
+            blit_solid_edges(screen, pc, paper, s.zoom, s.ox, s.oy, r);
+        }
     }
+}
+
+/// The least zoom a view draws a paper of rulings at its own scale (view_rules). The views below 100% are the whole
+/// page sideways (0.75 on the Kindle, 0.77 for a 1860x2480 page on a screen of 2560x1920), a notebook from a
+/// larger screen fitted upright, and the pinches between them and 100%; under half, the lines would crowd
+/// (Seyes's 2 mm is 12 px there), and the page is sampled as at any other zoom.
+const RULES_MIN_ZOOM: f32 = 0.5;
+
+// Whether the view draws the open page's paper at the screen's scale (blit_canvas_ruled, #308), and which
+// paper: a final frame (not a pinch's fast one) below 100% (to RULES_MIN_ZOOM), the open page drawn in the
+// page canvas on a paper of rulings (paper_view_draws), and its paper alone current for it (rules_paper).
+// None: the view samples the page as it always has.
+fn view_rules(s: &mut EditorState, dpi: f32) -> Option<PaperKind> {
+    if s.fast_blit || !(RULES_MIN_ZOOM..1.0).contains(&s.zoom) {
+        return None;
+    }
+    let k = s.open_page()?.paper;
+    let pc = &s.page_canvas;
+    if !paper_view_draws(k) || pc.px.is_empty() || s.canvas_page != s.open_page_ref() || pc.w != s.pgw || pc.h != s.pgh {
+        return None;
+    }
+    rules_paper(s, k, dpi)
+}
+
+// view_rules for the page the Links bar shows, at the view it rests in (peek_view, zoom): its canvas cache slot
+// drawn whole, on a paper of rulings that is the open page's too, so the open page's paper alone serves it.
+// Another paper is sampled as ever.
+fn peek_rules(s: &mut EditorState, dpi: f32, slot: usize, zoom: f32) -> Option<PaperKind> {
+    if !(RULES_MIN_ZOOM..1.0).contains(&zoom) {
+        return None;
+    }
+    let k = peek_paper(s, slot)?;
+    if !paper_view_draws(k) {
+        return None;
+    }
+    rules_paper(s, k, dpi)
+}
+
+// The paper of the page the Links bar shows, where the open page's paper alone (s.paper) is its paper too: its
+// canvas cache slot drawn whole, on the paper the open page is on. None for any other page (no paper of its own
+// is kept for it).
+fn peek_paper(s: &EditorState, slot: usize) -> Option<PaperKind> {
+    let e = &s.ccache[slot];
+    let pc = &e.canvas;
+    if pc.px.is_empty() || pc.w != s.pgw || pc.h != s.pgh || e.rows_done < s.pgh || e.white {
+        return None;
+    }
+    let pid = s.peek.pid;
+    let k = s.hist.iter().find(|h| h.page_id == pid).and_then(|h| h.page.as_deref()).or(e.page.as_deref())?.paper;
+    (s.open_page()?.paper == k).then_some(k)
+}
+
+// The open page's paper alone (s.paper, page_paper), paper k, current for the view: made here when it is not,
+// unless a stroke is being drawn (an erase stroke's brush holds it). The first such frame of a paper or a page
+// size draws a page of paper (10-40 ms on the Kindle). Some(k) when it is current.
+fn rules_paper(s: &mut EditorState, k: PaperKind, dpi: f32) -> Option<PaperKind> {
+    let current = |s: &EditorState| s.paper.px.is_some() && s.paper.w == s.pgw && s.paper.h == s.pgh && s.paper_k == k && !s.paper_stale;
+    if !current(s) && (s.cur.is_some() || !page_paper(s, dpi) || !current(s)) {
+        return None;
+    }
+    Some(k)
+}
+
+// The screen columns (or rows) [first, end) a view samples a page n px across from, as blit_canvas samples it:
+// those whose sample, floor((s + 0.5) / zoom + o - 0.5) worked out in f32 as blit_canvas works it out, falls in
+// -1..n (its desk is outside them; -1 is the page's edge pixel again).
+fn view_span(zoom: f32, o: f32, n: i32) -> (i32, i32) {
+    let at = |s: i32| ((s as f32 + 0.5) / zoom + o - 0.5).floor() as i32;
+    // the first s whose sample is lim or more (it never falls as s grows)
+    let first = |lim: i32| {
+        let (mut lo, mut hi) = (-(1 << 22), 1 << 22);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if at(mid) >= lim {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    (first(-1), first(n))
+}
+
+// blit_canvas for a page on a paper of rulings, below 100% (view_rules, #308): the paper drawn on the screen
+// at the screen's scale (paper_render_view), every line on whole pixels at its page width and gray, and the page's
+// ink sampled over it (blit_over_paper). The desk is blit_canvas's, and so is all of r for a paper drawn otherwise.
+//
+// `solid`, with Ink edges at Solid (#320): the rule of every scaled view (solid_px) over this one. A screen pixel
+// that reads a solid stroke's ink is black where the ink has half of its weight or more. With less and nothing but
+// the ink and paper beside it, it is the paper drawn here (the rulings as drawn, whole and even, up to the stroke and
+// under its edge), which is what this view shows there with the stroke absent. With other ink beside it, the darker
+// of what blit_over_paper samples there and what it would sample with the ink's taps taken as their paper: its own
+// value can be the lighter one (it takes the darkest ink among a pixel's taps, here the stroke's 0, as the gray of
+// all of them, and lays a gray tap over the paper drawn here by that), and the darker of the two never is. The
+// paper drawn here is on the screen only until the ink is sampled over it, so the rule's answers are worked out
+// first, read from the screen as paper_render_view left it, kept (SolidKept), and put over the sampled ink. Not
+// `solid`, nothing here runs but what #308 wrote.
+fn blit_canvas_ruled(screen: &mut Canvas, pc: &Canvas, paper: &[u8], pstride: i32, k: PaperKind, dpi: f32, zoom: f32, ox: f32, oy: f32, r: Rect, solid: bool) {
+    if rect_is_empty(r) {
+        return;
+    }
+    if pc.w <= 0 || pc.h <= 0 || zoom <= 0.0 || pstride < pc.w || paper.len() < pstride as usize * pc.h as usize {
+        blit_canvas(screen, pc, zoom, ox, oy, r);
+        if solid {
+            // (no paper to tell the ink by: white, as blit_view takes it for a paper of another size)
+            blit_solid_edges(screen, pc, None, zoom, ox, oy, r);
+        }
+        return;
+    }
+    let (x0, x1) = view_span(zoom, ox, pc.w);
+    let (y0, y1) = view_span(zoom, oy, pc.h);
+    let view = PaperView { zoom, ox, oy, foot: Rect::new(x0, y0, x1 - x0, y1 - y0) };
+    if !paper_render_view(screen, k, pc.w, pc.h, dpi, view, r) {
+        blit_canvas(screen, pc, zoom, ox, oy, r);
+        if solid {
+            blit_solid_edges(screen, pc, Some((paper, pstride)), zoom, ox, oy, r);
+        }
+        return;
+    }
+    if !solid {
+        blit_over_paper(screen, pc, paper, pstride, zoom, ox, oy, r);
+        return;
+    }
+    let mut kept = SOLID_KEPT.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    kept.clear();
+    solid_edges(pc, Some((paper, pstride)), screen.stride, zoom, ox, oy, r, |at, px, q, wf, wy, bottom| match px {
+        SolidPx::Black => kept.over.push(at, 0),
+        // (the taps that weigh are each the ink or its paper: what over_paper_px makes of them is the paper drawn)
+        SolidPx::Under(_) => kept.over.push(at, screen.px[at]),
+        SolidPx::Beside(u) => kept.darker.push(at, over_paper_px(screen.px[at], u, q, wf, wy, bottom)),
+    });
+    blit_over_paper(screen, pc, paper, pstride, zoom, ox, oy, r);
+    kept.over.put(screen, false);
+    kept.darker.put(screen, true);
+    SOLID_KEPT.with(|cell| *cell.borrow_mut() = kept);
+}
+
+// What the Solid rule answered for a ruled view's pixels (blit_canvas_ruled), kept while the ink is sampled over the
+// drawn paper: `over` what is put over the sampled ink (black, or the paper drawn), `darker` what is put where it is
+// darker than the sampled ink (the view without the stroke, beside other ink). A byte for each pixel that reads a
+// solid stroke's ink, eight more for each run of them.
+#[derive(Default)]
+struct SolidKept {
+    over: SolidRuns,
+    darker: SolidRuns,
+}
+
+impl SolidKept {
+    fn clear(&mut self) {
+        self.over.clear();
+        self.darker.clear();
+    }
+}
+
+// Runs of pixels, each its first index in the screen and its length, and every pixel's value in order.
+#[derive(Default)]
+struct SolidRuns {
+    runs: Vec<(u32, u32)>,
+    px: Vec<u8>,
+}
+
+impl SolidRuns {
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.px.clear();
+    }
+    // (the pass goes along each row, so a stroke's pixels come one after another)
+    fn push(&mut self, at: usize, v: u8) {
+        match self.runs.last_mut() {
+            Some(run) if run.0 as usize + run.1 as usize == at => run.1 += 1,
+            _ => self.runs.push((at as u32, 1)),
+        }
+        self.px.push(v);
+    }
+    // Each kept value put on the screen, or (`darker`) only where it is darker than what is there.
+    fn put(&self, screen: &mut Canvas, darker: bool) {
+        let mut i = 0;
+        for &(at, n) in &self.runs {
+            let (at, n) = (at as usize, n as usize);
+            if darker {
+                for (d, &v) in screen.px[at..at + n].iter_mut().zip(&self.px[i..i + n]) {
+                    *d = (*d).min(v);
+                }
+            } else {
+                screen.px[at..at + n].copy_from_slice(&self.px[i..i + n]);
+            }
+            i += n;
+        }
+    }
+}
+
+thread_local! {
+    static SOLID_KEPT: RefCell<SolidKept> = RefCell::new(SolidKept::default());
+}
+
+// What page pixel p over its paper q shows over v, the paper drawn at that screen pixel (blit_over_paper), k the
+// darkest ink among the pixel's taps. Ink darkens toward its gray (canvas_deposit_px), and erasing lightens back
+// toward the paper, never past it: p < q is ink of gray k (at most p) over (q - p) / (q - k) of the pixel, laid
+// over v the same way, darkening only. p == q is the paper alone, or ink no darker than the paper under it, which
+// a deposit leaves as it was: with ink as dark as k beside it (k at least q) it is taken to be there, hidden under
+// q (a highlighter's 110 under Seyes's strong lines, 68) and showing over a lighter v. Where v is q, p comes back.
+#[inline]
+fn rules_tap(p: u8, q: u8, k: u8, v: u8) -> u8 {
+    if p >= q {
+        return if q <= k { v.min(k) } else { v };
+    }
+    // (k is at most p for a tap that weighs; one that does not is kept inside the arithmetic)
+    let k = k.min(p);
+    if v <= k {
+        return v;
+    }
+    let (p, q, k, v) = (p as u32, q as u32, k as u32, v as u32);
+    // ((v - k) * (q - p) + (q - k) / 2) / (q - k), by the divisor's reciprocal (RECIP_24: the dividend is under 2^16)
+    let n = (v - k) * (q - p) + (q - k) / 2;
+    (v - ((n as u64 * RECIP_24[(q - k) as usize] as u64) >> 24) as u32) as u8
+}
+
+/// ceil(2^24 / d) for d of 1 to 255 (0 for 0): n / d is (n * RECIP_24[d]) >> 24 for every n under 2^16, the error
+/// under n / 2^24 < 1/256 <= 1/d.
+const RECIP_24: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut d = 1;
+    while d < 256 {
+        t[d] = ((1u32 << 24) + d as u32 - 1) / d as u32;
+        d += 1;
+    }
+    t
+};
+
+// One screen pixel of blit_over_paper: v the paper drawn there, p and q the page and its paper at the bilinear's
+// four taps (top left, top right, bottom left, bottom right; the bottom ones the top ones again where the page's
+// rows are one), wf and wy blit_canvas's weights. The taps that weigh (the right ones unless wf is 0, the bottom
+// ones if `bottom`) decide: the paper alone keeps v; a tap lighter than its paper (nothing a pen draws makes one)
+// gives blit_canvas's value; ink gives each tap over v (rules_tap), mixed as blit_canvas mixes.
+//
+// Where every tap that weighs has the paper drawn here (q == v: ink on white paper, most of a written page), each
+// tap is p over v (rules_tap(p, v, k, v) is p), so the pixel is blit_canvas's, worked out straight away.
+#[inline]
+fn over_paper_px(v: u8, p: [u8; 4], q: [u8; 4], wf: u32, wy: u32, bottom: bool) -> u8 {
+    let (iwf, iwy) = (255 - wf, 255 - wy);
+    let mix = |u: [u8; 4]| {
+        let t = u[0] as u32 * iwf + u[1] as u32 * wf;
+        let b = u[2] as u32 * iwf + u[3] as u32 * wf;
+        ((t * iwy + b * wy + 32512) / 65025) as u8
+    };
+    if (q[0] == v) & (wf == 0 || q[1] == v) & (!bottom || (q[2] == v) & (wf == 0 || q[3] == v)) {
+        return mix(p);
+    }
+    let weighs = [true, wf != 0, bottom, bottom && wf != 0];
+    let mut ink: Option<u8> = None;
+    let mut lighter = false;
+    for i in 0..4 {
+        if weighs[i] {
+            if p[i] < q[i] {
+                ink = Some(ink.map_or(p[i], |k| k.min(p[i])));
+            } else if p[i] > q[i] {
+                lighter = true;
+            }
+        }
+    }
+    match (ink, lighter) {
+        (None, false) => v,
+        (Some(k), false) => mix([0, 1, 2, 3].map(|i| rules_tap(p[i], q[i], k, v))),
+        (_, true) => mix(p),
+    }
+}
+
+// Two page columns apart or less, two stretches where a page row differs from its paper are taken as one: a screen
+// pixel reads two neighbouring columns, so the pixels between them are few, and are worked out exactly anyway.
+const DIFF_GAP: usize = 2;
+
+// The stretches [first, last] (columns of a and b, a page row and its paper over the same columns) where they
+// differ, into out, found 32 bytes at a time: the paper's pixels, most of a row even on a written page, cost a
+// compare per eight. A stretch may hold some equal columns (between the first and the last that differ of 32, or in a
+// gap of DIFF_GAP), never leave out one that differs.
+fn row_diffs(a: &[u8], b: &[u8], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    let mut add = |d0: usize, d1: usize| match out.last_mut() {
+        Some(l) if d0 <= l.1 as usize + DIFF_GAP + 1 => l.1 = d1 as u32,
+        _ => out.push((d0 as u32, d1 as u32)),
+    };
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let word = |s: &[u8], i: usize| u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+    while i + 32 <= n {
+        let x = [word(a, i) ^ word(b, i), word(a, i + 8) ^ word(b, i + 8), word(a, i + 16) ^ word(b, i + 16), word(a, i + 24) ^ word(b, i + 24)];
+        if x[0] | x[1] | x[2] | x[3] != 0 {
+            // (from the first column that differs to the last, as one)
+            let f = x.iter().position(|&x| x != 0).unwrap();
+            let l = x.iter().rposition(|&x| x != 0).unwrap();
+            add(i + 8 * f + (x[f].trailing_zeros() / 8) as usize, i + 8 * l + 7 - (x[l].leading_zeros() / 8) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        if x != 0 {
+            add(i + (x.trailing_zeros() / 8) as usize, i + 7 - (x.leading_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    while i < n {
+        if a[i] != b[i] {
+            add(i, i);
+        }
+        i += 1;
+    }
+}
+
+// Two lists of stretches as one, in order, those that overlap or touch (DIFF_GAP) joined.
+fn diffs_union(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let d = if j >= b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+            i += 1;
+            a[i - 1]
+        } else {
+            j += 1;
+            b[j - 1]
+        };
+        match out.last_mut() {
+            Some(l) if d.0 as usize <= l.1 as usize + DIFF_GAP + 1 => l.1 = l.1.max(d.1),
+            _ => out.push(d),
+        }
+    }
+}
+
+// Two page rows' stretches (row_diffs), by row: the last two asked for, kept for the next screen row, which reads the
+// same rows or the next ones.
+#[derive(Default)]
+struct RowStretches {
+    rows: [(i32, Vec<(u32, u32)>); 2],
+}
+
+impl RowStretches {
+    fn forget(&mut self) {
+        self.rows[0].0 = -1;
+        self.rows[1].0 = -1;
+    }
+    // The slot that holds page row y's stretches, found by `find` into the older slot when neither does.
+    fn get(&mut self, y: usize, find: impl FnOnce(&mut Vec<(u32, u32)>)) -> usize {
+        if let Some(n) = (0..2).find(|&n| self.rows[n].0 == y as i32) {
+            return n;
+        }
+        let n = if self.rows[0].0 < self.rows[1].0 { 0 } else { 1 };
+        self.rows[n].0 = y as i32;
+        find(&mut self.rows[n].1);
+        n
+    }
+}
+
+// blit_over_paper's scratch, kept from call to call (its buffers): the stretches where page rows differ from their
+// paper (ink) and where the paper's rows are not white (lines), the screen row's union of each and the screen
+// pixels that read them, a row of white, and blit_canvas's taps and horizontal rows.
+#[derive(Default)]
+struct OverScratch {
+    ink: RowStretches,
+    lines: RowStretches,
+    ink_both: Vec<(u32, u32)>,
+    lines_both: Vec<(u32, u32)>,
+    ink_px: Vec<(usize, usize)>,
+    lines_px: Vec<(usize, usize)>,
+    dark: Vec<(u32, u32)>,
+    dark_px: Vec<(usize, usize)>,
+    near: Vec<(usize, usize)>,
+    from: Vec<usize>,
+    white: Vec<u8>,
+    ix: Vec<i32>,
+    wx: Vec<u8>,
+    r0: Vec<u16>,
+    r1: Vec<u16>,
+}
+
+thread_local! {
+    static OVER_SCRATCH: RefCell<OverScratch> = RefCell::new(OverScratch::default());
+}
+
+// The screen pixels [first, end) of a row reading each stretch [a, b] (columns lo + a .. lo + b): those whose left tap
+// ix is a - 1 to b. from[c] is the first pixel whose left tap is lo - 1 + c or more (blit_over_paper). The stretches
+// are in order and apart (DIFF_GAP), so the spans are in order and do not overlap.
+fn stretch_pixels(st: &[(u32, u32)], from: &[usize], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    for &(a, b) in st {
+        // (column lo + a - 1 is from[a], lo + b + 1 is from[b + 2])
+        let (i0, i1) = (from[a as usize], from[b as usize + 2]);
+        if i1 > i0 {
+            out.push((i0, i1));
+        }
+    }
+}
+
+// Two lists of pixel spans [first, end) as one, in order, those that overlap or touch joined.
+fn spans_union(a: &[(usize, usize)], b: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let d = if j >= b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+            i += 1;
+            a[i - 1]
+        } else {
+            j += 1;
+            b[j - 1]
+        };
+        match out.last_mut() {
+            Some(l) if d.0 <= l.1 => l.1 = l.1.max(d.1),
+            _ => out.push(d),
+        }
+    }
+}
+
+/// A screen row with ink to sample over at least this share of its page pixels (1 / RULES_DENSE) takes blit_canvas's
+/// way for the pixels over white paper: its two page rows interpolated across once each, for every screen row that
+/// reads them. A row with less works those pixels out one by one.
+const RULES_DENSE: usize = 4;
+
+// The ink of page canvas pc, whose paper alone is `paper` (row stride pstride), sampled over the paper
+// blit_canvas_ruled drew on the screen over r, with blit_canvas's taps and weights. Each page row is compared with
+// its paper, 32 bytes at a time, once for the screen rows that read it (row_diffs), and so is its paper with white,
+// and each screen row's drawn paper. A screen pixel whose taps meet no column where their rows differ from the paper keeps the drawn paper. One
+// whose taps are all over white paper, under white drawn paper, is blit_canvas's (in a row dense with ink, its rows
+// interpolated as blit_canvas does). The rest, near the rulings, are worked out (over_paper_px). The desk is
+// blit_canvas's. Input is pumped every 64 rows.
+fn blit_over_paper(screen: &mut Canvas, pc: &Canvas, paper: &[u8], pstride: i32, zoom: f32, ox: f32, oy: f32, r: Rect) {
+    let w = r.w as usize;
+    let mut sc = OVER_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    sc.ink.forget();
+    sc.lines.forget();
+    let OverScratch { ink, lines, ink_both, lines_both, ink_px, lines_px, dark, dark_px, near, from, white, ix, wx, r0, r1 } = &mut sc;
+    ix.resize(w, 0);
+    wx.resize(w, 0);
+    r0.resize(w, 0);
+    r1.resize(w, 0);
+    for i in 0..w {
+        let fx = ((r.x + i as i32) as f32 + 0.5) / zoom + ox - 0.5;
+        let x = fx.floor() as i32;
+        ix[i] = x;
+        wx[i] = ((fx - x as f32) * 255.0) as u8;
+    }
+    // (blit_canvas's split of the row: desk, clamped edge, interior)
+    let mut desk_l = 0usize;
+    while desk_l < w && ix[desk_l] < -1 {
+        desk_l += 1;
+    }
+    let mut mid_l = desk_l;
+    while mid_l < w && ix[mid_l] < 0 {
+        mid_l += 1;
+    }
+    let mut desk_r = w;
+    while desk_r > mid_l && ix[desk_r - 1] >= pc.w {
+        desk_r -= 1;
+    }
+    let mut mid_r = desk_r;
+    while mid_r > mid_l && ix[mid_r - 1] + 1 >= pc.w {
+        mid_r -= 1;
+    }
+    let desk_r = desk_r.max(desk_l);
+    let (ps, qs, pw) = (pc.stride as usize, pstride as usize, pc.w as usize);
+    // the page's columns the row's pixels read
+    let (lo, hi) = if desk_l < desk_r { (clampi(ix[desk_l], 0, pc.w - 1) as usize, clampi(ix[desk_r - 1] + 1, 0, pc.w - 1) as usize) } else { (0, 0) };
+    white.clear();
+    white.resize((hi - lo + 1).max(w), 255);
+    // the first pixel of desk_l..desk_r whose left tap is column lo - 1 + c or more, for c to hi - lo + 3
+    from.clear();
+    let mut i = desk_l;
+    for c in 0..hi - lo + 4 {
+        while i < desk_r && ix[i] < (lo + c) as i32 - 1 {
+            i += 1;
+        }
+        from.push(i);
+    }
+    let (mut cur0, mut cur1) = (-1i64, -1i64);
+    for y in r.y..r.y + r.h {
+        let dst_off = y as usize * screen.stride as usize + r.x as usize;
+        let row = &mut screen.px[dst_off..dst_off + w];
+        let fy = (y as f32 + 0.5) / zoom + oy - 0.5;
+        let py = fy.floor() as i32;
+        if py < -1 || py >= pc.h || desk_l >= desk_r {
+            row.fill(205);
+        } else {
+            row[..desk_l].fill(205);
+            row[desk_r..].fill(205);
+            let wy = ((fy - py as f32) * 255.0) as u32;
+            let iwy = 255 - wy;
+            let py0 = clampi(py, 0, pc.h - 1) as usize;
+            let py1 = clampi(py + 1, 0, pc.h - 1) as usize;
+            let bottom = wy != 0 && py1 != py0;
+            let (p0, p1) = (&pc.px[py0 * ps..py0 * ps + pw], &pc.px[py1 * ps..py1 * ps + pw]);
+            let (q0, q1) = (&paper[py0 * qs..py0 * qs + pw], &paper[py1 * qs..py1 * qs + pw]);
+            // where its rows differ from their paper, and the pixels that read there
+            let differ = |y: usize, out: &mut Vec<(u32, u32)>| row_diffs(&pc.px[y * ps + lo..=y * ps + hi], &paper[y * qs + lo..=y * qs + hi], out);
+            let n0 = ink.get(py0, |o| differ(py0, o));
+            let st = if bottom {
+                let n1 = ink.get(py1, |o| differ(py1, o));
+                diffs_union(&ink.rows[n0].1, &ink.rows[n1].1, ink_both);
+                &ink_both[..]
+            } else {
+                &ink.rows[n0].1[..]
+            };
+            stretch_pixels(st, from, ink_px);
+            if !ink_px.is_empty() {
+                // where its rows' paper is not white, and the pixels that read there
+                let ruled = |y: usize, out: &mut Vec<(u32, u32)>| row_diffs(&paper[y * qs + lo..=y * qs + hi], white, out);
+                let m0 = lines.get(py0, |o| ruled(py0, o));
+                let st = if bottom {
+                    let m1 = lines.get(py1, |o| ruled(py1, o));
+                    diffs_union(&lines.rows[m0].1, &lines.rows[m1].1, lines_both);
+                    &lines_both[..]
+                } else {
+                    &lines.rows[m0].1[..]
+                };
+                stretch_pixels(st, from, lines_px);
+                // and where the paper drawn on the screen is not white: around these, worked out
+                row_diffs(&row[desk_l..desk_r], &white[..desk_r - desk_l], dark);
+                dark_px.clear();
+                dark_px.extend(dark.iter().map(|&(a, b)| (desk_l + a as usize, desk_l + b as usize + 1)));
+                spans_union(lines_px, dark_px, near);
+                let dense = ink_px.iter().map(|&(a, b)| b - a).sum::<usize>() * RULES_DENSE >= desk_r - desk_l;
+                if dense {
+                    // blit_canvas's horizontal rows, as it keeps them
+                    if py0 as i64 != cur0 {
+                        if py0 as i64 == cur1 {
+                            std::mem::swap(r0, r1);
+                            std::mem::swap(&mut cur0, &mut cur1);
+                        } else {
+                            blit_hrow(r0, p0, ix, wx, desk_l, mid_l, mid_r, desk_r, pc.w);
+                            cur0 = py0 as i64;
+                        }
+                    }
+                    if bottom && py1 as i64 != cur1 {
+                        blit_hrow(r1, p1, ix, wx, desk_l, mid_l, mid_r, desk_r, pc.w);
+                        cur1 = py1 as i64;
+                    }
+                }
+                let last = pc.w - 1;
+                let two = |c: &[u8], x: usize| -> [u8; 2] { c[x..x + 2].try_into().unwrap() };
+                let mix = |pa: [u8; 2], pb: [u8; 2], wf: u32| {
+                    let t = pa[0] as u32 * (255 - wf) + pa[1] as u32 * wf;
+                    let u = pb[0] as u32 * (255 - wf) + pb[1] as u32 * wf;
+                    ((t * iwy + u * wy + 32512) / 65025) as u8
+                };
+                let mut ni = 0;
+                for &(s0, s1) in ink_px.iter() {
+                    let mut i = s0;
+                    while i < s1 {
+                        while ni < near.len() && near[ni].1 <= i {
+                            ni += 1;
+                        }
+                        let (n0, n1) = near.get(ni).copied().unwrap_or((usize::MAX, usize::MAX));
+                        if i < n0 {
+                            // taps over white paper under white drawn paper: blit_canvas's pixels
+                            let e = s1.min(n0);
+                            if dense {
+                                // (as it mixes its rows)
+                                if bottom {
+                                    for ((d, &t), &b) in row[i..e].iter_mut().zip(&r0[i..e]).zip(&r1[i..e]) {
+                                        *d = ((t as u32 * iwy + b as u32 * wy + 32512) / 65025) as u8;
+                                    }
+                                } else {
+                                    for (d, &t) in row[i..e].iter_mut().zip(&r0[i..e]) {
+                                        *d = ((t as u32 * 255 + 32512) / 65025) as u8;
+                                    }
+                                }
+                            } else {
+                                for j in i..e {
+                                    let x = ix[j];
+                                    let (xa, xb) = (clampi(x, 0, last) as usize, clampi(x + 1, 0, last) as usize);
+                                    row[j] = mix([p0[xa], p0[xb]], [p1[xa], p1[xb]], wx[j] as u32);
+                                }
+                            }
+                            i = e;
+                        } else {
+                            // near the rulings: all four taps over the paper drawn here is blit_canvas's too, else
+                            // the pixel is worked out
+                            let e = s1.min(n1);
+                            for j in i..e {
+                                let (x, v, wf) = (ix[j], row[j], wx[j] as u32);
+                                row[j] = if x >= 0 && x < last {
+                                    let x = x as usize;
+                                    let (pa, pb, qa, qb) = (two(p0, x), two(p1, x), two(q0, x), two(q1, x));
+                                    if (qa[0] == v) & (qa[1] == v) & (qb[0] == v) & (qb[1] == v) {
+                                        mix(pa, pb, wf)
+                                    } else {
+                                        over_paper_px(v, [pa[0], pa[1], pb[0], pb[1]], [qa[0], qa[1], qb[0], qb[1]], wf, wy, bottom)
+                                    }
+                                } else {
+                                    // (the page's edge pixels: a tap clamped to them)
+                                    let (xa, xb) = (clampi(x, 0, last) as usize, clampi(x + 1, 0, last) as usize);
+                                    over_paper_px(v, [p0[xa], p0[xb], p1[xa], p1[xb]], [q0[xa], q0[xb], q1[xa], q1[xb]], wf, wy, bottom)
+                                };
+                            }
+                            i = e;
+                        }
+                    }
+                }
+            }
+        }
+        if ((y - r.y) & 63) == 63 {
+            work_pump();
+        }
+    }
+    OVER_SCRATCH.with(|cell| *cell.borrow_mut() = sc);
 }
 
 // Reusable per-row scratch buffers for separable bilinear blit_canvas (replaces a 40 KB stack
@@ -3900,6 +4613,13 @@ fn blit_canvas_fast(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f3
     }
 }
 
+/// Whether blit_canvas copies the page's pixels as they are at this view: 100% on whole pixels, a page of the
+/// view's size scrolled or one a little smaller at rest (view_at_100). Nothing is blended there, so Ink edges at
+/// Solid has no pixel to make again (solid_edges).
+fn view_copies(zoom: f32, ox: f32, oy: f32) -> bool {
+    zoom == 1.0 && ox == ox.trunc() && oy == oy.trunc()
+}
+
 // The same for any page canvas at any view: the open page's, or the one the Links bar shows.
 fn blit_canvas(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f32, r: Rect) {
     if rect_is_empty(r) {
@@ -3911,7 +4631,7 @@ fn blit_canvas(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f32, r:
     }
     let w = r.w as usize;
     // Exact 1:1 integer-aligned pan inside the page: row memcpy.
-    if zoom == 1.0 && ox == ox.trunc() && oy == oy.trunc() {
+    if view_copies(zoom, ox, oy) {
         let sx = r.x + ox as i32;
         let sy = r.y + oy as i32;
         if sx >= 0 && sx + r.w <= pc.w && sy >= 0 && sy + r.h <= pc.h {
@@ -3919,6 +4639,31 @@ fn blit_canvas(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f32, r:
                 let dst_off = (r.y + row) as usize * screen.stride as usize + r.x as usize;
                 let src_off = (sy + row) as usize * pc.stride as usize + sx as usize;
                 screen.px[dst_off..dst_off + w].copy_from_slice(&pc.px[src_off..src_off + w]);
+                if (row & 63) == 63 {
+                    work_pump();
+                }
+            }
+            return;
+        }
+        // A rect that reaches past the page's edge at 100% (a page a little smaller than the screen, at rest:
+        // page_near_view): the desk outside the page, the page's own pixels inside, each row copied. (The
+        // bilinear path below would clamp to the edge, and draw the page's first column and row once more
+        // into the desk, a pixel to the left and above.)
+        if ox.abs() < 1e7 && oy.abs() < 1e7 {
+            let on = rect_intersect(r, Rect::new(-(ox as i32), -(oy as i32), pc.w, pc.h));
+            for row in 0..r.h {
+                let y = r.y + row;
+                let dst_off = y as usize * screen.stride as usize + r.x as usize;
+                let dst = &mut screen.px[dst_off..dst_off + w];
+                if rect_is_empty(on) || y < on.y || y >= on.y + on.h {
+                    dst.fill(205);
+                } else {
+                    let (l, n) = ((on.x - r.x) as usize, on.w as usize);
+                    let src_off = (y + oy as i32) as usize * pc.stride as usize + (on.x + ox as i32) as usize;
+                    dst[..l].fill(205);
+                    dst[l..l + n].copy_from_slice(&pc.px[src_off..src_off + n]);
+                    dst[l + n..].fill(205);
+                }
                 if (row & 63) == 63 {
                     work_pump();
                 }
@@ -4025,6 +4770,149 @@ fn blit_canvas(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f32, r:
     });
 }
 
+/// What Ink edges at Solid shows at a screen pixel that reads a solid stroke's ink (solid_px). Each answer that is
+/// not black carries the four taps with each of the stroke's taken as its paper: what the view makes of them is its
+/// pixel with the stroke absent, as far as the page can tell (it does not keep what a stroke covers).
+enum SolidPx {
+    /// The ink has half of the pixel's weight or more: black.
+    Black,
+    /// Less, with nothing but the ink and paper among the taps that weigh: the view's pixel with the stroke absent.
+    Under([u8; 4]),
+    /// Less, with other ink among the taps that weigh: the darker of the view's own pixel (the ink counted as it is)
+    /// and its pixel with the stroke absent.
+    Beside([u8; 4]),
+}
+
+// Ink edges at Solid (#320) in a view that is not 1:1 (zoomed, or a page fitted sideways), where a blend of the
+// page's pixels would give a solid stroke a gray rim that the live frames dither and the settle then sends again:
+// the one rule for a screen pixel, whichever way the view is drawn. p is the page at the bilinear's four taps (top
+// left, top right, bottom left, bottom right), q its paper alone there, wf and wy blit_canvas's weights. A tap holds
+// a solid stroke's ink where the page is 0 and its paper is not (the paper's own black is no ink); a tap that weighs
+// holds other ink where it is neither that nor its own paper (pencil, charcoal, a highlight, a pen given grain,
+// under the stroke or over it). With no ink that weighs, None: the pixel is the view's own. With half of the weight
+// or more on the ink, black. With less and other ink beside it, the darker of the view's own pixel, which counts the
+// ink as it is, and the view's pixel with the stroke absent: so the stroke never lightens what is beside it. Else
+// the view's pixel with the stroke absent, which over its paper is the paper as the view draws it. So over its paper
+// a solid stroke changes a screen pixel only to black, at any zoom, and leaves the others as they were; beside other
+// ink nothing is lighter than without it. (The sampled view's pixel with the stroke absent is the blend of the taps
+// with the ink's taken as their paper, blit_solid_edges; the ruled view's is what is left of them over the paper it
+// drew, blit_canvas_ruled.)
+#[inline]
+fn solid_px(p: [u8; 4], q: [u8; 4], wf: u32, wy: u32) -> Option<SolidPx> {
+    let wt = [(255 - wf) * (255 - wy), wf * (255 - wy), (255 - wf) * wy, wf * wy];
+    let (mut ink, mut under, mut other) = (0u32, p, false);
+    for i in 0..4 {
+        if p[i] == 0 && q[i] != 0 {
+            ink += wt[i];
+            under[i] = q[i];
+        } else if p[i] != q[i] && wt[i] != 0 {
+            other = true;
+        }
+    }
+    if ink == 0 {
+        None
+    } else if 2 * ink >= 65025 {
+        Some(SolidPx::Black)
+    } else if other {
+        Some(SolidPx::Beside(under))
+    } else {
+        Some(SolidPx::Under(under))
+    }
+}
+
+// Ink edges at Solid over the sampled view, after blit_canvas drew r (`paper`: the page's paper alone and its
+// stride; None: white): each screen pixel of r that reads a solid stroke's ink made again by the rule (solid_px),
+// black, or the blend of its four taps with the ink's taken as their paper. Beside other ink the darker of
+// blit_canvas's blend and that one is blit_canvas's, always (the blend is the same arithmetic over taps no lighter),
+// so those pixels are left as they are. Every pixel the pass does not write is blit_canvas's, the same bytes. The
+// paper is taken for the ink only where the page shows nothing but paper beside it; the paper's own black counts as
+// paper there, so other ink the stroke covered beside a black line of the paper shows as that paper.
+fn blit_solid_edges(screen: &mut Canvas, pc: &Canvas, paper: Option<(&[u8], i32)>, zoom: f32, ox: f32, oy: f32, r: Rect) {
+    let stride = screen.stride;
+    solid_edges(pc, paper, stride, zoom, ox, oy, r, |at, px, _, wf, wy, _| match px {
+        SolidPx::Black => screen.px[at] = 0,
+        SolidPx::Under(u) => {
+            let (u, iwf, iwy) = (u.map(|v| v as u32), 255 - wf, 255 - wy);
+            screen.px[at] = ((u[0] * iwf * iwy + u[1] * wf * iwy + u[2] * iwf * wy + u[3] * wf * wy + 32512) / 65025) as u8;
+        }
+        SolidPx::Beside(_) => {}
+    });
+}
+
+// The pass of Ink edges at Solid over r of a view that is not 1:1, the same for the sampled view and the ruled one:
+// every screen pixel of r that reads a solid stroke's ink (solid_px, with blit_canvas's sampling, pixel for pixel)
+// is given to `put`, with its index in a canvas of row stride `stride`, the rule's answer, its taps' paper, the
+// weights, and whether the bottom taps weigh (over_paper_px's `bottom`). The rows of the page are searched for a
+// black pixel first, so a row with none costs a pass over its bytes. Input is pumped every 64 rows.
+//
+// Nothing at a view that copies the page (view_copies): there blit_canvas draws the desk right up to the page,
+// where the bilinear, and so this pass, reads the page's first column and row once more a pixel to the left and
+// above (a page a little smaller than the screen at rest, #303).
+fn solid_edges(pc: &Canvas, paper: Option<(&[u8], i32)>, stride: i32, zoom: f32, ox: f32, oy: f32, r: Rect, mut put: impl FnMut(usize, SolidPx, [u8; 4], u32, u32, bool)) {
+    if rect_is_empty(r) || pc.w <= 0 || pc.h <= 0 || zoom <= 0.0 || view_copies(zoom, ox, oy) {
+        return;
+    }
+    let w = r.w as usize;
+    let mut x0s = vec![0usize; w];
+    let mut x1s = vec![0usize; w];
+    let mut wxs = vec![0u32; w];
+    let mut page_cols = vec![false; w];
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for i in 0..w {
+        let fx = ((r.x + i as i32) as f32 + 0.5) / zoom + ox - 0.5;
+        let x = fx.floor() as i32;
+        // (blit_canvas's desk: x < -1 or x >= pc.w)
+        page_cols[i] = x >= -1 && x < pc.w;
+        x0s[i] = clampi(x, 0, pc.w - 1) as usize;
+        x1s[i] = clampi(x + 1, 0, pc.w - 1) as usize;
+        wxs[i] = ((fx - x as f32) * 255.0) as u8 as u32;
+        if page_cols[i] {
+            lo = lo.min(x0s[i]);
+            hi = hi.max(x1s[i]);
+        }
+    }
+    if lo > hi {
+        return;
+    }
+    let has_black = |py: usize| pc.px[py * pc.stride as usize..][lo..=hi].contains(&0);
+    let paper_at = |x: usize, y: usize| paper.map_or(255u8, |(p, stride)| p[y * stride as usize + x]);
+    for y in r.y..r.y + r.h {
+        let fy = (y as f32 + 0.5) / zoom + oy - 0.5;
+        let py = fy.floor() as i32;
+        if py < -1 || py >= pc.h {
+            continue;
+        }
+        let wy = ((fy - py as f32) * 255.0) as u32;
+        let py0 = clampi(py, 0, pc.h - 1) as usize;
+        let py1 = clampi(py + 1, 0, pc.h - 1) as usize;
+        if !has_black(py0) && !has_black(py1) {
+            continue;
+        }
+        let row0 = &pc.px[py0 * pc.stride as usize..];
+        let row1 = &pc.px[py1 * pc.stride as usize..];
+        let dst = y as usize * stride as usize + r.x as usize;
+        let bottom = wy != 0 && py1 != py0;
+        for i in 0..w {
+            if !page_cols[i] {
+                continue;
+            }
+            let (x0, x1, wx) = (x0s[i], x1s[i], wxs[i]);
+            let p = [row0[x0], row0[x1], row1[x0], row1[x1]];
+            if p[0].min(p[1]).min(p[2]).min(p[3]) != 0 {
+                continue;
+            }
+            let q = [paper_at(x0, py0), paper_at(x1, py0), paper_at(x0, py1), paper_at(x1, py1)];
+            // (None: no ink that weighs, the paper's own black among it, or other ink beside it: the view's own pixel)
+            if let Some(px) = solid_px(p, q, wx, wy) {
+                put(dst + i, px, q, wx, wy, bottom);
+            }
+        }
+        if ((y - r.y) & 63) == 63 {
+            work_pump();
+        }
+    }
+}
+
 /// Where a page of pgw x pgh rests on an aw x ah screen (view_rest), centred as view_clamp centres it: what
 /// the view_reset of that page would give, for the page the bar shows without making it the open one.
 fn peek_view(aw: i32, ah: i32, pgw: i32, pgh: i32, fit: bool) -> (f32, f32, f32) {
@@ -4041,8 +4929,10 @@ fn peek_view(aw: i32, ah: i32, pgw: i32, pgh: i32, fit: bool) -> (f32, f32, f32)
     // (a view that holds the whole page on an axis is centred on it; else it starts at the top or the left)
     let ox = if vw >= pgw as f32 { -(vw - pgw as f32) / 2.0 } else { clampf(0.0, 0.0, pgw as f32 - vw) };
     let oy = if vh >= pgh as f32 { -(vh - pgh as f32) / 2.0 } else { clampf(0.0, 0.0, pgh as f32 - vh) };
-    if (z - 1.0).abs() < 0.01 && pgw == aw && pgh == ah {
-        return (1.0, 0.0, 0.0);
+    if (z - 1.0).abs() < 0.01 {
+        if let Some((ox, oy)) = view_at_100(aw, ah, pgw, pgh) {
+            return (1.0, ox, oy);
+        }
     }
     (z, ox, oy)
 }
@@ -4218,9 +5108,9 @@ fn draw_tools(a: &mut App) {
     }
 }
 
-/// The canvas widgets sit on: the whole screen under the status corner.
+/// The canvas widgets sit on: the whole screen under the shared status bar.
 fn widget_area(a: &App) -> Rect {
-    let top = status_reserved(a);
+    let top = gui_status_h();
     Rect { x: 0, y: top, w: a.w, h: a.h - top }
 }
 
@@ -4317,6 +5207,12 @@ fn draw_widget_frame(a: &mut App, i: usize) {
         f.ensure_runtime();
         if let Some(rt) = f.runtime.as_mut() {
             rt.draw(c, body);
+            // (a pass answers what input owed only when it drew the whole body, which the compose that drew it then
+            // refreshes: one drawn for a region that holds part of the body left the rest of the body as it was, on
+            // the screen and on the panel, and the owed pass is widget_input_tick's still)
+            if rect_contains_rect(c.clip, body) {
+                f.input.answered();
+            }
         }
         if let Some((reason, whose)) = f.says() {
             draw_widget_says(c, body, &reason, &whose);
@@ -4647,12 +5543,30 @@ fn compose(a: &mut App, r: Rect) {
         let r = rect_intersect(r, Rect { x: 0, y: top, w: a.w, h: a.h - top ,
             },
         );
+        // (below 100%, a paper of rulings at the screen's scale, as the open page's: peek_rules)
+        let dpi = a.dpi;
+        let rules = if rect_is_empty(r) { None } else { peek_rules(ed(a), dpi, slot, zoom) };
+        // Ink edges at Solid (#320): the page shows here as it will once it is the open one (blit_view), where the
+        // open page's paper alone is its paper too (peek_paper), which tells a solid stroke's black from the
+        // paper's own. A page on another paper is sampled with no pass (no paper of its own is kept for it), and a
+        // view that copies the page has none (view_copies). Nothing is written here, so no settle counts on it.
+        let solid = ink_edges() == InkEdges::Solid && !rect_is_empty(r) && !view_copies(zoom, ox, oy);
+        let passed = solid && rules.is_none() && {
+            let s = ed(a);
+            peek_paper(s, slot).is_some_and(|k| rules_paper(s, k, dpi).is_some())
+        };
         let App { screen, ed, w: aw, .. } = a;
-        let pc = &ed.as_deref().unwrap().ccache[slot].canvas;
+        let s = ed.as_deref().unwrap();
+        let pc = &s.ccache[slot].canvas;
         if zoom == 1.0 && ox == 0.0 && oy == 0.0 && pc.w == *aw && pc.h == screen.h {
             canvas_blit(screen, pc, r, r.x, r.y);
+        } else if let (Some(k), Some(paper)) = (rules, s.paper.px.as_deref()) {
+            blit_canvas_ruled(screen, pc, paper, s.paper.stride, k, dpi, zoom, ox, oy, r, solid);
         } else {
             blit_canvas(screen, pc, zoom, ox, oy, r);
+            if let (true, Some(paper)) = (passed, s.paper.px.as_deref()) {
+                blit_solid_edges(screen, pc, Some((paper, s.paper.stride)), zoom, ox, oy, r);
+            }
         }
     } else if view_identity(a) {
         let App { screen, ed, .. } = a;
@@ -4677,6 +5591,163 @@ fn compose(a: &mut App, r: Rect) {
     }
     draw_menus(a, r);
     sel_draw(a, r);
+    let strip = Rect::new(0, 0, a.w, gui_status_h());
+    let whole = rect_contains_rect(r, strip);
+    // (the Display sheet is a full screen with a bar of its own, dispmenu_draw: the notebook's is not drawn over it,
+    // its groups placed for a toolbar the sheet hides)
+    if a.settings.status_on && a.settings.status_in_notebooks && !ed_ref(a).dm.open && rect_overlaps(r, strip) {
+        // The page continues beneath the bar. It is drawn without a background, so the ink under it
+        // still shows; a tap hides it, and another on the top strip brings it back (status.rs).
+        // A draw of part of the strip repeats the time the whole strip was drawn with (status_bar_time).
+        // The toolbar and the popups it opens stand above the bar (#337): it is drawn round them, its
+        // groups clear of the toolbar (editor_status_groups). Only inside r, where the page was drawn
+        // again under it: drawn over itself outside r, its text's edges would darken on the screen, and
+        // a refresh of the groups where they moved, or of anything joined with them, would show that.
+        let groups = editor_status_groups(a);
+        let above = editor_bar_above(a);
+        let clip = a.screen.clip;
+        canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
+        crate::globalui::gui_status_bar_transparent(&mut a.screen, a.w, status_bar_time(whole), &above, &groups);
+        // The bridge's page number, "p. 3/12", beside the time and the date (status.rs status_page_spot)
+        if let Some((pr, label)) = crate::status::status_page_spot(a, &groups, &above) {
+            crate::status::status_page_paint(&mut a.screen, pr, &label);
+        }
+        a.screen.clip = clip;
+        if whole {
+            let page = crate::status::status_page_spot(a, &groups, &above);
+            let s = ed(a);
+            s.bar_drawn = Some(groups);
+            s.page_drawn = page;
+        }
+    } else if whole {
+        ed(a).bar_drawn = None;
+        ed(a).page_drawn = None;
+    }
+}
+
+/// Where a notebook's bar puts its two groups now (#337, globalui.rs gui_status_groups_layout): clear of the toolbar
+/// where it rests (where a drag of it started, while the drag goes on, so the groups keep their place until the
+/// lift), and a group left out (its box empty) while a popup the toolbar opened stands over its box, so neither ever
+/// cuts a group.
+pub fn editor_status_groups(a: &App) -> crate::globalui::StatusGroups {
+    let (lw, rw) = crate::globalui::gui_status_group_widths();
+    let s = ed_ref(a);
+    let panel = if s.dragging { s.drag_start_rect } else { s.panel };
+    let mut groups = crate::globalui::gui_status_groups_layout(a.w, panel, lw, rw);
+    let popups = editor_bar_popups(a);
+    for b in [&mut groups.left, &mut groups.right] {
+        if popups.iter().any(|p| rect_overlaps(*p, *b)) {
+            *b = RECT_EMPTY;
+        }
+    }
+    groups
+}
+
+/// The groups of the bar compose draws over the notebook's page now (editor_status_groups), or None: the bar is
+/// hidden, or something that covers the page is in front (Settings, the picture pick, the destination picker, the
+/// Graph, the Display sheet, the Pages view but its overlay), which draws its own bar or none.
+pub fn editor_bar_groups(a: &App) -> Option<crate::globalui::StatusGroups> {
+    let s = a.ed.as_deref()?;
+    let covered = crate::library::library_settings_active(a) || s.files.open || s.destination.open || s.map.open || s.dm.open || (s.pv.open && !s.pv.overlay);
+    let shown = a.settings.status_on && a.settings.status_in_notebooks && crate::globalui::gui_status_visible();
+    (a.scr == ScreenId::Editor && s.open && !covered && shown).then(|| editor_status_groups(a))
+}
+
+/// Where the bridge's page number is drawn in the notebook's bar now, and its text (status.rs status_page_spot), or
+/// None: the bar is not drawn (editor_bar_groups) or the page number has no room beside the toolbar. The runner's
+/// `status.page` and `status.page_rect` read it.
+pub fn editor_bar_page_spot(a: &App) -> Option<(Rect, String)> {
+    let groups = editor_bar_groups(a)?;
+    crate::status::status_page_spot(a, &groups, &editor_bar_above(a))
+}
+
+/// What stands above a notebook's bar (#337, the owner: the toolbar "must be above" the bar): the toolbar, grip and
+/// all, while compose draws it, and the popups it opens beside it (the tool picker, the Widgets popup, a pen's quick
+/// sizes card). The bar is drawn round them, and its groups never under the toolbar (editor_status_groups).
+fn editor_bar_above(a: &App) -> Vec<Rect> {
+    let Some(s) = a.ed.as_deref() else { return Vec::new() };
+    let mut v = editor_bar_popups(a);
+    if !s.live_no_panel && !s.pv.open && !rect_is_empty(s.panel) {
+        v.insert(0, s.panel);
+    }
+    v
+}
+
+/// The popups the toolbar opens beside it that are up now (the tool picker, the Widgets popup, a pen's quick sizes
+/// card): they stand above the bar (editor_bar_above), and the bar leaves out a group whose box one stands over.
+fn editor_bar_popups(a: &App) -> Vec<Rect> {
+    let Some(s) = a.ed.as_deref() else { return Vec::new() };
+    let mut v = Vec::with_capacity(3);
+    if s.tools_open {
+        v.push(s.tools_rect);
+    }
+    if s.widgets_open {
+        v.push(s.widgets_rect);
+    }
+    if s.qs.open {
+        v.push(s.qs.rect);
+    }
+    v.retain(|r| !rect_is_empty(*r));
+    v
+}
+
+/// The bar's groups have moved since the screen took them (#337: the toolbar put down near one, collapsed or grown by
+/// a pin, a popup opened over one or closed): the groups' old and new boxes are composed again and returned, one
+/// rect in the bar's rows, for app.rs app_flush to refresh in grays with what it sends. Empty while nothing moved,
+/// the bar is hidden, or a screen that covers the page is in front; and while the pen is near or a stroke or another
+/// gesture goes on (status_busy, as the bar's minute waits: a grays refresh would end the pen's mode), until then.
+pub fn editor_bar_heal(a: &mut App) -> Rect {
+    if a.scr != ScreenId::Editor || status_busy(a) {
+        return RECT_EMPTY;
+    }
+    let Some(now) = editor_bar_groups(a) else { return RECT_EMPTY };
+    let Some(drawn) = ed_ref(a).bar_drawn else { return RECT_EMPTY };
+    if now == drawn {
+        return RECT_EMPTY;
+    }
+    let r = (0..2)
+        .filter(|&k| drawn.boxes()[k] != now.boxes()[k])
+        .fold(RECT_EMPTY, |u, k| rect_union(u, rect_union(drawn.boxes()[k], now.boxes()[k])));
+    if !rect_is_empty(r) {
+        // (within r alone: a menu over it, as the tool picker, would otherwise draw itself whole again, its blended
+        // edges over themselves outside r, which this refresh does not send)
+        let clip = a.screen.clip;
+        canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
+        compose(a, r);
+        a.screen.clip = clip;
+    }
+    ed(a).bar_drawn = Some(now);
+    r
+}
+
+/// The bridge's page number, "p. 3/12", has changed since the screen took it (a page added or removed, a page
+/// turn that did not draw the strip) or has moved or gone (the toolbar came near): its old and new boxes are
+/// composed again and returned, one rect in the bar's row, for status.rs status_flush to present on its own, a
+/// small refresh beside the page's, as the retired corner's was; its box is not joined to the page's, which would
+/// refresh everything between them. Empty while nothing changed, the bar is not drawn (or its groups are still to
+/// be healed, editor_bar_heal), and while the pen is near or a gesture goes on (status_busy), until then.
+pub fn editor_bar_page_heal(a: &mut App) -> Rect {
+    if a.scr != ScreenId::Editor || status_busy(a) {
+        return RECT_EMPTY;
+    }
+    let Some(now) = editor_bar_groups(a) else { return RECT_EMPTY };
+    if ed_ref(a).bar_drawn != Some(now) {
+        return RECT_EMPTY;
+    }
+    let page_now = crate::status::status_page_spot(a, &now, &editor_bar_above(a));
+    let page_drawn = ed_ref(a).page_drawn.clone();
+    if page_now == page_drawn {
+        return RECT_EMPTY;
+    }
+    let r = [&page_now, &page_drawn].into_iter().flatten().fold(RECT_EMPTY, |u, (pr, _)| rect_union(u, *pr));
+    if !rect_is_empty(r) {
+        let clip = a.screen.clip;
+        canvas_set_clip(&mut a.screen, rect_intersect(clip, r));
+        compose(a, r);
+        a.screen.clip = clip;
+    }
+    ed(a).page_drawn = page_now;
+    r
 }
 
 /// Every menu, sheet and bar that is up, over the page and the panel, in the order they stack: Paper, Templates,
@@ -4890,7 +5961,7 @@ pub fn editor_live_chip(a: &App, size: i32) -> Rect {
 pub fn editor_live_under_panel(a: &mut App, r: Rect, push: Rect) {
     let mut keep = Canvas::default();
     if canvas_init(&mut keep, r.w, r.h) != 0 {
-        live_push(&a.screen, push); // (the panel in the page's tiles, rather than none of push)
+        crate::app::live_push_under_status(a, push); // (the panel in the page's tiles, rather than none of push)
         return;
     }
     canvas_blit(&mut keep, &a.screen, r, 0, 0);
@@ -4899,7 +5970,7 @@ pub fn editor_live_under_panel(a: &mut App, r: Rect, push: Rect) {
     compose(a, r);
     ed(a).live_no_panel = false;
     a.toast_floor = floor;
-    live_push(&a.screen, push);
+    crate::app::live_push_under_status(a, push);
     canvas_blit(&mut a.screen, &keep, Rect { x: 0, y: 0, w: r.w, h: r.h ,
         }, r.x, r.y,
     );
@@ -6234,7 +7305,7 @@ fn draw_end_stroke(a: &mut App) {
     }
     // Settle later, once the writer stops (see settle_now).
     s.settle = rect_union(s.settle, st.bbox);
-    s.settle_at = now_ms().wrapping_add(SETTLE_NEAR_MS);
+    s.settle_from = now_ms();
     if stroke_is_erase(&st) && !s.bs.restored {
         // An erase stroke that changed no pixel of the page (over blank paper, or ink the eraser
         // had taken already): not kept, and no undo step that would do nothing. Its fast frames
@@ -6654,7 +7725,8 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
         }
     }
     out.enabled = 1;
-    out.tool = ps.tool.0 as u8;
+    // (the look's tool: the Ink pen draws the fineliner's, and the browser knows the page files' tools)
+    out.tool = if ps.tool == TOOL_INK_PEN { TOOL_FINELINER.0 as u8 } else { ps.tool.0 as u8 };
     out.white = (ps.act != PenAct::Ink) as u8;
     out.whole = (ps.act == PenAct::Whole) as u8;
     out.width_min = prm.size_min_mm * a.dpi / 25.4 * s.zoom;
@@ -6664,15 +7736,22 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
     out.pressure_gamma = prm.pressure_gamma;
     out.opacity_min = prm.opacity_min;
     out.opacity_max = prm.opacity_max;
-    out.clip = rect_intersect(page_to_screen(a, Rect { x: 0, y: 0, w: s.pgw, h: s.pgh ,
-            },
-        ), Rect { x: 0, y: 0, w: a.w, h: a.h ,
-        },
-    );
-    out.clip = rect_intersect(out.clip, Rect { x: 0, y: status_reserved(a), w: a.w, h: a.h - status_reserved(a) ,
+    out.clip = rect_intersect(page_on_screen(a), Rect { x: 0, y: status_reserved(a), w: a.w, h: a.h - status_reserved(a) ,
         },
     );
     out.exclude = s.panel;
+}
+
+/// The screen pixels the page covers, at least in part, with no margin, inside the screen. (page_to_screen pads a
+/// damage rect by a few pixels. Live view's fast ink clips to this rect instead, so it stops where the page does
+/// where the desk shows around it: a page a little smaller than the screen, the whole page sideways.)
+fn page_on_screen(a: &App) -> Rect {
+    let s = ed_ref(a);
+    let x0 = ((0.0 - s.ox) * s.zoom).floor() as i32;
+    let y0 = ((0.0 - s.oy) * s.zoom).floor() as i32;
+    let x1 = ((s.pgw as f32 - s.ox) * s.zoom).ceil() as i32;
+    let y1 = ((s.pgh as f32 - s.oy) * s.zoom).ceil() as i32;
+    rect_intersect(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, Rect { x: 0, y: 0, w: a.w, h: a.h })
 }
 
 /// A bound side-button contact. Its viewport anchor is fixed for the whole contact.
@@ -8022,11 +9101,38 @@ fn lm_bounds(a: &App) -> Rect {
 }
 
 /// The strip while a link is being made (6.3): along the bottom, 20 px in from the sides and above the edge.
-/// Above the clock corner when it is at the bottom (rule 12: it never meets the corner's zone).
+/// Above the clock corner when it is at the bottom (rule 12: it never meets the corner's zone). Beside the
+/// panel when the panel comes down to it (a screen shorter than the Scribe's, or sideways), on the side with
+/// more room, so its buttons stay in reach; over it only when neither side holds the strip's Cancel and its line.
 fn strip_rect(a: &App) -> Rect {
     let h = ui_px(130.0);
-    Rect { x: ui_px(20.0), y: dock_bottom_y(a) - h, w: a.w - ui_px(40.0), h ,
+    let r = Rect { x: ui_px(20.0), y: dock_bottom_y(a) - h, w: a.w - ui_px(40.0), h };
+    let p = ed_ref(a).panel;
+    if rect_is_empty(p) || !rect_overlaps(r, p) {
+        return r;
     }
+    let gap = ui_px(20.0);
+    let left = p.x - gap - r.x;
+    let right = r.x + r.w - (p.x + p.w + gap);
+    let least = ui_px(260.0) + ui_px(15.0) + 2 * ui_px(32.0) + ui_px(400.0); // Cancel, and room for its line
+    if left >= right && left >= least {
+        Rect { w: left, ..r }
+    } else if right > left && right >= least {
+        Rect { x: p.x + p.w + gap, w: right, ..r }
+    } else {
+        r
+    }
+}
+
+/// Where the strip was and where it is now, when the panel's moving or folding moved it (strip_rect): drawn
+/// again with the panel's own change. Empty when no strip is up, or it stayed.
+fn strip_moved(a: &App) -> Rect {
+    let s = ed_ref(a);
+    if s.lm.state != LmState::Armed && s.lm.state != LmState::Lasso {
+        return RECT_EMPTY;
+    }
+    let now = strip_rect(a);
+    if now == s.lm.strip { RECT_EMPTY } else { rect_union(s.lm.strip, now) }
 }
 
 /// The strip's Cancel: 260 x 100 at its right, 15 px in.
@@ -8062,7 +9168,8 @@ fn draw_strip(a: &mut App, r: Rect) {
         } else {
             tr("Draw around what links.")
         };
-        font_draw_left(c, FontFace::Bold, ui_text_size(), text, line, 0);
+        // (beside the panel a longer language's line takes a smaller size, then two lines)
+        ui_text(c, FontFace::Bold, ui_text_size(), ui_small_size(), text, line, 2, false, 0);
         ui_button(c, cancel, IconKind::None, tr("Cancel"), if pressed { ButtonStyle::Selected } else { ButtonStyle::Plain },
         );
         a.screen.clip = clip;
@@ -9804,6 +10911,7 @@ fn black_and_white(c: &mut Canvas, r: Rect) {
 fn move_panel_to(a: &mut App, x: i32, y: i32, m: RefreshMode) {
     let old = ed(a).panel;
     ed(a).panel = panel_rect_at(a, x, y);
+    let old = rect_union(old, strip_moved(a)); // (the link strip beside it follows)
     compose(a, old);
     draw_panel_over(a);
     let p = ed(a).panel;
@@ -9825,6 +10933,7 @@ fn set_collapsed(a: &mut App, c: bool) {
     // Collapse toward the top-right corner of where the panel was (and expand from there).
     let x = if c { old.x + old.w - box_() } else { old.x + old.w - pw() };
     ed(a).panel = panel_rect_at(a, x, old.y);
+    let old = rect_union(old, strip_moved(a)); // (the link strip beside it follows)
     compose(a, old);
     draw_panel_over(a);
     let p = ed(a).panel;
@@ -10048,7 +11157,7 @@ fn widgets_tap(a: &mut App, x: f32, y: f32) {
             close_widgets(a);
             // The package manager is Settings > Packages > Widgets, over the notebook as Settings is.
             crate::library::library_settings_from_notebook(a);
-            packages_ui_open(a);
+            packages_ui_open(a, crate::widgetpkgui::PkgKind::Widget);
         }
         _ => close_widgets(a),
     }
@@ -10202,7 +11311,7 @@ fn widget_preview_paint(a: &mut App, old: Option<Rect>, new: Rect, now: u32) {
     if live_on() {
         let all = v.iter().fold(RECT_EMPTY, |u, &r| rect_union(u, r));
         if !rect_is_empty(all) {
-            live_push(&a.screen, all);
+            crate::app::live_push_under_status(a, all);
         }
     }
     if !rect_is_empty(a.dirty) {
@@ -10274,7 +11383,7 @@ fn widget_tick(a: &mut App, now: u32) {
 /// restored (which draws it). While nothing is due, nothing is drawn and nothing is refreshed.
 ///
 /// A pass that is due waits while the pen is near, a stroke or another gesture is in progress, or the driver
-/// is in pen mode: the clock corner's rule (`status_busy`), since the pass's grayscale refresh would end pen
+/// is in pen mode: the status bar's rule (`status_busy`), since the pass's grayscale refresh would end pen
 /// mode and wait for the pen's last frame. The request stays with the frame's runtime meanwhile, so the one
 /// pass and its one refresh come when the pen has left. A tap on a frame is not this path: `widget_pointer`
 /// draws for it at the lift.
@@ -10292,11 +11401,80 @@ fn widget_runtime_tick(a: &mut App, now: u32) {
     }
     if let Some(r) = dirty {
         compose(a, r);
-        app_invalidate(a, r, RefreshMode::Ui);
+        // (nobody asked for it: counted and promoted as any Ui, and the platform hears so, display_unasked)
+        app_invalidate_unasked(a, r);
+    }
+}
+
+/// The events a frame's contact (or its tick) made, handed to its module (`kit_event`); a drawing pass is owed for
+/// each that changed its picture. Nothing for a module without `kit_event`.
+fn widget_events(f: &mut WidgetFrame, events: &[KitEvent]) {
+    let Some(rt) = f.runtime.as_mut() else { return };
+    let owe = events.iter().fold(false, |owe, e| rt.event(e) == Some(true) || owe);
+    if owe {
+        f.input.owe();
+    }
+}
+
+/// editor_tick: the package kit's input in the frames (kithost.rs KitInput). A contact held still on a body is a
+/// press; on the pace's turn a drag's gathered samples go to its module; and the drawing pass that input owes a
+/// frame is drawn once for all its input since the last, and only the part of its body the pass changed is
+/// refreshed: fast while the contact is down, as the screen's UI after it, and what the fast refreshes covered cleaned
+/// once after the lift (du_wear_owe). A tap's pass is drawn at its lift, the pen near or not, as a tap's always was;
+/// the passes a module asks for itself wait for the pen (widget_runtime_tick).
+/// Nothing while a sheet, the peek or Settings is over the frames. A minimized frame draws no body: what was owed
+/// is dropped.
+fn widget_input_tick(a: &mut App, now: u32) {
+    let s = ed_ref(a);
+    if !s.open || a.asleep || s.peek.active || sheet_open(s) || crate::library::library_settings_active(a) {
+        return;
+    }
+    let fast_busy = display_fast_busy();
+    for i in 0..ed_ref(a).widgets.frames.len() {
+        let f = &mut ed(a).widgets.frames[i];
+        let mut events: Vec<KitEvent> = f.input.pointer.tick(now).into_iter().collect();
+        let turn = f.input.turn(now, fast_busy);
+        if turn {
+            events.extend(f.input.pointer.take_moves());
+        }
+        widget_events(f, &events);
+        if f.layout.minimized {
+            f.input.answered();
+            continue;
+        }
+        if let Some(mode) = f.input.pass_now(turn, fast_busy) {
+            let body = widget_body(f);
+            let kept = kit_keep(&a.screen, body);
+            compose(a, body);
+            ed(a).widgets.frames[i].input.answered();
+            let changed = kept.map_or(body, |(k, at)| canvas_changed_rect(&k, &a.screen, at));
+            if !rect_is_empty(changed) {
+                app_invalidate(a, changed, mode);
+                ed(a).widgets.frames[i].input.refreshed(changed, mode);
+            }
+        }
+        // (once the contact has lifted, all its fast refreshes covered is owed one Clean refresh, whatever its size,
+        // after the pause du_wear_tick waits, as a toolbar drag's is)
+        if let Some(worn) = ed(a).widgets.frames[i].input.take_worn() {
+            du_wear_owe(&mut a.du_wear, worn, now);
+        }
     }
 }
 
 fn widget_down(a: &mut App, index: usize, part: WidgetPart, ev: &InEvent, pen: bool) {
+    if part == WidgetPart::Body {
+        // The body's contact: the kit's recogniser (a tap, a press, a drag), and the module loaded for it.
+        let slop = mm_to_px(TAP_SLOP_MM, a.dpi) as i32;
+        let palm = !pen && ev.value & TOUCH_F_BROAD != 0;
+        let (x, y) = (ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32);
+        if let Some(f) = ed(a).widgets.frames.get_mut(index) {
+            f.ensure_runtime();
+            let body = widget_body(f);
+            let id = f.runtime.as_ref().map_or(-1, |rt| rt.hit_at(x - body.x, y - body.y));
+            let events = f.input.pointer.down(x - body.x, y - body.y, pen as i32, id, now_ms(), slop, palm);
+            widget_events(f, &events);
+        }
+    }
     let s = ed(a);
     s.widgets.raise(index);
     s.widget_drag_view = WidgetDragView::default();
@@ -10349,6 +11527,15 @@ fn widget_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             v.moved_at = now_ms();
             v.samples = v.samples.wrapping_add(1);
         }
+        if d.part == WidgetPart::Body {
+            // (the body's contact: past the slop it is a drag, its samples gathered for the module)
+            let palm = !pen && ev.value & TOUCH_F_BROAD != 0;
+            if let Some(f) = ed(a).widgets.frames.get_mut(d.index) {
+                let body = widget_body(f);
+                let events = f.input.pointer.moved(ev.x.round_ties_even() as i32 - body.x, ev.y.round_ties_even() as i32 - body.y, palm);
+                widget_events(f, &events);
+            }
+        }
         ed(a).widget_drag = Some(d);
         return;
     }
@@ -10360,6 +11547,24 @@ fn widget_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
     }
     ed(a).owner = Owner::None;
     let cancelled = touch_cancelled(ev);
+    if d.part == WidgetPart::Body {
+        // The body's contact ends: a module with `kit_event` is told what it was (a TAP, a drag's end, nothing after a
+        // press or a cancel); one without it gets `widget_tap` for a lift within the slop, held or not, as before. The
+        // drawing pass either owes is widget_input_tick's.
+        if let Some(f) = ed(a).widgets.frames.get_mut(d.index) {
+            let body = widget_body(f);
+            let events = f.input.pointer.up(ev.x.round_ties_even() as i32 - body.x, ev.y.round_ties_even() as i32 - body.y, cancelled);
+            if f.runtime.as_ref().is_some_and(WidgetRuntime::has_events) {
+                widget_events(f, &events);
+            } else if !cancelled && !d.moved && f.runtime.as_mut().is_some_and(|rt| rt.tap(d.down_x - body.x, d.down_y - body.y)) {
+                f.input.owe();
+            }
+        }
+        ed(a).widget_drag = None;
+        ed(a).widget_drag_view = WidgetDragView::default();
+        let _ = pen;
+        return;
+    }
     let area = widget_area(a);
     let mut redraw = d.start;
     if let Some(p) = ed(a).widget_drag_view.shown {
@@ -10386,14 +11591,6 @@ fn widget_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
                     f.clamp(area);
                     redraw = rect_union(redraw, f.rect());
                     save = true;
-                }
-                WidgetPart::Body => {
-                    let body = widget_body(f);
-                    f.ensure_runtime();
-                    if let Some(rt) = f.runtime.as_mut() {
-                        rt.tap(d.down_x - body.x, d.down_y - body.y);
-                        redraw = rect_union(redraw, body);
-                    }
                 }
                 _ => {}
             }
@@ -12450,6 +13647,17 @@ fn close_sheets(a: &mut App) {
     tplsheet_close(&mut s.ts);
 }
 
+/// Opens Settings over the notebook, saving the page first (the quick settings panel's Settings
+/// button). False when the page could not be saved.
+pub fn editor_settings_open(a: &mut App) -> bool {
+    if !save_page(a) {
+        return false;
+    }
+    close_sheets(a);
+    crate::library::library_settings_from_notebook(a);
+    true
+}
+
 // On a landscape full-page view the margins are useful space for the panel. Keep the writer's
 // chosen side, and move only horizontally; custom page sizes with no room retain the old placement.
 fn landscape_panel_slot(a: &App, left: bool) -> Option<i32> {
@@ -12503,7 +13711,7 @@ pub fn editor_enter(a: &mut App) {
     s.panel = p;
     s.tools_y = s.panel.y;
     s.widgets_y = s.panel.y;
-    let area = Rect { x: 0, y: top, w: aw, h: ah - top };
+    let area = Rect { x: 0, y: top.max(gui_status_h()), w: aw, h: ah - top.max(gui_status_h()) };
     if s.open && !s.widgets.loaded {
         // (a package whose files were removed by hand leaves the index before its frames are restored)
         crate::widgetpkg::widget_package_repair();
@@ -13161,7 +14369,7 @@ fn fs_abort_view(a: &mut App, view: FsAbortView) {
                 let page = fs_screen_to_page(a, r);
                 let s = ed(a);
                 s.settle = rect_union(s.settle, page);
-                s.settle_at = now_ms().wrapping_add(SETTLE_NEAR_MS);
+                s.settle_from = now_ms();
                 app_flush(a);
             }
             ed(a).fs_trail = RECT_EMPTY;
@@ -13496,14 +14704,6 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
         }
     }
 
-    if status_reserved(a) > 0
-        && ev.y < status_reserved(a) as f32
-        && a.ed.as_deref().is_some_and(|s| s.open && !sheet_open(s))
-        && app_pointer_phase(ev) == 0
-        && !editor_busy(a)
-    {
-        return;
-    }
     let s = ed(a);
     if !s.open {
         return;
@@ -14350,9 +15550,11 @@ fn du_wear_tick(a: &mut App, now: u32) {
     let s = ed_ref(a);
     // (with the pen near: nothing added, and no stroke ended, for SETTLE_NEAR_MS; with it gone, SETTLE_LEFT_MS
     // since then and since the last was added, which gives a pen that is arriving the time to say so)
-    let since_added = now.wrapping_sub(a.du_wear.at) as i32;
-    let paused = (since_added >= SETTLE_NEAR_MS as i32 && (now.wrapping_sub(s.settle_at) as i32) >= 0)
-        || (!s.pen_near && (now.wrapping_sub(s.pen_left) as i32) >= SETTLE_LEFT_MS && since_added >= SETTLE_LEFT_MS);
+    // (each a duration on the u32 clock, `now.wrapping_sub(then)`, so the pause is the same at any uptime, also
+    // before the pen first came near or wrote, when pen_left and settle_from are 0)
+    let since_added = now.wrapping_sub(a.du_wear.at);
+    let paused = (since_added >= SETTLE_NEAR_MS && now.wrapping_sub(s.settle_from) >= SETTLE_NEAR_MS)
+        || (!s.pen_near && now.wrapping_sub(s.pen_left) >= SETTLE_LEFT_MS && since_added >= SETTLE_LEFT_MS);
     if !s.open || s.owner != Owner::None || s.pinching || s.pv.open || s.map.open || s.destination.open || !paused {
         return;
     }
@@ -14389,13 +15591,80 @@ fn settle_now_in(a: &mut App) {
     }
     if !rect_is_empty(s.settle) {
         let r = s.settle;
-        show(a, r, RefreshMode::Ui);
+        if ink_edges() == InkEdges::Solid {
+            settle_solid(a, r);
+        } else {
+            show(a, r, RefreshMode::Ui);
+        }
     }
     ed(a).settle = RECT_EMPTY;
     if ed(a).panel_stale {
         repaint_panel(a, RefreshMode::Ui);
     }
     ed(a).panel_stale = false;
+}
+
+// Ink edges at Solid (2.3, #320): whether the pause's settle (editor_tick) waits for this pass's flush. The settle
+// judges what the panel shows (settle_solid), so it is taken only after the flush that put the stroke's last live
+// frames there, and a tick comes before its pass's flush (mainloop.rs: the input batch, the tick, the flush). While
+// something still waits for the flush where the settle's rect is on screen (App.dirty: the frames of a stroke this
+// very pass handled, when the loop comes to the pen's leaving SETTLE_LEFT_MS late), the settle stays due; the flush
+// sends the frames and empties App.dirty, and the next tick takes the settle. Taken at once it would find the panel
+// without those frames and send them again in grays, the second pass Solid is there to spare. Only the settle's own
+// rect is asked about, but App.dirty is one rect: refreshes waiting elsewhere (a toolbar change and another beyond
+// the stroke) can span it together and hold the settle back one pass, never more. Nothing is flushed from the
+// tick. With Smooth the settle is not judged against the panel and goes out with the waiting frames as ever; a
+// settle an action forces (settle_now from Undo, a tap on the toolbar, Settings) is taken at once; and under the
+// Pages view nothing is settled at all (settle_now_in).
+fn settle_waits_for_flush(a: &App) -> bool {
+    if ink_edges() != InkEdges::Solid || rect_is_empty(a.dirty) {
+        return false;
+    }
+    let s = ed_ref(a);
+    !s.pv.open && !rect_is_empty(s.settle) && rect_overlaps(a.dirty, page_to_screen(a, s.settle))
+}
+
+// The settle with Ink edges at Solid (2.3, #320): page rect r composed on the screen, then refreshed in grays only
+// where the panel shows another level than the screen now holds (display_settle_area: the platform's record of what
+// it last gave the panel, lighter pixels as well as darker ones, with a margin), and not at all where it shows them
+// all: a solid stroke's live frames put its pixels on the panel as the page has them, so it needs no second pass.
+// Only r is judged: anything else due (the panel's own repaint, a toolbar change) goes out as it would.
+fn settle_solid(a: &mut App, r: Rect) {
+    let sr = page_to_screen(a, r);
+    if rect_is_empty(sr) {
+        return;
+    }
+    compose(a, sr);
+    let d = display_settle_area(&a.screen, sr);
+    let s = ed(a);
+    if rect_is_empty(d) {
+        s.settles_quiet += 1;
+        return;
+    }
+    s.settles_sent += 1;
+    app_invalidate(a, d, RefreshMode::Ui);
+}
+
+/// Ink edges changed (Settings > Pen, 2.3, #320), maybe over an open notebook (the quick settings' Settings): what the
+/// notebook keeps drawn under the setting before goes (its undo steps' patches, the pages kept in memory, the pages
+/// drawn ahead), and its open page is drawn again with the new one at once, before anything can keep a picture of
+/// the canvas (a kept drawing's or a preview's stamp names the setting it is written under, store.rs): as a page
+/// opens, with "Loading page..." first when it is slow and has no drawing kept under the new setting. Its card
+/// follows. With no notebook open there is nothing to do: a notebook opens with the setting in force.
+pub fn editor_ink_edges_changed(a: &mut App) {
+    let Some(s) = a.ed.as_deref_mut() else { return };
+    if !s.open {
+        return;
+    }
+    for e in s.hist.iter_mut() {
+        history_trim_patches(&mut e.h, 0);
+    }
+    page_views_clear(s);
+    cache_free(s);
+    s.thumb_dirty = true;
+    if s.page_ix().is_some() && !s.page_canvas.px.is_empty() {
+        render_page_open(a);
+    }
 }
 
 fn write_thumb_if_needed(a: &mut App) {
@@ -14461,6 +15730,17 @@ fn migrate_step(a: &mut App) {
 
 pub fn editor_tick(a: &mut App, now: u32) {
     if crate::library::library_settings_active(a) {crate::library::library_tick(a,now);touch_context(a);return;}
+    // The notebook's status bar keeps the clock too: one top-bar refresh when the minute changes, as
+    // the Library's does (library_tick). Without it the bar keeps the minute it was last drawn with.
+    // The refresh waits for the pen, over the page, the Pages view and the Graph alike (status_busy:
+    // the pen near, a stroke or a drag in progress, or the driver in pen mode). The minute is not
+    // read until then (library_app_minute stores the one it reads), so when the pen has left the
+    // refresh comes once, with the minute that is current then.
+    if !a.asleep && crate::status::status_bar_visible(a) && !status_busy(a) && crate::library::library_app_minute(a) {
+        let r=Rect::new(0,0,a.w,crate::globalui::gui_status_h());
+        compose(a,r);
+        app_invalidate(a,r,RefreshMode::Ui);
+    }
     // (the picture pick over the page: its listing, rows and hold, and the page's idle save as over any sheet; the
     // page's other work waits until it closes)
     if ed_ref(a).files.open {
@@ -14523,8 +15803,10 @@ pub fn editor_tick(a: &mut App, now: u32) {
     pb_drag_tick(a, now);
     let s = ed(a);
     // The pen gone for SETTLE_LEFT_MS (not just lifted high for a moment), or near for too long.
-    let stopped = (now.wrapping_sub(s.settle_at) as i32) >= 0 || (!s.pen_near && (now.wrapping_sub(s.pen_left) as i32) >= SETTLE_LEFT_MS);
-    if s.open && s.owner == Owner::None && !s.pinching && (!rect_is_empty(s.settle) || s.panel_stale) && stopped {
+    let stopped = now.wrapping_sub(s.settle_from) >= SETTLE_NEAR_MS || (!s.pen_near && now.wrapping_sub(s.pen_left) >= SETTLE_LEFT_MS);
+    if s.open && s.owner == Owner::None && !s.pinching && (!rect_is_empty(s.settle) || s.panel_stale) && stopped
+        && !settle_waits_for_flush(a)
+    {
         settle_now(a);
     }
     du_wear_tick(a, now);
@@ -14564,6 +15846,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
     if ed(a).open {
         sel_tick(a, now);
         widget_runtime_tick(a, now);
+        widget_input_tick(a, now);
         if ed_ref(a).owner == Owner::Widget {
             widget_tick(a, now);
         }
@@ -14796,6 +16079,9 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// The headless runner's "editor.*" keys, asked without the prefix (app_probe's contract);
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
+    if key == "quick" || key.starts_with("quick.") {
+        return crate::quick::quick_probe(a, key, out, cap);
+    }
     if a.ed.is_some() {
         if let Some(v) = sel_probe(a, key) {
             csnprintf!(out, cap, "%s", v.as_str());
@@ -15045,9 +16331,19 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
                 Ok(i) => match a.pkg.items.get(i) { Some(x) => x.id.as_str(), None => return -1 },
                 Err(_) => id,
             };
-            let Some(m) = crate::widgetpkg::widget_package_installed_manifest(id) else { return -1 };
+            let app = a.pkg.kind == crate::widgetpkgui::PkgKind::App;
+            let m = if app {
+                crate::apppkg::app_package_installed_manifest(id)
+            } else {
+                crate::widgetpkg::widget_package_installed_manifest(id)
+            };
+            let Some(m) = m else { return -1 };
             let Some(s) = m.settings.iter().find(|s| s.key == setting) else { return -1 };
-            let values = crate::widgetpkg::widget_settings_load(id, &m.settings);
+            let values = if app {
+                crate::apppkg::app_settings_load(id, &m.settings)
+            } else {
+                crate::widgetpkg::widget_settings_load(id, &m.settings)
+            };
             csnprintf!(out, cap, "%s", crate::widgetpkg::widget_setting_value(&values, &s.key, &s.default));
             return 0;
         }
@@ -15091,6 +16387,8 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // that differs, "X Y" (a panel drawn over a sheet, the Find sheet's keyboard or the Links bar shows here).
         // A pixel that differs by 64 at most is not one: a frame's slanted edge drawn again over itself is blended
         // with its own pixels (never by more than a quarter of the range), and a layer redrawn in place does that.
+        // The status bar's rows are left out: its Wi-Fi and battery are hardware state that refreshes on its own,
+        // so a first draw before the battery is known is not a layer out of place.
         // The screen is the fresh one after it, so a check says what was wrong once.
         if a.ed.is_none() || !(ed_ref(a).open && a.scr == ScreenId::Editor) {
             return -1;
@@ -15099,12 +16397,16 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         compose(a, Rect { x: 0, y: 0, w: a.w, h: a.h ,
             },
         );
-        match keep.iter().zip(a.screen.px.iter()).position(|(x, y)| x.abs_diff(*y) > 64) {
+        let stride = a.screen.stride.max(1) as usize;
+        let bar = gui_status_h().max(0) as usize;
+        match keep
+            .iter()
+            .zip(a.screen.px.iter())
+            .enumerate()
+            .find(|(i, (x, y))| i / stride >= bar && x.abs_diff(**y) > 64)
+        {
             None => csnprintf!(out, cap, "%s", "ok"),
-            Some(i) => {
-                let stride = a.screen.stride.max(1) as usize;
-                csnprintf!(out, cap, "%d %d", (i % stride) as i32, (i / stride) as i32)
-            }
+            Some((i, _)) => csnprintf!(out, cap, "%d %d", (i % stride) as i32, (i / stride) as i32),
         };
         return 0;
     }
@@ -15193,6 +16495,12 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // The strip: 0, or new while it is up for a new link, redraw for the card's Redraw the area.
         let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
         csnprintf!(out, cap, "%s", if !on { "0" } else if s.lm.redraw.is_some() { "redraw" } else { "new" });
+    } else if key == "strip_clear" {
+        // While the strip is up: 1 when it stays off the toolbar (strip_rect), 0 when it is over it; empty
+        // with no strip. A script's check that holds whatever shape the toolbar takes (#364).
+        let on = s.open && (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso);
+        let clear = rect_is_empty(s.panel) || !rect_overlaps(s.lm.strip, s.panel);
+        csnprintf!(out, cap, "%s", if !on { "" } else if clear { "1" } else { "0" });
     } else if key == "quicksize" {
         // The quick sizes card: the tool's name while it is up, 0 closed.
         if s.open && s.qs.open {
@@ -15593,6 +16901,10 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
     } else if key == "undo_patched" {
         // Undos and redos that swapped a patch back instead of drawing the region again.
         csnprintf!(out, cap, "%u", s.undo_patched);
+    } else if key == "settles_sent" || key == "settles_quiet" {
+        // With Ink edges at Solid: the settles after writing that sent a grayscale refresh, and those that sent none,
+        // the panel showing already what the page holds (settle_solid).
+        csnprintf!(out, cap, "%u", if key == "settles_sent" { s.settles_sent } else { s.settles_quiet });
     } else if key == "live_matches_render" {
         // The open page drawn afresh, pixel for pixel what drawing, erasing and undoing left in the
         // page canvas: 1 when they are the same.
@@ -16126,6 +17438,51 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A frame's input waits while a sheet or the peek is over the frames and while the Kindle sleeps: no PRESS is
+    /// made, no turn taken and no pass drawn for a contact on its body (widget_input_tick), and all go on after.
+    #[test]
+    fn a_frames_input_waits_while_a_sheet_is_up_or_the_kindle_sleeps() {
+        static DEF: crate::widgets::WidgetDef = crate::widgets::WidgetDef {
+            id: "test.waits",
+            name: "Waits",
+            icon: IconKind::None,
+            default_w: 400.0,
+            default_h: 300.0,
+            min_w: 400.0,
+            min_h: 300.0,
+            max_w: 400.0,
+            max_h: 300.0,
+            resizable: false,
+            version: "",
+            author: "",
+            description: "",
+        };
+        let mut a = app(1860, 2480, 1860, 2480);
+        ed(&mut a).open = true;
+        let mut f = crate::widgets::WidgetFrame::new(&DEF);
+        // (no module to load: the frame's recogniser and pace alone)
+        f.runtime_error = Some(String::new());
+        f.input.pointer.down(10, 10, 0, -1, 1000, 59, false);
+        ed(&mut a).widgets.frames.push(f);
+        let undecided = |a: &App| ed_ref(a).widgets.frames[0].input.pointer.undecided();
+        ed(&mut a).widgets_open = true;
+        widget_input_tick(&mut a, 1000 + HOLD_MS);
+        assert!(undecided(&a), "no PRESS under a sheet");
+        ed(&mut a).widgets_open = false;
+        ed(&mut a).peek.active = true;
+        widget_input_tick(&mut a, 1000 + HOLD_MS);
+        assert!(undecided(&a), "nor under the peek");
+        ed(&mut a).peek.active = false;
+        a.asleep = true;
+        widget_input_tick(&mut a, 1000 + HOLD_MS);
+        assert!(undecided(&a), "nor while the Kindle sleeps");
+        a.asleep = false;
+        widget_input_tick(&mut a, 1000 + HOLD_MS);
+        assert!(!undecided(&a), "the PRESS once nothing is over the frames");
+        ed(&mut a).widgets.frames.clear();
+        canvas_free(&mut a.screen);
+    }
+
     /// The quick sizes card is a sheet in every check that asks whether something is in front, and Live view's fast
     /// ink never previews a pen contact on it (the card keeps the clock corner, as the long-press card does).
     #[test]
@@ -16263,13 +17620,18 @@ mod tests {
         assert!(rect_is_empty(editor_live_panel(&a)));
     }
     fn fshape_app() -> App {
+        fshape_app_of(1000, 1400)
+    }
+    // The same on a w x h screen with pages of its size (1860 x 2480 is the simulated panel's: what a settle with Ink
+    // edges at Solid compares the screen with).
+    fn fshape_app_of(w: i32, h: i32) -> App {
         #[cfg(feature = "sim")]
         {
             // Allocate the simulator's presented buffer without opening a window or script.
             let (mut w, mut h) = (0, 0);
             crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
         }
-        let mut a = app(1000, 1400, 1000, 1400);
+        let mut a = app(w, h, w, h);
         a.scr = ScreenId::Editor;
         a.settings.status_on = false;
         a.settings.status_mode = 2;
@@ -16284,15 +17646,153 @@ mod tests {
         s.nb.page_ids = vec![1, 2];
         for pid in [1, 2] {
             let i = s.entry_for(pid).unwrap();
-            s.hist[i].page = Some(page_new(1000, 1400, PAPER_BLANK));
+            s.hist[i].page = Some(page_new(w, h, PAPER_BLANK));
         }
         s.page = Some(1);
-        assert_eq!(canvas_init(&mut s.page_canvas, 1000, 1400), 0);
+        assert_eq!(canvas_init(&mut s.page_canvas, w, h), 0);
         render_page_full(&mut a);
         view_reset(&mut a);
         compose_all(&mut a, RefreshMode::Ui);
         app_flush(&mut a);
         a
+    }
+
+    // A ballpoint line from (x0, y) to (x1, y) on the open page and the pen's leaving, all at time t: the events of
+    // one batch, as the loop hands them over when it comes to them late.
+    #[cfg(feature = "sim")]
+    fn solid_line_in_one_batch(a: &mut App, x0: f32, x1: f32, y: f32, t: u32) {
+        line_in_one_batch(a, TOOL_BALLPOINT, x0, x1, y, t);
+    }
+    // The same with tool `tool`.
+    #[cfg(feature = "sim")]
+    fn line_in_one_batch(a: &mut App, tool: ToolKind, x0: f32, x1: f32, y: f32, t: u32) {
+        tool_params_default(tool, &mut a.settings.tools[tool.0 as usize]);
+        a.settings.current_tool = tool;
+        a.settings.draw_tool = tool;
+        let mut ev = InEvent { type_: InType::PenDown, x: x0, y, pressure: 0.6, t_ms: t, ..Default::default() };
+        editor_event(a, &ev);
+        ev.type_ = InType::PenMove;
+        for k in 1..=20 {
+            ev.x = x0 + (x1 - x0) * k as f32 / 20.0;
+            editor_event(a, &ev);
+        }
+        ev.type_ = InType::PenUp;
+        app_pen_feedback_end(a);
+        editor_event(a, &ev);
+        ev.type_ = InType::PenLeave;
+        ev.pressure = 0.0;
+        editor_event(a, &ev);
+    }
+
+    // Ink edges at Solid (#320): the pause's settle follows the flush of the stroke's own live frames. The loop
+    // handles a batch of input, ticks, then flushes. When it comes to a stroke and the pen's leaving SETTLE_LEFT_MS
+    // late, the tick of that pass finds the settle due while the stroke's frames still wait for the flush: it leaves
+    // the settle due, the flush puts the frames on the panel, and the next tick settles with nothing to send. Taken
+    // in the first tick the settle compares the screen with a panel that was not given the frames, and sends them
+    // again in grays. A refresh waiting elsewhere on the screen holds no settle back, and with Smooth the settle
+    // goes out with the frames in one refresh as ever.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn the_solid_settle_waits_for_the_flush_of_the_strokes_own_frames() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let mut a = fshape_app_of(1860, 2480);
+        let counts = |a: &App| (ed_ref(a).settles_quiet, ed_ref(a).settles_sent);
+        let t = now_ms();
+        let late = t.wrapping_add(SETTLE_LEFT_MS + 250);
+        a.last_input = late; // (the batch was just handled: none of the tick's idle work is due)
+        solid_line_in_one_batch(&mut a, 400.0, 1000.0, 900.0, t);
+        assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), 1);
+        let frames = a.dirty;
+        assert!(!rect_is_empty(frames) && a.dirty_mode == RefreshMode::Fast, "the stroke's frames wait for the flush");
+        // the tick of the batch's own pass, late: the settle is due and stays so
+        editor_tick(&mut a, late);
+        assert!(!rect_is_empty(ed_ref(&a).settle), "the settle waits");
+        assert_eq!(counts(&a), (0, 0));
+        assert_eq!((a.dirty, a.dirty_mode), (frames, RefreshMode::Fast), "the tick adds nothing to the frames' refresh");
+        app_flush(&mut a);
+        assert!(rect_is_empty(a.dirty));
+        // the next pass: the panel shows the stroke, the settle sends nothing for it
+        editor_tick(&mut a, late.wrapping_add(30));
+        assert!(rect_is_empty(ed_ref(&a).settle));
+        assert_eq!(counts(&a), (1, 0), "a solid stroke settles with nothing sent");
+        app_flush(&mut a);
+        // a refresh waiting elsewhere on the screen is not the stroke's: the settle is taken in that very tick
+        let t = now_ms();
+        solid_line_in_one_batch(&mut a, 400.0, 1000.0, 1200.0, t);
+        app_flush(&mut a);
+        app_invalidate(&mut a, Rect::new(100, 2000, 300, 100), RefreshMode::Ui);
+        editor_tick(&mut a, t.wrapping_add(SETTLE_LEFT_MS + 250));
+        assert!(rect_is_empty(ed_ref(&a).settle));
+        assert_eq!(counts(&a), (2, 0));
+        app_flush(&mut a);
+        // Smooth: the settle goes out with the frames that wait, one grayscale refresh
+        drop(_solid);
+        let t = now_ms();
+        solid_line_in_one_batch(&mut a, 400.0, 1000.0, 1500.0, t);
+        assert_eq!(a.dirty_mode, RefreshMode::Fast);
+        editor_tick(&mut a, t.wrapping_add(SETTLE_LEFT_MS + 250));
+        assert!(rect_is_empty(ed_ref(&a).settle));
+        assert!(!rect_is_empty(a.dirty) && a.dirty_mode == RefreshMode::Ui);
+        assert_eq!(counts(&a), (2, 0));
+    }
+
+    // Ink edges at Solid with the hint of a refresh nobody asked for (display_unasked, app.rs app_flush_in): the hint
+    // goes only with its own present. A pause's settle that sends nothing, here taken one pass late after the
+    // stroke's frames were flushed (settle_waits_for_flush), says nothing to the display: a pressed look sent
+    // straight to it afterwards (app_press_feedback) goes without the hint, as does the next flush's refresh. A
+    // settle that left the word said would have the platform take it with the next present that is not the
+    // flush's (a pressed look, the status bar's own refresh), on a platform that takes it with mem::take.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_quiet_solid_settle_leaves_no_hint_set() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let mut a = fshape_app_of(1860, 2480);
+        let unasked = || crate::sim_sdl::display_probe_read("display.unasked");
+        let _ = unasked();
+        let t = now_ms();
+        let late = t.wrapping_add(SETTLE_LEFT_MS + 250);
+        a.last_input = late;
+        solid_line_in_one_batch(&mut a, 400.0, 1000.0, 900.0, t);
+        editor_tick(&mut a, late);
+        assert!(!rect_is_empty(ed_ref(&a).settle), "the settle waits for the stroke's frames");
+        app_flush(&mut a);
+        editor_tick(&mut a, late.wrapping_add(30));
+        assert_eq!((ed_ref(&a).settles_quiet, ed_ref(&a).settles_sent), (1, 0), "a solid stroke settles with nothing sent");
+        assert!(rect_is_empty(a.dirty));
+        app_flush(&mut a);
+        crate::app::app_press_feedback(&mut a, Rect::new(100, 2000, 200, 100));
+        assert_eq!(unasked().as_deref(), Some("0"), "a pressed look after the quiet settle");
+        app_invalidate(&mut a, Rect::new(100, 1500, 300, 100), RefreshMode::Ui);
+        app_flush(&mut a);
+        assert_eq!(unasked().as_deref(), Some("0"), "the next refresh");
+    }
+
+    // Ink edges at Solid: a pause's settle that sends is a refresh asked for (settle_solid: app_invalidate), so it
+    // goes without the hint, alone or with a widget frame's timed redraw that waited beside it (one present, the hint
+    // cleared). A pencil word: Solid leaves the pencil soft, so its settle sends its grays.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_solid_settle_that_sends_goes_without_the_hint() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        let mut a = fshape_app_of(1860, 2480);
+        let unasked = || crate::sim_sdl::display_probe_read("display.unasked");
+        let counts = |a: &App| (ed_ref(a).settles_quiet, ed_ref(a).settles_sent);
+        for (k, widget) in [false, true].into_iter().enumerate() {
+            let t = now_ms();
+            line_in_one_batch(&mut a, TOOL_PENCIL, 400.0, 1000.0, 900.0 + 300.0 * k as f32, t);
+            app_flush(&mut a);
+            let _ = unasked();
+            if widget {
+                crate::app::app_invalidate_unasked(&mut a, Rect::new(100, 2000, 300, 100));
+                assert!(a.dirty_unasked);
+            }
+            a.last_input = t.wrapping_add(SETTLE_LEFT_MS + 250); // (none of the tick's idle work is due)
+            editor_tick(&mut a, t.wrapping_add(SETTLE_LEFT_MS + 250));
+            assert_eq!(counts(&a), (0, k as u32 + 1), "widget {widget}: the pencil's settle sends");
+            assert!(!a.dirty_unasked && a.dirty_mode == RefreshMode::Ui, "widget {widget}: asked for");
+            app_flush(&mut a);
+            assert_eq!(unasked().as_deref(), Some("0"), "widget {widget}: the settle's present goes without the hint");
+        }
     }
 
     #[test]
@@ -16644,6 +18144,457 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // A notebook's page on the simulated panel's 1860 x 2480 screen with its bar drawn over it, composed and on the
+    // panel, with the refreshes read so far.
+    #[cfg(feature = "sim")]
+    fn bar_app() -> App {
+        let mut a = fshape_app_of(1860, 2480);
+        a.settings.status_on = true;
+        a.settings.status_in_notebooks = true;
+        crate::globalui::gui_status_shown(true);
+        compose_all(&mut a, RefreshMode::Full);
+        app_flush(&mut a);
+        let _ = bar_presents();
+        a
+    }
+    #[cfg(feature = "sim")]
+    fn bar_presents() -> String {
+        crate::sim_sdl::display_probe_read("display.presents").unwrap_or_default()
+    }
+    // The rects of the refreshes of one kind ("fast", "ui") in a display.presents answer.
+    #[cfg(feature = "sim")]
+    fn presents_of(p: &str, kind: &str) -> Vec<Rect> {
+        let head = format!("{kind} ");
+        p.split(", ")
+            .filter_map(|e| e.strip_prefix(head.as_str()))
+            .map(|e| {
+                let n: Vec<i32> = e.split(' ').map(|v| v.parse().unwrap()).collect();
+                Rect::new(n[0], n[1], n[2], n[3])
+            })
+            .collect()
+    }
+    #[cfg(feature = "sim")]
+    fn screen_px(a: &App, x: i32, y: i32) -> u8 {
+        a.screen.px[(y * a.screen.stride + x) as usize]
+    }
+    // The screen's pixels in r, row by row.
+    #[cfg(feature = "sim")]
+    fn screen_rect(a: &App, r: Rect) -> Vec<u8> {
+        (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| screen_px(a, x, y)).collect()
+    }
+    // The dark pixels (under 17) of the screen in r.
+    #[cfg(feature = "sim")]
+    fn screen_dark(a: &App, r: Rect) -> usize {
+        screen_rect(a, r).iter().filter(|&&v| v < 17).count()
+    }
+
+    // A notebook's bar is see-through over its page (#337: drawn with no background): a stroke written
+    // in the bar's rows goes into the page there, its live frames reach the bar's rows as they do anywhere on the page,
+    // and the screen shows its ink there between the bar's items, which stay as they were.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn ink_written_under_the_bar_shows_through_it_live_and_after() {
+        let mut a = bar_app();
+        let bar = gui_status_h();
+        let strip = Rect::new(0, 0, 1860, bar);
+        let groups = editor_bar_groups(&a).expect("the bar drawn");
+        let left = screen_rect(&a, groups.left);
+        assert!(screen_dark(&a, groups.left) > 100, "the time and the date");
+        // (the pixels under 128: the bar's items, and the ink, which a live frame draws in grays at its edges)
+        let inked = |a: &App, r: Rect| screen_rect(a, r).iter().filter(|&&v| v < 128).count();
+        let before = inked(&a, strip);
+        assert_eq!(inked(&a, Rect::new(790, 0, 500, bar)), 0, "nothing of the bar's between its groups");
+        tool_params_default(TOOL_BALLPOINT, &mut a.settings.tools[TOOL_BALLPOINT.0 as usize]);
+        a.settings.current_tool = TOOL_BALLPOINT;
+        a.settings.draw_tool = TOOL_BALLPOINT;
+        let strokes = ed_ref(&a).open_page().unwrap().strokes.len();
+        // a zigzag from inside the bar's rows down across its lower edge and up again, between its two groups, each
+        // move flushed as the main loop does
+        let t = now_ms();
+        let mut ev = InEvent { type_: InType::PenDown, x: 800.0, y: 20.0, pressure: 0.6, t_ms: t, ..Default::default() };
+        editor_event(&mut a, &ev);
+        app_flush(&mut a);
+        let mut fast = presents_of(&bar_presents(), "fast");
+        ev.type_ = InType::PenMove;
+        for k in 1..=24 {
+            ev.x = 800.0 + 20.0 * k as f32;
+            ev.y = if k % 2 == 1 { bar as f32 + 40.0 } else { 15.0 };
+            ev.t_ms = t + 8 * k;
+            editor_event(&mut a, &ev);
+            app_flush(&mut a);
+            fast.extend(presents_of(&bar_presents(), "fast"));
+        }
+        ev.type_ = InType::PenUp;
+        app_pen_feedback_end(&mut a);
+        editor_event(&mut a, &ev);
+        app_flush(&mut a);
+        fast.extend(presents_of(&bar_presents(), "fast"));
+        // its live frames in the bar's rows, nothing cut at the bar
+        assert!(fast.iter().any(|r| r.y < 20), "{fast:?}");
+        // the stroke in the page, its points in the bar's rows where they were written
+        let s = ed_ref(&a);
+        let page = s.open_page().unwrap();
+        assert_eq!(page.strokes.len(), strokes + 1);
+        let top = page.strokes.last().unwrap().pts.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+        assert!((top - s.oy) * s.zoom < 25.0, "written at the top of the screen: {top}");
+        // the ink shows in the bar's rows; the time and the date stand as they were
+        assert!(inked(&a, strip) > before + 1000, "{} {before}", inked(&a, strip));
+        assert!(inked(&a, Rect::new(790, 0, 500, bar)) > 1000, "the zigzag in the bar's rows");
+        assert_eq!(screen_rect(&a, groups.left), left);
+    }
+
+    // A tap on a notebook's bar hides it, and a tap on the top strip brings it back (status.rs status_toggle); the
+    // choice is saved (settings.ini status_on), as the owner asked ("make the status bar save the previous setting
+    // on/off when in notebooks"): the next notebook opened, this one opened again and a restart keep it. Settings >
+    // Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on while a tap has the bar hidden, and
+    // turning it off brings the bar back; turned on, it hides the bar too, and a tap that brings the bar back then
+    // turns that row off. Hidden, the page has the bar's rows.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn a_tap_on_the_bar_hides_or_shows_it_saved_for_every_notebook() {
+        let root = std::env::temp_dir().join(format!("grimoire-bar-tap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let mut nb = NotebookInfo::default();
+        assert_eq!(store_create("Under the bar", "", PAPER_BLANK, &mut nb), 0);
+        let mut other = NotebookInfo::default();
+        assert_eq!(store_create("Another", "", PAPER_BLANK, &mut other), 0);
+        let (mut w, mut h) = (0, 0);
+        crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
+        let mut a = app(1860, 2480, 1860, 2480);
+        settings_default(&mut a.settings);
+        assert!(a.settings.status_on && a.settings.status_in_notebooks, "on by default");
+        crate::globalui::gui_status_shown(a.settings.status_on);
+        a.scr = ScreenId::Editor;
+        nav_init(&mut ed(&mut a).nav);
+        editor_open_notebook(&mut a, nb.id.as_str());
+        assert!(ed_ref(&a).open);
+        compose_all(&mut a, RefreshMode::Full);
+        app_flush(&mut a);
+        let visible = |a: &App| crate::status::status_bar_visible(a);
+        let time = editor_bar_groups(&a).expect("the bar drawn").left;
+        // what settings.ini holds, as a restart reads it
+        let saved = || {
+            let mut t = Settings::default();
+            assert_eq!(settings_load(&mut t), 0);
+            (t.status_on, t.status_in_notebooks)
+        };
+        assert!(visible(&a) && screen_dark(&a, time) > 100);
+        // a tap hides it, the page in its rows; saved
+        crate::status::status_toggle(&mut a);
+        app_flush(&mut a);
+        assert!(!visible(&a) && editor_bar_groups(&a).is_none());
+        assert_eq!(screen_dark(&a, time), 0);
+        assert!(!a.settings.status_on && a.settings.status_in_notebooks);
+        assert_eq!(saved(), (false, true));
+        // another brings it back, and saves that
+        crate::status::status_toggle(&mut a);
+        app_flush(&mut a);
+        assert!(visible(&a) && screen_dark(&a, time) > 100);
+        assert_eq!(saved(), (true, true));
+        // hidden, then this notebook opened again, another notebook, and a restart: still hidden
+        crate::status::status_toggle(&mut a);
+        assert!(!visible(&a));
+        editor_open_notebook(&mut a, nb.id.as_str());
+        assert!(!visible(&a));
+        editor_open_notebook(&mut a, other.id.as_str());
+        assert!(ed_ref(&a).open && !visible(&a));
+        assert_eq!(settings_load(&mut a.settings), 0);
+        editor_open_notebook(&mut a, nb.id.as_str());
+        assert!(!visible(&a));
+        // Settings > Sleep & Clock > Status bar's "Hide status bar inside Notebooks" is on then: a tap on that row
+        // turns it off, and the bar is back, saved
+        let mut m = crate::dispmenu::DispMenu::default();
+        let mut tap_row = |a: &mut App| {
+            crate::dispmenu::dispmenu_open_statusbar(&mut m, a);
+            crate::dispmenu::dispmenu_draw(&mut m, a);
+            let (x, y) = crate::dispmenu::dispmenu_control_point(&m, "notebooks").expect("the row");
+            let mut d = RECT_EMPTY;
+            crate::dispmenu::dispmenu_pointer(&mut m, a, 0, x, y, 1, &mut d);
+            crate::dispmenu::dispmenu_pointer(&mut m, a, 2, x, y, 2, &mut d);
+        };
+        tap_row(&mut a);
+        assert!(a.settings.status_on && a.settings.status_in_notebooks && visible(&a), "the row's tap brought the bar back");
+        assert_eq!(saved(), (true, true));
+        // the row turned on hides it, through a reopen
+        tap_row(&mut a);
+        assert!(!a.settings.status_in_notebooks && !visible(&a), "the row's tap hid the bar");
+        editor_open_notebook(&mut a, nb.id.as_str());
+        assert!(!visible(&a));
+        // and a tap brings it back then, turning the row off
+        crate::status::status_toggle(&mut a);
+        assert!(visible(&a) && a.settings.status_on && a.settings.status_in_notebooks);
+        assert_eq!(saved(), (true, true));
+        ed(&mut a).info_dirty = false;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A notebook of portrait pages (1860 x 2480) on the simulated panel, upright or turned sideways (2480 x 1860), its
+    // page shown whole sideways or not (`fit`, settings.ini landscape_fit), the small bar shown with a battery at 87%,
+    // Bluetooth off and Wi-Fi on at its right end, `pins` pens pinned, the toolbar where a turn puts it (beside a
+    // fitted page on the right, at row 220 held so it fits: row 41 with a pin sideways), composed and on the panel,
+    // the refreshes read so far.
+    #[cfg(feature = "sim")]
+    fn bar_notebook(sideways: bool, fit: bool, pins: i32) -> App {
+        let (mut w, mut h) = (0, 0);
+        crate::sim_sdl::display_set_orientation(if sideways { 1 } else { 0 }, &mut w, &mut h);
+        let mut a = app(w, h, 1860, 2480);
+        a.scr = ScreenId::Editor;
+        a.settings.status_on = true;
+        a.settings.status_in_notebooks = true;
+        a.settings.landscape_fit = fit;
+        a.settings.gestures = true;
+        a.settings.hints |= HINT_FSHAPE | HINT_QUICK_SIZE;
+        a.settings.hints |= HINT_BAR_MASK << HINT_BAR_SHIFT;
+        a.settings.npins = pins;
+        for i in 0..pins as usize {
+            a.settings.pins[i] = TOOL_HIGHLIGHTER;
+        }
+        gesturemap_defaults(&mut a.gestures);
+        crate::globalui::gui_status_shown(true);
+        crate::globalui::gui_status_style(0, false);
+        crate::globalui::gui_status_items_for_test(Some((87, Some(false), Some(true))));
+        let s = ed(&mut a);
+        nav_init(&mut s.nav);
+        s.open = true;
+        s.nb.page_ids = vec![1, 2];
+        for pid in [1, 2] {
+            let i = s.entry_for(pid).unwrap();
+            s.hist[i].page = Some(page_new(1860, 2480, PAPER_BLANK));
+        }
+        s.page = Some(1);
+        assert_eq!(canvas_init(&mut s.page_canvas, 1860, 2480), 0);
+        render_page_full(&mut a);
+        view_reset(&mut a);
+        fit_panel_to(&a.settings, a.h);
+        let x = landscape_panel_slot(&a, false).unwrap_or(a.w - pw() - ui_px(28.0));
+        ed(&mut a).panel = panel_rect_at(&a, x, ui_px(220.0));
+        compose_all(&mut a, RefreshMode::Full);
+        app_flush(&mut a);
+        let _ = bar_presents();
+        a
+    }
+
+    // A finger's tap at (x, y) through the whole app (quick.rs's top strip first, then the screen), flushed.
+    #[cfg(feature = "sim")]
+    fn finger_tap(a: &mut App, x: f32, y: f32, t: u32) {
+        crate::app::app_event(a, &InEvent { type_: InType::TouchDown, x, y, t_ms: t, k_ms: t, ..Default::default() });
+        crate::app::app_event(a, &InEvent { type_: InType::TouchUp, x, y, t_ms: t + 60, k_ms: t + 60, ..Default::default() });
+        app_flush(a);
+    }
+
+    // The toolbar stands above a notebook's bar (#337, the owner: "the toolbar must be above" it): with a pinned pen's
+    // taller toolbar from row 41 and with the toolbar dragged to row 0, upright and sideways (the page shown whole or
+    // across the screen), the whole toolbar shows in the bar's rows, as it does with the bar hidden, and the bar's
+    // groups show beside it; mid drag over the time and the date, which keep their place until the lift, the toolbar
+    // is drawn over them, never they over it. Its button there shows its press whole, and takes a finger (through the
+    // top strip's rule, quick.rs: a notebook's control keeps its contact) and the pen, writing nothing; the tool picker
+    // it opens takes the pen in the bar's rows too.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn the_toolbar_stands_above_the_bar_and_takes_a_finger_and_the_pen_there() {
+        for (sideways, fit) in [(false, true), (true, true), (true, false)] {
+            for (pins, y) in [(1, 41), (0, 0)] {
+                let at = format!("sideways {sideways} fit {fit} pins {pins} row {y}");
+                let mut a = bar_notebook(sideways, fit, pins);
+                let bar = gui_status_h();
+                let x = ed_ref(&a).panel.x;
+                move_panel_to(&mut a, x, y, RefreshMode::Ui);
+                compose_all(&mut a, RefreshMode::Ui);
+                app_flush(&mut a);
+                let p = ed_ref(&a).panel;
+                assert_eq!(p.y, y, "{at}");
+                // the whole toolbar in the bar's rows, as with the bar hidden
+                let shown_or_hidden = |a: &mut App, r: Rect| {
+                    let shown = screen_rect(a, r);
+                    a.settings.status_on = false;
+                    compose_all(a, RefreshMode::Ui);
+                    app_flush(a);
+                    let hidden = screen_rect(a, r);
+                    a.settings.status_on = true;
+                    compose_all(a, RefreshMode::Ui);
+                    app_flush(a);
+                    let _ = bar_presents();
+                    (shown, hidden)
+                };
+                let inner = rect_intersect(Rect::new(p.x + 4, p.y, p.w - 8, p.h), Rect::new(0, 0, a.w, bar));
+                let (shown, hidden) = shown_or_hidden(&mut a, inner);
+                assert!(shown == hidden, "{at}: the toolbar drawn whole over the bar's rows");
+                // the bar's groups beside it, clear of it
+                let g = editor_bar_groups(&a).expect("the bar drawn");
+                assert!(screen_dark(&a, g.left) > 100 && screen_dark(&a, g.right) > 100, "{at}: both groups {g:?}");
+                let near = rect_inflate(p, crate::globalui::gui_gap());
+                assert!(g.boxes().iter().all(|b| !rect_overlaps(near, *b)), "{at}: the groups clear of it: {g:?}");
+                // mid drag over the time and the date: the toolbar over them
+                if y == 0 {
+                    let q = panel_rect_at(&a, g.left.x + 20, y);
+                    let s = ed(&mut a);
+                    s.dragging = true;
+                    s.drag_start_rect = p;
+                    s.panel = q;
+                    assert!(rect_overlaps(q, g.left) && editor_bar_groups(&a) == Some(g), "{at}: {q:?} {g:?}");
+                    compose_all(&mut a, RefreshMode::Ui);
+                    app_flush(&mut a);
+                    let inner = rect_intersect(Rect::new(q.x + 4, q.y, q.w - 8, q.h), Rect::new(0, 0, a.w, bar));
+                    let (shown, hidden) = shown_or_hidden(&mut a, inner);
+                    assert!(shown == hidden, "{at}: mid drag, the toolbar drawn whole over the time and the date");
+                    assert!(screen_dark(&a, rect_intersect(g.left, Rect::new(0, 0, q.x, bar))) > 0, "{at}: the time beside it");
+                    let s = ed(&mut a);
+                    s.dragging = false;
+                    s.panel = p;
+                    compose_all(&mut a, RefreshMode::Ui);
+                    app_flush(&mut a);
+                    let _ = bar_presents();
+                }
+                // its collapse button, in the bar's rows
+                let (cx, cy) = (p.x..p.x + p.w)
+                    .flat_map(|x| (y..bar).map(move |y| (x, y)))
+                    .find(|&(x, y)| panel_hit_at(ed_ref(&a), x as f32, y as f32).is_some_and(|h| h.id == P_COLLAPSE))
+                    .map(|(x, y)| (x + 20, (y + bar) / 2))
+                    .expect("the collapse button in the bar's rows");
+                let hit = panel_hit_at(ed_ref(&a), cx as f32, cy as f32).unwrap();
+                assert_eq!(hit.id, P_COLLAPSE, "{at}");
+                // a finger: its press shows whole, and its tap collapses the toolbar
+                let t = now_ms();
+                crate::app::app_event(&mut a, &InEvent { type_: InType::TouchDown, x: cx as f32, y: cy as f32, t_ms: t, k_ms: t, ..Default::default() });
+                assert_eq!(presents_of(&bar_presents(), "fast"), vec![hit.r], "{at}: the press look");
+                crate::app::app_event(&mut a, &InEvent { type_: InType::TouchUp, x: cx as f32, y: cy as f32, t_ms: t + 60, k_ms: t + 60, ..Default::default() });
+                app_flush(&mut a);
+                assert!(ed_ref(&a).collapsed, "{at}: a finger collapsed it");
+                assert!(crate::status::status_bar_visible(&a), "{at}: the bar left as it was");
+                // expanded again by a finger on its box, then the pen on the collapse button
+                let b = ed_ref(&a).panel;
+                finger_tap(&mut a, (b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32, t + 400);
+                assert!(!ed_ref(&a).collapsed, "{at}: expanded");
+                let strokes = ed_ref(&a).open_page().unwrap().strokes.len();
+                pen_event(&mut a, InType::PenDown, false, cx as f32, cy as f32, t + 800);
+                pen_event(&mut a, InType::PenUp, false, cx as f32, cy as f32, t + 840);
+                app_flush(&mut a);
+                assert!(ed_ref(&a).collapsed, "{at}: the pen collapsed it");
+                assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), strokes, "{at}: no ink");
+                // expanded again: the tool picker it opens, where its top is in the bar's rows, takes the pen there
+                let b = ed_ref(&a).panel;
+                finger_tap(&mut a, (b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32, t + 1200);
+                assert!(!ed_ref(&a).collapsed, "{at}: expanded");
+                open_tools(&mut a);
+                app_flush(&mut a);
+                let (tool, pin) = (a.settings.current_tool, ed_ref(&a).pin_mode);
+                let in_bar = ed_ref(&a).tools_hits.h.iter().find(|h| h.r.y + 8 < bar).map(|h| (h.r.x + h.r.w / 2, (h.r.y.max(0) + bar) / 2));
+                assert!(in_bar.is_some() || y > 0 || sideways, "{at}: upright from row 0, the picker reaches the bar's rows");
+                if let Some((mx, my)) = in_bar {
+                    pen_event(&mut a, InType::PenDown, false, mx as f32, my as f32, t + 1600);
+                    pen_event(&mut a, InType::PenUp, false, mx as f32, my as f32, t + 1640);
+                    app_flush(&mut a);
+                    let s = ed_ref(&a);
+                    assert!((s.tools_open, a.settings.current_tool, s.pin_mode) != (true, tool, pin), "{at}: the picker's control pressed");
+                    assert_eq!(s.open_page().unwrap().strokes.len(), strokes, "{at}: no ink");
+                }
+                crate::globalui::gui_status_items_for_test(None);
+            }
+        }
+    }
+
+    // The bar's groups stand clear of the toolbar and of the popups it opens (#337): put down in the bar's rows near
+    // Wi-Fi, Bluetooth and the battery (a pinned pen's toolbar from row 41, the toolbar at row 0; upright, sideways with
+    // the page across the screen, zoomed in sideways in the top right corner), the toolbar has that group step aside,
+    // whole, gui_gap clear of it, nothing of it left where it was, its old and new place refreshed in grays with the
+    // toolbar's; the tool picker opened over the group leaves it out while it is up (nothing of it beside the picker),
+    // and back whole once it closes; with the pen near that waits until the pen leaves; the toolbar put away from both
+    // groups has it back home. The panel holds what the screen holds after each step.
+    #[cfg(feature = "sim")]
+    #[test]
+    fn the_bars_groups_step_aside_from_the_toolbar_and_a_popup_over_one_leaves_it_out() {
+        let g = crate::globalui::gui_gap();
+        let all = |a: &mut App| crate::sim_sdl::display_stale_read(a, &format!("display.stale.0.0.{}.{}", a.w, a.h));
+        let mut held = 0;
+        for (sideways, fit, pins, y, zoom) in [(false, true, 1, 41, 1.0), (false, true, 0, 0, 1.0), (true, false, 1, 41, 1.0), (true, true, 0, 0, 1.9)] {
+            let at = format!("sideways {sideways} fit {fit} pins {pins} row {y} zoom {zoom}");
+            let mut a = bar_notebook(sideways, fit, pins);
+            if zoom != 1.0 {
+                ed(&mut a).zoom = zoom;
+                view_clamp(&mut a);
+                compose_all(&mut a, RefreshMode::Ui);
+                app_flush(&mut a);
+                let _ = bar_presents();
+            }
+            let bar = gui_status_h();
+            let (lw, rw) = crate::globalui::gui_status_group_widths();
+            let home = crate::globalui::StatusGroups { left: Rect::new(50, 0, lw, bar), right: Rect::new(a.w - 50 - rw, 0, rw, bar) };
+            // (as it starts: a pinned pen's toolbar sideways stands from row 41 already)
+            let start = editor_bar_groups(&a).unwrap();
+            let ink = (screen_dark(&a, start.left), screen_dark(&a, start.right));
+            assert!(ink.0 > 100 && ink.1 > 100, "{at}: {ink:?}");
+            // put down at the top right
+            let x = if zoom != 1.0 { a.w } else { ed_ref(&a).panel.x };
+            let before = ed_ref(&a).panel;
+            move_panel_to(&mut a, x, y, RefreshMode::Ui);
+            app_flush(&mut a);
+            let p = ed_ref(&a).panel;
+            assert_eq!(p.y, y, "{at}");
+            let moved = editor_bar_groups(&a).unwrap();
+            assert_eq!(moved.left, home.left, "{at}");
+            assert_eq!(moved.right, Rect::new(p.x - g - rw, 0, rw, bar), "{at}");
+            assert_eq!((screen_dark(&a, moved.left), screen_dark(&a, moved.right)), ink, "{at}: whole");
+            let end = moved.right.x + moved.right.w;
+            assert_eq!(screen_dark(&a, Rect::new(end, 0, p.x - end, bar)), 0, "{at}: nothing between it and the toolbar");
+            if p.x + p.w < a.w {
+                assert_eq!(screen_dark(&a, Rect::new(p.x + p.w, 0, a.w - p.x - p.w, bar)), 0, "{at}: nothing right of it");
+            }
+            // (the toolbar's old and new place and the group's old and new place in one grays refresh)
+            let presents = bar_presents();
+            let trail = rect_union(before, p);
+            let want = if start == moved { trail } else { rect_union(trail, rect_union(start.right, moved.right)) };
+            assert_eq!(presents, format!("ui {} {} {} {}", want.x, want.y, want.w, want.h), "{at}");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+            // the tool picker over the group: left out while it is up
+            open_tools(&mut a);
+            app_flush(&mut a);
+            let tr = ed_ref(&a).tools_rect;
+            if rect_overlaps(tr, moved.right) {
+                let open = editor_bar_groups(&a).unwrap();
+                assert_eq!((open.left, open.right), (moved.left, RECT_EMPTY), "{at}");
+                let beside: usize = rect_subtract(moved.right, &[tr]).into_iter().map(|r| screen_dark(&a, r)).sum();
+                assert_eq!(beside, 0, "{at}: nothing of it beside the picker {tr:?}");
+                assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+            } else {
+                assert!(sideways, "{at}: upright the picker opens over the group: {tr:?} {moved:?}");
+            }
+            close_tools(&mut a);
+            app_flush(&mut a);
+            assert_eq!(editor_bar_groups(&a), Some(moved), "{at}");
+            assert_eq!(screen_dark(&a, moved.right), ink.1, "{at}: back whole");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+            // with the pen near (status_busy, as the minute) the groups wait: the picker opened over the group leaves
+            // it as it was beside the picker until the pen leaves, and then it goes, in a grays refresh (where some of
+            // the group stands beside the picker)
+            let beside = |a: &App| -> usize { rect_subtract(moved.right, &[tr]).into_iter().map(|r| screen_dark(a, r)).sum() };
+            if rect_overlaps(tr, moved.right) && beside(&a) > 0 {
+                held += 1;
+                crate::status::status_pen(&InEvent { type_: InType::PenHover, ..Default::default() });
+                open_tools(&mut a);
+                app_flush(&mut a);
+                assert!(beside(&a) > 0, "{at}: held while the pen is near");
+                let _ = bar_presents();
+                crate::status::status_pen(&InEvent { type_: InType::PenLeave, ..Default::default() });
+                app_flush(&mut a);
+                assert_eq!(beside(&a), 0, "{at}: gone once the pen left");
+                assert!(bar_presents().starts_with("ui "), "{at}");
+                assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+                close_tools(&mut a);
+                app_flush(&mut a);
+            }
+            // put away from both groups: home again
+            move_panel_to(&mut a, p.x - 700, y, RefreshMode::Ui);
+            app_flush(&mut a);
+            assert_eq!(editor_bar_groups(&a), Some(home), "{at}");
+            assert_eq!(screen_dark(&a, home.right), ink.1, "{at}");
+            assert_eq!(all(&mut a).as_deref(), Some("0"), "{at}");
+            let _ = bar_presents();
+            crate::globalui::gui_status_items_for_test(None);
+        }
+        assert!(held > 0, "the pen's hold seen");
+    }
+
     fn fshape_event(a: &mut App, type_: InType, x: f32, y: f32, t_ms: u32) {
         editor_event(a, &InEvent { type_, x, y, t_ms, k_ms: t_ms, ..Default::default() });
     }
@@ -16811,6 +18762,7 @@ mod tests {
         assert_eq!(gesturemap_set(&mut a.gestures, pb_key(PenBtn::Button, PenKind::Drag), SHORTCUT_ZOOM_IN), 0);
         app_gestures_sync(&mut a);
         let ink = ed_ref(&a).page_canvas.px.clone();
+        let zoom = ed_ref(&a).zoom;
         let ev = InEvent { type_: InType::PenDown, side_button: true, x: 500.0, y: 700.0, ..Default::default() };
         let mut style = LiveStyle::default();
         editor_live_style(&a, &ev, &mut style);
@@ -16820,9 +18772,9 @@ mod tests {
         pen_event(&mut a, InType::PenDown, true, 500.0, 700.0, 1020);
         assert_eq!(ed_ref(&a).owner, Owner::PenDrag);
         assert!(editor_pen_not_ink(&a));
-        assert_eq!(ed_ref(&a).zoom, 1.25);
+        assert!((ed_ref(&a).zoom - zoom * 1.25).abs() < 1e-6);
         pen_event(&mut a, InType::PenMove, true, 600.0, 800.0, 1220);
-        assert_eq!(ed_ref(&a).zoom, 1.25);
+        assert!((ed_ref(&a).zoom - zoom * 1.25).abs() < 1e-6);
         // Letting the button go swallows the rest of this contact too.
         pen_event(&mut a, InType::PenButton, false, 600.0, 800.0, 1230);
         assert_eq!(ed_ref(&a).owner, Owner::PenDrag);
@@ -17018,6 +18970,19 @@ mod tests {
     #[test]
     fn blit_canvas_matches_reference_and_fast_blit_aligns() {
         fn ref_blit(screen: &mut Canvas, pc: &Canvas, zoom: f32, ox: f32, oy: f32, r: Rect) {
+            // At exactly 100% on whole pixels each screen pixel is the page's own pixel, or the desk off the
+            // page (a page a little smaller than the screen rests so: page_near_view).
+            if zoom == 1.0 && ox == ox.trunc() && oy == oy.trunc() {
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        let (px, py) = (x + ox as i32, y + oy as i32);
+                        let on = (0..pc.w).contains(&px) && (0..pc.h).contains(&py);
+                        screen.px[y as usize * screen.stride as usize + x as usize] =
+                            if on { pc.px[py as usize * pc.stride as usize + px as usize] } else { 205 };
+                    }
+                }
+                return;
+            }
             let mut ix = vec![0i32; r.w as usize];
             let mut wx = vec![0u8; r.w as usize];
             for i in 0..r.w {
@@ -17085,7 +19050,707 @@ mod tests {
             if zoom == 1.0 && ox == 0.0 && oy == 0.0 {
                 assert_eq!(fast.px, pc.px);
             }
+            // At 100% on whole pixels the fast preview and the grays' blit draw the same pixels, the desk too.
+            if zoom == 1.0 {
+                assert_eq!(fast.px, got.px, "fast and bilinear differ at zoom={zoom} ox={ox} oy={oy}");
+            }
         }
+    }
+
+    // Ink edges at Solid (#320) in a view that is not 1:1: a solid stroke changes screen pixels only to black, and
+    // leaves every other one as it was over its paper (gray rules, the paper's own black), so its live frames hold
+    // only black on the panel and the settle finds nothing to send. Without blit_solid_edges the bilinear blend
+    // puts grays on screen beside the ink.
+    #[test]
+    fn solid_ink_on_a_scaled_view_is_black_or_what_was_there() {
+        let (w, h) = (64, 48);
+        let mut paper = Canvas::default();
+        assert_eq!(canvas_init(&mut paper, w, h), 0);
+        for y in 0..h {
+            for x in 0..w {
+                paper.px[(y * w + x) as usize] = if y % 6 == 0 { 200 } else if x == 50 && y < 12 { 0 } else { 255 };
+            }
+        }
+        let mut page = paper.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if (x - y - 8).abs() <= 2 || (x - 40) * (x - 40) + (y - 30) * (y - 30) <= 4 || (x == 20 && y == 40) {
+                    page.px[(y * w + x) as usize] = 0;
+                }
+            }
+        }
+        let cases = [(0.5f32, -32.0f32, -24.0f32), (0.75, -10.5, -5.25), (1.0, 0.5, 0.25), (1.33, 10.3, 6.7), (2.3, 20.1, 15.9), (4.0, 3.0, 2.0)];
+        for (zoom, ox, oy) in cases {
+            let r = Rect::new(0, 0, w, h);
+            let blank = || {
+                let mut c = Canvas::default();
+                assert_eq!(canvas_init(&mut c, w, h), 0);
+                c
+            };
+            let (mut before, mut plain_before, mut after, mut plain_after) = (blank(), blank(), blank(), blank());
+            blit_canvas(&mut plain_before, &paper, zoom, ox, oy, r);
+            blit_canvas(&mut before, &paper, zoom, ox, oy, r);
+            blit_solid_edges(&mut before, &paper, Some((&paper.px, paper.stride)), zoom, ox, oy, r);
+            // (no solid ink: blit_canvas's bytes, the paper's own black blended as ever)
+            assert_eq!(before.px, plain_before.px, "zoom {zoom}: a page with no solid ink");
+            blit_canvas(&mut plain_after, &page, zoom, ox, oy, r);
+            blit_canvas(&mut after, &page, zoom, ox, oy, r);
+            blit_solid_edges(&mut after, &page, Some((&paper.px, paper.stride)), zoom, ox, oy, r);
+            let mut black = 0;
+            for i in 0..after.px.len() {
+                assert!(after.px[i] == before.px[i] || after.px[i] == 0, "zoom {zoom}: pixel {i} is {} over {}", after.px[i], before.px[i]);
+                black += (after.px[i] == 0 && before.px[i] != 0) as u32;
+            }
+            assert!(black > 20, "zoom {zoom}: the ink shows ({black} px)");
+            let grays = (0..after.px.len()).filter(|&i| plain_after.px[i] != before.px[i] && plain_after.px[i] != 0).count();
+            assert!(grays > 0, "zoom {zoom}: the bilinear blend alone gives grays");
+        }
+    }
+
+    // Solid strokes, made up: black bands, bars, dots and single pixels across a page canvas, put only where the page
+    // holds its paper alone (`paper`, of row stride `stride`), so that nothing else lies under them, as Ink edges at
+    // Solid leaves the solid pens' strokes on a page. The pixels made black.
+    fn solid_marks(pc: &mut Canvas, paper: &[u8], stride: i32) -> usize {
+        let (w, h) = (pc.w, pc.h);
+        let mut n = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let bands = (x - y - w / 8).abs() <= 2 || (x + y - h).abs() <= 1;
+                let bars = (y % 97 == 40 && x % 200 < 150) || (x % 131 == 60 && y % 180 < 120) || ((100..104).contains(&(y % 211)) && x % 300 < 90);
+                let dots = (x % 53 - 20).pow(2) + (y % 67 - 30).pow(2) <= 5 || (x % 89 == 7 && y % 71 == 9);
+                let i = (y * pc.stride + x) as usize;
+                if (bands || bars || dots) && pc.px[i] == paper[(y * stride + x) as usize] && pc.px[i] != 0 {
+                    pc.px[i] = 0;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    // A view at Ink edges at Solid of a page whose solid marks lie only where it held its paper alone (solid_marks),
+    // other ink beside them, against `without` (the same view of the page without the marks, which is there the
+    // view's pixel with the stroke absent) and `plain` (the view of the page with the marks and no rule): every pixel
+    // is black, or `without`, or `plain` where that is darker (beside other ink, the view's own pixel), and none is
+    // lighter than `without`. Counted: the pixels left as `plain` beside the ink, and those where `plain` alone would
+    // have been lighter than `without`.
+    fn solid_over_marks(after: &[u8], without: &[u8], plain: &[u8], what: &str) -> (u32, u32) {
+        let (mut kept, mut lighter) = (0, 0);
+        for i in 0..after.len() {
+            let (a, b, p) = (after[i], without[i], plain[i]);
+            assert!(a <= b && (a == 0 || a == b || a == p), "{what}: pixel {i} is {a}, without the marks {b}, the view's own {p}");
+            kept += (a != 0 && a != b) as u32;
+            lighter += (a == b && p > b) as u32;
+        }
+        (kept, lighter)
+    }
+
+    // Ink edges at Solid (#320) in a view #308 rules (a paper of rulings below 100%, to half): a solid stroke changes
+    // screen pixels only to black where nothing but paper is beside it, and every such pixel is what blit_canvas_ruled
+    // draws of the page without that stroke, the rulings drawn at the screen's scale beside the ink and under its edge.
+    // Beside other ink a pixel is the ruled view's own where that is darker, and never lighter than the page without
+    // the stroke (solid_over_marks); here the ruled view's own is the lighter one at some pixels (its sampling takes
+    // the stroke's 0 as the gray of the other ink beside it). With no solid ink the bytes are blit_canvas_ruled's, and
+    // a rect drawn in parts is the rect drawn whole. The pixels made black are the ones the sampled view makes black
+    // (one rule, solid_px). Without the rule the ruled view gives the stroke a gray rim; with the sampled view's pass
+    // run over it instead, a pixel beside the ink would hold a blend of the page's paper where the view drew a ruling
+    // whole.
+    #[test]
+    fn solid_ink_on_a_ruled_view_is_black_or_the_view_without_it() {
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (pw, ph, sw, sh) = (620, 830, 640, 520);
+        let whole = Rect::new(0, 0, sw, sh);
+        let cases = [
+            // the whole page, the desk around it
+            (PAPER_SEYES, 0.5f32, -330.0f32, -105.0f32),
+            (PAPER_WIDE, 0.56, -200.25, 400.0),
+            (PAPER_MEDIUM, 0.62, 12.3, 100.7),
+            // the fitted page sideways on the Kindle, and on a screen of another shape
+            (PAPER_SEYES, 0.75, -116.5, 30.5),
+            (PAPER_GRID, 0.75, -8.5, 61.25),
+            (PAPER_CORNELL, 1920.0 / 2480.0, -100.0, 0.0),
+            (PAPER_MUSIC, 0.9, 3.3, 310.0),
+            (PAPER_SEYES, 0.97, -4.0, 290.0),
+        ];
+        let mut lighters = 0;
+        for (k, zoom, ox, oy) in cases {
+            let canvas = |w: i32, h: i32| {
+                let mut c = Canvas::default();
+                assert_eq!(canvas_init(&mut c, w, h), 0);
+                c
+            };
+            let mut paper = canvas(pw, ph);
+            paper_render(&mut paper, k, Rect::new(0, 0, pw, ph), 300.0);
+            // the page without the solid strokes: its paper, and other ink (grays, and a pixel lighter than its paper)
+            let mut free = paper.clone();
+            scatter_ink(&mut free, 500, 11 + k.0);
+            assert!(!free.px.iter().zip(&paper.px).any(|(&p, &q)| p == 0 && q != 0), "no solid ink yet");
+            let mut page = free.clone();
+            assert!(solid_marks(&mut page, &paper.px, paper.stride) > 2000);
+            let ruled = |pc: &Canvas, solid: bool, parts: &[Rect]| {
+                let mut c = canvas(sw, sh);
+                c.px.fill(77);
+                for &r in parts {
+                    blit_canvas_ruled(&mut c, pc, &paper.px, paper.stride, k, 300.0, zoom, ox, oy, r, solid);
+                }
+                c.px
+            };
+            let before = ruled(&free, false, &[whole]);
+            assert!(ruled(&free, true, &[whole]) == before, "paper {} zoom {zoom}: a page with no solid ink", k.0);
+            let plain = ruled(&page, false, &[whole]);
+            let after = ruled(&page, true, &[whole]);
+            let (kept, lighter) = solid_over_marks(&after, &before, &plain, &format!("paper {} zoom {zoom}", k.0));
+            let black = (0..after.len()).filter(|&i| after[i] == 0 && before[i] != 0).count();
+            assert!(black > 500, "paper {} zoom {zoom}: the ink shows ({black} px)", k.0);
+            assert!(kept > 0, "paper {} zoom {zoom}: beside other ink the view's own pixel stays ({kept} px)", k.0);
+            lighters += lighter;
+            let grays = (0..after.len()).filter(|&i| plain[i] != before[i] && plain[i] != 0).count();
+            assert!(grays > 0, "paper {} zoom {zoom}: sampled over the paper alone, the ink has a gray rim", k.0);
+            // in parts, as a pen's dabs and the settle draw it again
+            let mut parts = vec![];
+            for y in (0..sh).step_by(61) {
+                for x in (0..sw).step_by(97) {
+                    parts.push(rect_intersect(Rect::new(x, y, 97, 61), whole));
+                }
+            }
+            assert!(ruled(&page, true, &parts) == after, "paper {} zoom {zoom}: in parts", k.0);
+            // the sampled view of the same page: the same pixels black, and beside the ink a blend of the page's
+            // paper, which is not the ruled view's paper wherever a ruling is near
+            let sampled = |pc: &Canvas| {
+                let mut c = canvas(sw, sh);
+                blit_canvas(&mut c, pc, zoom, ox, oy, whole);
+                blit_solid_edges(&mut c, pc, Some((&paper.px, paper.stride)), zoom, ox, oy, whole);
+                c.px
+            };
+            let (sampled_before, sampled_after) = (sampled(&free), sampled(&page));
+            let mut blends = 0;
+            for i in 0..after.len() {
+                if before[i] != 0 && sampled_before[i] != 0 {
+                    assert_eq!(after[i] == 0, sampled_after[i] == 0, "paper {} zoom {zoom}: pixel {i} black in one view only", k.0);
+                }
+                // (a pixel at the ink's edge, not black: the sampled pass's answer for it against the ruled view's)
+                blends += (plain[i] != before[i] && after[i] != 0 && sampled_after[i] != before[i]) as u32;
+            }
+            assert!(blends > 0, "paper {} zoom {zoom}: the sampled pass would not give the ruled view's pixels", k.0);
+        }
+        assert!(lighters > 0, "the ruled view's own pixel beside the ink is lighter than without it somewhere ({lighters} px)");
+    }
+
+    // A 640 x 420 page for the scaled view's tests: a paper with gray rules and black of its own (a block, and two
+    // 1 px lines through the other ink below, as a PDF page's text or a picture template's lines lie under a
+    // highlight); on it other ink (a highlight band, pencil shading, charcoal, a marker and a ballpoint given grain)
+    // and solid strokes through all of it (a ballpoint from light to full pressure, a fineliner, a fountain pen, a
+    // marker, a calligraphy diagonal, a dot, and a word along the highlight, the pencil and the charcoal). Drawn with
+    // Ink edges at Solid as the pen writes: `solid` the solid strokes, `other_first` the other ink under them or over
+    // them.
+    fn scaled_view_paper() -> Canvas {
+        let (w, h) = (640, 420);
+        let mut paper = Canvas::default();
+        assert_eq!(canvas_init(&mut paper, w, h), 0);
+        for y in 0..h {
+            for x in 0..w {
+                let block = (560..600).contains(&x) && (30..70).contains(&y);
+                let line = (y == 104 && (40..600).contains(&x)) || (x == 500 && (80..400).contains(&y));
+                paper.px[(y * paper.stride + x) as usize] =
+                    if block || line { 0 } else if y % 60 == 28 || y % 60 == 29 { 119 } else { 255 };
+            }
+        }
+        paper
+    }
+    fn scaled_view_page(paper: &Canvas, solid: bool, other: bool, other_first: bool) -> Canvas {
+        const DPI: f32 = 300.0;
+        let prm = |t: ToolKind, grain: Option<f32>| {
+            let mut p = ToolParams::default();
+            tool_params_default(t, &mut p);
+            if let Some(g) = grain {
+                p.grain = g;
+            }
+            p
+        };
+        // a path from (x0, y0) to (x1, y1), swaying `sway` px to either side
+        let path = |t: ToolKind, p: &ToolParams, seed: u32, (x0, y0): (f32, f32), (x1, y1): (f32, f32), sway: f32, pressure: f32| {
+            let mut s = stroke_new(t, p, seed);
+            stroke_mark_tip(&mut s);
+            let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt().max(1.0);
+            let n = (len / 4.0) as usize + 2;
+            for k in 0..n {
+                let f = k as f32 / (n - 1) as f32;
+                let off = sway * (f * 28.0).sin();
+                let q = PenSample { x: x0 + (x1 - x0) * f - (y1 - y0) / len * off, y: y0 + (y1 - y0) * f + (x1 - x0) / len * off,
+                    pressure, t_ms: k as u32 * 7, ..Default::default() };
+                stroke_append(&mut s, &q, DPI);
+            }
+            s
+        };
+        let mut others: Vec<Box<Stroke>> = Vec::new();
+        others.push(path(TOOL_HIGHLIGHTER, &prm(TOOL_HIGHLIGHTER, None), 11, (40.0, 100.0), (600.0, 100.0), 0.0, 0.8));
+        for k in 0..12 {
+            others.push(path(TOOL_PENCIL, &prm(TOOL_PENCIL, None), 40 + k, (40.0, 172.0 + 4.0 * k as f32), (600.0, 174.0 + 4.0 * k as f32), 0.0, 0.8));
+        }
+        for k in 0..5 {
+            others.push(path(TOOL_CHARCOAL, &prm(TOOL_CHARCOAL, None), 70 + k, (40.0, 250.0 + 5.0 * k as f32), (600.0, 251.0 + 5.0 * k as f32), 0.0, 0.9));
+        }
+        others.push(path(TOOL_MARKER, &prm(TOOL_MARKER, Some(1.0)), 80, (40.0, 330.0), (600.0, 330.0), 0.0, 0.8));
+        others.push(path(TOOL_BALLPOINT, &prm(TOOL_BALLPOINT, Some(0.5)), 81, (40.0, 356.0), (600.0, 358.0), 0.0, 0.9));
+        let mut solids: Vec<Box<Stroke>> = Vec::new();
+        for (i, (t, pressure)) in [(TOOL_BALLPOINT, 0.1f32), (TOOL_BALLPOINT, 0.3), (TOOL_BALLPOINT, 0.6), (TOOL_BALLPOINT, 1.0),
+            (TOOL_FINELINER, 0.6), (TOOL_FOUNTAIN, 0.6), (TOOL_MARKER, 0.6)].into_iter().enumerate()
+        {
+            let x = 80.0 + 60.0 * i as f32;
+            solids.push(path(t, &prm(t, None), 100 + i as u32, (x, 50.0), (x + 9.0, 392.0), 7.0, pressure));
+        }
+        solids.push(path(TOOL_CALLIGRAPHY, &prm(TOOL_CALLIGRAPHY, None), 120, (60.0, 60.0), (604.0, 384.0), 0.0, 0.7));
+        solids.push(path(TOOL_BALLPOINT, &prm(TOOL_BALLPOINT, None), 121, (520.4, 101.6), (521.9, 101.6), 0.0, 0.7));
+        for (k, y) in [100.0f32, 192.0, 262.0].into_iter().enumerate() {
+            solids.push(path(TOOL_BALLPOINT, &prm(TOOL_BALLPOINT, None), 130 + k as u32, (60.0, y), (540.0, y + 2.0), 9.0, 0.6));
+        }
+        for s in solids.iter().chain(&others) {
+            assert_eq!(ink_edges_as(InkEdges::Solid, || stroke_solid(s, stroke_tip(s))), s.seed >= 100, "the rule for stroke {}", s.seed);
+        }
+        let mut page = paper.clone();
+        let mut order: Vec<&Stroke> = Vec::new();
+        for first in [true, false] {
+            if other && first == other_first {
+                order.extend(others.iter().map(|s| &**s));
+            }
+            if solid && first != other_first {
+                order.extend(solids.iter().map(|s| &**s));
+            }
+        }
+        ink_edges_as(InkEdges::Solid, || {
+            for s in order {
+                let mut b = BrushState::default();
+                stroke_brush_begin(&mut b, s, DPI, None, 0, 0, 0);
+                for q in &s.pts {
+                    brush_add(&mut b, &mut page, q);
+                }
+            }
+        });
+        page
+    }
+    // Ten views of that page on a 640 x 420 screen: (zoom, ox, oy). Sideways and fitted, a notebook of
+    // another size either way, 1:1 panned half a pixel, sideways at the width, three pinches, the page smaller than
+    // the view (the desk around it), and the page's right bottom corner.
+    const SCALED_VIEWS: [(f32, f32, f32); 10] = [
+        (0.75, -20.333334, 0.0),
+        (0.9366, -3.2, -1.1),
+        (1.0677, 4.7, 2.3),
+        (1.0, 0.5, 0.5),
+        (1.3333334, 0.0, 12.0),
+        (2.0, 31.5, 20.25),
+        (2.37, 100.2, 40.6),
+        (4.0, 180.0, 150.0),
+        (0.5, -320.0, -210.0),
+        (3.1, 490.0, 320.0),
+    ];
+    // What blit_view puts on screen for page canvas pc at Solid in a view that is not 1:1 (`pass` false: blit_canvas
+    // alone).
+    fn scaled_view(pc: &Canvas, paper: &Canvas, (zoom, ox, oy): (f32, f32, f32), pass: bool) -> Canvas {
+        let mut sc = Canvas::default();
+        assert_eq!(canvas_init(&mut sc, 640, 420), 0);
+        let r = Rect::new(0, 0, 640, 420);
+        blit_canvas(&mut sc, pc, zoom, ox, oy, r);
+        if pass {
+            blit_solid_edges(&mut sc, pc, Some((&paper.px, paper.stride)), zoom, ox, oy, r);
+        }
+        sc
+    }
+    // The four page pixels (their index in pc and their weight) that blit_canvas blends for screen pixel sx, sy of
+    // that view; on the desk, none with any weight.
+    fn scaled_four((zoom, ox, oy): (f32, f32, f32), sx: i32, sy: i32, pc: &Canvas) -> [(usize, u32); 4] {
+        let fx = (sx as f32 + 0.5) / zoom + ox - 0.5;
+        let fy = (sy as f32 + 0.5) / zoom + oy - 0.5;
+        let (px, py) = (fx.floor() as i32, fy.floor() as i32);
+        if px < -1 || px >= pc.w || py < -1 || py >= pc.h {
+            return [(0, 0); 4];
+        }
+        let wx = ((fx - px as f32) * 255.0) as u8 as u32;
+        let wy = ((fy - py as f32) * 255.0) as u32;
+        let at = |x: i32, y: i32| (clampi(y, 0, pc.h - 1) * pc.stride + clampi(x, 0, pc.w - 1)) as usize;
+        [
+            (at(px, py), (255 - wx) * (255 - wy)),
+            (at(px + 1, py), wx * (255 - wy)),
+            (at(px, py + 1), (255 - wx) * wy),
+            (at(px + 1, py + 1), wx * wy),
+        ]
+    }
+
+    // Ink edges at Solid (#320) in a view that is not 1:1, where a solid stroke crosses or lies beside other ink,
+    // drawn before it or after it: no screen pixel is lighter than the same view of the page without the solid
+    // strokes, and none is darker unless it is black or what blit_canvas's blend gives. One kind of pixel is the
+    // paper's own instead: where the stroke's own pixels cover other ink and the four page pixels show nothing but
+    // the ink and paper beside them (the page does not keep what a stroke covers). Away from the paper's own black
+    // that is a few pixels of a view. The paper's own black counts as its paper, and other ink over it leaves it
+    // black, so where a stroke meets a black line of the paper under a highlight or pencil there are more of them
+    // (on this page 101 to 769 a view): they are counted apart. Over paper alone every pixel is black or the
+    // paper's. Taking each ink pixel as its paper whatever lies beside it puts a pale outline along the stroke over
+    // pencil, charcoal or a highlight instead (lighter than the view without the stroke, by up to 7 of the panel's
+    // 16 levels).
+    #[test]
+    fn solid_ink_on_a_scaled_view_never_lightens_other_ink() {
+        let paper = scaled_view_paper();
+        let under = scaled_view_page(&paper, false, true, true);
+        // (the other ink here never reaches black, so a view of it has no solid ink for the pass to find)
+        assert!((0..under.px.len()).all(|i| under.px[i] != 0 || paper.px[i] == 0));
+        let alone = scaled_view_page(&paper, true, false, true);
+        for view in SCALED_VIEWS {
+            let (zoom, ox, oy) = view;
+            let paper_view = scaled_view(&paper, &paper, view, false);
+            let before = scaled_view(&under, &paper, view, true);
+            assert_eq!(before.px, scaled_view(&under, &paper, view, false).px, "zoom {zoom}: a page with no solid ink");
+            let on_paper = scaled_view(&alone, &paper, view, true);
+            for i in 0..on_paper.px.len() {
+                assert!(on_paper.px[i] == 0 || on_paper.px[i] == paper_view.px[i], "zoom {zoom} at {ox} {oy}, over paper alone: pixel {i} is {} over {}", on_paper.px[i], paper_view.px[i]);
+            }
+            for other_first in [true, false] {
+                let page = scaled_view_page(&paper, true, true, other_first);
+                // (the page itself: a solid stroke changes pixels only to black, and other ink over it leaves its black)
+                for i in 0..page.px.len() {
+                    assert!(page.px[i] == under.px[i] || page.px[i] == 0, "the page, other ink first {other_first}: pixel {i} is {} over {}", page.px[i], under.px[i]);
+                }
+                let plain = scaled_view(&page, &paper, view, false);
+                let after = scaled_view(&page, &paper, view, true);
+                let (mut black, mut kept, mut covered, mut covered_by_black) = (0, 0, 0, 0);
+                for i in 0..after.px.len() {
+                    let (a, b) = (after.px[i], before.px[i]);
+                    if a > b {
+                        assert!(a == paper_view.px[i], "zoom {zoom} at {ox} {oy}, other ink first {other_first}: pixel {i} is {a}, lighter than {b} without the strokes (the paper there is {})", paper_view.px[i]);
+                        let (sx, sy) = (i as i32 % after.stride, i as i32 / after.stride);
+                        if scaled_four(view, sx, sy, &paper).iter().any(|&(j, wt)| wt != 0 && paper.px[j] == 0) {
+                            covered_by_black += 1;
+                        } else {
+                            covered += 1;
+                        }
+                    }
+                    assert!(a >= b || a == 0 || a == plain.px[i], "zoom {zoom} at {ox} {oy}, other ink first {other_first}: pixel {i} is {a}, darker than {b} and not blit_canvas's {}", plain.px[i]);
+                    black += (a == 0 && b != 0) as u32;
+                    kept += (a != 0 && a < b) as u32;
+                }
+                assert!(black > 300, "zoom {zoom}: the ink shows ({black} px)");
+                assert!(kept > 50, "zoom {zoom}: beside other ink the blend stays ({kept} px)");
+                assert!(covered < 100, "zoom {zoom}, other ink first {other_first}: {covered} of {} pixels are the paper's over a covered speck", after.px.len());
+                assert!(covered_by_black < 1000, "zoom {zoom}, other ink first {other_first}: {covered_by_black} pixels beside the paper's own black are the paper's over covered ink");
+            }
+        }
+    }
+
+    // The scaled view's rule at Solid written out pixel by pixel (editor.rs blit_solid_edges), on the page above at
+    // its ten views. With W the weight of the solid ink (0 where the page's paper is not) among a screen pixel's four
+    // page pixels: blit_canvas's value where W is 0; black where W is half the whole weight or more; blit_canvas's
+    // value where W is less and one of the four with any weight is other ink; else the paper's own. Black from any
+    // weight would widen every stroke by a screen pixel a side; black only at the whole weight would thin it.
+    #[test]
+    fn solid_ink_on_a_scaled_view_is_black_from_half_the_weight() {
+        let paper = scaled_view_paper();
+        let (w, h) = (paper.w, paper.h);
+        for other_first in [true, false] {
+            let page = scaled_view_page(&paper, true, true, other_first);
+            for view in SCALED_VIEWS {
+                let (zoom, ox, oy) = view;
+                let plain = scaled_view(&page, &paper, view, false);
+                let paper_view = scaled_view(&paper, &paper, view, false);
+                let got = scaled_view(&page, &paper, view, true);
+                let (mut black, mut papers, mut kept) = (0, 0, 0);
+                for sy in 0..got.h {
+                    let fy = (sy as f32 + 0.5) / zoom + oy - 0.5;
+                    let py = fy.floor() as i32;
+                    let wy = ((fy - py as f32) * 255.0) as u32;
+                    for sx in 0..got.w {
+                        let i = (sy * got.stride + sx) as usize;
+                        let fx = (sx as f32 + 0.5) / zoom + ox - 0.5;
+                        let px = fx.floor() as i32;
+                        let wx = ((fx - px as f32) * 255.0) as u8 as u32;
+                        let want = if px < -1 || px >= w || py < -1 || py >= h {
+                            plain.px[i] // (the desk)
+                        } else {
+                            let at = |x: i32, y: i32| (clampi(y, 0, h - 1) * page.stride + clampi(x, 0, w - 1)) as usize;
+                            let four = [
+                                (at(px, py), (255 - wx) * (255 - wy)),
+                                (at(px + 1, py), wx * (255 - wy)),
+                                (at(px, py + 1), (255 - wx) * wy),
+                                (at(px + 1, py + 1), wx * wy),
+                            ];
+                            let ink = |j: usize| page.px[j] == 0 && paper.px[j] != 0;
+                            let weight: u32 = four.iter().filter(|&&(j, _)| ink(j)).map(|&(_, wt)| wt).sum();
+                            let other = four.iter().any(|&(j, wt)| wt != 0 && !ink(j) && page.px[j] != paper.px[j]);
+                            if weight == 0 {
+                                plain.px[i]
+                            } else if 2 * weight >= 255 * 255 {
+                                black += 1;
+                                0
+                            } else if other {
+                                kept += 1;
+                                plain.px[i]
+                            } else {
+                                papers += 1;
+                                paper_view.px[i]
+                            }
+                        };
+                        assert_eq!(got.px[i], want, "zoom {zoom} at {ox} {oy}, other ink first {other_first}: pixel {sx},{sy}");
+                    }
+                }
+                assert!(black > 300 && papers > 300 && kept > 50, "zoom {zoom}: black {black}, the paper's {papers}, blit_canvas's {kept}");
+            }
+        }
+    }
+
+    // The paper blit_view hands that pass is the open page's own (page_paper), at Solid in a view that is not 1:1: a
+    // solid stroke across graph paper's gray lines leaves every screen pixel black or the paper's, and a black of
+    // the paper's own (a picture's, as a PDF page or a template has: here put into the kept paper and the page, which
+    // no built-in paper has) keeps blit_canvas's edges. Handed no paper the pass takes white for it: the ink over a
+    // line then counts as white there, and the paper's black as ink. (Below 100%, to half, graph paper is drawn at
+    // the screen's scale, #308: there the paper's is that view's paper alone. A picture's paper never is, so its
+    // black is looked at in the sampled views.)
+    #[cfg(feature = "sim")]
+    #[test]
+    fn blit_view_hands_the_solid_pass_the_pages_own_paper() {
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        paper_set_panel_ppi(0.0, 300.0);
+        let (w, h) = (640, 420);
+        let mut a = fshape_app_of(w, h);
+        let prm = |t: ToolKind| {
+            let mut p = ToolParams::default();
+            tool_params_default(t, &mut p);
+            p
+        };
+        // a page of graph paper with two solid strokes down across its lines
+        let s = ed(&mut a);
+        let ip = s.page_ix().unwrap();
+        let mut page = page_new(w, h, PAPER_GRID);
+        for (k, t) in [TOOL_BALLPOINT, TOOL_MARKER].into_iter().enumerate() {
+            let mut st = stroke_new(t, &prm(t), 0x400 + k as u32);
+            for i in 0..60 {
+                let f = i as f32 / 59.0;
+                stroke_append(&mut st, &PenSample { x: 150.0 + 200.0 * k as f32 + 60.0 * f, y: 20.0 + 380.0 * f, pressure: 0.6, t_ms: i * 7, ..Default::default() }, 300.0);
+            }
+            page_add(&mut page, st);
+        }
+        let mut paper = Canvas::default();
+        assert_eq!(canvas_init(&mut paper, w, h), 0);
+        page_paper_render(&mut paper, &page, Rect::new(0, 0, w, h), 300.0);
+        assert!(paper.px.contains(&136) && paper.px.contains(&85) && !paper.px.contains(&0), "the paper has gray lines and no black");
+        s.hist[ip].page = Some(page);
+        render_page_full(&mut a);
+        let whole = Rect::new(0, 0, w, h);
+        let dpi = a.dpi;
+        let ruled_view = |zoom: f32| (RULES_MIN_ZOOM..1.0).contains(&zoom);
+        let view_of = |c: &Canvas, zoom: f32, ox: f32, oy: f32| {
+            let mut sc = Canvas::default();
+            assert_eq!(canvas_init(&mut sc, w, h), 0);
+            if ruled_view(zoom) {
+                blit_canvas_ruled(&mut sc, c, &c.px, c.stride, PAPER_GRID, dpi, zoom, ox, oy, whole, false);
+            } else {
+                blit_canvas(&mut sc, c, zoom, ox, oy, whole);
+            }
+            sc
+        };
+        let views = [(2.0f32, 100.0f32, 60.0f32), (0.75, -20.333334, 0.0), (1.3333334, 40.0, 12.0), (0.48, -100.0, -60.0)];
+        for (zoom, ox, oy) in views {
+            let s = ed(&mut a);
+            (s.zoom, s.ox, s.oy) = (zoom, ox, oy);
+            blit_view(&mut a, whole);
+            let paper_view = view_of(&paper, zoom, ox, oy);
+            let mut black = 0;
+            for i in 0..a.screen.px.len() {
+                assert!(a.screen.px[i] == 0 || a.screen.px[i] == paper_view.px[i], "zoom {zoom}: pixel {i} is {} over the paper's {}", a.screen.px[i], paper_view.px[i]);
+                black += (a.screen.px[i] == 0) as u32;
+            }
+            assert!(black > 300, "zoom {zoom}: the ink shows ({black} px)");
+        }
+        // the paper's own black: a block of it in the kept paper and on the page, clear of the strokes
+        let s = ed(&mut a);
+        assert!(s.paper.px.is_some() && (s.paper.w, s.paper.h) == (w, h), "blit_view kept the page's paper");
+        let block = Rect::new(250, 120, 60, 40);
+        let lines = paper.clone();
+        canvas_fill(&mut paper, block, 0);
+        canvas_fill(&mut s.page_canvas, block, 0);
+        s.paper.px = Some(Rc::new(paper.px.clone()));
+        for (zoom, ox, oy) in views.into_iter().filter(|v| !ruled_view(v.0)) {
+            let s = ed(&mut a);
+            (s.zoom, s.ox, s.oy) = (zoom, ox, oy);
+            blit_view(&mut a, whole);
+            let paper_view = view_of(&paper, zoom, ox, oy);
+            let lines_view = view_of(&lines, zoom, ox, oy);
+            let edges = (0..paper_view.px.len()).filter(|&i| paper_view.px[i] != 0 && paper_view.px[i] != lines_view.px[i]).count();
+            assert!(edges > 20, "zoom {zoom}: the block's edges are blended ({edges} px)");
+            for i in 0..a.screen.px.len() {
+                assert!(a.screen.px[i] == 0 || a.screen.px[i] == paper_view.px[i], "zoom {zoom}, the paper's black: pixel {i} is {} over the paper's {}", a.screen.px[i], paper_view.px[i]);
+            }
+        }
+    }
+
+    // The ruled view (#308) of the scaled view's test page above, drawn on a paper of rulings, below 100% to half,
+    // on a 640 x 420 screen: the page whole with the desk around it, fitted sideways, notebooks of other sizes, and
+    // pinches between.
+    const RULED_VIEWS: [(f32, f32, f32); 8] = [
+        (0.5, -320.0, -210.0),
+        (0.56, -100.25, -50.0),
+        (0.62, 12.3, 10.7),
+        (0.75, -20.333334, 0.0),
+        (0.774, -60.0, -40.5),
+        (0.9, 3.3, 5.0),
+        (0.9366, -3.2, -1.1),
+        (0.97, -4.0, 2.0),
+    ];
+    const RULED_PAPERS: [PaperKind; 3] = [PAPER_SEYES, PAPER_MEDIUM, PAPER_GRID];
+    fn ruled_page_paper(k: PaperKind) -> Canvas {
+        let mut paper = Canvas::default();
+        assert_eq!(canvas_init(&mut paper, 640, 420), 0);
+        paper_render(&mut paper, k, Rect::new(0, 0, 640, 420), 300.0);
+        paper
+    }
+    fn ruled_view_of(pc: &Canvas, paper: &Canvas, k: PaperKind, (zoom, ox, oy): (f32, f32, f32), solid: bool) -> Vec<u8> {
+        let mut sc = Canvas::default();
+        assert_eq!(canvas_init(&mut sc, 640, 420), 0);
+        blit_canvas_ruled(&mut sc, pc, &paper.px, paper.stride, k, 300.0, zoom, ox, oy, Rect::new(0, 0, 640, 420), solid);
+        sc.px
+    }
+    // The page with each solid stroke's black taken back to its paper: its ruled view is, pixel for pixel, what the
+    // view makes of the taps with the ink's taken as their paper.
+    fn ink_as_paper(page: &Canvas, paper: &Canvas) -> Canvas {
+        let mut u = page.clone();
+        for i in 0..u.px.len() {
+            if u.px[i] == 0 && paper.px[i] != 0 {
+                u.px[i] = paper.px[i];
+            }
+        }
+        u
+    }
+    // For screen pixel i of a view: the weight of the solid ink among its four page pixels, and whether one of them
+    // with any weight is other ink (solid_px's two questions, asked of the page and its paper).
+    fn solid_weight(view: (f32, f32, f32), i: usize, page: &Canvas, paper: &Canvas) -> (u32, bool) {
+        let (sx, sy) = (i as i32 % 640, i as i32 / 640);
+        let four = scaled_four(view, sx, sy, page);
+        let ink = |j: usize| page.px[j] == 0 && paper.px[j] != 0;
+        let weight = four.iter().filter(|&&(j, _)| ink(j)).map(|&(_, wt)| wt).sum();
+        (weight, four.iter().any(|&(j, wt)| wt != 0 && !ink(j) && page.px[j] != paper.px[j]))
+    }
+
+    // Ink edges at Solid (#320) in a view #308 rules, where a solid stroke crosses or lies beside other ink (a
+    // highlight band, pencil shading, charcoal, a marker and a pen given grain across the rulings), drawn before it or
+    // after it: beside other ink no screen pixel is lighter than the ruled view's own sampling of the page, and none
+    // is lighter than the same ruled view of the page without the solid strokes but over other ink the stroke covered
+    // (the page does not keep what a stroke covers, so the rule takes paper for it there): those are counted apart,
+    // the paper drawn where nothing but the ink and paper shows, and a few beside other ink, whose sampling the covered
+    // ink would have changed. None is darker than the view without the solid strokes unless it is black, the ruled
+    // view's own, or its value with the ink's pixels taken as their paper (the last met where a stroke covered other
+    // ink beside more of it). Over paper alone every pixel is black or the paper drawn. Writing the view without the
+    // stroke beside other ink (each ink pixel taken as its paper) puts a pale outline along the stroke over the pencil
+    // and the highlight; leaving the ruled view's own pixel there lightens other ink at some pixels.
+    #[test]
+    fn solid_ink_on_a_ruled_view_never_lightens_other_ink() {
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        for k in RULED_PAPERS {
+            let paper = ruled_page_paper(k);
+            let under = scaled_view_page(&paper, false, true, true);
+            assert!((0..under.px.len()).all(|i| under.px[i] != 0 || paper.px[i] == 0), "paper {}: the other ink never reaches black", k.0);
+            let alone = scaled_view_page(&paper, true, false, true);
+            for view in RULED_VIEWS {
+                let (zoom, ox, oy) = view;
+                let paper_view = ruled_view_of(&paper, &paper, k, view, false);
+                let before = ruled_view_of(&under, &paper, k, view, true);
+                assert!(before == ruled_view_of(&under, &paper, k, view, false), "paper {} zoom {zoom}: a page with no solid ink", k.0);
+                let on_paper = ruled_view_of(&alone, &paper, k, view, true);
+                for i in 0..on_paper.len() {
+                    assert!(on_paper[i] == 0 || on_paper[i] == paper_view[i], "paper {} zoom {zoom} at {ox} {oy}, over paper alone: pixel {i} is {} over {}", k.0, on_paper[i], paper_view[i]);
+                }
+                for other_first in [true, false] {
+                    let page = scaled_view_page(&paper, true, true, other_first);
+                    for i in 0..page.px.len() {
+                        assert!(page.px[i] == under.px[i] || page.px[i] == 0, "paper {}, the page, other ink first {other_first}: pixel {i}", k.0);
+                    }
+                    let plain = ruled_view_of(&page, &paper, k, view, false);
+                    let without = ruled_view_of(&ink_as_paper(&page, &paper), &paper, k, view, false);
+                    let after = ruled_view_of(&page, &paper, k, view, true);
+                    let what = format!("paper {} zoom {zoom} at {ox} {oy}, other ink first {other_first}", k.0);
+                    let (mut black, mut kept, mut covered, mut covered_beside) = (0, 0, 0, 0);
+                    for i in 0..after.len() {
+                        let (a, b) = (after[i], before[i]);
+                        let (weight, other) = solid_weight(view, i, &page, &paper);
+                        if weight > 0 && 2 * weight < 255 * 255 && other {
+                            assert!(a <= plain[i], "{what}: pixel {i} is {a}, beside other ink lighter than the ruled view's own {}", plain[i]);
+                        }
+                        if a > b {
+                            let (sx, sy) = (i as i32 % 640, i as i32 / 640);
+                            let over_covered = scaled_four(view, sx, sy, &page).iter().any(|&(j, wt)| wt != 0 && page.px[j] == 0 && paper.px[j] != 0 && under.px[j] != paper.px[j]);
+                            assert!(over_covered, "{what}: pixel {i} is {a}, lighter than {b} without the strokes, and no ink of its covers other ink");
+                            if other {
+                                covered_beside += 1;
+                            } else {
+                                assert!(a == paper_view[i], "{what}: pixel {i} is {a}, lighter than {b}, and not the paper drawn {}", paper_view[i]);
+                                covered += 1;
+                            }
+                        }
+                        assert!(a >= b || a == 0 || a == plain[i] || a == without[i], "{what}: pixel {i} is {a}, darker than {b} and neither the ruled view's own {} nor its value without the ink {}", plain[i], without[i]);
+                        black += (a == 0 && b != 0) as u32;
+                        kept += (a != 0 && a == plain[i] && a < b) as u32;
+                    }
+                    assert!(black > 300, "{what}: the ink shows ({black} px)");
+                    assert!(kept > 50, "{what}: beside other ink the ruled view's own pixel stays ({kept} px)");
+                    // (on this page 0 to 34 of the one kind a view, 0 to 19 of the other, at most 95 and 53 lighter;
+                    // other pages give more, and the paper drawn can be lighter by all of the covered ink's
+                    // darkness, where the view without the strokes shows that ink at its own gray over a ruling)
+                    assert!(covered < 100 && covered_beside < 100, "{what}: {covered} and {covered_beside} of {} pixels are lighter over covered ink", after.len());
+                }
+            }
+        }
+    }
+
+    // The ruled view's rule at Solid written out pixel by pixel (blit_canvas_ruled with solid_px), on the page above
+    // drawn on three papers of rulings at the eight ruled views. With W the weight of the solid ink among a screen
+    // pixel's four page pixels: the ruled view's own value where W is 0; black where W is half the whole weight or
+    // more; where W is less and one of the four with any weight is other ink, the darker of the ruled view's own value
+    // and its value with the ink's pixels taken as their paper; else the paper drawn (what the view shows there
+    // without the stroke). Each of the four kinds is met.
+    #[test]
+    fn solid_ink_on_a_ruled_view_is_black_from_half_the_weight() {
+        let _panel = paper_panel_lock();
+        paper_set_panel_ppi(0.0, 300.0);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (mut own, mut darker) = (0, 0);
+        for k in RULED_PAPERS {
+            let paper = ruled_page_paper(k);
+            for other_first in [true, false] {
+                let page = scaled_view_page(&paper, true, true, other_first);
+                let free = ink_as_paper(&page, &paper);
+                for view in RULED_VIEWS {
+                    let zoom = view.0;
+                    let plain = ruled_view_of(&page, &paper, k, view, false);
+                    let paper_view = ruled_view_of(&paper, &paper, k, view, false);
+                    let without = ruled_view_of(&free, &paper, k, view, false);
+                    let got = ruled_view_of(&page, &paper, k, view, true);
+                    let (mut black, mut papers) = (0, 0);
+                    for i in 0..got.len() {
+                        let (weight, other) = solid_weight(view, i, &page, &paper);
+                        let want = if weight == 0 {
+                            plain[i]
+                        } else if 2 * weight >= 255 * 255 {
+                            black += 1;
+                            0
+                        } else if other {
+                            own += (plain[i] < without[i]) as u32;
+                            darker += (without[i] < plain[i]) as u32;
+                            plain[i].min(without[i])
+                        } else {
+                            papers += 1;
+                            paper_view[i]
+                        };
+                        assert_eq!(got[i], want, "paper {} zoom {zoom}, other ink first {other_first}: pixel {},{}", k.0, i % 640, i / 640);
+                    }
+                    assert!(black > 300 && papers > 300, "paper {} zoom {zoom}: black {black}, the paper's {papers}", k.0);
+                }
+            }
+        }
+        // (beside other ink both of the darker of the two are met: the ruled view's own at thousands of pixels, its
+        // value without the ink where its own would be lighter at a few)
+        assert!(own > 10_000 && darker > 50, "the ruled view's own {own}, its value without the ink {darker}");
     }
 
     #[test]
@@ -17129,6 +19794,7 @@ mod tests {
     fn fshape_swipe_releases_owner_and_cleans_only_the_screen() {
         let mut a = fshape_app();
         let ink = ed_ref(&a).page_canvas.px.clone();
+        let zoom = ed_ref(&a).zoom;
         fshape_event(&mut a, InType::TouchDown, 200.0, 500.0, 1000);
         assert_eq!(ed_ref(&a).fs.state, FsState::Pending);
         for i in 1..=10 {
@@ -17139,7 +19805,7 @@ mod tests {
         assert_eq!(ed_ref(&a).owner, Owner::None);
         assert_eq!(ed_ref(&a).fs.state, FsState::Idle);
         assert!(rect_is_empty(ed_ref(&a).fs_trail));
-        assert_eq!(ed_ref(&a).zoom, 1.25);
+        assert!((ed_ref(&a).zoom - zoom * 1.25).abs() < 1e-6);
         assert_eq!(ed_ref(&a).page_canvas.px, ink);
         let mut out = String::new();
         assert_eq!(editor_probe(&mut a, "fshape.last", &mut out, 128), 0);
@@ -17206,7 +19872,9 @@ mod tests {
         assert!((s.oy + 700.0 / s.zoom - 450.0).abs() < 0.001);
         ed(&mut a).oy = 800.0;
         assert!(editor_shortcut(&mut a, SHORTCUT_SCROLL_DOWN));
-        assert_eq!((ed_ref(&a).index, ed_ref(&a).zoom, ed_ref(&a).oy), (1, 2.5, 0.0));
+        let floor = -status_reserved(&a) as f32 / 2.5;
+        assert_eq!((ed_ref(&a).index, ed_ref(&a).zoom), (1, 2.5));
+        assert!((ed_ref(&a).oy - floor).abs() < 0.001);
         // This in-memory notebook has no on-disk info file to persist between turns.
         ed(&mut a).info_dirty = false;
         assert!(editor_shortcut(&mut a, SHORTCUT_SCROLL_UP));
@@ -17258,9 +19926,10 @@ mod tests {
             }
             fshape_event(a, InType::TouchUp, 250.0, 400.0, base + 450);
         };
+        let zoom = ed_ref(&a).zoom;
         draw(&mut a, 1000);
         assert_eq!(ed_ref(&a).fs_last_kind, FS_OUT_FIRED);
-        assert_eq!(ed_ref(&a).zoom, 1.25);
+        assert!((ed_ref(&a).zoom - zoom * 1.25).abs() < 1e-6);
         bar_open(&mut a);
         draw(&mut a, 2000);
         assert!(ed_ref(&a).lb.open);
@@ -17390,7 +20059,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_corner_reserves_no_page_strip_at_any_zoom() {
+    fn status_bar_overlays_the_page_top_margin_at_every_zoom() {
         for (w, h) in [(1860, 2480), (2480, 1860)] {
             let mut a = app(w, h, 1860, 2480);
             a.scr = ScreenId::Editor;
@@ -17525,8 +20194,10 @@ mod tests {
     #[test]
     fn a_peeked_page_rests_where_the_open_page_would() {
         // The view the bar shows a page at is the one view_reset would give it as the open page, on every
-        // screen and page shape, with the whole page sideways on and off.
+        // screen and page shape, with the whole page sideways on and off; a page a little smaller than the
+        // screen (page_near_view) at 100%, centred on whole pixels, an odd number of pixels to spare or not.
         for (aw, ah, pw, ph) in [(1860, 2480, 1860, 2480), (2480, 1860, 1860, 2480), (1986, 2648, 1986, 2648), (2648, 1986, 1986, 2648), (1860, 2480, 1986, 2648), (2480, 1860, 1986, 2648), (1986, 2648, 1860, 2480),
+            (1920, 2560, 1860, 2480), (2560, 1920, 1860, 2480), (1920, 2560, 1861, 2479), (1986, 2648, 1920, 2560), (2560, 1920, 2480, 1860), (1860, 2480, 1920, 2560),
         ] {
             for fit in [false, true] {
                 let mut a = app(aw, ah, pw, ph);
@@ -17565,6 +20236,948 @@ mod tests {
         let bot = at(32, 25) * (255 - w) + at(33, 25) * w;
         assert_eq!(a.screen.px[24 * 64 + 32] as u32, (top * (255 - w) + bot * w + 32512) / 65025);
     }
+
+    #[test]
+    fn a_page_a_little_smaller_than_the_screen_is_near_it() {
+        // No larger on either axis, within 4% on both, and not the screen's own size.
+        assert!(page_near_view(1920, 2560, 1860, 2480)); // 3.1% and 3.1%
+        assert!(page_near_view(1986, 2648, 1920, 2560)); // 3.3% and 3.3%
+        assert!(page_near_view(1920, 2560, 1920, 2480)); // the screen's width, 3.1% shorter
+        assert!(page_near_view(2560, 1920, 2480, 1860)); // a sideways page on a sideways screen
+        // 96% is near, a pixel less on either axis is not
+        assert!(page_near_view(1000, 2000, 960, 1920));
+        assert!(!page_near_view(1000, 2000, 959, 1920));
+        assert!(!page_near_view(1000, 2000, 960, 1919));
+        // The screen's own size (the identity), a page larger on either axis, one further off, an upright page on
+        // a sideways screen
+        assert!(!page_near_view(1920, 2560, 1920, 2560));
+        assert!(!page_near_view(1860, 2480, 1920, 2560));
+        assert!(!page_near_view(1920, 2560, 1930, 2500));
+        assert!(!page_near_view(1986, 2648, 1860, 2480)); // 6.3%: a notebook from the other Scribe size
+        assert!(!page_near_view(1920, 2560, 1404, 1872));
+        assert!(!page_near_view(2560, 1920, 1860, 2480));
+    }
+
+    #[test]
+    fn a_page_a_little_smaller_than_the_screen_rests_at_100_percent_centred() {
+        // An 1860x2480 page on a 1920x2560 screen: 100%, not fitted at 1920/1860, with 30 px of desk at the
+        // sides and 40 at the top and bottom, whatever landscape_fit says. The least zoom is 100% (the whole
+        // page shows there), the most four times the width's fit, as for any page.
+        for fit in [false, true] {
+            let (z, zmin, zmax) = view_rest(1920, 2560, 1860, 2480, fit);
+            assert_eq!((z, zmin, zmax.to_bits()), (1.0, 1.0, ((1920.0f32 / 1860.0) * 4.0).to_bits()));
+            let mut a = app(1920, 2560, 1860, 2480);
+            a.settings.landscape_fit = fit;
+            view_reset(&mut a);
+            let s = ed_ref(&a);
+            assert_eq!((s.zoom, s.zoom_default, s.zoom_min, s.ox, s.oy, s.rest_ox), (1.0, 1.0, 1.0, -30.0, -40.0, -30.0));
+            assert!(!view_identity(&a) && !zoomed(&a));
+        }
+        let mut a = app(1920, 2560, 1860, 2480);
+        view_reset(&mut a);
+        // Screen and page are a whole-pixel shift apart: the page's own coordinates, nothing scaled.
+        let (mut x, mut y) = (0.0, 0.0);
+        to_page(ed_ref(&a), 30.0, 40.0, &mut x, &mut y);
+        assert_eq!((x, y), (0.0, 0.0));
+        to_page(ed_ref(&a), 100.5, 200.25, &mut x, &mut y);
+        assert_eq!((x, y), (70.5, 160.25));
+        assert_eq!(page_to_screen(&a, Rect::new(10, 10, 5, 5)), Rect::new(38, 48, 10, 10));
+        // Pinched in and panned: zoomed, the view inside the page.
+        let s = ed(&mut a);
+        s.zoom = 1.5;
+        s.ox = 500.0;
+        s.oy = 700.0;
+        view_clamp(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.5, 500.0, 700.0));
+        assert!(zoomed(&a));
+        // Pinched out past 100%: held there, centred, at rest again.
+        ed(&mut a).zoom = 0.5;
+        view_clamp(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.0, -30.0, -40.0));
+        assert!(!zoomed(&a));
+        // Nearly 100% snaps to it, centred on whole pixels, wherever the pinch left the offsets.
+        let s = ed(&mut a);
+        s.zoom = 1.006;
+        s.ox = 3.0;
+        s.oy = 9.5;
+        view_clamp(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.0, -30.0, -40.0));
+        assert!(!zoomed(&a));
+        // Nothing zooms past four times the width's fit.
+        ed(&mut a).zoom = 100.0;
+        view_clamp(&mut a);
+        assert_eq!(ed_ref(&a).zoom, (1920.0f32 / 1860.0) * 4.0);
+        // Fit page (view_reset) from there: at rest.
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.0, -30.0, -40.0));
+        // An odd number of pixels to spare: centred on whole pixels all the same.
+        let mut a = app(1920, 2560, 1861, 2479);
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy, s.rest_ox), (1.0, -29.0, -40.0, -29.0));
+        // A sideways page on a sideways screen a little larger: the same.
+        let mut a = app(2560, 1920, 2480, 1860);
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.0, -40.0, -30.0));
+    }
+
+    #[test]
+    fn pages_of_the_screens_size_or_further_off_rest_as_before() {
+        // The rule view_rest always had, bit for bit: the width across (sideways with fit, the whole page), the
+        // least the whole page, the most four times the width's fit.
+        let before = |aw: i32, ah: i32, pw: i32, ph: i32, fit: bool| {
+            let zmin = (aw as f32 / pw as f32).min(ah as f32 / ph as f32);
+            (if fit && aw > ah { zmin } else { aw as f32 / pw as f32 }, zmin, (aw as f32 / pw as f32) * 4.0)
+        };
+        for (aw, ah, pw, ph) in [
+            (1920, 2560, 1920, 2560), // the screen's size
+            (2560, 1920, 1860, 2480), // an upright page sideways
+            (1920, 2560, 1404, 1872), // much smaller
+            (1920, 2560, 1920, 2400), // the screen's width, 6.25% shorter
+            (1860, 2480, 1920, 2560), // a little larger
+            (1986, 2648, 1860, 2480), // the two Scribe sizes, both ways
+            (1860, 2480, 1986, 2648),
+            (1000, 2000, 959, 1920), // just past 4%
+        ] {
+            for fit in [false, true] {
+                let (z, zmin, zmax) = view_rest(aw, ah, pw, ph, fit);
+                let (bz, bzmin, bzmax) = before(aw, ah, pw, ph, fit);
+                assert_eq!((z.to_bits(), zmin.to_bits(), zmax.to_bits()), (bz.to_bits(), bzmin.to_bits(), bzmax.to_bits()), "{aw}x{ah} page {pw}x{ph} fit {fit}");
+            }
+        }
+        // A 1920x2560 page on a screen of its size: the identity, and nearly 100% snaps to it.
+        let mut a = app(1920, 2560, 1920, 2560);
+        view_reset(&mut a);
+        assert!(view_identity(&a) && !zoomed(&a));
+        ed(&mut a).zoom = 1.005;
+        view_clamp(&mut a);
+        assert!(view_identity(&a));
+        // A much smaller page fills the screen's width from its top; 100% is below its least zoom.
+        let mut a = app(1920, 2560, 1404, 1872);
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1920.0 / 1404.0, 0.0, 0.0));
+        ed(&mut a).zoom = 1.005;
+        view_clamp(&mut a);
+        assert_eq!(ed_ref(&a).zoom, ed_ref(&a).zoom_min);
+        assert!(!zoomed(&a));
+        // The screen's width, further off in height: 100% as before, centred down by half the difference.
+        let mut a = app(1920, 2560, 1920, 2400);
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1.0, 0.0, -80.0));
+        // A page a little larger: fitted, its whole width across.
+        let mut a = app(1860, 2480, 1920, 2560);
+        view_reset(&mut a);
+        let s = ed_ref(&a);
+        assert_eq!((s.zoom, s.ox, s.oy), (1860.0 / 1920.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn live_views_fast_ink_stops_at_the_pages_edge() {
+        // Live view's fast ink clips to the page's own pixels on the screen, not to a padded damage rect: an
+        // 1860x2480 page at rest on a 1920x2560 screen covers x 30..1890 and y 40..2520, and no fast ink goes into
+        // the desk around it.
+        let mut a = app(1920, 2560, 1860, 2480);
+        a.scr = ScreenId::Editor;
+        let s = ed(&mut a);
+        nav_init(&mut s.nav);
+        s.open = true;
+        s.nb.page_ids = vec![1];
+        let i = s.entry_for(1).unwrap();
+        s.hist[i].page = Some(page_new(1860, 2480, PAPER_BLANK));
+        s.page = Some(1);
+        view_reset(&mut a);
+        assert_eq!(page_to_screen(&a, Rect::new(0, 0, 1860, 2480)), Rect::new(28, 38, 1865, 2485));
+        let ev = InEvent { type_: InType::PenDown, x: 900.0, y: 900.0, pressure: 0.5, ..Default::default() };
+        let mut out = LiveStyle::default();
+        editor_live_style(&a, &ev, &mut out);
+        assert_eq!(out.enabled, 1);
+        assert_eq!(out.clip, Rect::new(30, 40, 1860, 2480));
+        // The screen's own size: the whole screen. A page further off, fitted: the screen it fills.
+        for (aw, ah, pw, ph) in [(1860, 2480, 1860, 2480), (1920, 2560, 1986, 2648), (1986, 2648, 1860, 2480)] {
+            let mut a = app(aw, ah, pw, ph);
+            view_reset(&mut a);
+            assert_eq!(page_on_screen(&a), Rect::new(0, 0, aw, ah), "{aw}x{ah} page {pw}x{ph}");
+        }
+        // The whole page sideways (landscape_fit), centred at 75%: x 542.5..1937.5, the edge pixels in part.
+        let mut a = app(2480, 1860, 1860, 2480);
+        a.settings.landscape_fit = true;
+        view_reset(&mut a);
+        assert_eq!(page_on_screen(&a), Rect::new(542, 0, 1396, 1860));
+        // Pinched in and panned: the screen, the page's edges off it.
+        let mut a = app(1920, 2560, 1860, 2480);
+        view_reset(&mut a);
+        let s = ed(&mut a);
+        s.zoom = 2.0;
+        s.ox = 400.0;
+        s.oy = 600.0;
+        view_clamp(&mut a);
+        assert_eq!(page_on_screen(&a), Rect::new(0, 0, 1920, 2560));
+    }
+
+    #[test]
+    fn a_page_a_little_smaller_than_the_screen_blits_one_to_one() {
+        // A 96x77 page on a 100x80 screen rests at 100%, 2 px of desk to the left and right, 1 above and 2 below:
+        // each screen pixel is the page's own pixel or the desk, in the grays' blit and the fast preview's alike,
+        // over the whole screen and in rects that cross the page's edges or lie off it.
+        let mut a = app(100, 80, 96, 77);
+        let s = ed(&mut a);
+        assert_eq!(canvas_init(&mut s.page_canvas, 96, 77), 0);
+        for (i, p) in s.page_canvas.px.iter_mut().enumerate() {
+            *p = (i * 37 % 251) as u8;
+        }
+        view_reset(&mut a);
+        assert_eq!((ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy), (1.0, -2.0, -1.0));
+        let pc = ed_ref(&a).page_canvas.clone();
+        let want = |x: i32, y: i32| -> u8 {
+            let (px, py) = (x - 2, y - 1);
+            if (0..96).contains(&px) && (0..77).contains(&py) { pc.px[py as usize * pc.stride as usize + px as usize] } else { 205 }
+        };
+        for r in [Rect::new(0, 0, 100, 80), Rect::new(0, 0, 10, 10), Rect::new(90, 70, 10, 10), Rect::new(40, 30, 10, 10), Rect::new(98, 0, 2, 80), Rect::new(0, 78, 100, 2)] {
+            for fast in [false, true] {
+                a.screen.px.fill(0);
+                ed(&mut a).fast_blit = fast;
+                blit_view(&mut a, r);
+                for y in 0..80 {
+                    for x in 0..100 {
+                        let got = a.screen.px[y as usize * a.screen.stride as usize + x as usize];
+                        let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+                        assert_eq!(got, if inside { want(x, y) } else { 0 }, "{r:?} fast {fast} at {x},{y}");
+                    }
+                }
+            }
+        }
+        ed(&mut a).fast_blit = false;
+    }
+
+    #[test]
+    fn a_page_a_little_smaller_than_the_screen_is_copied_with_ink_edges_at_solid_too() {
+        // The same 96x77 page at rest on a 100x80 screen (#303), with solid strokes on it that reach its first and
+        // last columns and rows, and Ink edges at Solid (#320): 100% on whole pixels copies the page, so there is no
+        // blend for the Solid pass to make again, and every screen pixel is the page's own or the desk. (The pass
+        // reads the page as the bilinear does, whose taps left of the page and above it are the page's first column
+        // and row again: run here it would draw a stroke's black a pixel into the desk.)
+        let mut a = app(100, 80, 96, 77);
+        a.scr = ScreenId::Editor;
+        let s = ed(&mut a);
+        nav_init(&mut s.nav);
+        s.open = true;
+        s.nb.page_ids = vec![1];
+        let i = s.entry_for(1).unwrap();
+        s.hist[i].page = Some(page_new(96, 77, PAPER_BLANK));
+        s.page = Some(1);
+        assert_eq!(canvas_init(&mut s.page_canvas, 96, 77), 0);
+        canvas_fill(&mut s.page_canvas, Rect::new(0, 0, 96, 77), 255);
+        for x in 0..96i32 {
+            for y in 0..77i32 {
+                if x == 0 || y == 0 || x == 95 || y == 76 || (x - y).abs() < 2 {
+                    s.page_canvas.px[(y * 96 + x) as usize] = 0;
+                }
+            }
+        }
+        view_reset(&mut a);
+        assert_eq!((ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy), (1.0, -2.0, -1.0));
+        let pc = ed_ref(&a).page_canvas.clone();
+        let want = |x: i32, y: i32| -> u8 {
+            let (px, py) = (x - 2, y - 1);
+            if (0..96).contains(&px) && (0..77).contains(&py) { pc.px[py as usize * pc.stride as usize + px as usize] } else { 205 }
+        };
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        for r in [Rect::new(0, 0, 100, 80), Rect::new(0, 0, 10, 10), Rect::new(90, 70, 10, 10), Rect::new(1, 0, 3, 80), Rect::new(0, 0, 100, 3)] {
+            a.screen.px.fill(77);
+            blit_view(&mut a, r);
+            for y in 0..80 {
+                for x in 0..100 {
+                    let got = a.screen.px[y as usize * a.screen.stride as usize + x as usize];
+                    let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+                    assert_eq!(got, if inside { want(x, y) } else { 77 }, "{r:?} at {x},{y}");
+                }
+            }
+        }
+        // (and the page's paper alone was not drawn for a view with nothing to tell by it)
+        assert!(ed_ref(&a).paper.px.is_none());
+    }
+
+    // The editor on an aw x ah screen with page 1 of a notebook of pw x ph pages on paper k open and drawn,
+    // resting as a turn leaves it (sideways, the whole page: landscape_fit, the default). (A test that draws Seyes
+    // holds paper_panel_lock: the panel's density is process state.)
+    fn ruled_app(aw: i32, ah: i32, pw: i32, ph: i32, k: PaperKind) -> App {
+        paper_set_panel_ppi(0.0, 300.0);
+        let mut a = app(aw, ah, pw, ph);
+        a.scr = ScreenId::Editor;
+        a.settings.status_on = false;
+        a.settings.landscape_fit = true;
+        let s = ed(&mut a);
+        nav_init(&mut s.nav);
+        s.open = true;
+        s.nb.page_ids = vec![1];
+        let i = s.entry_for(1).unwrap();
+        s.hist[i].page = Some(page_new(pw, ph, k));
+        s.page = Some(1);
+        assert_eq!(canvas_init(&mut s.page_canvas, pw, ph), 0);
+        render_page_full(&mut a);
+        view_reset(&mut a);
+        a
+    }
+
+    // The runs of pixels darker than white along a line of them (the rulings it crosses), as the panel shows them
+    // when `cut` (16 grays: the low four bits dropped).
+    fn dark_runs(vals: impl Iterator<Item = u8>, cut: bool) -> Vec<Vec<u8>> {
+        let mut runs = vec![];
+        let mut run = vec![];
+        for v in vals.map(|v| if cut { (v >> 4) * 17 } else { v }) {
+            if v < 255 {
+                run.push(v);
+            } else if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        if !run.is_empty() {
+            runs.push(run);
+        }
+        runs
+    }
+
+    // How much darker than white a run is in all, and the heaviest of a set of runs against the lightest.
+    fn run_ink(r: &[u8]) -> u32 {
+        r.iter().map(|&v| 255 - v as u32).sum()
+    }
+    fn ink_spread(runs: &[&Vec<u8>]) -> f32 {
+        let inks = runs.iter().map(|r| run_ink(r));
+        inks.clone().max().unwrap() as f32 / inks.min().unwrap() as f32
+    }
+
+    #[test]
+    fn a_view_below_100_percent_draws_every_ruling_alike() {
+        // Seyes sideways at the whole page (#308): a Kindle page on the Kindle (0.75), and on a screen of 2560x1920
+        // (0.77), and a 1920x2560 page there (0.75). Sampled from the page, as every view was before, each line
+        // fell at its own fraction of a pixel: the inner lines in four shapes or more, a third heavier one to the
+        // next once cut to the panel's 16 grays. Drawn at the screen's scale, every inner line is the page's two
+        // rows of 136, every strong line its three of 68, every vertical its two columns of 119.
+        let _panel = paper_panel_lock();
+        for (aw, ah, pw, ph, zoom) in [(2480, 1860, 1860, 2480, 0.75f32), (2560, 1920, 1860, 2480, 1920.0 / 2480.0), (2560, 1920, 1920, 2560, 0.75)] {
+            let mut a = ruled_app(aw, ah, pw, ph, PAPER_SEYES);
+            let whole = Rect::new(0, 0, aw, ah);
+            assert_eq!(ed_ref(&a).zoom, zoom);
+            blit_view(&mut a, whole);
+            assert!(ed_ref(&a).paper.px.is_some(), "the view made the page's paper alone");
+            let s = ed_ref(&a);
+            let ruled = a.screen.clone();
+            let mut sampled = a.screen.clone();
+            blit_canvas(&mut sampled, &s.page_canvas, s.zoom, s.ox, s.oy, whole);
+            let (sx, sy) = (|v: f32| ((v - s.ox) * s.zoom) as i32, |v: f32| ((v - s.oy) * s.zoom) as i32);
+            for cut in [false, true] {
+                // Down a band of columns left of the margin, where the horizontal lines cross nothing; each column
+                // of the band alike.
+                let across = |c: &Canvas| {
+                    let col = |x: i32| dark_runs((0..ah).map(|y| c.px[(y * c.stride + x) as usize]), cut);
+                    let runs = col(sx(60.0));
+                    assert!((sx(60.0)..sx(300.0)).all(|x| col(x) == runs));
+                    runs
+                };
+                // Along a band of rows in the first 2 mm below the first strong line, where the verticals and the
+                // margin cross nothing.
+                let first = mm_to_px(20.0, 300.0);
+                let down = |c: &Canvas| {
+                    let row = |y: i32| dark_runs((sx(5.0)..sx(pw as f32 - 5.0)).map(|x| c.px[(y * c.stride + x) as usize]), cut);
+                    let (y0, y1) = (sy(first + 7.0), sy(first + 19.0));
+                    let runs = row(y0);
+                    assert!(y1 > y0 && (y0..y1).all(|y| row(y) == runs));
+                    runs
+                };
+                let (h, v) = (across(&ruled), down(&ruled));
+                let (strong, faint): (Vec<_>, Vec<_>) = h.iter().partition(|r| *r.iter().min().unwrap() < 100);
+                let (margin, verticals): (Vec<_>, Vec<_>) = v.iter().partition(|r| *r.iter().min().unwrap() < 60);
+                assert!(faint.len() >= 60 && strong.len() >= 20 && verticals.len() >= 14 && margin.len() == 1, "{aw}x{ah}: {} {} {} {}", faint.len(), strong.len(), verticals.len(), margin.len());
+                assert!(faint.iter().all(|r| **r == [136, 136]), "{aw}x{ah} cut {cut}: {faint:?}");
+                assert!(strong.iter().all(|r| **r == [68, 68, 68]), "{aw}x{ah} cut {cut}: {strong:?}");
+                assert!(verticals.iter().all(|r| **r == [119, 119]), "{aw}x{ah} cut {cut}: {verticals:?}");
+                assert!(margin.iter().all(|r| **r == [34, 34, 34]), "{aw}x{ah} cut {cut}: {margin:?}");
+                assert_eq!((ink_spread(&faint), ink_spread(&verticals)), (1.0, 1.0));
+                // The same lines sampled from the page: the measure sees what the owner saw.
+                let (h, v) = (across(&sampled), down(&sampled));
+                let faint: Vec<_> = h.iter().filter(|r| *r.iter().min().unwrap() >= 100).collect();
+                let verticals: Vec<_> = v.iter().filter(|r| *r.iter().min().unwrap() >= 60).collect();
+                let least = if cut { 1.3 } else { 1.2 };
+                assert!(ink_spread(&faint) > least && ink_spread(&verticals) > least, "{aw}x{ah} cut {cut}: {} {}", ink_spread(&faint), ink_spread(&verticals));
+            }
+            // The desk is where blit_canvas has it: around the footprint view_span gives, which the drawn paper
+            // fills (its grays alone, none of them the desk's 205).
+            let (x0, x1) = view_span(s.zoom, s.ox, pw);
+            let (y0, y1) = view_span(s.zoom, s.oy, ph);
+            let mut white = Canvas::default();
+            assert_eq!(canvas_init(&mut white, pw, ph), 0);
+            let mut desk = Canvas::default();
+            assert_eq!(canvas_init(&mut desk, aw, ah), 0);
+            blit_canvas(&mut desk, &white, s.zoom, s.ox, s.oy, whole);
+            for y in 0..ah {
+                for x in 0..aw {
+                    let i = (y * aw + x) as usize;
+                    let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+                    assert_eq!(desk.px[i] == 205, !inside, "{x},{y}");
+                    assert_eq!(ruled.px[i] == 205, !inside, "{x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_over_white_in_both_papers_is_sampled_as_ever() {
+        // blit_over_paper over a paper drawn white, of a page whose paper is white: blit_canvas's pixels, at the views
+        // of blit_canvas_matches_reference_and_fast_blit_aligns off 100% and more below it, the page's edges in
+        // view, whole and in parts. (At exactly 100% blit_canvas copies the page, and the view never comes here.)
+        let mut pc = Canvas::default();
+        assert_eq!(canvas_init(&mut pc, 64, 48), 0);
+        for (i, p) in pc.px.iter_mut().enumerate() {
+            *p = if i % 5 == 0 { 255 } else if i % 7 == 0 { 0 } else { ((i * 37) % 251) as u8 };
+        }
+        let paper = vec![255u8; 64 * 48];
+        for (zoom, ox, oy) in [(0.5f32, -32.0f32, -24.0f32), (0.73, -10.5, -5.25), (0.75, -9.3, 2.6), (0.9, -4.0, -3.0), (0.97, 3.3, -1.7), (1.25, 10.3, 6.7), (2.3, 20.1, 15.9), (4.0, 48.0, 36.0)] {
+            let mut want = Canvas::default();
+            assert_eq!(canvas_init(&mut want, 64, 48), 0);
+            blit_canvas(&mut want, &pc, zoom, ox, oy, Rect::new(0, 0, 64, 48));
+            for parts in [&[Rect::new(0, 0, 64, 48)][..], &[Rect::new(0, 0, 13, 48), Rect::new(13, 0, 51, 17), Rect::new(13, 17, 51, 31)]] {
+                let mut got = Canvas::default();
+                assert_eq!(canvas_init(&mut got, 64, 48), 0);
+                for &r in parts {
+                    blit_over_paper(&mut got, &pc, &paper, 64, zoom, ox, oy, r);
+                }
+                assert_eq!(got.px, want.px, "zoom={zoom} ox={ox} oy={oy}");
+            }
+        }
+    }
+
+    #[test]
+    fn ink_over_a_ruled_view_and_its_parts() {
+        // On a Seyes page sideways on a screen of 2560x1920: black over the margin and the lines, a highlighter's
+        // gray across every kind of line, a stroke's soft edge fading out across the page, and a page pixel lighter
+        // than its paper, as deposits and nothing else would leave them.
+        let _panel = paper_panel_lock();
+        let mut a = ruled_app(2560, 1920, 1860, 2480, PAPER_SEYES);
+        let whole = Rect::new(0, 0, 2560, 1920);
+        {
+            let pc = &mut ed(&mut a).page_canvas;
+            let w = pc.stride as usize;
+            for y in 300..700 {
+                for x in 200..600 {
+                    pc.px[y * w + x] = pc.px[y * w + x].min(20);
+                }
+            }
+            for y in 900..1300 {
+                for x in 250..900 {
+                    pc.px[y * w + x] = pc.px[y * w + x].min(110);
+                }
+            }
+            for y in 1500..1560 {
+                for x in 100..1700 {
+                    canvas_deposit_px(pc, x as i32, y as i32, 12, (x - 100) as f32 / 1600.0);
+                }
+            }
+            // (a faint line's rows are 2008 and 2009)
+            pc.px[2008 * w + 1000] = 255;
+            pc.px[2009 * w + 1001] = 200;
+        }
+        blit_view(&mut a, whole);
+        let composed = a.screen.px.clone();
+        // the view's parts, composed one by one, come out as the whole
+        canvas_fill(&mut a.screen, whole, 0);
+        for y in (0..1920).step_by(61) {
+            for x in (0..2560).step_by(97) {
+                blit_view(&mut a, Rect::new(x, y, 97, 61));
+            }
+        }
+        assert!(a.screen.px == composed);
+        // Inside the blocks (where every tap is), black is its gray, and the highlighter's gray is over the paper
+        // drawn at the screen's scale, the lines darker than it (the strong ones and the margin) showing through.
+        let s = ed_ref(&a);
+        let (x0, x1) = view_span(s.zoom, s.ox, 1860);
+        let (y0, y1) = view_span(s.zoom, s.oy, 2480);
+        let mut drawn = Canvas::default();
+        assert_eq!(canvas_init(&mut drawn, 2560, 1920), 0);
+        let view = PaperView { zoom: s.zoom, ox: s.ox, oy: s.oy, foot: Rect::new(x0, y0, x1 - x0, y1 - y0) };
+        assert!(paper_render_view(&mut drawn, PAPER_SEYES, 1860, 2480, 300.0, view, whole));
+        let (sx, sy) = (|v: i32| ((v as f32 - s.ox) * s.zoom) as i32, |v: i32| ((v as f32 - s.oy) * s.zoom) as i32);
+        let (mut black, mut light) = (0, 0);
+        for y in 0..1920 {
+            for x in 0..2560 {
+                let i = (y * 2560 + x) as usize;
+                if x > sx(201) && x < sx(598) && y > sy(301) && y < sy(698) {
+                    assert_eq!(composed[i], 20, "{x},{y}");
+                    black += 1;
+                }
+                if x > sx(251) && x < sx(898) && y > sy(901) && y < sy(1298) {
+                    assert_eq!(composed[i], drawn.px[i].min(110), "{x},{y}");
+                    light += (drawn.px[i] < 110) as i32;
+                }
+            }
+        }
+        assert!(black > 80_000 && light > 4_000, "{black} {light}");
+    }
+
+    #[test]
+    fn views_the_ruled_view_leaves_as_they_were() {
+        // 100%: the page as it is.
+        let _panel = paper_panel_lock();
+        let whole = |a: &App| Rect::new(0, 0, a.w, a.h);
+        let mut a = ruled_app(1860, 2480, 1860, 2480, PAPER_SEYES);
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == ed_ref(&a).page_canvas.px && ed_ref(&a).paper.px.is_none());
+        let sampled = |a: &App| {
+            let s = ed_ref(a);
+            let mut c = a.screen.clone();
+            blit_canvas(&mut c, &s.page_canvas, s.zoom, s.ox, s.oy, whole(a));
+            c.px
+        };
+        // Sideways: a paper of round marks, a pinch's fast frames, a pinch in past 100% and one out under half
+        // (a page from a much larger screen) are sampled from the page as ever, and so is a page whose paper alone
+        // cannot be made now (a stroke is being drawn).
+        let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_DOTS);
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == sampled(&a));
+        let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+        ed(&mut a).fast_blit = true;
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        let s = ed_ref(&a);
+        let mut fast = a.screen.clone();
+        blit_canvas_fast(&mut fast, &s.page_canvas, s.zoom, s.ox, s.oy, whole(&a));
+        assert!(a.screen.px == fast.px && s.paper.px.is_none());
+        ed(&mut a).fast_blit = false;
+        ed(&mut a).zoom = 1.5;
+        view_clamp(&mut a);
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == sampled(&a) && ed_ref(&a).paper.px.is_none());
+        let mut a = ruled_app(2480, 1860, 3720, 4960, PAPER_SEYES);
+        assert!(ed_ref(&a).zoom < RULES_MIN_ZOOM);
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == sampled(&a));
+        let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+        ed(&mut a).cur = Some(stroke_new(TOOL_PENCIL, &ToolParams::default(), 1));
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == sampled(&a) && ed_ref(&a).paper.px.is_none());
+        // Once made, the paper alone serves the frames of a stroke too.
+        ed(&mut a).cur = None;
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        let ruled = a.screen.px.clone();
+        assert!(ruled != sampled(&a));
+        ed(&mut a).cur = Some(stroke_new(TOOL_PENCIL, &ToolParams::default(), 1));
+        let r = whole(&a);
+        blit_view(&mut a, r);
+        assert!(a.screen.px == ruled);
+    }
+
+    #[test]
+    fn the_reciprocals_divide_as_division_does() {
+        for d in 1..256u32 {
+            for n in 0..1u32 << 16 {
+                assert_eq!(((n as u64 * RECIP_24[d as usize] as u64) >> 24) as u32, n / d, "{n} / {d}");
+            }
+        }
+    }
+
+    // over_paper_px as #308 first wrote it, every tap through rules_tap: what the quicker path must come to
+    fn over_paper_px_reference(v: u8, p: [u8; 4], q: [u8; 4], wf: u32, wy: u32, bottom: bool) -> u8 {
+        let weighs = [true, wf != 0, bottom, bottom && wf != 0];
+        let mut ink: Option<u8> = None;
+        let mut lighter = false;
+        for i in 0..4 {
+            if weighs[i] {
+                if p[i] < q[i] {
+                    ink = Some(ink.map_or(p[i], |k| k.min(p[i])));
+                } else if p[i] > q[i] {
+                    lighter = true;
+                }
+            }
+        }
+        let u = match (ink, lighter) {
+            (None, false) => return v,
+            (Some(k), false) => [0, 1, 2, 3].map(|i| rules_tap(p[i], q[i], k, v)),
+            (_, true) => p,
+        };
+        let (iwf, iwy) = (255 - wf, 255 - wy);
+        let t = u[0] as u32 * iwf + u[1] as u32 * wf;
+        let b = u[2] as u32 * iwf + u[3] as u32 * wf;
+        ((t * iwy + b * wy + 32512) / 65025) as u8
+    }
+
+    // A written page, made up: n marks of a pen's three rows (a core of 30 between soft rows of 160) at places of a
+    // seeded sequence, darkening the page canvas as deposits do, and here and there a pixel lighter than its paper.
+    fn scatter_ink(pc: &mut Canvas, n: usize, seed: u32) {
+        let mut x = seed;
+        let mut next = |m: i32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((x >> 8) % m as u32) as i32
+        };
+        let w = pc.stride as usize;
+        for k in 0..n {
+            let (len, y0, x0) = (8 + next(40), next(pc.h - 3), 0);
+            let x0 = x0 + next(pc.w - len);
+            for (dy, g) in [(0, 160u8), (1, 30), (2, 160)] {
+                for xx in x0..x0 + len {
+                    let i = (y0 + dy) as usize * w + xx as usize;
+                    pc.px[i] = pc.px[i].min(g);
+                }
+            }
+            if k % 97 == 0 {
+                let i = next(pc.h) as usize * w + next(pc.w) as usize;
+                pc.px[i] = pc.px[i].saturating_add(60);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_ink_over_a_ruled_view_is_every_pixel_worked_out() {
+        // blit_over_paper works out only the pixels whose taps meet a page column that is not its paper, takes
+        // blit_canvas's value where the taps are over white paper under white drawn paper (from its interpolated rows
+        // in a row dense with ink), and checks the rest: on pages written lightly to all over, sideways on either
+        // screen, a 1920x2560 notebook upright on the Kindle (0.97) and a tall page at 0.56, on Seyes, Cornell and
+        // sheet music, whole and in parts, the screen is what working out every pixel the long way gives.
+        let _panel = paper_panel_lock();
+        for (aw, ah, pw, ph, k, marks) in [
+            (2480, 1860, 1860, 2480, PAPER_SEYES, 1500),
+            (2480, 1860, 1860, 2480, PAPER_SEYES, 60_000),
+            (2560, 1920, 1860, 2480, PAPER_CORNELL, 6000),
+            (2560, 1920, 1860, 2480, PAPER_CORNELL, 20_000),
+            (1860, 2480, 1920, 2560, PAPER_SEYES, 6000),
+            (1860, 2480, 1920, 2560, PAPER_SEYES, 60_000),
+            (2480, 1860, 2480, 3320, PAPER_MUSIC, 20_000),
+        ] {
+            let mut a = ruled_app(aw, ah, pw, ph, k);
+            scatter_ink(&mut ed(&mut a).page_canvas, marks, marks as u32);
+            let whole = Rect::new(0, 0, aw, ah);
+            blit_view(&mut a, whole);
+            let got = a.screen.px.clone();
+            let s = ed_ref(&a);
+            assert!(s.zoom < 1.0 && s.paper.px.is_some());
+            let (pc, paper) = (&s.page_canvas, s.paper.px.as_deref().unwrap());
+            let (x0, x1) = view_span(s.zoom, s.ox, pw);
+            let (y0, y1) = view_span(s.zoom, s.oy, ph);
+            let mut want = Canvas::default();
+            assert_eq!(canvas_init(&mut want, aw, ah), 0);
+            canvas_fill(&mut want, whole, 205);
+            let view = PaperView { zoom: s.zoom, ox: s.ox, oy: s.oy, foot: Rect::new(x0, y0, x1 - x0, y1 - y0) };
+            assert!(paper_render_view(&mut want, k, pw, ph, 300.0, view, whole));
+            let mut worked = 0;
+            for y in y0..y1 {
+                let fy = (y as f32 + 0.5) / s.zoom + s.oy - 0.5;
+                let py = fy.floor() as i32;
+                let wy = ((fy - py as f32) * 255.0) as u32;
+                let (py0, py1) = (clampi(py, 0, ph - 1) as usize, clampi(py + 1, 0, ph - 1) as usize);
+                for x in x0..x1 {
+                    let fx = (x as f32 + 0.5) / s.zoom + s.ox - 0.5;
+                    let px = fx.floor() as i32;
+                    let wf = ((fx - px as f32) * 255.0) as u8 as u32;
+                    let (xa, xb) = (clampi(px, 0, pw - 1) as usize, clampi(px + 1, 0, pw - 1) as usize);
+                    let at = |c: &[u8], y: usize, x: usize| c[y * pw as usize + x];
+                    let p = [at(&pc.px, py0, xa), at(&pc.px, py0, xb), at(&pc.px, py1, xa), at(&pc.px, py1, xb)];
+                    let q = [at(paper, py0, xa), at(paper, py0, xb), at(paper, py1, xa), at(paper, py1, xb)];
+                    let i = (y * aw + x) as usize;
+                    let v = want.px[i];
+                    want.px[i] = over_paper_px_reference(v, p, q, wf, wy, wy != 0 && py1 != py0);
+                    worked += (p != q) as i32;
+                }
+            }
+            assert!(worked > 1000, "{aw}x{ah} {marks}: {worked}");
+            assert!(got == want.px, "{aw}x{ah} {marks}");
+            // in parts, as refreshes and dabs draw it again
+            canvas_fill(&mut a.screen, whole, 0);
+            for y in (0..ah).step_by(173) {
+                for x in (0..aw).step_by(211) {
+                    blit_view(&mut a, Rect::new(x, y, 211, 173));
+                }
+            }
+            assert!(a.screen.px == got, "{aw}x{ah} {marks} in parts");
+        }
+    }
+
+    #[test]
+    fn the_links_bar_shows_a_page_on_the_open_pages_paper_as_the_open_page() {
+        // The bar looking at page 2 sideways (0.75), on Seyes as page 1 is: its canvas is drawn as the open page's
+        // would be, over the paper drawn at the screen's scale (the open page's paper alone serves both). Looking
+        // at a page on dots, it is sampled as ever.
+        let _panel = paper_panel_lock();
+        for (k2, ruled) in [(PAPER_SEYES, true), (PAPER_DOTS, false)] {
+            let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+            let dpi = a.dpi;
+            let s = ed(&mut a);
+            s.nb.page_ids = vec![1, 2];
+            let e = s.entry_for(2).unwrap();
+            s.hist[e].page = Some(page_new(1860, 2480, k2));
+            let mut peeked = Canvas::default();
+            assert_eq!(canvas_init(&mut peeked, 1860, 2480), 0);
+            page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
+            scatter_ink(&mut peeked, 3000, 7);
+            s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            let whole = Rect::new(0, 0, 2480, 1860);
+            compose(&mut a, whole);
+            let shown = a.screen.px.clone();
+            let s = ed_ref(&a);
+            let (zoom, ox, oy) = peek_view(2480, 1860, 1860, 2480, true);
+            assert_eq!((zoom, ox, oy), (s.zoom, s.ox, s.oy));
+            let mut want = a.screen.clone();
+            if ruled {
+                blit_canvas_ruled(&mut want, &s.ccache[0].canvas, s.paper.px.as_deref().unwrap(), s.paper.stride, PAPER_SEYES, dpi, zoom, ox, oy, whole, false);
+            } else {
+                blit_canvas(&mut want, &s.ccache[0].canvas, zoom, ox, oy, whole);
+            }
+            assert!(shown == want.px, "{}", k2.0);
+            let mut sampled = a.screen.clone();
+            blit_canvas(&mut sampled, &s.ccache[0].canvas, zoom, ox, oy, whole);
+            assert_eq!(shown != sampled.px, ruled);
+        }
+    }
+
+    #[test]
+    fn a_ruled_view_draws_only_the_open_pages_paper_under_a_whole_canvas() {
+        // The paper drawn at the screen's scale is the open page's, under a canvas drawn to its last row. The
+        // Links bar looking at a page on another paper of rulings (Medium from a Seyes page), or at one whose
+        // canvas is drawn to row 1000 only, samples it as ever; so does a view of a page canvas that is not the
+        // open page's (a page still being drawn, its lower half white).
+        let _panel = paper_panel_lock();
+        let whole = Rect::new(0, 0, 2480, 1860);
+        for (k2, rows_done) in [(PAPER_MEDIUM, 2480), (PAPER_SEYES, 1000)] {
+            let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+            let dpi = a.dpi;
+            let s = ed(&mut a);
+            s.nb.page_ids = vec![1, 2];
+            let e = s.entry_for(2).unwrap();
+            s.hist[e].page = Some(page_new(1860, 2480, k2));
+            let mut peeked = Canvas::default();
+            assert_eq!(canvas_init(&mut peeked, 1860, 2480), 0);
+            page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
+            scatter_ink(&mut peeked, 3000, 7);
+            let w = peeked.stride as usize;
+            peeked.px[rows_done as usize * w..].fill(255);
+            s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done, from_hist: true, ..Default::default() };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            compose(&mut a, whole);
+            let shown = a.screen.px.clone();
+            let s = ed_ref(&a);
+            let (zoom, ox, oy) = peek_view(2480, 1860, 1860, 2480, true);
+            let mut sampled = a.screen.clone();
+            blit_canvas(&mut sampled, &s.ccache[0].canvas, zoom, ox, oy, whole);
+            assert!(shown == sampled.px, "the bar on paper {} drawn to row {rows_done}", k2.0);
+        }
+        let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+        let s = ed(&mut a);
+        s.canvas_page = 0;
+        let w = s.page_canvas.stride as usize;
+        s.page_canvas.px[1240 * w..].fill(255);
+        blit_view(&mut a, whole);
+        let s = ed_ref(&a);
+        let mut sampled = a.screen.clone();
+        blit_canvas(&mut sampled, &s.page_canvas, s.zoom, s.ox, s.oy, whole);
+        assert!(a.screen.px == sampled.px, "a page canvas that is not the open page's");
+    }
+
+    #[test]
+    fn with_ink_edges_at_solid_a_ruled_view_keeps_its_rulings_beside_the_ink() {
+        // Seyes sideways on the Kindle (0.75), a page written with solid strokes. With Ink edges at Smooth the view
+        // is blit_canvas_ruled's, as on any page. At Solid every pixel of it is black or what the view shows of the
+        // paper alone, each ruling as #308 draws it up to the ink; drawn in parts it is the whole; a pinch's fast
+        // frames are sampled as ever. The Links bar looking at such a page on the open page's paper shows it the
+        // same way, at either setting (with other ink on it as well: never lighter beside it, solid_over_marks).
+        let _panel = paper_panel_lock();
+        let mut a = ruled_app(2480, 1860, 1860, 2480, PAPER_SEYES);
+        let dpi = a.dpi;
+        let whole = Rect::new(0, 0, 2480, 1860);
+        blit_view(&mut a, whole);
+        let paper_alone = a.screen.px.clone();
+        let s = ed(&mut a);
+        let paper = s.paper.px.clone().expect("the view made the page's paper alone");
+        assert!(solid_marks(&mut s.page_canvas, &paper, s.paper.stride) > 20_000);
+        let ruled = |a: &App, pc: &Canvas, solid: bool| {
+            let s = ed_ref(a);
+            let mut c = a.screen.clone();
+            blit_canvas_ruled(&mut c, pc, s.paper.px.as_deref().unwrap(), s.paper.stride, PAPER_SEYES, dpi, s.zoom, s.ox, s.oy, whole, solid);
+            c.px
+        };
+        blit_view(&mut a, whole);
+        let smooth = a.screen.px.clone();
+        assert!(smooth == ruled(&a, &ed_ref(&a).page_canvas, false), "Smooth: the ruled view as it was");
+        {
+            let _solid = InkEdgesScope::new(InkEdges::Solid);
+            blit_view(&mut a, whole);
+            let solid = a.screen.px.clone();
+            assert!(solid == ruled(&a, &ed_ref(&a).page_canvas, true));
+            let (mut black, mut rims) = (0, 0);
+            for i in 0..solid.len() {
+                assert!(solid[i] == 0 || solid[i] == paper_alone[i], "pixel {i} is {} over {}", solid[i], paper_alone[i]);
+                black += (solid[i] == 0) as u32;
+                rims += (smooth[i] != 0 && smooth[i] != paper_alone[i]) as u32;
+            }
+            assert!(black > 10_000 && rims > 10_000, "{black} {rims}");
+            canvas_fill(&mut a.screen, whole, 0);
+            for y in (0..1860).step_by(173) {
+                for x in (0..2480).step_by(211) {
+                    blit_view(&mut a, Rect::new(x, y, 211, 173));
+                }
+            }
+            assert!(a.screen.px == solid, "in parts");
+            ed(&mut a).fast_blit = true;
+            blit_view(&mut a, whole);
+            let s = ed_ref(&a);
+            let mut fast = a.screen.clone();
+            blit_canvas_fast(&mut fast, &s.page_canvas, s.zoom, s.ox, s.oy, whole);
+            assert!(a.screen.px == fast.px, "a pinch's fast frames");
+            ed(&mut a).fast_blit = false;
+        }
+        // The Links bar on page 2, written the same way on the same paper.
+        let s = ed(&mut a);
+        s.nb.page_ids = vec![1, 2];
+        let e = s.entry_for(2).unwrap();
+        s.hist[e].page = Some(page_new(1860, 2480, PAPER_SEYES));
+        let mut peeked = Canvas::default();
+        assert_eq!(canvas_init(&mut peeked, 1860, 2480), 0);
+        page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
+        assert!(peeked.px == *paper, "page 2 is its paper alone");
+        scatter_ink(&mut peeked, 3000, 7);
+        let other_ink = peeked.clone();
+        assert!(solid_marks(&mut peeked, &paper, 1860) > 20_000);
+        s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
+        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+        compose(&mut a, whole);
+        assert!(a.screen.px == ruled(&a, &ed_ref(&a).ccache[0].canvas, false), "the bar at Smooth");
+        let without = ruled(&a, &other_ink, false);
+        let _solid = InkEdgesScope::new(InkEdges::Solid);
+        compose(&mut a, whole);
+        assert!(a.screen.px == ruled(&a, &ed_ref(&a).ccache[0].canvas, true), "the bar at Solid");
+        let plain = ruled(&a, &ed_ref(&a).ccache[0].canvas, false);
+        let (kept, _) = solid_over_marks(&a.screen.px, &without, &plain, "the bar at Solid");
+        assert!(kept > 0);
+    }
+
+    #[test]
+    fn with_ink_edges_at_solid_the_links_bar_shows_a_sampled_page_as_it_will_open() {
+        // The bar looking at page 2 sideways (0.75), a page sampled as ever (blank paper, or dots), written with
+        // solid strokes. At Smooth it is blit_canvas's. At Solid, on the open page's paper, it is what blit_view
+        // draws of the open page: the sampled view with the Solid pass, every pixel black, or the page without the
+        // strokes, or beside other ink blit_canvas's (never lighter there: solid_over_marks). On another paper than
+        // the open page's (dots, from a blank page) no paper tells its ink by, and it is sampled with no pass.
+        let _panel = paper_panel_lock();
+        let whole = Rect::new(0, 0, 2480, 1860);
+        for (k1, k2) in [(PAPER_BLANK, PAPER_BLANK), (PAPER_DOTS, PAPER_DOTS), (PAPER_BLANK, PAPER_DOTS)] {
+            let mut a = ruled_app(2480, 1860, 1860, 2480, k1);
+            let dpi = a.dpi;
+            let s = ed(&mut a);
+            s.nb.page_ids = vec![1, 2];
+            let e = s.entry_for(2).unwrap();
+            s.hist[e].page = Some(page_new(1860, 2480, k2));
+            let mut peeked = Canvas::default();
+            assert_eq!(canvas_init(&mut peeked, 1860, 2480), 0);
+            page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
+            let paper2 = peeked.px.clone();
+            scatter_ink(&mut peeked, 3000, 7);
+            let other_ink = peeked.clone();
+            assert!(solid_marks(&mut peeked, &paper2, 1860) > 20_000);
+            s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            let (zoom, ox, oy) = peek_view(2480, 1860, 1860, 2480, true);
+            assert_eq!(zoom, 0.75);
+            let sampled = |a: &App, pc: &Canvas| {
+                let mut c = a.screen.clone();
+                blit_canvas(&mut c, pc, zoom, ox, oy, whole);
+                c.px
+            };
+            compose(&mut a, whole);
+            assert!(a.screen.px == sampled(&a, &ed_ref(&a).ccache[0].canvas), "papers {} {}: the bar at Smooth", k1.0, k2.0);
+            let _solid = InkEdgesScope::new(InkEdges::Solid);
+            compose(&mut a, whole);
+            let shown = a.screen.px.clone();
+            let plain = sampled(&a, &ed_ref(&a).ccache[0].canvas);
+            if k1 == k2 {
+                let mut want = a.screen.clone();
+                blit_canvas(&mut want, &ed_ref(&a).ccache[0].canvas, zoom, ox, oy, whole);
+                blit_solid_edges(&mut want, &ed_ref(&a).ccache[0].canvas, Some((&paper2, 1860)), zoom, ox, oy, whole);
+                assert!(shown == want.px, "paper {}: the bar at Solid", k1.0);
+                let without = sampled(&a, &other_ink);
+                let (kept, lighter) = solid_over_marks(&shown, &without, &plain, &format!("paper {}", k1.0));
+                assert!(kept > 0 && lighter == 0, "paper {}: {kept} {lighter}", k1.0);
+                assert!(shown != plain);
+                // (the paper it was told by is the open page's, made for the bar where the open page's view had not)
+                let s = ed_ref(&a);
+                assert!(s.paper.px.as_deref().is_some_and(|p| *p == paper2) && s.paper_k == k1);
+            } else {
+                assert!(shown == plain, "papers {} {}: sampled, no pass", k1.0, k2.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_solid_word_on_a_ruled_view_leaves_a_kindle_nothing_to_settle() {
+        // The Kindle's copy of a frame (fbpack_row_cached over a known frame, through the RAM shadow its settle
+        // reads: display_fbink.rs) run over the frames of a ballpoint word written sideways on Medium rule, at 0.75:
+        // each live frame is the part of the view a dab changed, drawn by blit_view and copied fast, then the settle's
+        // frame is the whole view. With Ink edges at Solid the shadow shows the settled view at every pixel's level,
+        // across the lines the word crosses too, so that settle sends nothing; with Smooth the word's dithered grays
+        // are left for it. (The simulator's panel dithers a fast frame's unchanged grays as well, a line's among
+        // them, so no scenario shows this over the lines: docs/SIM.md, editor.settles_sent.)
+        let _panel = paper_panel_lock();
+        for edges in [InkEdges::Solid, InkEdges::Smooth] {
+            let _edges = InkEdgesScope::new(edges);
+            let (aw, ah) = (2480, 1860);
+            let mut a = ruled_app(aw, ah, 1860, 2480, PAPER_MEDIUM);
+            assert_eq!(ed_ref(&a).zoom, 0.75);
+            let whole = Rect::new(0, 0, aw, ah);
+            let n = (aw * ah) as usize;
+            let (mut fb, mut previous, mut shown) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+            let copy = |screen: &Canvas, r: Rect, fast: bool, fb: &mut [u8], previous: &mut [u8], shown: &mut [u8]| {
+                for y in r.y..r.y + r.h {
+                    let at = (y * aw + r.x) as usize;
+                    fbpack_row_cached(fb, at, 1, Some(&mut *previous), Some(&mut *shown), at, 1, &screen.px[(y * screen.stride + r.x) as usize..], r.w, r.x, y, 8, false, fast, true);
+                }
+            };
+            blit_view(&mut a, whole);
+            copy(&a.screen, whole, false, &mut fb, &mut previous, &mut shown);
+            let lines = a.screen.px.iter().filter(|&&v| v == 119).count();
+            assert!(lines > 50_000, "the view's lines, drawn at its scale ({lines} px)");
+            let mut prm = ToolParams::default();
+            tool_params_default(TOOL_BALLPOINT, &mut prm);
+            let mut b = BrushState::default();
+            brush_begin(&mut b, TOOL_BALLPOINT, &prm, 99, 300.0);
+            let mut frames = 0;
+            for k in 0..=80 {
+                let f = k as f32 / 80.0;
+                let q = PenSample { x: 500.0 + 700.0 * f, y: 1200.0 + 130.0 * (f * 12.0).sin(), pressure: 0.3 + 0.6 * f, t_ms: k * 8, ..Default::default() };
+                let d = brush_add(&mut b, &mut ed(&mut a).page_canvas, &q);
+                let r = page_to_screen(&a, d);
+                if !rect_is_empty(r) {
+                    blit_view(&mut a, r);
+                    copy(&a.screen, r, true, &mut fb, &mut previous, &mut shown);
+                    frames += 1;
+                }
+            }
+            assert!(frames > 40, "{frames} live frames");
+            blit_view(&mut a, whole);
+            let s = &a.screen;
+            let row = |y: i32| &s.px[(y * s.stride) as usize..][..aw as usize];
+            let differ = (0..ah).filter(|&y| fbpack_level_span(row(y), &shown, (y * aw) as usize, 1, false).is_some()).count();
+            let dark = s.px.iter().filter(|&&v| v < 64).count();
+            assert!(dark > 1500, "the word shows ({dark} px)");
+            if edges == InkEdges::Solid {
+                assert_eq!(differ, 0, "rows a Kindle's settle would send");
+                assert!(s.px == shown, "the shadow is the settled view");
+                // (and the word did cross lines: the view's lines are fewer by what it covers)
+                assert!(s.px.iter().filter(|&&v| v == 119).count() < lines);
+            } else {
+                assert!(differ > 20, "Smooth: {differ} rows left to settle");
+            }
+        }
+    }
+
 
     // A drag of the panel's grip moves the panel itself where the finger takes it, drawn in black and
     // white alone while it moves, and in grays again where it lands on release.
@@ -17606,6 +21219,7 @@ mod tests {
     #[test]
     fn the_panel_is_as_tall_as_panel_h_says() {
         for (w, h, pins) in [(1860, 2480, 0), (2480, 1860, 0), (2480, 1860, 3), (1860, 2480, 3),
+            (1404, 1872, 3), (1872, 1404, 0), (1872, 1404, 3),
         ] {
             let mut a = app(w, h, 1860, 2480);
             for i in 0..pins {
@@ -17622,15 +21236,30 @@ mod tests {
             assert!(p.x >= 0 && p.x + p.w <= w && p.y >= 0 && p.y + p.h <= h && p.h + 2 * m <= h);
             assert_eq!(p.h, panel_height(g_fit(), pins as i32));
             // The buttons from the top: grip, collapse, the tool button, the pins, the eraser, (undo,
-            // redo, clear and previous greyed out), the page chip, next, links, widgets, paper, display, pen feel,
+            // redo, clear and previous greyed out), the page chip, next, links, widgets, paper, settings and
             // the library, whose gap under it ends the panel but for its last 6 px.
             let ids: Vec<i32> = s.hits.h.iter().map(|h| h.id).collect();
             let mut want = vec![P_GRIP, P_COLLAPSE, P_TOOLPICK];
             want.extend(std::iter::repeat_n(P_TOOL, pins));
-            want.extend([P_TOOL, P_SHAPES, P_PENSET, P_PAGES, P_NEXT, P_LINKS, P_WIDGETS, P_PAPER, P_DISPLAY, P_SETTINGS, P_LIBRARY]);
+            want.extend([P_TOOL, P_SHAPES, P_PENSET, P_PAGES, P_NEXT, P_LINKS, P_WIDGETS, P_PAPER, P_SETTINGS, P_LIBRARY]);
             assert_eq!(ids, want);
-            let last = s.hits.h.last().unwrap().r;
-            assert_eq!(last.y + last.h + gap(), p.y + p.h - ui_px(6.0));
+            // (the lowest button: the library, or in two columns the taller column's last, clear with pins)
+            let low = s.panel_cells.iter().map(|r| r.y + r.h).max().unwrap();
+            assert_eq!(low + gap(), p.y + p.h - ui_px(6.0), "{w}x{h}, {pins} pins");
+            if g_fit().cols == 2 {
+                // Sideways on a 1404x1872 screen: two columns at full size, Previous heading the second beside the
+                // tool button, the library last in it.
+                assert_eq!((h, p.w, btn_h()), (1404, ui_px(242.0), ui_px(100.0)));
+                let at = |id: i32| s.hits.h.iter().find(|h| h.id == id).unwrap().r;
+                let (tool, next) = (at(P_TOOLPICK), at(P_NEXT));
+                let prev = s.panel_cells[s.panel_cells.len() - 8];
+                assert_eq!((prev.x, prev.y), (p.x + panel_w(), tool.y));
+                assert_eq!((tool.x, next.x, at(P_LIBRARY).x), (p.x + ui_px(14.0), prev.x, prev.x));
+                assert!(s.panel_cells.iter().all(|r| r.x >= p.x && r.x + r.w <= p.x + p.w));
+            } else {
+                let last = s.hits.h.last().unwrap().r;
+                assert_eq!(last.y + last.h + gap(), p.y + p.h - ui_px(6.0));
+            }
             assert_eq!(s.tool_button_shows, TOOL_PENCIL.0);
             assert!(!s.white_mark);
         }
@@ -17816,14 +21445,17 @@ mod tests {
         // next pen down is a lasso of its own, from where it lands, and never ink under the strip.
         ed(&mut a).owner=Owner::None;
         editor_event_in(&mut a,&down(500.0,900.0));
+        let (mut ex, mut ey)=(0.0,0.0);to_page(ed_ref(&a),500.0,900.0,&mut ex,&mut ey);
         let s=ed_ref(&a);
         assert_eq!((s.owner,s.owner_is_pen,s.lm.state),(Owner::Lasso,true,LmState::Lasso));
-        assert_eq!((s.lm.pts.len(),s.lm.bx0,s.lm.by0),(1,500.0,900.0));
+        assert_eq!((s.lm.pts.len(),s.lm.bx0,s.lm.by0),(1,ex,ey));
         assert_eq!(s.open_page().unwrap().strokes.len(),0);
         // Its lift lost: the next down cancels it back to the strip and draws its own.
         editor_event_in(&mut a,&down(200.0,1000.0));
+        let (mut ex, mut ey)=(0.0,0.0);to_page(ed_ref(&a),200.0,1000.0,&mut ex,&mut ey);
         let s=ed_ref(&a);
-        assert_eq!((s.owner,s.lm.state,s.lm.pts.len(),s.lm.bx0),(Owner::Lasso,LmState::Lasso,1,200.0));
+        assert_eq!((s.owner,s.lm.state,s.lm.pts.len(),s.lm.bx0),(Owner::Lasso,LmState::Lasso,1,ex));
+        assert_eq!(s.lm.by0,ey);
         assert_eq!(s.open_page().unwrap().strokes.len(),0);
         let _=std::fs::remove_dir_all(&root);
     }
@@ -18094,6 +21726,12 @@ mod tests {
         fshape_event(a, type_, x, y, now_ms());
     }
 
+    // A page point at (x, y) as the screen draws it now (below the status strip).
+    fn on_screen(a: &App, x: f32, y: f32) -> (f32, f32) {
+        let s = ed_ref(a);
+        ((x - s.ox) * s.zoom, (y - s.oy) * s.zoom)
+    }
+
     // A finger down at (x, y), still for the hold time: editor_tick's hold fires.
     fn finger_hold(a: &mut App, x: f32, y: f32) {
         finger(a, InType::TouchDown, x, y);
@@ -18128,7 +21766,8 @@ mod tests {
         let mut a = fshape_app();
         sel_word(&mut a, 400.0, 600.0);
         let depth = undo_depth(&mut a);
-        finger_hold(&mut a, 280.0, 495.0);
+        let (hx, hy) = on_screen(&a, 280.0, 495.0);
+        finger_hold(&mut a, hx, hy);
         let s = ed_ref(&a);
         assert_eq!(s.sel.state, SelState::Lasso);
         assert_eq!(s.owner, Owner::Select);
@@ -18138,7 +21777,8 @@ mod tests {
         // the pen's timed paste is not the finger's: held on, nothing happens
         editor_tick(&mut a, now_ms().wrapping_add(3 * HOLD_MS));
         assert_eq!(ed_ref(&a).sel.state, SelState::Lasso);
-        finger_ring(&mut a, 400.0, 615.0, 120.0);
+        let (rx, ry) = on_screen(&a, 400.0, 615.0);
+        finger_ring(&mut a, rx, ry, 120.0);
         let s = ed_ref(&a);
         assert_eq!(s.sel.state, SelState::Selected);
         assert_eq!(s.sel.ids.len(), 2);
@@ -18148,21 +21788,23 @@ mod tests {
         assert!(bar_drawn(&a), "the pen lasso's bar, drawn");
         assert_eq!(undo_depth(&mut a), depth, "selecting alone is no undo step");
         // a finger inside the box drags it, as before
-        let b = ed_ref(&a).sel.box_;
+        let b = box_screen(ed_ref(&a), ed_ref(&a).sel.box_);
         finger(&mut a, InType::TouchDown, (b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32);
         assert_eq!(ed_ref(&a).sel.state, SelState::Dragging);
         finger(&mut a, InType::TouchUp, (b.x + b.w / 2) as f32, (b.y + b.h / 2) as f32);
         assert_eq!(ed_ref(&a).sel.state, SelState::Selected);
         // a tap outside: the selection ends, and with it the Select mode the hold entered; nothing else
-        finger(&mut a, InType::TouchDown, 700.0, 1100.0);
+        let (ox, oy) = on_screen(&a, 700.0, 1100.0);
+        finger(&mut a, InType::TouchDown, ox, oy);
         assert_eq!(ed_ref(&a).sel.state, SelState::Off);
-        finger(&mut a, InType::TouchUp, 700.0, 1100.0);
+        finger(&mut a, InType::TouchUp, ox, oy);
         assert_eq!(ed_ref(&a).owner, Owner::None);
         assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), 2);
         // a lasso around nothing ends Select mode at once
-        finger_hold(&mut a, 580.0, 980.0);
+        let (gx, gy) = on_screen(&a, 580.0, 980.0);
+        finger_hold(&mut a, gx, gy);
         assert_eq!(ed_ref(&a).sel.state, SelState::Lasso);
-        finger_ring(&mut a, 700.0, 1100.0, 120.0);
+        finger_ring(&mut a, ox, oy, 120.0);
         assert_eq!(ed_ref(&a).sel.state, SelState::Off);
         assert_eq!(ed_ref(&a).owner, Owner::None);
         std::fs::remove_dir_all(root).unwrap();
@@ -18420,9 +22062,10 @@ mod tests {
         sel_word(&mut a, 400.0, 600.0);
         let depth = undo_depth(&mut a);
         // no clipboard: nothing (Select mode left as quietly as it came)
-        finger_hold(&mut a, 600.0, 1000.0);
+        let (nx, ny) = on_screen(&a, 600.0, 1000.0);
+        finger_hold(&mut a, nx, ny);
         assert_eq!(ed_ref(&a).sel.state, SelState::Lasso);
-        finger(&mut a, InType::TouchUp, 602.0, 1001.0);
+        finger(&mut a, InType::TouchUp, nx + 2.0, ny + 1.0);
         let s = ed_ref(&a);
         assert_eq!(s.sel.state, SelState::Off);
         assert_eq!(s.owner, Owner::None);
@@ -18430,17 +22073,20 @@ mod tests {
         assert_eq!(undo_depth(&mut a), depth);
         assert!(!a.toast_visible);
         // a clipboard: the word lassoed with a finger and copied from the bar
-        finger_hold(&mut a, 280.0, 495.0);
-        finger_ring(&mut a, 400.0, 615.0, 120.0);
+        let (wx, wy) = on_screen(&a, 280.0, 495.0);
+        let (rx, ry) = on_screen(&a, 400.0, 615.0);
+        finger_hold(&mut a, wx, wy);
+        finger_ring(&mut a, rx, ry, 120.0);
         assert_eq!(ed_ref(&a).sel.state, SelState::Selected);
         let (cx, cy) = sel_control_point(ed_ref(&a), "copy").unwrap();
         finger(&mut a, InType::TouchDown, cx, cy);
         finger(&mut a, InType::TouchUp, cx, cy);
         assert!(clipboard_has());
         // held and lifted outside the selection: the old one goes, the paste lands centred there, selected
-        finger_hold(&mut a, 500.0, 1000.0);
+        let (px, py) = on_screen(&a, 500.0, 1000.0);
+        finger_hold(&mut a, px, py);
         assert_eq!(ed_ref(&a).sel.state, SelState::Lasso);
-        finger(&mut a, InType::TouchUp, 500.0, 1000.0);
+        finger(&mut a, InType::TouchUp, px, py);
         let s = ed_ref(&a);
         assert_eq!(s.sel.state, SelState::Selected);
         assert_eq!(s.open_page().unwrap().strokes.len(), 4);
@@ -18456,16 +22102,16 @@ mod tests {
         sel_off(&mut a);
         ed(&mut a).open_page_mut().unwrap().readonly = true;
         assert_eq!(clipboard_restore(None), 0); // (so the Copy below is what fills it)
-        finger_hold(&mut a, 280.0, 495.0);
-        finger_ring(&mut a, 400.0, 615.0, 120.0);
+        finger_hold(&mut a, wx, wy);
+        finger_ring(&mut a, rx, ry, 120.0);
         assert_eq!(ed_ref(&a).sel.state, SelState::Selected);
         let (cx, cy) = sel_control_point(ed_ref(&a), "copy").unwrap();
         finger(&mut a, InType::TouchDown, cx, cy);
         finger(&mut a, InType::TouchUp, cx, cy);
         assert!(clipboard_read().is_some_and(|g| g.ink == 2), "Copy on a read-only page fills the clipboard (the word's two strokes)");
         assert!(!a.toast_visible, "and says nothing");
-        finger_hold(&mut a, 500.0, 1000.0);
-        finger(&mut a, InType::TouchUp, 500.0, 1000.0);
+        finger_hold(&mut a, px, py);
+        finger(&mut a, InType::TouchUp, px, py);
         assert_eq!(a.toast.as_str(), tr(K_READONLY_MSG));
         let s = ed_ref(&a);
         assert_eq!(s.open_page().unwrap().strokes.len(), 2);

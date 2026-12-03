@@ -1,14 +1,20 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
-# settings: panel_tools=fineliner
+# settings: panel_tools=inkpen
 # settings: eraser_mode=1
+# settings: inkpen.size_min_mm=0.1000
+# settings: inkpen.size_max_mm=0.2800
+# settings: current_tool=0
+# settings: draw_tool=0
+# (the Ink pen at its first chip, 0.28 mm, as the fineliner these checks were first written for began at its first)
 # rust-only
 # Quick sizes with white ink and the eraser: white ink shares its pen's sizes (the card's samples are white on
 # black), the next white stroke has the picked width; the eraser's card shows its two modes (Precise picked
 # here) and the precise eraser at its 12 mm chip, zoomed to 2, still reads 12 mm on the screen (it keeps its size
 # on the screen at any zoom: 6 page mm).
 wait 3600
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 200
 tap library paper.1
 tap 1564 2254
@@ -30,17 +36,18 @@ touch down 1768 466
 wait 700
 touch up 1768 466
 wait 200
-expect editor.quicksize is fineliner
+expect editor.quicksize is inkpen
 expect editor.quicksize.white is 1
 shot 01-white-card
 tap panel quicksize.3
 wait 200
-expect settings.fineliner.size_max_mm is 0.7000
+expect settings.inkpen.size_max_mm is 0.8000
 pen line 300 520 1300 540 40 0.7 0.7
 wait 400
 pen leave
+# (white ink with the Ink pen has the fineliner's texture, the look it draws with)
 expect editor.stroke_look is white fineliner
-expect editor.stroke_screen_mm is 0.70
+expect editor.stroke_screen_mm is 0.80
 # The eraser's card: Precise is the mode shown; Whole strokes taps through to settings and the card stays.
 touch down 1768 574
 wait 700

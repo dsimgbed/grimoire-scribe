@@ -89,6 +89,8 @@ pub enum Label {
     Mirror,
     /// Darker lines in imported PDFs, with the level in use (2.2, issue #173).
     DarkerLines,
+    /// Ink edges, with the setting in use (2.3, #320).
+    InkEdges,
 }
 
 /// What a row does. `library::setting_hit` maps it to the hit id that `act` already handles.
@@ -110,13 +112,14 @@ pub enum SettingId {
     Pair,
     Gestures,
     Language,
+    KindleImport,
     Mirror,
     Wifi,
     KOReader,
     Updates,
     AboutDevice,
     DarkerLines,
-    WidgetPackages,
+    InkEdges,
 }
 
 /// The state a check row shows, or None for a row drawn as text.
@@ -213,6 +216,23 @@ pub static DARKER_NAMES: [&str; 3] = [
     nc_("darker lines", "Strong"),
 ];
 
+/// Ink edges (settings.ini ink_edges, by `InkEdges`' index): the row's short names, translated with their context,
+/// `c_(INK_EDGES_CTX, ..)`, then the list's labels (2.3, #320).
+pub const INK_EDGES_CTX: &str = "ink edges";
+pub static INK_EDGES_NAMES: [&str; 2] = [
+    // TRANSLATORS: Settings' Pen category, the row that opens the Ink edges choices, with the one in use ("Ink edges:
+    // Smooth"): how the pens' strokes are drawn, with soft gray edges or in hard black.
+    nc_("ink edges", "Smooth"),
+    nc_("ink edges", "Solid"),
+];
+pub static INK_EDGES_LABELS: [&str; 2] = [
+    // TRANSLATORS: the Ink edges list's two choices (Settings > Pen), each one line: the strokes drawn with soft gray
+    // edges, which the screen draws again in grays once you stop writing; or the ballpoint, fineliner, fountain pen,
+    // marker and calligraphy pen in pure black with hard edges, which need no second drawing.
+    n_("Smooth: soft gray edges, redrawn after writing"),
+    n_("Solid: pens in hard black, no second redraw"),
+];
+
 /// The style row's two labels: the current theme in parentheses, as Rotation names its two
 /// orientations.
 pub const STYLE_GOTHIC: &str = n_("Style (Gothic)");
@@ -226,11 +246,11 @@ pub const DISPLAY_NO_LIGHT: &str = n_("Display");
 /// The Settings page, category by category and row by row. Keep this table in the order the
 /// page shows; the layout never hardcodes a category or a row.
 // TRANSLATORS: Settings' categories, down the left of its page, each with its icon: General's
-// (language, updates, Wi-Fi), Display's (front light, theme, dark mode, font, rotation, zoom), Sleep &
-// Clock's (sleep screen, timer, clock), the Pen's (tool settings, its button, the eraser, calibration),
+// (language, updates, Wi-Fi, Kindle notebooks), Display's (front light, theme, dark mode, font, rotation, zoom), Sleep &
+// Clock's (sleep screen, timer, clock), the Pen's (tool settings, its button, the eraser, calibration, ink edges),
 // Controls'
-// (shortcuts, pairing, gestures), Packages' (Widgets), and System's (KOReader, USB PDF mirroring, about
-// the device, darker lines in imported PDFs).
+// (shortcuts, pairing, gestures), and System's (KOReader, USB PDF mirroring, about the device,
+// darker lines in imported PDFs).
 pub static CATEGORIES: &[Category] = &[
     Category::new(n_("General"), IconKind::Gear, &[
         Item::value(IconKind::Language, Label::Language, SettingId::Language),
@@ -238,6 +258,9 @@ pub static CATEGORIES: &[Category] = &[
         // TRANSLATORS: (Settings) the row that opens the Wi-Fi submenu: the radio and the Kindle's
         // saved networks.
         Item::open(IconKind::Share, n_("Wi-Fi"), SettingId::Wifi).when(Show::Wifi),
+        // TRANSLATORS: Settings' General category row: imports the notebooks of the Kindle's own notebook app.
+        // (last, so the rows above it keep their places)
+        Item::open(IconKind::Notebook, n_("Import Kindle notebooks"), SettingId::KindleImport),
     ]),
     Category::new(n_("Display"), IconKind::Brightness, &[
         // TRANSLATORS: the row that opens Display's sheet: brightness and warmth.
@@ -253,9 +276,8 @@ pub static CATEGORIES: &[Category] = &[
         // TRANSLATORS: the row that opens the sleep settings' page: the sleep screen and the
         // timer.
         Item::open(IconKind::Hourglass, n_("Sleep settings"), SettingId::SleepSettings),
-        // TRANSLATORS: the row that opens the clock settings' page: the clock and battery on a
-        // notebook page.
-        Item::open(IconKind::Clock, n_("Clock settings"), SettingId::ClockSettings),
+        // TRANSLATORS: the row that opens the status bar's page: its size and its 12-hour clock.
+        Item::open(IconKind::Clock, n_("Status bar"), SettingId::ClockSettings),
     ]),
     Category::new(n_("Pen"), IconKind::Tune, &[
         // TRANSLATORS: the row that opens Tool Settings' sheet: pressure and tilt, per tool.
@@ -264,15 +286,13 @@ pub static CATEGORIES: &[Category] = &[
         // TRANSLATORS: the row that opens the eraser's choices: whole strokes, or precise.
         Item::value(IconKind::Eraser, Label::Eraser, SettingId::EraserMode),
         Item::open(IconKind::Target, n_("Calibrate pen and touch"), SettingId::Calibration).when(Show::Calibration),
+        // (last, so the rows above it keep their places)
+        Item::value(IconKind::Ballpoint, Label::InkEdges, SettingId::InkEdges),
     ]),
     Category::new(n_("Controls"), IconKind::Gamepad, &[
         Item::open(IconKind::Gamepad, n_("Shortcuts: keys and controller buttons"), SettingId::Shortcuts),
         Item::open(IconKind::Link, n_("Pair"), SettingId::Pair).when(Show::Pairing),
         Item::open(IconKind::Gestures, n_("Gestures"), SettingId::Gestures),
-    ]),
-    Category::new(n_("Packages"), IconKind::Package, &[
-        // TRANSLATORS: Settings' Packages category row: the widget package manager.
-        Item::open(IconKind::Download, n_("Widgets"), SettingId::WidgetPackages),
     ]),
     Category::new(n_("System"), IconKind::Grid, &[
         Item::open(IconKind::Notebook, n_("KOReader"), SettingId::KOReader).when(Show::KOReader),
@@ -329,31 +349,31 @@ mod tests {
 
     #[test]
     fn the_schema_keeps_the_settings_page_as_it_is() {
-        assert_eq!(CATEGORIES.len(), 7);
+        assert_eq!(CATEGORIES.len(), 6);
         assert_eq!(
             CATEGORIES.iter().map(|c| c.title).collect::<Vec<_>>(),
-            vec!["General", "Display", "Sleep & Clock", "Pen", "Controls", "Packages", "System"]
+            vec!["General", "Display", "Sleep & Clock", "Pen", "Controls", "System"]
         );
-        assert_eq!(ids(0), vec![SettingId::Language, SettingId::Updates, SettingId::Wifi]);
+        assert_eq!(ids(0), vec![SettingId::Language, SettingId::Updates, SettingId::Wifi, SettingId::KindleImport]);
         assert_eq!(ids(1), vec![SettingId::Display, SettingId::Theme, SettingId::DarkMode, SettingId::Font, SettingId::Rotate, SettingId::Pinch]);
         assert_eq!(ids(2), vec![SettingId::SleepSettings, SettingId::ClockSettings]);
-        assert_eq!(ids(3), vec![SettingId::PenFeel, SettingId::SideButton, SettingId::EraserMode, SettingId::Calibration]);
+        assert_eq!(ids(3), vec![SettingId::PenFeel, SettingId::SideButton, SettingId::EraserMode, SettingId::Calibration, SettingId::InkEdges]);
         assert_eq!(ids(4), vec![SettingId::Shortcuts, SettingId::Pair, SettingId::Gestures]);
-        assert_eq!(ids(5), vec![SettingId::WidgetPackages]);
-        assert_eq!(ids(6), vec![SettingId::KOReader, SettingId::Mirror, SettingId::AboutDevice, SettingId::DarkerLines]);
-        assert_eq!(CATEGORIES.iter().map(|c| c.items.len()).sum::<usize>(), 23);
+        assert_eq!(ids(5), vec![SettingId::KOReader, SettingId::Mirror, SettingId::AboutDevice, SettingId::DarkerLines]);
+        assert_eq!(CATEGORIES.iter().map(|c| c.items.len()).sum::<usize>(), 24);
 
         assert_eq!(text(2, 0), "Sleep settings");
-        assert_eq!(text(2, 1), "Clock settings");
+        assert_eq!(text(2, 1), "Status bar");
         assert_eq!(text(0, 2), "Wi-Fi");
-        assert_eq!(text(6, 0), "KOReader");
-        assert_eq!(text(6, 2), "About: device and storage");
+        assert_eq!(text(0, 3), "Import Kindle notebooks");
+        assert_eq!(text(5, 0), "KOReader");
+        assert_eq!(text(5, 2), "About: device and storage");
         assert!(matches!(CATEGORIES[1].items[0].label, Label::Display));
         assert!(matches!(CATEGORIES[0].items[1].show, Show::Updates));
         assert!(matches!(CATEGORIES[0].items[2].show, Show::Wifi));
         assert!(matches!(CATEGORIES[3].items[3].show, Show::Calibration));
         assert!(matches!(CATEGORIES[4].items[1].show, Show::Pairing));
-        assert!(matches!(CATEGORIES[6].items[0].show, Show::KOReader));
+        assert!(matches!(CATEGORIES[5].items[0].show, Show::KOReader));
         assert_eq!(text(1, 2), "Dark mode");
         assert_eq!(text(1, 4), "Rotation (portrait and landscape)");
         assert_eq!(text(1, 5), "Pinch with two fingers to zoom");
@@ -374,12 +394,16 @@ mod tests {
         assert!(matches!(CATEGORIES[3].items[1].label, Label::SideButton));
         assert!(matches!(CATEGORIES[3].items[2].label, Label::Eraser));
         assert!(matches!(CATEGORIES[0].items[0].label, Label::Language));
-        assert!(matches!(CATEGORIES[6].items[1].label, Label::Mirror));
-        assert!(matches!(CATEGORIES[6].items[1].check, Check::MirrorPdf));
-        assert!(matches!(CATEGORIES[6].items[3].label, Label::DarkerLines));
-        assert!(matches!(CATEGORIES[6].items[3].show, Show::Always));
+        assert!(matches!(CATEGORIES[5].items[1].label, Label::Mirror));
+        assert!(matches!(CATEGORIES[5].items[1].check, Check::MirrorPdf));
+        assert!(matches!(CATEGORIES[5].items[3].label, Label::DarkerLines));
+        assert!(matches!(CATEGORIES[5].items[3].show, Show::Always));
         assert_eq!(DARKER_NAMES, ["Off", "Medium", "Strong"]);
         assert_eq!((SIDE_BUTTON_NAMES.len(), SIDE_BUTTON_LABELS.len()), (4, 4));
         assert_eq!((ERASER_NAMES.len(), ERASER_LABELS.len()), (2, 2));
+        assert!(matches!(CATEGORIES[3].items[4].label, Label::InkEdges));
+        assert!(matches!(CATEGORIES[3].items[4].show, Show::Always));
+        assert_eq!(INK_EDGES_NAMES, ["Smooth", "Solid"]);
+        assert_eq!(INK_EDGES_LABELS.len(), crate::brush::InkEdges::NAMES.len());
     }
 }

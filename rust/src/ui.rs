@@ -58,7 +58,7 @@ pub enum IconKind {
     Brightness = 34,  // ICON_BRIGHTNESS
     Invert = 35,  // ICON_INVERT
     Fountain = 36,  // ICON_FOUNTAIN
-    Fineliner = 37,  // ICON_FINELINER
+    InkPen = 37,  // ICON_INK_PEN (ICON_FINELINER through 2.2)
     Marker = 38,  // ICON_MARKER
     Up = 39,  // ICON_UP
     Down = 40,  // ICON_DOWN
@@ -106,10 +106,20 @@ pub enum IconKind {
     Calculator = 71,
     /// A widget package, and Settings' Packages category (2.2, Rust only)
     Package = 72,
+    /// The home's app row and Apps page (2.3, issue #209): Calendar and Agenda (apps still to come),
+    /// Browser (Files), and the status bar's Wi-Fi and Bluetooth. (The bar's battery is no icon: it is
+    /// drawn, globalui.rs gui_battery, and the bundled Terminess has no battery glyph. A kind that names
+    /// a glyph the fonts lack draws nothing: assets/terminess-keep.txt, rust/tests/test_terminess_keep.rs.)
+    Calendar = 73,
+    Agenda = 74,
+    Browser = 75,
+    Wifi = 76,
+    Bluetooth = 77,
+    Keyboard = 78,
 }
 impl IconKind {
     /// ICON_COUNT
-    pub const COUNT: usize = 73;
+    pub const COUNT: usize = 79;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -146,6 +156,17 @@ pub fn ui_frame(c: &mut Canvas, r: Rect, radius: i32, gray: u8, filled: bool, t:
         canvas_chamfer_rect(c, r, radius + radius / 4, gray, filled, t);
     } else {
         canvas_round_rect(c, r, radius, gray, filled, t);
+    }
+}
+
+/// ui_frame's shape turned inside out: `gray` over the part of r outside the shape ui_frame fills there (Gothic's
+/// cut corners, Classic's round ones). A Library card paints its paper back over its picture's corners with it, so
+/// nothing of the picture shows past its frame (#332).
+pub fn ui_frame_outside(c: &mut Canvas, r: Rect, radius: i32, gray: u8) {
+    if gothic() {
+        canvas_chamfer_rect_outside(c, r, radius + radius / 4, gray);
+    } else {
+        canvas_round_rect_outside(c, r, radius, gray);
     }
 }
 
@@ -210,8 +231,10 @@ pub fn ui_rule(c: &mut Canvas, x0: i32, x1: i32, y: i32, t: i32, gray: u8) {
     canvas_hline(c, x0, x1, y + t + ui_px(5.0), ui_px(2.0), gray);
 }
 
-/// An ornamental divider: thin rule broken by a lozenge with two small ones beside it.
-fn ornament(c: &mut Canvas, x0: i32, x1: i32, y: i32, gray: u8) {
+/// An ornamental divider centred on y: thin rule broken by a lozenge with two small ones beside it. Gothic's sheets
+/// draw it under their title, and the home between its app row and its sorting line (globalui.rs
+/// `gui_section_break`, #332).
+pub fn ui_ornament(c: &mut Canvas, x0: i32, x1: i32, y: i32, gray: u8) {
     let mid = (x0 + x1) / 2;
     let gap = ui_px(60.0);
     canvas_hline(c, x0, mid - gap, y - ui_px(1.0), ui_px(2.0), gray);
@@ -300,15 +323,15 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
     k[IconKind::Broom as usize] = 0xF00E2; // md-broom
     k[IconKind::Brightness as usize] = 0xF00DF; // md-brightness_6
     k[IconKind::Invert as usize] = 0xF0301; // md-invert_colors
-    k[IconKind::Fountain as usize] = 0xF0D13; // md-fountain_pen_tip
-    k[IconKind::Fineliner as usize] = 0xF0F49; // md-draw
+    k[IconKind::Fountain as usize] = 0xF0D12; // md-fountain_pen (the whole pen)
+    k[IconKind::InkPen as usize] = 0xF0F49; // md-draw
     k[IconKind::Marker as usize] = 0xF0648; // md-grease_pencil
     k[IconKind::Up as usize] = 0xF0143; // md-chevron_up
     k[IconKind::Down as usize] = 0xF0140; // md-chevron_down
     k[IconKind::Music as usize] = 0xF075A; // md-music
     k[IconKind::Castle as usize] = 0xF011A; // md-castle
     k[IconKind::Charcoal as usize] = 0xF00B5; // md-blur (grainy dots)
-    k[IconKind::Calligraphy as usize] = 0xF06D3; // md-feather (a quill)
+    k[IconKind::Calligraphy as usize] = 0xF0D13; // md-fountain_pen_tip (the nib: it is a broad-edge nib)
     k[IconKind::Language as usize] = 0xF05CA; // md-translate
     k[IconKind::Pin as usize] = 0xF0403; // md-pin
     k[IconKind::Grid as usize] = 0xF0570; // md-view_grid
@@ -336,22 +359,31 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
     k[IconKind::Home as usize] = 0xF02DC; // md-home
     k[IconKind::Calculator as usize] = 0xF00EC; // md-calculator
     k[IconKind::Package as usize] = 0xF03D7; // md-package_variant_closed
+    // (the bundled Terminess subset carries these three by their nearest existing glyph: the icon
+    // font is built from the app's needs, not the whole Nerd Font set)
+    k[IconKind::Calendar as usize] = 0xF0150; // md-clock_outline
+    k[IconKind::Agenda as usize] = 0xF125F; // md-bookshelf (an agenda's list, clearer at 60 px)
+    k[IconKind::Browser as usize] = 0xF0AB6; // md-file_cabinet
+    k[IconKind::Wifi as usize] = 0xF05A9; // md-wifi
+    k[IconKind::Bluetooth as usize] = 0xF0339; // md-link_variant (the closest glyph in the subset)
+    k[IconKind::Keyboard as usize] = 0xF0570; // md-view_grid (the subset has no keyboard glyph)
     k
 };
 
 /// The icon for a drawing tool (ToolKind value).
 pub fn ui_tool_icon(tool: i32) -> IconKind {
-    const K: [IconKind; 10] = [
+    const K: [IconKind; 11] = [
         IconKind::Pencil,
         IconKind::MechPencil,
         IconKind::Ballpoint,
         IconKind::Eraser,
         IconKind::Highlighter,
         IconKind::Fountain,
-        IconKind::Fineliner,
+        IconKind::InkPen, // (the retired fineliner, nowhere offered: the pen it was)
         IconKind::Marker,
         IconKind::Charcoal,
         IconKind::Calligraphy,
+        IconKind::InkPen,
     ];
     const _: () = assert!(K.len() == TOOL_COUNT, "an icon for every tool");
     if tool >= 0 && (tool as usize) < K.len() {
@@ -403,7 +435,12 @@ pub enum ButtonStyle {
     Primary = 3,  // BTN_PRIMARY
 }
 fn radius() -> i32 {
-    ui_px(16.0)
+    // Classic is the modern rounded design (2.3, issue #209); Gothic keeps its carved corners.
+    if gothic() {
+        ui_px(16.0)
+    } else {
+        ui_px(22.0)
+    }
 }
 
 // In Gothic a button big enough for one has the inner line of a carved panel, 2 px wide, this far
@@ -570,14 +607,30 @@ pub fn ui_row_gap() -> i32 {
 pub fn ui_row_space() -> i32 {
     ui_px(16.0)
 }
+/// The side of a row's icon.
+pub fn ui_row_icon() -> i32 {
+    ui_px(60.0)
+}
+/// The radius of a Settings card's corners (`ui_card`), in the theme's shape.
+pub fn ui_card_radius() -> i32 {
+    if gothic() {
+        ui_px(16.0)
+    } else {
+        ui_px(22.0)
+    }
+}
+/// The width of a card's outline.
+pub fn ui_line() -> i32 {
+    ui_px(3.0)
+}
 
 /// A Settings card: the one shape a row, a choice or a control sits in, from the main page to About.
 /// The chosen one is filled; the rest are outlined (a disabled one in gray), all at one radius.
 pub fn ui_card(c: &mut Canvas, r: Rect, st: ButtonStyle) {
     match st {
-        ButtonStyle::Selected => ui_frame(c, r, ui_px(16.0), 0, true, 0),
-        ButtonStyle::Disabled => ui_frame(c, r, ui_px(16.0), 170, false, ui_px(3.0)),
-        _ => ui_frame(c, r, ui_px(16.0), 0, false, ui_px(3.0)),
+        ButtonStyle::Selected => ui_frame(c, r, ui_card_radius(), 0, true, 0),
+        ButtonStyle::Disabled => ui_frame(c, r, ui_card_radius(), crate::globalui::GUI_GRAY_DISABLED, false, ui_line()),
+        _ => ui_frame(c, r, ui_card_radius(), 0, false, ui_line()),
     }
 }
 
@@ -640,6 +693,16 @@ impl<'a> Row<'a> {
 /// The label takes the room left between the icon and the switch and follows its rules (ui_text):
 /// one line at the text size, a smaller size, or two lines before a translation is ever cut short.
 pub fn ui_row(c: &mut Canvas, r: Rect, row: &Row) {
+    ui_row_with(c, r, row, None);
+}
+
+/// The same row with an installed app's icon (its `.ico`, or its built-in fallback) in the icon
+/// slot instead of `row.icon`.
+pub fn ui_row_app_icon(c: &mut Canvas, r: Rect, row: &Row, icon: &AppIcon) {
+    ui_row_with(c, r, row, Some(icon));
+}
+
+fn ui_row_with(c: &mut Canvas, r: Rect, row: &Row, app_icon: Option<&AppIcon>) {
     if r.w <= 0 || r.h <= 0 {
         return;
     }
@@ -647,13 +710,16 @@ pub fn ui_row(c: &mut Canvas, r: Rect, row: &Row) {
     let fg: u8 = if row.style == ButtonStyle::Selected {
         255
     } else if row.style == ButtonStyle::Disabled {
-        170
+        crate::globalui::GUI_GRAY_DISABLED
     } else {
         0
     };
-    let isz = ui_px(60.0);
+    let isz = ui_row_icon();
     let mut lx = r.x + ui_row_pad();
-    if row.icon != IconKind::None {
+    if let Some(icon) = app_icon {
+        icon.draw(c, Rect::new(lx, r.y + (r.h - isz) / 2, isz, isz), fg);
+        lx += isz + ui_row_gap();
+    } else if row.icon != IconKind::None {
         ui_icon(c, row.icon, Rect::new(lx, r.y + (r.h - isz) / 2, isz, isz), fg);
         lx += isz + ui_row_gap();
     }
@@ -712,23 +778,29 @@ fn row_pages(n: usize, per: usize) -> i32 {
     }
 }
 
-/// The rows of a list in `area`, as many as fit, paged when they do not: the layout every Settings
-/// page and submenu shares. The caller keeps `page` (clamped here, and written back), draws each
-/// rect with `ui_row`, and adds the hits. Adding an item to a list never changes this or its page.
-pub fn ui_row_page(area: Rect, n: usize, page: i32, pref_h: i32, min_h: i32) -> RowPage {
+/// What `ui_row_page` fits in an area `h` px high for a list of `n` rows: the rows' height, the gap between
+/// them, the rows one page holds and the pages.
+pub fn ui_row_page_fit(h: i32, n: usize, pref_h: i32, min_h: i32) -> (i32, i32, usize, i32) {
     let nav_h = ui_px(110.0);
-    let (mut rh, mut gap, mut per) = row_fit(area.h, n, pref_h, min_h);
+    let (mut rh, mut gap, mut per) = row_fit(h, n, pref_h, min_h);
     let mut pages = row_pages(n, per);
-    let mut paged = pages > 1;
-    if paged {
+    if pages > 1 {
         // A paged list keeps a strip at the foot for its arrows, and fits the rows above it.
-        let (rh2, gap2, per2) = row_fit((area.h - nav_h).max(1), n, pref_h, min_h);
+        let (rh2, gap2, per2) = row_fit((h - nav_h).max(1), n, pref_h, min_h);
         rh = rh2;
         gap = gap2;
         per = per2;
         pages = row_pages(n, per);
-        paged = pages > 1;
     }
+    (rh, gap, per, pages)
+}
+
+/// The rows of a list in `area`, as many as fit, paged when they do not: the layout every Settings
+/// page and submenu shares. The caller keeps `page` (clamped here, and written back), draws each
+/// rect with `ui_row`, and adds the hits. Adding an item to a list never changes this or its page.
+pub fn ui_row_page(area: Rect, n: usize, page: i32, pref_h: i32, min_h: i32) -> RowPage {
+    let (rh, gap, per, pages) = ui_row_page_fit(area.h, n, pref_h, min_h);
+    let paged = pages > 1;
     let page = clampi(page, 0, pages - 1);
     let first = page as usize * per;
     let shown = n.saturating_sub(first).min(per);
@@ -737,14 +809,18 @@ pub fn ui_row_page(area: Rect, n: usize, page: i32, pref_h: i32, min_h: i32) -> 
         rows.push(Rect::new(area.x, area.y + i as i32 * (rh + gap), area.w, rh));
     }
     let (prev, next) = if paged {
-        let bw = ui_px(130.0);
-        let bh = ui_px(90.0);
+        let (bw, bh) = ui_row_pager_button();
         let y = area.y + area.h - bh;
         (Rect::new(area.x, y, bw, bh), Rect::new(area.x + area.w - bw, y, bw, bh))
     } else {
         (RECT_EMPTY, RECT_EMPTY)
     };
     RowPage { rows, first, page, pages, prev, next }
+}
+
+/// The width and height of each of a paged list's arrows (`ui_row_page`).
+pub fn ui_row_pager_button() -> (i32, i32) {
+    (ui_px(130.0), ui_px(90.0))
 }
 
 /// The arrows and the page count under a paged list (ui_row_page's prev and next). A tap on them
@@ -936,7 +1012,7 @@ pub fn ui_sheet(c: &mut Canvas, card: Rect, title: &str) -> Rect {
                 title,
                 0,
             );
-            ornament(c, card.x + ui_px(60.0), card.x + card.w - ui_px(60.0), card.y + th, 0,
+            ui_ornament(c, card.x + ui_px(60.0), card.x + card.w - ui_px(60.0), card.y + th, 0,
             );
             return ui_sheet_inner(card, true);
         }
@@ -954,8 +1030,6 @@ pub fn ui_sheet(c: &mut Canvas, card: Rect, title: &str) -> Rect {
             },
             title,
             0,
-        );
-        canvas_hline(c, card.x + ui_px(6.0), card.x + card.w - ui_px(6.0), card.y + th, ui_px(3.0), 0,
         );
         return ui_sheet_inner(card, true);
     }
@@ -1144,10 +1218,10 @@ pub const TAP_SLOP_MM: f32 = 5.0;
 
 /// How long a finger (or the nib) is held still on a control before the hold offers that control's choices
 /// (DESIGN.md, One hold): a link's card, the finger lasso and a paste, the toolbar's and the Pages view's +
-/// (the count pad), a tile's card, a Links bar row's card, a Buttons or Gestures row. Every touch hold reads
-/// this one constant, so none can drift from the others (rust/tests/test_ui.rs checks the sites). Not a touch
-/// hold, so not this: the pen dwell for shapes (a setting), the pen button's 1200 ms, the power key's 4 s and
-/// the keyboard's repeat.
+/// (the count pad), a tile's card, a Links bar row's card, a Buttons or Gestures row, a package's PRESS (kithost.rs
+/// KitPointer). Every touch hold reads this one constant, so none can drift from the others (rust/tests/test_ui.rs
+/// checks the sites). Not a touch hold, so not this: the pen dwell for shapes (a setting), the pen button's 1200
+/// ms, the power key's 4 s and the keyboard's repeat.
 pub const HOLD_MS: u32 = 600;
 
 /// Tap tracking shared by screens: a press that starts and ends in the same rect is a tap, however
@@ -1255,7 +1329,8 @@ mod tests {
         assert_eq!(ui_tool_icon(0), IconKind::Pencil);
         assert_eq!(ui_tool_icon(3), IconKind::Eraser);
         assert_eq!(ui_tool_icon(9), IconKind::Calligraphy);
-        assert_eq!(ui_tool_icon(10), IconKind::Pencil);
+        assert_eq!(ui_tool_icon(10), IconKind::InkPen);
+        assert_eq!(ui_tool_icon(11), IconKind::Pencil);
         assert_eq!(ui_tool_icon(-1), IconKind::Pencil);
         assert_eq!(K_ICON_CP[IconKind::None as usize], 0);
         assert!(K_ICON_CP[1..].iter().all(|&cp| cp != 0));

@@ -4,6 +4,8 @@
 # env: GRIMOIRE_BG_DELAY_MS=1500
 # copy: tests/fixtures/annotate/sideways import/.annotate
 # settings: side_button=3
+# settings: current_tool=0
+# settings: draw_tool=0
 # pdfs: 1
 # The page of z_annotate_8_sideways, white while its picture is fitted in the background. Ink on it,
 # then white ink (an erase stroke: the pen's button held) over the ink, held down across the end of
