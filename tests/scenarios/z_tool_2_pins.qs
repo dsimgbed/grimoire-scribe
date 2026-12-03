@@ -11,9 +11,12 @@
 # unpinning the pen in use moves it to the tool button. Last, every pin taken off: the panel is as
 # it was.
 # settings: mirror_pdf=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
@@ -21,10 +24,10 @@ wait 400
 expect screen is editor
 expect editor.pins is
 expect settings.panel_tools is
-expect editor.panel_rect is 1704 220 128 1842
+expect editor.panel_rect is 1704 220 128 1734
 expect editor.panel_button is 100
 expect editor.tool_button is pencil
-# Pin mode: Highlighter, then Fineliner
+# Pin mode: Highlighter, then Ink pen
 pentap panel tool-picker
 wait 200
 pentap editor picker.pin-mode
@@ -42,11 +45,11 @@ pentap editor picker.tool:highlighter
 wait 200
 expect editor.modal is tools
 expect editor.pins is highlighter
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
-expect editor.pins is highlighter,fineliner
-expect settings.panel_tools is highlighter,fineliner
-expect editor.panel_rect is 1704 220 128 2058
+expect editor.pins is highlighter,inkpen
+expect settings.panel_tools is highlighter,inkpen
+expect editor.panel_rect is 1704 220 128 1950
 expect editor.tool is pencil
 shot 02-two-pinned
 # Done, then a tap outside closes the picker
@@ -109,19 +112,19 @@ expect editor.before_eraser is highlighter
 pentap panel eraser
 wait 100
 expect editor.tool is highlighter
-# The fineliner's pin, the eraser and back: the fineliner
-pentap panel tool:fineliner
+# The Ink pen's pin, the eraser and back: the Ink pen
+pentap panel tool:inkpen
 wait 100
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pentap panel eraser
 wait 100
 pentap panel eraser
 wait 100
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pen line 300 900 1300 900 60 0.7 0.7
 wait 300
 expect editor.strokes is 2
-expect editor.stroke_look is fineliner
+expect editor.stroke_look is inkpen
 # Undo below the pins, found by name
 pentap panel undo
 wait 300
@@ -134,16 +137,16 @@ expect editor.panel_rect is 1712 220 120 120
 tap panel expand
 wait 300
 expect editor.panel is expanded
-expect editor.panel_rect is 1704 220 128 2058
+expect editor.panel_rect is 1704 220 128 1950
 # Sideways: two pins fit where the panel was (its place kept from the collapse)
 rotate 1
 wait 300
 expect size is 2480x1860
-expect editor.panel_rect is 1962 40 128 1820
-expect editor.panel_button is 93
+expect editor.panel_rect is 1962 30 128 1830
+expect editor.panel_button is 99
 shot 04-sideways-two-pins
 # The third pin added sideways (Marker): the panel keeps its 12 px margins,
-# its buttons 7% smaller; the picker stays where it opened (the fineliner's pin is in use: the
+# its buttons 7% smaller; the picker stays where it opened (the Ink pen's pin is in use: the
 # tool button's first tap picks its pencil)
 pentap panel tool-picker
 wait 200
@@ -155,15 +158,15 @@ wait 200
 expect editor.pin_mode is 1
 pentap editor picker.tool:marker
 wait 200
-expect editor.pins is highlighter,fineliner,marker
-expect settings.panel_tools is highlighter,fineliner,marker
-expect editor.panel_rect is 1962 40 128 1820
-expect editor.panel_button is 88
+expect editor.pins is highlighter,inkpen,marker
+expect settings.panel_tools is highlighter,inkpen,marker
+expect editor.panel_rect is 1962 30 128 1820
+expect editor.panel_button is 93
 # A fourth: refused, with a toast
 pentap editor picker.tool:calligraphy
 wait 200
 expect toast is Toolbar full (3 pens). Unpin one first.
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.modal is tools
 shot 05-sideways-three-pinned
 pentap editor picker.pin-mode
@@ -188,10 +191,10 @@ expect editor.tool is marker
 rotate 0
 wait 300
 expect size is 1860x2480
-expect editor.panel_rect is 1704 220 128 2166
+expect editor.panel_rect is 1704 220 128 2058
 expect editor.panel_button is 100
 shot 07-upright-three-pins
-# The tool button's own pen pinned (Fineliner out, Pencil in): the tool button shows a grid (the
+# The tool button's own pen pinned (Ink pen out, Pencil in): the tool button shows a grid (the
 # marker pen's pin is in use: the first tap picks the pencil)
 pentap panel tool-picker
 wait 200
@@ -200,7 +203,7 @@ pentap panel tool-picker
 wait 200
 pentap editor picker.pin-mode
 wait 200
-pentap editor picker.tool:fineliner
+pentap editor picker.tool:inkpen
 wait 200
 pentap editor picker.tool:pencil
 wait 200
@@ -290,7 +293,7 @@ pentap editor picker.tool:pencil
 wait 200
 expect editor.pins is
 expect settings.panel_tools is
-expect editor.panel_rect is 1704 220 128 1842
+expect editor.panel_rect is 1704 220 128 1734
 pentap editor picker.pin-mode
 wait 200
 pentap 300 1800

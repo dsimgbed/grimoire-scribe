@@ -1,72 +1,31 @@
-//! status.rs: the clock and battery corner. A small indicator in one corner of a notebook page (settings.ini
-//! status_corner: the top left unless the owner picks another): the time (format_time_short, as the app
-//! writes times everywhere, or its 12-hour form with settings.ini clock_12h), a pixel art battery that
-//! shows the charge and, while it charges, a bolt, and the percent. A finger tap in a 14 mm square in that corner turns it on and off; the shortcut action
-//! `status-toggle` does the same, `status-corner` (and the Display sheet's row) moves it to the next
-//! corner, and the Display sheet sets its size (settings.ini status_on, status_corner, status_size;
-//! docs/FORMAT.md).
+//! status.rs: the battery reading and the numbers behind the shared top status bar (globalui.rs).
 //!
-//! It shows on the notebook page itself and nowhere else: not on the Library, Settings, Share or Pen
-//! feel, and not while a sheet or menu is in front of the page (the Pages view, the Links bar, Find,
-//! Display, Paper, the tool picker and the keyboards). `wanted` is that rule; a tap works under it too:
-//! no other screen takes a tap in the corner for the clock.
+//! The old floating clock-and-battery corner is retired: a notebook page keeps the one status bar the
+//! whole app draws (globalui.rs), showing the time, date, connections and battery at the top of the
+//! page. The settings.ini fields (status_on, status_size, status_corner) are still read and written so
+//! an owner's file keeps its meaning: `status_on` is whether a notebook's bar is shown (a tap there
+//! hides it, another brings it back, and the state survives a restart), `status_size` scales the bar,
+//! and the corner has no place on the page. The Display sheet's "Status bar" page changes the size,
+//! the 12-hour clock, and whether a notebook hides the bar (its background there is transparent).
 //!
-//! Rust build only: the C tree has no such thing, so nothing here is a port.
+//! The functions here that app.rs, editor.rs and the shortcuts still call are kept as no-ops
+//! (status_cover and friends) so the editor's event and flush paths do not need a second flag for a
+//! feature that no longer exists.
 //!
-//! It is an overlay, like a toast and Live view's chip: app_flush paints it over a.screen just for
-//! the refresh and puts the pixels under it straight back, so it is never in a page, an export, a
-//! thumbnail, a Live view frame (live_push comes before it) or the sleep screen (app_sleep presents
-//! a.screen as it is). The screen guard leaves its rect out (display_skip_status).
+//! The Zotero bridge adds one thing to the notebook's bar: the page number, "p. 3/12", just right of the
+//! time and the date (status_page_spot, painted by editor.rs compose). The corner showed it before 2.3; the
+//! bar's own groups, widths and refresh rects are upstream's, untouched, so the label is left out where the
+//! toolbar stands on it or has moved the time's group.
 //!
-//! It refreshes itself at each minute and when the battery or charging changes: one small GL16 of
-//! its rect (and of what it covered, when it shrinks, moves or goes, each a refresh of its own: two
-//! corners are never one refresh across the screen), through display_present like every other
-//! refresh. No display waits of any kind. Nothing is sent while the pen is near, a stroke is in
-//! progress or the driver is in pen mode (a grayscale refresh would end that mode and wait for the
-//! pen's last frame, display_fbink.rs pen_leave): the corner waits for the pen to leave. A finger the
-//! touch panel lets through is never the pen's hand, so a tap clears a "near" the pen's leaving left
-//! behind: one tap is always one toggle, at once, with nothing to wait out.
-//!
-//! The toggle is decided at the finger's lift: down in the zone, on no control, lifted in the zone (or within
-//! 5 mm of where it landed) and up within 800 ms. The path between is not asked: a deliberate press flattens
-//! the fingertip and its centroid drifts, which lost the slow taps while light fast ones passed. Every
-//! decision (down, up) is one grimoire.log line. The setting is saved after the refresh went out,
-//! not before it (a save waits for the storage twice).
+//! One rule of the corner's is the bar's too: in a notebook the minute's refresh waits for the pen
+//! (status_busy, which editor_tick asks). status_pen, status_touch and status_reset keep "the pen is
+//! near" for it, as they did for the corner.
 
 use crate::prelude::*;
-use std::cell::RefCell;
+use std::cell::Cell;
 
-/// The tap zone's side, in mm: a corner square. The indicator joins it while it is up, so a tap on it turns it off.
-const ZONE_MM: f32 = 14.0;
-/// A finger that moves farther than this from where it landed is not tapping.
-const SLOP_MM: f32 = TAP_SLOP_MM;
-/// Around the box's place, a tap still finds the corner: 4 mm.
-const PAD_MM: f32 = 4.0;
-/// A finger down longer than this is not a tap (a long press is the page's, a link's). A deliberate press
-/// is slow: 800 ms.
-const TAP_MS: u32 = 800;
-/// While the corner is up the battery is read this often; a change shows at the next refresh. The
-/// simulator's is read in a tenth of a second, so a script sees a change at once (the Kindle's costs
-/// a few small file reads, and the power service's fallback has its own once-a-minute limit).
-#[cfg(not(feature = "sim"))]
-const POLL_MS: u32 = 10000;
-#[cfg(feature = "sim")]
-const POLL_MS: u32 = 100;
-/// Text heights at 300 dpi for settings.ini status_size 0, 1 and 2: small, medium and large.
-const SIZE_PX: [f32; 3] = [30.0, 42.0, 56.0];
-/// How many sizes there are.
+/// How many status bar sizes there are: settings.ini status_size 0 small, 1 medium, 2 large.
 pub const STATUS_SIZES: i32 = 3;
-/// How many corners there are: settings.ini status_corner 0 top left, 1 top right, 2 bottom right, 3 bottom left.
-pub const STATUS_CORNERS: i32 = 4;
-
-/// The battery's pixel art, in units (one unit is a few screen px, so the art keeps its look at every size):
-/// a body 16 wide and 9 tall with its notched corners, a terminal 2 wide, and inside the body up to
-/// FILL_COLS columns of charge 5 tall, one unit in from the outline.
-const ICON_UW: i32 = 18;
-const ICON_UH: i32 = 9;
-pub const FILL_COLS: i32 = 12;
-/// The charging bolt, 5 by 7 units, centred in the body's inside (which is 14 by 7).
-const BOLT: [&[u8; 5]; 7] = [b"...XX", b"..XX.", b".XX..", b"XXXXX", b"..XX.", b".XX..", b"XX..."];
 
 /// What the power supply says now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,36 +42,85 @@ impl Default for Battery {
     }
 }
 
+/// What a platform's own system last said of the battery and the radios (Platform::sys_status), for
+/// the status bar where the core cannot read them itself: the kernel's power supply class, and
+/// Grimoire's own Wi-Fi and Bluetooth helpers. Each part is None where the system does not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub battery: Option<Battery>,
+    /// Wi-Fi's radio is on
+    pub wifi: Option<bool>,
+    /// Bluetooth is on
+    pub bluetooth: Option<bool>,
+}
+
 // ---- the text ----
 
 /// "Oct 10, 14:32  87%" (or "Oct 10, 2:32 PM  87%" on the 12-hour clock): the time as the app writes
 /// times (the language in use, local time), then the percent; just the time where the battery cannot be
-/// read.
+/// read. The shared bar draws the same parts, the percent beside the battery art.
 pub fn status_text(t: i64, b: &Battery, twelve: bool) -> String {
-    status_text_with_page(t, b, twelve, None)
-}
-
-/// Like `status_text`, and when a notebook page is open (`Some((cur, total))`) appends `  p. X/Y`.
-/// This is what the runner's `status.text` reads: the percent is drawn right of the battery (which
-/// sits between time and percent), and the page number sits right of the percent (or right of the
-/// time when the battery cannot be read).
-pub fn status_text_with_page(t: i64, b: &Battery, twelve: bool, page: Option<(i32, i32)>) -> String {
     let mut when = String::new();
     if twelve {
         format_time_short_12h(t, &mut when, 64);
     } else {
         format_time_short(t, &mut when, 64);
     }
-    let base = if b.percent >= 0 {
+    if b.percent >= 0 {
         cformat!("%s  %d%%", &when, b.percent)
     } else {
         when
-    };
-    if let Some((cur, total)) = page {
-        cformat!("%s  p. %d/%d", &base, cur, total)
-    } else {
-        base
     }
+}
+
+// ---- the page number (the Zotero bridge's addition) ----
+
+/// The bar's text size (globalui.rs status_text_px: 38 px on the medium bar, scaled with the size) and the
+/// gap it keeps between the time and the date (18 px, scaled the same), taken from the bar's height so they
+/// follow the Status bar page's size without a second copy of its scale table.
+fn page_px() -> i32 {
+    crate::globalui::gui_status_h() * 38 / 78
+}
+
+fn page_gap() -> i32 {
+    crate::globalui::gui_status_h() * 18 / 78
+}
+
+/// "p. 3/12": the open notebook's page and its page count (editor_page_number); None with no notebook open.
+pub fn status_page_label(a: &App) -> Option<String> {
+    let (cur, total) = crate::editor::editor_page_number(a)?;
+    Some(cformat!("p. %d/%d", cur, total))
+}
+
+/// The page number's place in a notebook's bar and its text, or None where it is not drawn: no page open, the
+/// time's group is not at its home (the toolbar stands near it and it stepped aside, or a popup stands over it
+/// or there is no room for it), something that stands above the bar (`above`: the toolbar and its popups) is
+/// in the label's box, or the right group (Wi-Fi, Bluetooth, the battery) needs the room. The box is as wide as
+/// the widest label of this notebook ("p. 12/12"), so the text starts at one place however the page changes,
+/// right of the home box of the time and the date by the bar's gap.
+pub fn status_page_spot(a: &App, groups: &crate::globalui::StatusGroups, above: &[Rect]) -> Option<(Rect, String)> {
+    let label = status_page_label(a)?;
+    let (_, total) = crate::editor::editor_page_number(a)?;
+    let (lw, rw) = crate::globalui::gui_status_group_widths();
+    let m = crate::globalui::gui_margin();
+    let h = crate::globalui::gui_status_h();
+    if groups.left != Rect::new(m, 0, lw, h) {
+        return None;
+    }
+    let px = page_px();
+    let w = font_measure(FontFace::Regular, px as f32, &cformat!("p. %d/%d", total, total)) + 2;
+    let r = Rect::new(m + lw + page_gap(), 0, w, h);
+    let room_to = if rw > 0 { a.w - m - rw - page_gap() } else { a.w - m };
+    if r.x + r.w > room_to || above.iter().any(|b| rect_overlaps(*b, r)) {
+        return None;
+    }
+    Some((r, label))
+}
+
+/// Draws the page number in the box status_page_spot gave, at the bar's text size in the date's gray (inside the
+/// canvas's clip, which compose has set to the part of the strip it draws).
+pub fn status_page_paint(c: &mut Canvas, r: Rect, label: &str) {
+    font_draw_left(c, FontFace::Regular, page_px() as f32, r, label, 90);
 }
 
 // ---- the battery, as the kernel tells it ----
@@ -156,908 +164,254 @@ pub fn battery_from_sysfs(root: &str) -> Option<Battery> {
     None
 }
 
+// ---- the retired corner ----
 
-// ---- where the corners are ----
-
-/// The corner's square of `side` px on a w by h screen: corner 0 top left, 1 top right, 2 bottom right, 3 bottom
-/// left (clockwise from the top left).
-pub fn corner_square(corner: i32, w: i32, h: i32, side: i32) -> Rect {
-    let side = side.min(w).min(h);
-    let right = corner == 1 || corner == 2;
-    let bottom = corner == 2 || corner == 3;
-    Rect { x: if right { w - side } else { 0 }, y: if bottom { h - side } else { 0 }, w: side, h: side }
+/// No status strip is reserved: the shared bar is drawn over the page's top margin, and the page keeps
+/// the full screen underneath it.
+pub fn status_reserved(_a: &App) -> i32 {
+    0
 }
 
-/// A box of bw by bh px in that corner, m px from the two edges it is nearest.
-fn corner_box(corner: i32, w: i32, h: i32, bw: i32, bh: i32, m: i32) -> Rect {
-    let right = corner == 1 || corner == 2;
-    let bottom = corner == 2 || corner == 3;
-    Rect { x: if right { w - m - bw } else { m }, y: if bottom { h - m - bh } else { m }, w: bw, h: bh }
+/// Compatibility for the retired status-mode action: it still toggles the stored switch, which no
+/// longer puts a widget on the page.
+pub fn status_cycle_mode(a: &mut App) {
+    status_toggle(a);
 }
 
-/// The clock corner overlays the page; no status strip is reserved.
-pub fn status_reserved(_a: &App) -> i32 { 0 }
-
-/// Compatibility for the retired status-mode action.
-pub fn status_cycle_mode(a: &mut App) { status_toggle(a); }
-
-fn bar_layout(a: &App, b: &Battery) -> Layout {
-    let mut l = layout_of(0, 0, a.w, a.h, sys_wall_clock(), a.settings.clock_12h, b, None);
-    let h = status_reserved(a);
-    let pad = ui_px(16.0);
-    let half = h / 2;
-    let clock_w = l.rect.w + pad;
-    let clock_x = (a.w - clock_w).max(a.w / 2);
-    let dx = clock_x - l.rect.x;
-    let dy = (half - l.rect.h) / 2 - l.rect.y;
-    l.time_r.x += dx; l.time_r.y += dy;
-    l.pct_r.x += dx; l.pct_r.y += dy;
-    l.page_r.x += dx; l.page_r.y += dy;
-    if let Some(r) = l.icon.as_mut() { r.x += dx; r.y += dy; }
-    l.rect = Rect { x: 0, y: 0, w: a.w, h };
-    if let Some((book, page, links)) = crate::editor::editor_status_text(a) {
-        let mut add = |x, y, w, text: String, icon| l.cells.push(BarCell { rect: Rect { x, y, w, h: half }, text, icon });
-        add(pad, 0, (clock_x - pad * 2).max(1), book, IconKind::None);
-        let page_end = a.w * 38 / 100;
-        let links_end = a.w * 60 / 100;
-        let tool_end = a.w - ui_px(132.0);
-        add(pad, half, page_end - pad, page, IconKind::None);
-        add(page_end, half, links_end - page_end, links, IconKind::Link);
-        add(links_end, half, (tool_end - links_end).max(1), tool_label(a.settings.current_tool).to_string(), ui_tool_icon(a.settings.current_tool.0 as i32));
-        add(tool_end, half, ui_px(56.0), String::new(), if live_on() { IconKind::Live } else { IconKind::None });
-        let mut hids = [InputHid::default(); 16];
-        input_hids(&mut hids);
-        let connected = hids.iter().any(|h| h.gamepad && !h.held && !h.name.is_empty());
-        add(tool_end + ui_px(64.0), half, ui_px(56.0), String::new(), if connected { IconKind::Gamepad } else { IconKind::None });
-    }
-    l.text = format!("{}  {}", l.text, l.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("  "));
-    l
-}
-
-// ---- a tap in the corner ----
-
-/// A finger that went down in the zone on no control, followed to its lift.
-#[derive(Clone, Copy, Debug, Default)]
-struct Tap {
-    armed: bool,
-    x0: f32,
-    y0: f32,
-    t0: u32,
-}
-
-impl Tap {
-    /// The first finger went down: it is a candidate only where `hit` says (inside the zone, no control there).
-    fn down(&mut self, hit: bool, x: f32, y: f32, t: u32) {
-        *self = if hit { Tap { armed: true, x0: x, y0: y, t0: t } } else { Tap::default() };
-    }
-    fn far(&self, x: f32, y: f32, slop: f32) -> bool {
-        (x - self.x0).hypot(y - self.y0) > slop
-    }
-    /// The finger lifted: Ok when it was a tap, else why not. A press that landed in the zone and lifts in it
-    /// (`in_zone`, or within `slop` of where it landed: a press at the zone's edge rolls out) within TAP_MS is
-    /// a tap, whatever the fingertip did between: a deliberate press flattens and its centroid drifts, so the
-    /// path is not asked, only the two ends.
-    fn up(&mut self, x: f32, y: f32, t: u32, in_zone: bool, slop: f32) -> Result<(), &'static str> {
-        if !self.armed {
-            return Err("no tap was armed");
-        }
-        self.armed = false;
-        if t.wrapping_sub(self.t0) > TAP_MS {
-            return Err("held too long");
-        }
-        if !in_zone && self.far(x, y, slop) {
-            return Err("lifted away from the zone");
-        }
-        Ok(())
-    }
-    /// Something else began (a second finger, the pen): this was not a tap.
-    fn cancel(&mut self) {
-        self.armed = false;
-    }
-}
-
-// ---- state ----
-
-/// This module's state (the main thread's alone, PORTING.md, Global state).
-#[derive(Default)]
-struct State {
-    /// the pen is in range: events since it came, until it leaves
-    pen_near: bool,
-    tap: Tap,
-    /// the battery as last read, and when (now_ms, 0 never)
-    battery: Battery,
-    read_at: u32,
-    /// what the panel shows now: the rect (empty for nothing), what it says, its battery icon and how much
-    /// of it is lit, and the minute, battery and page number that says
-    drawn: Rect,
-    drawn_text: String,
-    drawn_charging: bool,
-    drawn_icon: Rect,
-    drawn_fill: i32,
-    drawn_key: Option<(i64, Battery, Option<(i32, i32)>)>,
-    /// refreshes asked for and not sent yet: a few rects, apart (empty for none)
-    pending: Vec<Rect>,
-    /// the touch event status_touch saw last was the lift of a tap in the corner, which turned the
-    /// indicator on or off (status_tapped: the screen that handles that same event asks)
-    tapped: bool,
-    /// a setting changed that settings.ini does not hold yet: saved after the refresh went out
-    save_due: bool,
-    bar_cells: Vec<BarCell>,
-}
-
-thread_local! {
-    static S: RefCell<State> = RefCell::new(State::default());
-}
-
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    S.with(|s| f(&mut s.borrow_mut()))
-}
-
-// ---- where it goes and what it looks like ----
-
-/// The measures of the indicator at a size.
-struct Metrics {
-    px: f32,
-    padx: i32,
-    /// the box's height
-    bh: i32,
-    /// the battery art's unit, and its height
-    unit: i32,
-    ih: i32,
-}
-
-fn metrics(size: i32) -> Metrics {
-    let px = ui_px(SIZE_PX[clampi(size, 0, STATUS_SIZES - 1) as usize]) as f32;
-    let face = FontFace::Fixed;
-    let lh = font_ascent(face, px) + font_descent(face, px);
-    let pady = (px * 0.3) as i32;
-    // (a unit a tenth of the text's height: the art stands about as tall as the digits beside it)
-    let unit = ((px / 9.5).round() as i32).max(2);
-    let ih = ICON_UH * unit;
-    Metrics { px, padx: (px * 0.5) as i32, bh: (lh + 2 * pady).max(ih + 2 * ui_px(3.0)), unit, ih }
-}
-
-/// What the indicator says and where it sits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BarCell { rect: Rect, text: String, icon: IconKind }
-
-struct Layout {
-    cells: Vec<BarCell>,
-    rect: Rect,
-    /// "Oct 10, 14:32  87%  p. 3/12", as `status.text` reads it
-    text: String,
-    time: String,
-    time_r: Rect,
-    pct: String,
-    pct_r: Rect,
-    page: String,
-    page_r: Rect,
-    /// the battery art, with no battery reading none
-    icon: Option<Rect>,
-    unit: i32,
-    battery: Battery,
-    px: f32,
-    /// the minute, battery and page number it shows
-    key: (i64, Battery, Option<(i32, i32)>),
-}
-
-/// How many of the FILL_COLS columns a charge lights: the nearest to its share, one for any charge at all.
-pub fn battery_fill(percent: i32) -> i32 {
-    if percent <= 0 {
-        return 0;
-    }
-    clampi((percent * FILL_COLS + 50) / 100, 1, FILL_COLS)
-}
-
-/// The indicator for a size, a corner of a w by h screen, a time, a battery and an optional page
-/// number: the time, the battery's art, its percent and then `p. X/Y`, left to right in every corner.
-/// Its text is in the monospaced face every theme shares, so its box changes only with the number of
-/// characters.
-fn layout_of(size: i32, corner: i32, sw: i32, sh: i32, t: i64, twelve: bool, b: &Battery, page: Option<(i32, i32)>) -> Layout {
-    let m = metrics(size);
-    let mut time = String::new();
-    if twelve {
-        format_time_short_12h(t, &mut time, 64);
-    } else {
-        format_time_short(t, &mut time, 64);
-    }
-    let face = FontFace::Fixed;
-    let tw = font_measure(face, m.px, &time);
-    let has_battery = b.percent >= 0;
-    let pct = if has_battery { cformat!("%d%%", b.percent) } else { String::new() };
-    let pw = if has_battery { font_measure(face, m.px, &pct) } else { 0 };
-    let (iw, g1, g2) = if has_battery { (ICON_UW * m.unit, (m.px * 0.6) as i32, (m.px * 0.3) as i32) } else { (0, 0, 0) };
-    let page_s = match page {
-        Some((cur, total)) => cformat!("p. %d/%d", cur, total),
-        None => String::new(),
-    };
-    let (g3, page_w) = if !page_s.is_empty() {
-        ((m.px * 0.6) as i32, font_measure(face, m.px, &page_s))
-    } else {
-        (0, 0)
-    };
-    let bw = m.padx + tw + g1 + iw + g2 + pw + g3 + page_w + m.padx;
-    let rect = corner_box(corner, sw, sh, bw, m.bh, ui_px(6.0));
-    let time_r = Rect { x: rect.x + m.padx, y: rect.y, w: tw + 2, h: rect.h };
-    let ix = time_r.x + tw + g1;
-    let icon = has_battery.then_some(Rect { x: ix, y: rect.y + (rect.h - m.ih) / 2, w: iw, h: m.ih });
-    let pct_r = Rect { x: ix + iw + g2, y: rect.y, w: pw + 2, h: rect.h };
-    let page_x = if has_battery { pct_r.x + pw + g3 } else { time_r.x + tw + g3 };
-    let page_r = Rect { x: page_x, y: rect.y, w: if page_w > 0 { page_w + 2 } else { 0 }, h: rect.h };
-    Layout {
-        cells: Vec::new(),
-        rect,
-        text: status_text_with_page(t, b, twelve, page),
-        time,
-        time_r,
-        pct,
-        pct_r,
-        page: page_s,
-        page_r,
-        icon,
-        unit: m.unit,
-        battery: *b,
-        px: m.px,
-        key: (t.div_euclid(60), *b, page),
-    }
-}
-
-/// The band along the top or bottom of the screen that the indicator of the current size stays inside,
-/// whatever it says: its box starts at the margin and is as tall as layout_of makes it. Asked
-/// before a layout, which costs a clock, a format and a measure, so a refresh far away costs none.
-fn band(a: &App) -> Rect {
-    if status_reserved(a) > 0 { return Rect { x: 0, y: 0, w: a.w, h: status_reserved(a) }; }
-    let h = ui_px(6.0) + metrics(a.settings.status_size).bh;
-    let bottom = a.settings.status_corner == 2 || a.settings.status_corner == 3;
-    Rect { x: 0, y: if bottom { a.h - h } else { 0 }, w: a.w, h }
-}
-
-fn page_number(a: &App) -> Option<(i32, i32)> {
-    #[cfg(test)]
-    if let Some(p) = TEST_PAGE.with(|c| c.get()) {
-        return p;
-    }
-    crate::editor::editor_page_number(a)
-}
-
-fn layout(a: &App) -> Layout {
-    let b = with(|s| s.battery);
-    if status_reserved(a) > 0 { bar_layout(a, &b) } else {
-        layout_of(a.settings.status_size, a.settings.status_corner, a.w, a.h, sys_wall_clock(), a.settings.clock_12h, &b, page_number(a))
-    }
-}
-
-/// The battery in pixel art in r (ICON_UW by ICON_UH units of u px): an outline with notched corners, its
-/// terminal, the charge as a bar of lit columns (battery_fill) and, while it charges, the bolt over it
-/// on a white halo, so it reads over any charge.
-fn draw_battery(c: &mut Canvas, r: Rect, u: i32, b: &Battery) {
-    let cell = |c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, gray: u8| {
-        canvas_fill(c, Rect { x: r.x + x * u, y: r.y + y * u, w: w * u, h: h * u }, gray)
-    };
-    cell(c, 1, 0, 14, 1, 0);
-    cell(c, 1, 8, 14, 1, 0);
-    cell(c, 0, 1, 1, 7, 0);
-    cell(c, 15, 1, 1, 7, 0);
-    cell(c, 16, 2, 2, 5, 0);
-    let n = battery_fill(b.percent);
-    if n > 0 {
-        cell(c, 2, 2, n, 5, 0);
-    }
-    if b.charging {
-        let lit = |f: &mut dyn FnMut(i32, i32)| {
-            for (dy, row) in BOLT.iter().enumerate() {
-                for (dx, &ch) in row.iter().enumerate() {
-                    if ch == b'X' {
-                        f(6 + dx as i32, 1 + dy as i32);
-                    }
-                }
-            }
-        };
-        lit(&mut |bx, by| {
-            for ny in by - 1..=by + 1 {
-                for nx in bx - 1..=bx + 1 {
-                    if (1..=14).contains(&nx) && (1..=7).contains(&ny) {
-                        cell(c, nx, ny, 1, 1, 255);
-                    }
-                }
-            }
-        });
-        lit(&mut |bx, by| cell(c, bx, by, 1, 1, 0));
-    }
-}
-
-fn draw(c: &mut Canvas, l: &Layout) {
-    if !l.cells.is_empty() {
-        canvas_fill(c, l.rect, 255);
-        canvas_fill(c, Rect { x: 0, y: l.rect.h - ui_px(2.0), w: l.rect.w, h: ui_px(2.0) }, 0);
-        for cell in &l.cells {
-            let mut r = cell.rect;
-            if cell.icon != IconKind::None {
-                let side = ui_px(36.0);
-                ui_icon(c, cell.icon, Rect { x: r.x, y: r.y + (r.h - side) / 2, w: side, h: side }, 0);
-                r.x += side + ui_px(6.0); r.w -= side + ui_px(10.0);
-            }
-            // ui_text shrinks/truncates at UTF-8 boundaries through the shared font renderer.
-            font_draw_left_name(c, FontFace::Regular, ui_px(30.0) as f32, r, &cell.text, 0);
-        }
-    } else {
-        ui_frame(c, l.rect, ui_px(8.0), 255, true, 0);
-        ui_frame(c, l.rect, ui_px(8.0), 0, false, ui_px(2.0));
-    }
-    font_draw_left(c, FontFace::Fixed, l.px, l.time_r, &l.time, 0);
-    if let Some(ir) = l.icon {
-        draw_battery(c, ir, l.unit, &l.battery);
-        font_draw_left(c, FontFace::Fixed, l.px, l.pct_r, &l.pct, 0);
-    }
-    if !l.page.is_empty() {
-        font_draw_left(c, FontFace::Fixed, l.px, l.page_r, &l.page, 0);
-    }
-}
-
-/// Reads the battery for the Clock settings page's preview: the indicator itself is not on the panel
-/// there, so its own tick never reads one. Called as that page opens (never while drawing).
-pub fn status_preview_prepare() {
-    read_battery();
-}
-
-/// A sample of the indicator on a notebook page in r, at `size` and in `corner`, for Settings' Clock
-/// page: a size, corner or 12-hour change shows there at once. Draws only, from the battery last read
-/// (status_preview_prepare): no refresh and no state.
-pub fn status_preview(c: &mut Canvas, r: Rect, size: i32, corner: i32, twelve: bool) {
-    if r.w <= 0 || r.h <= 0 {
+/// Turns the shared status bar on or off inside a notebook. A shown bar hides; a hidden one comes
+/// back, whether a tap hid it or the Status bar page's "Hide status bar inside Notebooks" row did.
+/// `status_on` and `status_in_notebooks` are saved, so the state survives a restart. Taps elsewhere
+/// leave it alone: only a notebook can toggle the bar.
+pub fn status_toggle(a: &mut App) {
+    if a.scr != ScreenId::Editor {
         return;
     }
-    let b = with(|s| s.battery);
-    let mut l = layout_of(size, corner, r.w, r.h, sys_wall_clock(), twelve, &b, None);
-    l.rect.x += r.x;
-    l.rect.y += r.y;
-    l.time_r.x += r.x;
-    l.time_r.y += r.y;
-    l.pct_r.x += r.x;
-    l.pct_r.y += r.y;
-    l.page_r.x += r.x;
-    l.page_r.y += r.y;
-    if let Some(icon) = l.icon.as_mut() {
-        icon.x += r.x;
-        icon.y += r.y;
+    a.settings.status_mode = 1;
+    if status_bar_visible(a) {
+        a.settings.status_on = false;
+    } else {
+        a.settings.status_on = true;
+        a.settings.status_in_notebooks = true;
     }
-    draw(c, &l);
+    settings_save(&a.settings);
+    crate::globalui::gui_status_shown(a.settings.status_on);
+    app_redraw(a);
+    qlog!("status: the shared bar is %s", if a.settings.status_on { "shown" } else { "hidden" });
 }
 
-/// The square a tap finds in the corner the setting names: 14 mm.
-pub fn status_square(a: &App) -> Rect {
-    let side = (ZONE_MM * a.dpi / 25.4).round() as i32;
-    corner_square(a.settings.status_corner, a.w, a.h, side)
+/// Whether the shared bar is drawn on the screen in front. Only a notebook can hide it: `status_on`
+/// and the Status bar page's "Hide status bar inside Notebooks" row (its inverse, stored as
+/// status_in_notebooks). Every other screen keeps its bar. An app that asks for no bar gets none.
+pub fn status_bar_visible(a: &App) -> bool {
+    match a.scr {
+        ScreenId::Editor => {
+            a.settings.status_on
+                && (crate::library::library_settings_active(a) || a.settings.status_in_notebooks)
+        }
+        ScreenId::Library if a.app_view.open => a.app_view.status_bar,
+        _ => true,
+    }
 }
 
-/// The corner's zone: its square and where its box shows with the room a tap has around it, together (what
-/// a card or keyboard docked at the top keeps below, so it never meets the corner).
+/// Settings > Sleep & Clock > Status bar > the size row: the next size, small to medium to large and
+/// round. The shared bar's height and contents scale with it.
+pub fn status_cycle_size(a: &mut App) {
+    a.settings.status_size = (a.settings.status_size + 1) % STATUS_SIZES;
+    crate::globalui::gui_status_style(a.settings.status_size, a.settings.clock_12h);
+    settings_save(&a.settings);
+}
+
+/// The corner is retired: the shortcut leaves the stored corner alone too (the Display sheet no longer
+/// offers it).
+pub fn status_cycle_corner(_a: &mut App) {}
+
+/// The status-corner shortcut: nothing, now that the corner is retired.
+pub fn status_corner_shortcut(_a: &mut App) {}
+
+/// The corner's square, empty: nothing on the page takes a tap for it.
+pub fn status_square(_a: &App) -> Rect {
+    RECT_EMPTY
+}
+
+/// The shared bar's room, where the old corner's zone used to be: top-docked cards and keyboards
+/// keep below it while it is shown. Hidden in a notebook, the page has the top to itself.
 pub fn status_zone(a: &App) -> Rect {
-    let pad = mm_to_px(PAD_MM, a.dpi).round() as i32;
-    let b = layout(a).rect;
-    let around = rect_intersect(Rect { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad }, Rect { x: 0, y: 0, w: a.w, h: a.h });
-    rect_union(status_square(a), around)
-}
-
-/// Whether (x, y) is in the corner as a tap finds it: its square, the indicator's box while it is up, and
-/// where its box shows in the corner the setting names, with PAD_MM around it, up or not. (The owner's
-/// taps to bring it back went where it had been: the box is twice as wide as the square, and half of them
-/// fell outside it.) Separate places, never the box around them: a corner just moved leaves the old box
-/// on the panel until its refresh goes, and that must not make the screen between a tap's target.
-pub fn status_hit(a: &App, x: f32, y: f32) -> bool {
-    let (px, py) = (x as i32, y as i32);
-    let pad = mm_to_px(PAD_MM, a.dpi).round() as i32;
-    let b = layout(a).rect;
-    let around = rect_intersect(Rect { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad }, Rect { x: 0, y: 0, w: a.w, h: a.h });
-    rect_contains(status_square(a), px, py) || rect_contains(around, px, py) || rect_contains(with(|s| s.drawn), px, py)
-}
-
-/// Whether the clock and battery may show on this screen now: the notebook's page is in front, with no sheet,
-/// menu, Pages view or keyboard over it. The only place it shows, and the only place a tap in the corner is
-/// its.
-fn page_in_front(a: &App) -> bool {
-    #[cfg(test)]
-    if let Some(f) = TEST_FRONT.with(|c| c.get()) {
-        return f;
+    if !status_bar_visible(a) {
+        return RECT_EMPTY;
     }
-    a.scr == ScreenId::Editor && editor_page_in_front(a)
+    Rect { x: 0, y: 0, w: a.w, h: crate::globalui::gui_status_h() }
 }
 
-// (The unit tests have no notebook: they say whether the page is in front and optionally its page number.)
-#[cfg(test)]
+/// The bar's room that Live view sends as a layer of its own: a notebook's only. The other screens'
+/// bars are part of their chrome and stay in the page tiles, so the browser's switch cannot hide them.
+pub(crate) fn status_live_zone(a: &App) -> Rect {
+    if a.scr != ScreenId::Editor {
+        return RECT_EMPTY;
+    }
+    status_zone(a)
+}
+
+/// Whether (x, y) is the corner's: never.
+pub fn status_hit(_a: &App, _x: f32, _y: f32) -> bool {
+    false
+}
+
+/// Whether the last touch was the corner's tap: never.
+pub fn status_tapped() -> bool {
+    false
+}
+
 thread_local! {
-    static TEST_FRONT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_PAGE: std::cell::Cell<Option<Option<(i32, i32)>>> = const { std::cell::Cell::new(None) };
+    /// The pen is in range: from its first event of any kind until it leaves (the main thread's alone).
+    static PEN_NEAR: Cell<bool> = const { Cell::new(false) };
 }
-
-/// Whether the panel should hold the indicator now: it is on, and the page is in front.
-fn wanted(a: &App) -> bool {
-    a.settings.status_on && page_in_front(a)
-}
-
-// ---- the pen, a finger, the shortcut ----
 
 /// Every pen event, for "the pen is near": in range from its first event until it leaves.
 pub fn status_pen(ev: &InEvent) {
     match ev.type_ {
-        InType::PenDown | InType::PenMove | InType::PenHover | InType::PenUp => with(|s| {
-            s.pen_near = true;
-            s.tap.cancel();
-        }),
-        InType::PenLeave => with(|s| s.pen_near = false),
+        InType::PenDown | InType::PenMove | InType::PenHover | InType::PenUp => PEN_NEAR.with(|n| n.set(true)),
+        InType::PenLeave => PEN_NEAR.with(|n| n.set(false)),
         _ => {}
     }
 }
 
-/// Whether the touch event status_touch was given last was the lift of a corner tap, which turned the
-/// indicator on or off. app_event hands every touch to status_touch before the screen, so the screen
-/// that handles the same event asks here, and leaves that tap to the corner.
-pub fn status_tapped() -> bool {
-    with(|s| s.tapped)
+/// A finger's events: one the touch panel let through is never the pen's hand, so a finger coming down
+/// takes back a "near" that the pen's leaving left behind. Nothing on the page takes a tap for the
+/// retired corner.
+pub fn status_touch(_a: &mut App, ev: &InEvent) {
+    if ev.type_ == InType::TouchDown {
+        PEN_NEAR.with(|n| n.set(false));
+    }
 }
 
-/// Whether painting the corner must hold its refreshes back: the pen is near, a stroke or another
-/// gesture is in progress, or the driver is in pen mode. A widget frame's due redraw waits by the same
-/// rule (editor.rs, widget_runtime_tick).
+/// Whether a notebook's bar holds its minute's refresh back (editor_tick): the pen is near, a stroke
+/// or another gesture is in progress, or the driver is in pen mode. A grayscale refresh would end that
+/// mode and wait for the pen's last frame (display_fbink.rs pen_leave), so the bar waits for the pen
+/// to leave, as the clock corner it replaced did. Pen mode ends at the settle after writing: at its
+/// grayscale refresh or, with Ink edges at Solid, at a pause that sends nothing
+/// (display_settle_area), so the bar's minute comes after either. A widget frame's due redraw waits
+/// by the same rule (editor.rs, widget_runtime_tick).
 pub fn status_busy(a: &App) -> bool {
-    with(|s| s.pen_near) || editor_busy(a) || display_pen_mode_on()
+    PEN_NEAR.with(|n| n.get()) || editor_busy(a) || display_pen_mode_on()
 }
 
-/// Whether taking the corner down must wait: a stroke or another gesture is in progress, or the driver
-/// is in pen mode. The pen merely being near does not hold the take-down back: a sheet opened under it
-/// must not keep the corner over the sheet.
-fn status_taking_down(a: &App) -> bool {
-    editor_busy(a) || display_pen_mode_on()
+thread_local! {
+    /// The time a notebook's page last drew its whole bar with (0 before the first).
+    static BAR_TIME: Cell<i64> = const { Cell::new(0) };
 }
 
-/// A finger's events, before the screen sees them (it sees them all as ever; the corner only
-/// watches): a tap in the zone with no control under it turns the indicator on or off. Only the page
-/// has the corner (page_in_front); a sheet opened under a finger takes the corner's tap with it. app_event
-/// calls it awake only.
-pub fn status_touch(a: &mut App, ev: &InEvent) {
-    with(|s| s.tapped = false);
-    if !page_in_front(a) {
-        with(|s| s.tap.cancel());
-        return;
-    }
-    let slop = mm_to_px(SLOP_MM, a.dpi);
-    match ev.type_ {
-        InType::TouchDown => {
-            // A finger the touch panel let through is not the writing hand: the pen is not near, whatever a
-            // pen leaving without a word left behind. (Asked before the screen handles the touch: what it
-            // does may change what is there.)
-            with(|s| s.pen_near = false);
-            let in_zone = status_hit(a, ev.x, ev.y);
-            let ctl = in_zone && editor_control_at(a, ev.x, ev.y);
-            if in_zone {
-                if ctl {
-                    qlog!("status: corner down at %d,%d is on a control: not the clock's", ev.x as i32, ev.y as i32);
-                } else {
-                    qlog!("status: corner down at %d,%d in the zone: armed", ev.x as i32, ev.y as i32);
-                }
-            }
-            with(|s| s.tap.down(in_zone && !ctl, ev.x, ev.y, ev.t_ms));
+/// The time a notebook's page draws its bar with (editor.rs compose). A draw of the whole strip takes
+/// the clock's and keeps it; a draw of part of the strip (a stroke's frame under the bar, its settle)
+/// repeats the kept one. So while the minute's refresh waits for the pen (status_busy), a refresh of
+/// the page under the bar never puts part of the next minute on the panel.
+pub fn status_bar_time(whole: bool) -> i64 {
+    BAR_TIME.with(|t| {
+        if whole || t.get() == 0 {
+            t.set(sys_wall_clock());
         }
-        // (the path between the two ends is not asked)
-        InType::TouchMove => {}
-        InType::TouchUp if ev.value & TOUCH_F_CANCEL != 0 => {
-            if with(|s| s.tap.armed) {
-                qlog!("status: corner up: the touch was cancelled (a second finger, a palm or the pen): no toggle");
-            }
-            with(|s| s.tap.cancel())
-        }
-        InType::TouchUp => {
-            let in_zone = status_hit(a, ev.x, ev.y);
-            let armed = with(|s| s.tap.armed);
-            match with(|s| s.tap.up(ev.x, ev.y, ev.t_ms, in_zone, slop)) {
-                Ok(()) => {
-                    qlog!("status: corner up at %d,%d: toggled", ev.x as i32, ev.y as i32);
-                    status_toggle(a);
-                    with(|s| s.tapped = true);
-                }
-                Err(why) => {
-                    if armed {
-                        qlog!("status: corner up at %d,%d: no toggle, %s", ev.x as i32, ev.y as i32, why);
-                    }
-                }
-            }
-        }
-        InType::PinchBegin | InType::PinchMove | InType::PinchEnd => {
-            if with(|s| s.tap.armed) {
-                qlog!("status: corner tap dropped: a pinch began");
-            }
-            with(|s| s.tap.cancel())
-        }
-        _ => {}
-    }
+        t.get()
+    })
 }
 
-fn read_battery() {
-    let b = sys_battery();
-    with(|s| {
-        s.battery = b;
-        s.read_at = now_ms() | 1;
-    });
-}
+/// A status setting changed: the shared bar redraws with the next composition; there is no overlay to
+/// refresh.
+pub(crate) fn ask_change(_a: &App) {}
 
-/// Asks for a refresh of r: joined to one asked for already that it touches, else one of its own.
-fn ask(r: Rect) {
-    if rect_is_empty(r) {
-        return;
-    }
-    with(|s| {
-        for p in s.pending.iter_mut() {
-            if rect_overlaps(*p, r) {
-                *p = rect_union(*p, r);
-                return;
-            }
-        }
-        if s.pending.len() < 4 {
-            s.pending.push(r);
-        } else {
-            s.pending[0] = rect_union(s.pending[0], r);
-        }
-    });
-}
-
-/// The indicator changed (on, off, size, corner, time format): a refresh of what it covers now, and one
-/// of what it covered.
-pub(crate) fn ask_change(a: &App) {
-    let screen = Rect { x: 0, y: 0, w: a.w, h: a.h };
-    if wanted(a) {
-        ask(rect_intersect(layout(a).rect, screen));
-    }
-    ask(rect_intersect(with(|s| s.drawn), screen));
-}
-
-/// What a change says when the page is not in front, so nothing shows: a toast, so a press of a shortcut
-/// is never a silent one.
-fn say(a: &mut App, msg: &str) {
-    app_toast(a, msg, 2500);
-}
-
-/// The setting changed: settings.ini is written after the refresh (status_flush).
-fn save_later() {
-    with(|s| s.save_due = true);
-}
-
-/// Turns the indicator on or off: a tap in the corner, or the status-toggle shortcut.
-pub fn status_toggle(a: &mut App) {
-    a.settings.status_mode = 1;
-    a.settings.status_on = !a.settings.status_on;
-    save_later();
-    qlog!(
-        "status: the clock and battery corner is %s (size %d, corner %d)",
-        if a.settings.status_on { "on" } else { "off" },
-        a.settings.status_size,
-        a.settings.status_corner
-    );
-    let front = page_in_front(a);
-    if a.settings.status_on && front && !status_busy(a) {
-        read_battery(); // (so its first drawing has the percent; else the next tick reads it)
-    }
-    ask_change(a);
-    if !front {
-        if a.settings.status_on {
-            // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the clock and battery were turned
-            // on with a shortcut where no notebook page is in front; they show on a page only.
-            say(a, tr("Clock and battery on (shown on notebook pages)."));
-        } else {
-            // TRANSLATORS: a toast: the clock and battery were turned off with a shortcut.
-            say(a, tr("Clock and battery off."));
-        }
-    }
-}
-
-/// Settings > Sleep & Clock > Clock settings > the size row: the next size, small to medium to large and round.
-pub fn status_cycle_size(a: &mut App) {
-    a.settings.status_size = (a.settings.status_size + 1) % STATUS_SIZES;
-    save_later();
-    ask_change(a);
-}
-
-/// The corner's name for a toast, one sentence for each (settings.ini status_corner 0, 1, 2, 3).
-static K_CORNER_TOASTS: [&str; STATUS_CORNERS as usize] = [
-    // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines) when the status-corner shortcut moves the
-    // clock and battery where no notebook page is in front: which corner of the page they sit in now.
-    n_("Clock and battery: top left corner of page"),
-    n_("Clock and battery: top right corner of page"),
-    n_("Clock and battery: bottom right corner of page"),
-    n_("Clock and battery: bottom left corner of page"),
-];
-
-/// Settings > Sleep & Clock > Clock settings > the corner row: the next corner, clockwise from the top left and
-/// round. No toast: the row names the corner, as the size row names the size (issue #141).
-pub fn status_cycle_corner(a: &mut App) {
-    a.settings.status_corner = (a.settings.status_corner + 1) % STATUS_CORNERS;
-    save_later();
-    qlog!("status: the clock and battery corner moves to corner %d", a.settings.status_corner);
-    ask_change(a);
-}
-
-/// The status-corner shortcut: the next corner, as the corner row; with no notebook page in front, where nothing
-/// shows it, a toast says which corner it is now.
-pub fn status_corner_shortcut(a: &mut App) {
-    status_cycle_corner(a);
-    if !page_in_front(a) {
-        say(a, tr(K_CORNER_TOASTS[clampi(a.settings.status_corner, 0, STATUS_CORNERS - 1) as usize]));
-    }
-}
-
-/// The Kindle went to sleep or woke: the panel is the sleep screen's or about to be drawn whole,
-/// and the pen's leaving may have gone unseen meanwhile.
+/// The Kindle went to sleep or woke: the pen's leaving may have gone unseen meanwhile. The retired
+/// overlay held nothing else.
 pub fn status_reset() {
-    with(|s| {
-        s.pen_near = false;
-        s.tap.cancel();
-        s.drawn = RECT_EMPTY;
-        s.drawn_text.clear();
-        s.drawn_icon = RECT_EMPTY;
-        s.drawn_fill = 0;
-        s.drawn_key = None;
-        s.bar_cells.clear();
-        s.pending.clear();
-        // (The battery ran down meanwhile: the first tick awake asks again. The kernel answers at
-        // once; lipc with its last reading until the next one is due.)
-        s.read_at = 0;
-    });
-    display_skip_status(RECT_EMPTY);
+    PEN_NEAR.with(|n| n.set(false));
 }
 
-/// A setting waits to be saved (the corner's refresh went first): written now, as the Kindle sleeps.
-pub fn status_save_now(a: &App) {
-    if with(|s| std::mem::take(&mut s.save_due)) {
-        settings_save(&a.settings);
-    }
-}
+/// A setting waits to be saved: nothing waits here now.
+pub fn status_save_now(_a: &App) {}
 
-/// From app_tick, awake: reads the battery now and then and asks for a refresh when the minute or
-/// the battery is not what the panel shows, or when the indicator is on the panel and the page no
-/// longer wants it there (a sheet opened, the screen changed: only its own rect is taken down, even
-/// with the pen near).
-pub fn status_tick(a: &mut App, now: u32) {
-    sys_battery_reap(); // (a reading under way ends, or is stopped, even with the corner off or held back)
-    let want = wanted(a);
-    let drawn = with(|s| s.drawn);
-    if (!want && rect_is_empty(drawn)) || (want && status_busy(a)) || (!want && status_taking_down(a)) {
-        return;
-    }
-    if !want {
-        ask(drawn);
-        return;
-    }
-    if with(|s| s.read_at == 0 || now.wrapping_sub(s.read_at) >= POLL_MS) {
-        read_battery();
-    }
-    let key = (sys_wall_clock().div_euclid(60), with(|s| s.battery), page_number(a));
-    if status_reserved(a) > 0 {
-        let l = layout(a);
-        let old = with(|s| s.bar_cells.clone());
-        if drawn != l.rect || old.len() != l.cells.len() { ask(l.rect); }
-        else {
-            for (before, after) in old.iter().zip(&l.cells) {
-                if before != after { ask(after.rect); }
-            }
-            if with(|s| s.drawn_key) != Some(key) {
-                ask(Rect { x: l.time_r.x, y: 0, w: a.w - l.time_r.x, h: l.rect.h / 2 });
-            }
-        }
-    } else if with(|s| s.drawn_key) != Some(key) { ask_change(a); }
-}
+/// The retired corner's minute and battery tick: nothing to draw or ask for.
+pub fn status_tick(_a: &mut App, _now: u32) {}
 
-// ---- painting it, for app_flush ----
+/// The pixels a painted corner covered, for app_flush to put back: the shared bar is already in the
+/// screen, so there is nothing to put back.
+pub struct StatusCover;
 
-/// The corner painted over a.screen for one refresh: the pixels it covers, to put back.
-pub struct StatusCover {
-    rect: Rect,
-    under: Canvas,
-}
-
-fn set_drawn(l: Option<&Layout>) {
-    let r = l.map_or(RECT_EMPTY, |l| l.rect);
-    with(|s| {
-        s.drawn = r;
-        s.bar_cells = l.map(|l| l.cells.clone()).unwrap_or_default();
-        s.drawn_key = l.map(|l| l.key);
-        s.drawn_text = l.map(|l| l.text.clone()).unwrap_or_default();
-        s.drawn_charging = l.is_some_and(|l| l.battery.charging && l.icon.is_some());
-        s.drawn_icon = l.and_then(|l| l.icon).unwrap_or(RECT_EMPTY);
-        s.drawn_fill = l.map_or(0, |l| if l.icon.is_some() { battery_fill(l.battery.percent) } else { 0 });
-    });
-    display_skip_status(r);
-}
-
-/// Paints the indicator into a.screen; the cover holds what was there. It counts as on the panel from
-/// here (the refresh follows at once), even when there was no memory to save the pixels under it (then
-/// nothing is painted, and the minute passes before it is tried again).
-fn paint(a: &mut App, l: &Layout) -> Option<StatusCover> {
-    set_drawn(Some(l));
-    paint_into(a, l)
-}
-
-// The indicator into a.screen, and into Live view's layer (live_layer: the browser shows it over the
-// page, as the panel shows it over the screen); the cover holds what was there.
-fn paint_into(a: &mut App, l: &Layout) -> Option<StatusCover> {
-    let mut under = Canvas::default();
-    if canvas_init(&mut under, l.rect.w, l.rect.h) != 0 {
-        return None;
-    }
-    canvas_blit(&mut under, &a.screen, l.rect, 0, 0);
-    let clip = a.screen.clip;
-    canvas_reset_clip(&mut a.screen);
-    draw(&mut a.screen, l);
-    a.screen.clip = clip;
-    live_layer(LIVE_LAYER_STATUS, &a.screen, l.rect);
-    Some(StatusCover { rect: l.rect, under })
-}
-
-/// For a refresh of `dirty` in app_flush: when the indicator is wanted and the refresh reaches it,
-/// paints it and widens dirty to hold it whole, and where it was if that touches the refresh (a size that
-/// changed, a text that got shorter; a corner it left is asked a refresh of its own).
+/// Keeps Live view's status layer (the shared bar, when it is shown) in step with the screen: a refresh
+/// that reaches the bar, or a bar that is now hidden, tells the layer again. The bar is painted into
+/// a.screen by the screen itself, so there is nothing to cover and put back.
 pub fn status_cover(a: &mut App, dirty: &mut Rect) -> Option<StatusCover> {
-    if !wanted(a) {
-        return None;
+    let zone = status_live_zone(a);
+    if rect_is_empty(zone) {
+        crate::live::live_layer(crate::live::LIVE_LAYER_STATUS, &a.screen, RECT_EMPTY);
+    } else if rect_overlaps(*dirty, zone) {
+        crate::live::live_layer(crate::live::LIVE_LAYER_STATUS, &a.screen, zone);
     }
-    // (every fast ink frame comes here: most are nowhere near the corner)
-    let old = with(|s| s.drawn);
-    if !rect_overlaps(*dirty, band(a)) && !rect_overlaps(*dirty, old) {
-        return None;
-    }
-    let l = layout(a);
-    if !rect_overlaps(*dirty, l.rect) {
-        return None;
-    }
-    *dirty = rect_union(*dirty, l.rect);
-    if !rect_is_empty(old) && old != l.rect {
-        if rect_overlaps(*dirty, old) {
-            *dirty = rect_union(*dirty, old);
-        } else {
-            ask(old);
-        }
-    }
-    paint(a, &l)
+    None
 }
 
-/// Puts back what the cover painted over, after the refresh.
-pub fn status_uncover(a: &mut App, mut c: StatusCover) {
-    canvas_blit(&mut a.screen, &c.under, Rect { x: 0, y: 0, w: c.rect.w, h: c.rect.h }, c.rect.x, c.rect.y);
-    canvas_free(&mut c.under);
-}
+/// Puts back what the retired corner covered: nothing.
+pub fn status_uncover(_a: &mut App, _c: StatusCover) {}
 
-/// A refresh of `r` was sent: it was the one asked for if it held that, and an indicator that is not
-/// wanted is gone from the panel if it held where it was.
-pub fn status_presented(a: &App, r: Rect) {
-    let off = !wanted(a);
-    let gone = with(|s| {
-        s.pending.retain(|p| !rect_contains_rect(r, *p));
-        off && !rect_is_empty(s.drawn) && rect_contains_rect(r, s.drawn)
-    });
-    if gone {
-        set_drawn(None);
-        live_layer(LIVE_LAYER_STATUS, &a.screen, RECT_EMPTY);
-    }
-}
+/// A refresh was sent: the retired corner was not in it.
+pub fn status_presented(_a: &App, _r: Rect) {}
 
-/// Live view starts: the indicator's layer, when the panel shows it (painted into a.screen, copied,
-/// put back; nothing is presented).
+/// Live view starts: the shared bar's layer, where it is shown.
 pub fn status_live(a: &mut App) {
-    if !wanted(a) || rect_is_empty(with(|s| s.drawn)) {
-        return;
-    }
-    let l = layout(a);
-    if let Some(c) = paint_into(a, &l) {
-        status_uncover(a, c);
-    }
+    let zone = status_live_zone(a);
+    crate::live::live_layer(crate::live::LIVE_LAYER_STATUS, &a.screen, zone);
 }
 
-/// Joins r to the regions to send, where it touches one.
-fn add_region(v: &mut Vec<Rect>, r: Rect) {
-    if rect_is_empty(r) {
-        return;
-    }
-    let mut r = r;
-    let mut i = 0;
-    while i < v.len() {
-        if rect_overlaps(v[i], r) {
-            r = rect_union(v.remove(i), r);
-            i = 0;
-        } else {
-            i += 1;
-        }
-    }
-    v.push(r);
-}
-
-/// A refresh of the corner alone, when one is asked for and the pen allows it: a small GL16 of the
-/// indicator and of each place it covered, each its own. Then the setting that changed is saved, if one
-/// is waiting: the refresh is on its way first.
+/// A refresh of the retired corner: nothing of the corner's, but the bridge's page number in a notebook's bar
+/// (editor_bar_page_heal): when the label or its place changed since the screen took it and the page's own
+/// refresh did not hold it (a page added or removed changes the count while only the page is drawn again), its box
+/// is refreshed on its own, a small one, as the corner's p. X/Y was.
 pub fn status_flush(a: &mut App) {
-    flush_corner(a);
-    if with(|s| s.save_due) && !status_busy(a) {
-        with(|s| s.save_due = false);
-        settings_save(&a.settings);
-    }
-}
-
-fn flush_corner(a: &mut App) {
-    let on = wanted(a);
-    if with(|s| s.pending.is_empty()) || (on && status_busy(a)) || (!on && status_taking_down(a)) {
-        return;
-    }
-    if !on && rect_is_empty(with(|s| s.drawn)) {
-        with(|s| s.pending.clear()); // nothing of it is on the panel: nothing to take down
-        return;
-    }
-    let screen = Rect { x: 0, y: 0, w: a.w, h: a.h };
-    let pending = with(|s| std::mem::take(&mut s.pending));
-    let mut regions: Vec<Rect> = Vec::new();
-    for p in pending {
-        add_region(&mut regions, rect_intersect(p, screen));
-    }
-    let l = on.then(|| layout(a));
-    if let Some(l) = &l {
-        if l.cells.is_empty() { add_region(&mut regions, rect_intersect(l.rect, screen)); }
-    }
-    let cover = l.as_ref().and_then(|l| paint(a, l));
-    for r in &regions {
-        display_present(&a.screen, *r, RefreshMode::Ui);
-    }
-    if let Some(c) = cover {
-        status_uncover(a, c);
-    }
-    for r in &regions {
-        status_presented(a, *r);
+    let r = crate::editor::editor_bar_page_heal(a);
+    if !rect_is_empty(r) {
+        display_present(&a.screen, r, RefreshMode::Ui);
     }
 }
 
 // ---- for the runner ----
 
-/// The runner's status.* keys: "shown" 1 while the panel holds the indicator, "text" and "rect"
-/// ("x y w h") what it says and where (empty while it is not shown), "charging" 1 when it shows the
-/// bolt, "icon" the battery art's rect and "fill" how many of its 12 columns are lit (empty while it is
-/// not shown or has no battery), "zone" the corner's square a tap finds ("x y w h"; the indicator's box
-/// is part of the corner too while it is up) and "front" 1 while the page is in front, the only place it
-/// shows. The settings themselves are "settings.status_on", "settings.status_size",
-/// "settings.status_corner" and "settings.clock_12h".
+/// The runner's status.* keys, kept so existing scripts still resolve. The shared bar has no runner
+/// overlay state: "reserved" is 0, "front" still says whether the notebook page is in front, and the
+/// retired corner's "shown", "text", "rect", "icon", "fill" and "charging" are empty. The settings
+/// themselves are "settings.status_on", "settings.status_size", "settings.status_corner" and
+/// "settings.clock_12h".
 pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
-    let (drawn, text, charging, icon, fill) = with(|s| (s.drawn, s.drawn_text.clone(), s.drawn_charging, s.drawn_icon, s.drawn_fill));
-    let shown = !rect_is_empty(drawn);
-    let rect_text = |out: &mut String, r: Rect, show: bool| {
-        if show {
-            csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h)
-        } else {
-            csnprintf!(out, cap, "%s", "")
-        }
-    };
     match key {
         "reserved" => csnprintf!(out, cap, "%d", status_reserved(a)),
-        "live" => csnprintf!(out, cap, "%d", with(|s| s.bar_cells.iter().any(|c| c.icon == IconKind::Live)) as i32),
-        "controller" => csnprintf!(out, cap, "%d", with(|s| s.bar_cells.iter().any(|c| c.icon == IconKind::Gamepad)) as i32),
-        "shown" => csnprintf!(out, cap, "%d", shown as i32),
-        "text" => csnprintf!(out, cap, "%s", if shown { text.as_str() } else { "" }),
-        "rect" => rect_text(out, drawn, shown),
-        "icon" => rect_text(out, icon, shown && !rect_is_empty(icon)),
-        "fill" => {
-            if shown && !rect_is_empty(icon) {
-                csnprintf!(out, cap, "%d", fill)
-            } else {
-                csnprintf!(out, cap, "%s", "")
-            }
+        "live" | "controller" | "shown" => csnprintf!(out, cap, "0"),
+        "visible" => csnprintf!(out, cap, "%d", status_bar_visible(a) as i32),
+        // What the bar's right end shows (globalui.rs, status_items): the battery's percent and
+        // whether it charges, then Wi-Fi and Bluetooth, each 1 on, 0 off and -1 not shown.
+        "items" => {
+            let (percent, charging, wifi, bluetooth) = crate::globalui::gui_status_items();
+            csnprintf!(out, cap, "%d %d %d %d", percent, charging, wifi, bluetooth)
         }
-        "charging" => csnprintf!(
-            out,
-            cap,
-            "%s",
-            if !shown {
-                ""
-            } else if charging {
-                "1"
-            } else {
-                "0"
+        "text" | "rect" | "icon" | "fill" | "charging" => csnprintf!(out, cap, "%s", ""),
+        // the Zotero bridge's page number in a notebook's bar (status_page_spot): its text and its box "X Y W H",
+        // both empty where it is not drawn
+        "page" => match crate::editor::editor_bar_page_spot(a) {
+            Some((_, label)) => csnprintf!(out, cap, "%s", &label),
+            None => csnprintf!(out, cap, "%s", ""),
+        },
+        "page_rect" => match crate::editor::editor_bar_page_spot(a) {
+            Some((r, _)) => csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h),
+            None => csnprintf!(out, cap, "%s", ""),
+        },
+        "zone" => {
+            let r = status_zone(a);
+            csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h)
+        }
+        "front" => csnprintf!(out, cap, "%d", editor_page_in_front(a) as i32),
+        // where a notebook's bar draws its two groups (#337: one steps aside from the toolbar standing near it), "LX
+        // LY LW LH RX RY RW RH", "0 0 0 0" for a group not drawn; empty where no notebook's bar is drawn
+        "groups" => match crate::editor::editor_bar_groups(a) {
+            Some(g) => {
+                let [l, r] = g.boxes().map(|b| if rect_is_empty(b) { RECT_EMPTY } else { b });
+                csnprintf!(out, cap, "%d %d %d %d %d %d %d %d", l.x, l.y, l.w, l.h, r.x, r.y, r.w, r.h)
             }
-        ),
-        "zone" => rect_text(out, status_square(a), true),
-        "front" => csnprintf!(out, cap, "%d", page_in_front(a) as i32),
+            None => csnprintf!(out, cap, "%s", ""),
+        },
         _ => return -1,
     };
     0
@@ -1066,16 +420,6 @@ pub fn status_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The page is in front (or not) for the tests that have no notebook.
-    fn front(on: bool) {
-        TEST_FRONT.with(|c| c.set(Some(on)));
-    }
-
-    /// Override `page_number(a)` for unit tests without a notebook (`None` restores `editor_page_number`).
-    fn test_page(p: Option<Option<(i32, i32)>>) {
-        TEST_PAGE.with(|c| c.set(p));
-    }
 
     fn up() {
         ui_init(300.0);
@@ -1093,7 +437,7 @@ mod tests {
     fn utc() {
         std::env::set_var("TZ", "UTC");
         // SAFETY: tzset takes no arguments and only rereads TZ.
-        unsafe { tzset() };
+        unsafe { tzset() }
     }
 
     #[test]
@@ -1103,50 +447,19 @@ mod tests {
         // 2023-11-14 22:13:20 UTC
         let b = Battery { percent: 87, charging: false };
         assert_eq!(status_text(1700000000, &b, false), "Nov 14, 22:13  87%");
-        // charging does not change the text (the bolt is drawn beside it)
+        // charging does not change the text (the bar draws the battery art)
         assert_eq!(status_text(1700000000, &Battery { percent: 87, charging: true }, false), "Nov 14, 22:13  87%");
         assert_eq!(status_text(1700000000, &Battery { percent: 5, charging: false }, false), "Nov 14, 22:13  5%");
         assert_eq!(status_text(1700000000, &Battery { percent: 100, charging: false }, false), "Nov 14, 22:13  100%");
         // without a battery reading, the time alone
         assert_eq!(status_text(1700000000, &Battery::default(), false), "Nov 14, 22:13");
-        // the 12-hour clock: the clock's own setting, not every time the app writes
+        // the 12-hour clock: the status bar's own setting, not every time the app writes
         assert_eq!(status_text(1700000000, &b, true), "Nov 14, 10:13 PM  87%");
         assert_eq!(status_text(1700000000, &Battery::default(), true), "Nov 14, 10:13 PM");
         // the language in use: Spanish writes the day first
         i18n_apply("es");
         assert_eq!(status_text(1700000000, &b, false), "14 nov, 22:13  87%");
         i18n_apply("en");
-    }
-
-    #[test]
-    fn the_text_with_page_appends_the_page_number() {
-        utc();
-        up();
-        let b = Battery { percent: 87, charging: false };
-        assert_eq!(status_text_with_page(1700000000, &b, false, None), "Nov 14, 22:13  87%");
-        assert_eq!(status_text_with_page(1700000000, &b, false, Some((3, 12))), "Nov 14, 22:13  87%  p. 3/12");
-        assert_eq!(status_text_with_page(1700000000, &Battery { percent: 87, charging: true }, false, Some((1, 1))), "Nov 14, 22:13  87%  p. 1/1");
-        assert_eq!(status_text_with_page(1700000000, &Battery::default(), false, Some((3, 12))), "Nov 14, 22:13  p. 3/12");
-        assert_eq!(status_text_with_page(1700000000, &b, true, Some((3, 12))), "Nov 14, 10:13 PM  87%  p. 3/12");
-        assert_eq!(status_text_with_page(1700000000, &Battery::default(), true, Some((3, 12))), "Nov 14, 10:13 PM  p. 3/12");
-        i18n_apply("es");
-        assert_eq!(status_text_with_page(1700000000, &b, false, Some((3, 12))), "14 nov, 22:13  87%  p. 3/12");
-        assert_eq!(status_text_with_page(1700000000, &Battery::default(), false, Some((3, 12))), "14 nov, 22:13  p. 3/12");
-        i18n_apply("en");
-    }
-
-    #[test]
-    fn the_time_follows_the_minute() {
-        utc();
-        up();
-        let b = Battery { percent: 50, charging: false };
-        let (t0, t1, t2) = (1700000000 - 20, 1700000000 - 20 + 59, 1700000000 - 20 + 60);
-        assert_eq!(status_text(t0, &b, false), "Nov 14, 22:13  50%");
-        assert_eq!(status_text(t1, &b, false), "Nov 14, 22:13  50%");
-        assert_eq!(status_text(t2, &b, false), "Nov 14, 22:14  50%");
-        // one key per minute, which is what the refresh compares
-        assert_eq!(t0.div_euclid(60), t1.div_euclid(60));
-        assert_ne!(t1.div_euclid(60), t2.div_euclid(60));
     }
 
     #[test]
@@ -1204,398 +517,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-
     #[test]
-    fn a_tap_is_short_and_lands_and_lifts_in_the_zone() {
-        let slop = mm_to_px(SLOP_MM, 300.0);
-        assert_eq!(slop.round() as i32, 59);
-        let mut t = Tap::default();
-        t.down(true, 60.0, 60.0, 1000);
-        assert!(t.up(62.0, 61.0, 1120, true, slop).is_ok());
-        // the same finger counts once
-        assert!(t.up(62.0, 61.0, 1130, true, slop).is_err());
-        // not a hit (outside the zone, or a control there): not ours
-        t.down(false, 60.0, 60.0, 1000);
-        assert!(t.up(60.0, 60.0, 1100, true, slop).is_err());
-        // a lift in the zone is a tap wherever it is: the path is not asked
-        t.down(true, 100.0, 100.0, 1000);
-        assert!(t.up(160.0, 160.0, 1100, true, slop).is_ok());
-        // a lift outside the zone but near where it landed (a press at the edge rolls out) is one too
-        t.down(true, 150.0, 150.0, 1000);
-        assert!(t.up(175.0, 160.0, 1100, false, slop).is_ok());
-        // outside the zone and far: a swipe out
-        t.down(true, 100.0, 100.0, 1000);
-        assert!(t.up(100.0, 100.0 + slop + 5.0, 1100, false, slop).is_err());
-        // held too long
-        t.down(true, 60.0, 60.0, 1000);
-        assert!(t.up(60.0, 60.0, 1000 + TAP_MS + 1, true, slop).is_err());
-        t.down(true, 60.0, 60.0, 1000);
-        assert!(t.up(60.0, 60.0, 1000 + TAP_MS, true, slop).is_ok());
-        // a second finger or the pen takes it back
-        t.down(true, 60.0, 60.0, 1000);
-        t.cancel();
-        assert!(t.up(60.0, 60.0, 1100, true, slop).is_err());
-        // the clock of the events wraps like now_ms does
-        t.down(true, 60.0, 60.0, u32::MAX - 50);
-        assert!(t.up(60.0, 60.0, 70, true, slop).is_ok());
-        // no lockout: tap after tap, each its own
-        for i in 0..20u32 {
-            t.down(true, 60.0, 60.0, 5000 + i * 90);
-            assert!(t.up(60.0, 60.0, 5000 + i * 90 + 40, true, slop).is_ok(), "tap {i}");
-        }
-    }
-
-    #[test]
-    fn the_corners_are_the_four_of_the_screen() {
-        let (w, h, side) = (1860, 2480, 165);
-        assert_eq!(corner_square(0, w, h, side), Rect { x: 0, y: 0, w: 165, h: 165 });
-        assert_eq!(corner_square(1, w, h, side), Rect { x: 1695, y: 0, w: 165, h: 165 });
-        assert_eq!(corner_square(2, w, h, side), Rect { x: 1695, y: 2315, w: 165, h: 165 });
-        assert_eq!(corner_square(3, w, h, side), Rect { x: 0, y: 2315, w: 165, h: 165 });
-        // a box keeps its margin from the two edges it is nearest
-        assert_eq!(corner_box(0, w, h, 300, 50, 6), Rect { x: 6, y: 6, w: 300, h: 50 });
-        assert_eq!(corner_box(1, w, h, 300, 50, 6), Rect { x: 1554, y: 6, w: 300, h: 50 });
-        assert_eq!(corner_box(2, w, h, 300, 50, 6), Rect { x: 1554, y: 2424, w: 300, h: 50 });
-        assert_eq!(corner_box(3, w, h, 300, 50, 6), Rect { x: 6, y: 2424, w: 300, h: 50 });
-        // sideways, the screen's own corners
-        assert_eq!(corner_square(2, 2480, 1860, side), Rect { x: 2315, y: 1695, w: 165, h: 165 });
-        // never past a small screen
-        assert_eq!(corner_square(0, 100, 80, 165), Rect { x: 0, y: 0, w: 80, h: 80 });
-    }
-
-    #[test]
-    fn the_battery_lights_its_share_of_twelve_columns() {
-        assert_eq!(battery_fill(-1), 0);
-        assert_eq!(battery_fill(0), 0);
-        // any charge at all lights one
-        assert_eq!(battery_fill(1), 1);
-        assert_eq!(battery_fill(4), 1);
-        assert_eq!(battery_fill(50), 6);
-        assert_eq!(battery_fill(87), 10);
-        assert_eq!(battery_fill(99), 12);
-        assert_eq!(battery_fill(100), 12);
-        assert_eq!(battery_fill(250), 12);
-        // never a column less for more charge
-        let mut last = 0;
-        for p in 0..=100 {
-            let f = battery_fill(p);
-            assert!(f >= last && (0..=FILL_COLS).contains(&f));
-            last = f;
-        }
-    }
-
-    // The black pixels of a unit square of the art: (unit column, unit row) of a canvas drawn at u px a unit.
-    fn art(b: &Battery, u: i32) -> (Canvas, Rect) {
-        let r = Rect { x: u, y: u, w: ICON_UW * u, h: ICON_UH * u };
-        let mut c = Canvas::default();
-        assert_eq!(canvas_init(&mut c, r.w + 2 * u, r.h + 2 * u), 0);
-        let (w, h) = (c.w, c.h);
-        canvas_fill(&mut c, Rect { x: 0, y: 0, w, h }, 255);
-        draw_battery(&mut c, r, u, b);
-        (c, r)
-    }
-    fn black(c: &Canvas, r: Rect, u: i32, cx: i32, cy: i32) -> bool {
-        // (the middle of the unit: a unit is one colour)
-        c.px[((r.y + cy * u + u / 2) * c.stride + r.x + cx * u + u / 2) as usize] < 128
-    }
-
-    #[test]
-    fn the_battery_art_shows_the_charge_and_the_bolt() {
-        for u in [3, 4, 6] {
-            let empty = Battery { percent: 0, charging: false };
-            let (c, r) = art(&empty, u);
-            // the outline: notched corners, edges, the terminal; nothing inside
-            assert!(!black(&c, r, u, 0, 0) && !black(&c, r, u, 15, 0) && !black(&c, r, u, 0, 8) && !black(&c, r, u, 15, 8));
-            assert!(black(&c, r, u, 1, 0) && black(&c, r, u, 14, 8) && black(&c, r, u, 0, 4) && black(&c, r, u, 15, 4));
-            assert!(black(&c, r, u, 16, 4) && black(&c, r, u, 17, 2) && black(&c, r, u, 17, 6));
-            assert!(!black(&c, r, u, 16, 1) && !black(&c, r, u, 16, 7), "the terminal is smaller than the body");
-            for cx in 2..14 {
-                assert!(!black(&c, r, u, cx, 4), "u {u}: empty at column {cx}");
-            }
-            // the charge fills from the left, by battery_fill's share, in the five rows inside
-            for p in [1, 25, 50, 87, 100] {
-                let (c, r) = art(&Battery { percent: p, charging: false }, u);
-                let lit = (2..14).filter(|&cx| black(&c, r, u, cx, 4)).count() as i32;
-                assert_eq!(lit, battery_fill(p), "u {u}: {p}%");
-                for cx in 2..2 + lit {
-                    for cy in 2..7 {
-                        assert!(black(&c, r, u, cx, cy), "u {u}: {p}% solid at {cx},{cy}");
-                    }
-                }
-                assert!(!black(&c, r, u, 2, 1) && !black(&c, r, u, 2, 7), "the padding inside the outline stays white");
-            }
-            // charging: the bolt is there over an empty battery, black on white
-            let (c, r) = art(&Battery { percent: 0, charging: true }, u);
-            let dark = (0..ICON_UW).flat_map(|cx| (0..ICON_UH).map(move |cy| (cx, cy))).filter(|&(cx, cy)| black(&c, r, u, cx, cy)).count();
-            let plain = art(&empty, u);
-            let dark0 = (0..ICON_UW).flat_map(|cx| (0..ICON_UH).map(move |cy| (cx, cy))).filter(|&(cx, cy)| black(&plain.0, plain.1, u, cx, cy)).count();
-            let bolt: usize = BOLT.iter().map(|row| row.iter().filter(|&&ch| ch == b'X').count()).sum();
-            assert_eq!(dark, dark0 + bolt, "u {u}: the bolt's units");
-            // over a full battery it has a halo, so it reads: white units beside the bolt in the black
-            let (c, r) = art(&Battery { percent: 100, charging: true }, u);
-            assert!(black(&c, r, u, 8, 4), "the bolt's crossbar is black");
-            assert!(!black(&c, r, u, 5, 4) || !black(&c, r, u, 11, 4), "a white halo breaks the fill beside the bolt");
-            assert!(black(&c, r, u, 3, 3) && black(&c, r, u, 13, 5), "the charge away from the bolt is whole");
-        }
-    }
-
-    #[test]
-    fn the_box_grows_with_the_size_and_holds_its_text_and_its_battery() {
-        utc();
-        up();
-        let b = Battery { percent: 87, charging: false };
-        let t = 1700000000;
-        for corner in 0..STATUS_CORNERS {
-            let (s0, s1, s2) = (
-                layout_of(0, corner, 1860, 2480, t, false, &b, None),
-                layout_of(1, corner, 1860, 2480, t, false, &b, None),
-                layout_of(2, corner, 1860, 2480, t, false, &b, None),
-            );
-            assert!(s0.rect.w < s1.rect.w && s1.rect.w < s2.rect.w);
-            assert!(s0.rect.h < s1.rect.h && s1.rect.h < s2.rect.h);
-            assert!(s0.unit < s1.unit && s1.unit < s2.unit, "the art scales with the size");
-            for l in [&s0, &s1, &s2] {
-                // in its corner, inside the screen, the time, the battery and the percent inside the box, in that order
-                let screen = Rect { x: 0, y: 0, w: 1860, h: 2480 };
-                assert!(rect_contains_rect(screen, l.rect) && l.rect.w < 1860 / 2);
-                let near_top = corner < 2;
-                assert!(if near_top { l.rect.y == 6 } else { l.rect.y + l.rect.h == 2480 - 6 }, "corner {corner}");
-                let near_left = corner == 0 || corner == 3;
-                assert!(if near_left { l.rect.x == 6 } else { l.rect.x + l.rect.w == 1860 - 6 }, "corner {corner}");
-                let icon = l.icon.expect("a battery");
-                assert!(rect_contains_rect(l.rect, l.time_r) && rect_contains_rect(l.rect, icon) && rect_contains_rect(l.rect, l.pct_r));
-                assert!(l.time_r.x + l.time_r.w <= icon.x && icon.x + icon.w <= l.pct_r.x, "time, then the battery, then its percent");
-                assert_eq!(icon.w, ICON_UW * l.unit);
-                assert_eq!(icon.h, ICON_UH * l.unit);
-                // the art is centred in the box's height (to a pixel)
-                assert!((icon.y - l.rect.y - (l.rect.y + l.rect.h - (icon.y + icon.h))).abs() <= 1);
-                assert_eq!(l.text, "Nov 14, 22:13  87%");
-                assert_eq!((l.time.as_str(), l.pct.as_str(), l.page.as_str()), ("Nov 14, 22:13", "87%", ""));
-            }
-        }
-        // charging does not move or widen anything: the bolt is inside the art
-        let c = layout_of(1, 0, 1860, 2480, t, false, &Battery { percent: 87, charging: true }, None);
-        let n = layout_of(1, 0, 1860, 2480, t, false, &b, None);
-        assert_eq!(c.rect, n.rect);
-        assert_eq!(c.icon, n.icon);
-        // one box a minute, however the minute reads
-        assert_eq!(layout_of(1, 0, 1860, 2480, t, false, &b, None).key, layout_of(1, 0, 1860, 2480, t + 10, false, &b, None).key);
-        assert_ne!(layout_of(1, 0, 1860, 2480, t, false, &b, None).key, layout_of(1, 0, 1860, 2480, t + 60, false, &b, None).key);
-        // the 12-hour clock: the same box, its time on the 12-hour clock
-        let twelve = layout_of(1, 0, 1860, 2480, t, true, &b, None);
-        assert_eq!(twelve.time, "Nov 14, 10:13 PM");
-        assert_eq!(twelve.text, "Nov 14, 10:13 PM  87%");
-        // without a percent the time alone, no battery drawn
-        let none = layout_of(1, 0, 1860, 2480, t, false, &Battery::default(), None);
-        assert!(none.icon.is_none() && none.pct.is_empty() && none.rect.w < n.rect.w);
-        assert_eq!(none.text, "Nov 14, 22:13");
-        // the box is as tall as the art and its margins, so the art never touches the frame
-        for size in 0..STATUS_SIZES {
-            let l = layout_of(size, 0, 1860, 2480, t, false, &b, None);
-            let icon = l.icon.unwrap();
-            assert!(icon.y - l.rect.y >= ui_px(3.0) && l.rect.h >= l.unit * ICON_UH + 2 * ui_px(3.0));
-        }
-    }
-
-    #[test]
-    fn the_box_holds_the_page_number_across_sizes_and_corners() {
-        utc();
-        up();
-        let b = Battery { percent: 87, charging: false };
-        let t = 1700000000;
-        let page = Some((3, 12));
-        for corner in 0..STATUS_CORNERS {
-            let (s0, s1, s2) = (
-                layout_of(0, corner, 1860, 2480, t, false, &b, page),
-                layout_of(1, corner, 1860, 2480, t, false, &b, page),
-                layout_of(2, corner, 1860, 2480, t, false, &b, page),
-            );
-            assert!(s0.rect.w < s1.rect.w && s1.rect.w < s2.rect.w);
-            assert!(s0.rect.h < s1.rect.h && s1.rect.h < s2.rect.h);
-            for l in [&s0, &s1, &s2] {
-                let screen = Rect { x: 0, y: 0, w: 1860, h: 2480 };
-                assert!(rect_contains_rect(screen, l.rect) && l.rect.w < 1860 / 2, "w={} must be < {}", l.rect.w, 1860 / 2);
-                let icon = l.icon.expect("a battery");
-                assert!(rect_contains_rect(l.rect, l.time_r));
-                assert!(rect_contains_rect(l.rect, icon));
-                assert!(rect_contains_rect(l.rect, l.pct_r));
-                assert!(rect_contains_rect(l.rect, l.page_r));
-                assert!(
-                    l.time_r.x + l.time_r.w <= icon.x
-                        && icon.x + icon.w <= l.pct_r.x
-                        && l.pct_r.x + l.pct_r.w <= l.page_r.x,
-                    "time -> icon -> pct -> page left-to-right"
-                );
-                assert_eq!(l.page, "p. 3/12");
-                assert_eq!(l.text, "Nov 14, 22:13  87%  p. 3/12");
-            }
-            // without a battery reading, time -> page directly
-            let nb = layout_of(1, corner, 1860, 2480, t, false, &Battery::default(), page);
-            assert!(nb.icon.is_none() && nb.pct.is_empty());
-            assert!(rect_contains_rect(nb.rect, nb.time_r) && rect_contains_rect(nb.rect, nb.page_r));
-            assert!(nb.time_r.x + nb.time_r.w <= nb.page_r.x, "time -> page left-to-right without battery");
-            assert_eq!(nb.page, "p. 3/12");
-            assert_eq!(nb.text, "Nov 14, 22:13  p. 3/12");
-            assert!(nb.rect.w < s1.rect.w);
-        }
-        // key distinguishes page number and total count
-        assert_ne!(
-            layout_of(0, 0, 1860, 2480, t, false, &b, Some((1, 3))).key,
-            layout_of(0, 0, 1860, 2480, t, false, &b, Some((2, 3))).key
-        );
-        assert_ne!(
-            layout_of(0, 0, 1860, 2480, t, false, &b, Some((1, 3))).key,
-            layout_of(0, 0, 1860, 2480, t, false, &b, Some((1, 4))).key
-        );
-    }
-
-    // Settings' Clock page's sample: the indicator at the size and in the corner the rows choose.
-    #[test]
-    fn the_preview_draws_the_indicator_in_the_chosen_corner() {
-        utc();
-        up();
-        with(|s| s.battery = Battery { percent: 87, charging: false });
-        let r = Rect { x: 200, y: 300, w: 1200, h: 600 };
-        let ink = |c: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32| {
-            let mut n = 0;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    if c.px[(y * c.stride + x) as usize] < 128 {
-                        n += 1;
-                    }
-                }
-            }
-            n
-        };
-        let (mx, my) = (r.x + r.w / 2, r.y + r.h / 2);
-
-        let mut c = Canvas::default();
-        assert_eq!(canvas_init(&mut c, 1600, 1200), 0);
-        status_preview(&mut c, r, 1, 0, false);
-        assert!(ink(&c, r.x, r.y, mx, my) > 100, "the clock is in the top left");
-        assert_eq!(ink(&c, mx, my, r.x + r.w, r.y + r.h), 0, "and nowhere else");
-        canvas_free(&mut c);
-
-        let mut c = Canvas::default();
-        assert_eq!(canvas_init(&mut c, 1600, 1200), 0);
-        status_preview(&mut c, r, 1, 2, false);
-        assert!(ink(&c, mx, my, r.x + r.w, r.y + r.h) > 100, "the clock is in the bottom right");
-        assert_eq!(ink(&c, r.x, r.y, mx, my), 0, "and nowhere else");
-        canvas_free(&mut c);
-    }
-
-    #[test]
-    fn the_band_holds_the_box_of_each_corner() {
-        utc();
-        up();
-        let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        let b = Battery { percent: 87, charging: true };
-        for size in 0..STATUS_SIZES {
-            for corner in 0..STATUS_CORNERS {
-                a.settings.status_size = size;
-                a.settings.status_corner = corner;
-                let l = layout_of(size, corner, a.w, a.h, 1700000000, false, &b, Some((3, 12)));
-                assert!(rect_contains_rect(band(&a), l.rect), "size {size} corner {corner}: {:?} in {:?}", l.rect, band(&a));
-                assert_eq!(band(&a).h, ui_px(6.0) + l.rect.h);
-            }
-        }
-    }
-
-    #[test]
-    fn the_zone_is_fourteen_millimetres_in_the_corner_and_takes_the_indicator() {
-        utc();
-        up();
+    fn the_pen_holds_the_bar_s_refresh_back() {
         status_reset();
-        let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        assert_eq!(status_square(&a), Rect { x: 0, y: 0, w: 165, h: 165 });
-        a.dpi = 150.0;
-        assert_eq!(status_square(&a).w, 83);
-        a.dpi = 300.0;
-        // it follows the corner
-        a.settings.status_corner = 2;
-        assert_eq!(status_square(&a), Rect { x: 1695, y: 2315, w: 165, h: 165 });
-        assert!(status_hit(&a, 1850.0, 2470.0) && !status_hit(&a, 70.0, 70.0) && !status_hit(&a, 1200.0, 2470.0));
-        // off, where its box would show (twice as wide as the square) and 4 mm around it, a tap finds it
-        let w = layout(&a).rect;
-        assert!(rect_is_empty(with(|s| s.drawn)) && w.w > 165);
-        assert!(status_hit(&a, (w.x + 10) as f32, (w.y + w.h / 2) as f32) && status_hit(&a, (w.x - 40) as f32, (w.y + 5) as f32));
-        assert!(!status_hit(&a, (w.x - 60) as f32, (w.y + 5) as f32) && !status_hit(&a, (w.x + 10) as f32, (w.y - 60) as f32));
-        // while the indicator is up, its box is part of the corner: the box and the square, not the screen between
-        a.settings.status_corner = 0;
-        let l = layout_of(2, 0, a.w, a.h, 1700000000, false, &Battery { percent: 87, charging: true }, None);
-        set_drawn(Some(&l));
-        assert!(status_hit(&a, 70.0, 70.0) && status_hit(&a, (l.rect.x + l.rect.w - 5) as f32, 30.0));
-        assert!(!status_hit(&a, (l.rect.x + l.rect.w + 20) as f32, 30.0) && !status_hit(&a, 400.0, 400.0));
-        // the corner moved, the old box still on the panel until its refresh: both places take the tap, nothing between
-        a.settings.status_corner = 2;
-        assert!(status_hit(&a, 1850.0, 2470.0) && status_hit(&a, 100.0, 30.0));
-        assert!(!status_hit(&a, 900.0, 1200.0) && !status_hit(&a, 1700.0, 100.0));
-        status_reset();
-        assert!(!status_hit(&a, 100.0, 30.0));
-    }
-
-    #[test]
-    fn the_probe_answers_for_the_panel() {
-        utc();
-        up();
-        status_reset();
-        let a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
-        let mut out = String::new();
-        assert_eq!(status_probe(&a, "shown", &mut out, 64), 0);
-        assert_eq!(out, "0");
-        for k in ["text", "rect", "icon", "fill", "charging"] {
-            status_probe(&a, k, &mut out, 64);
-            assert_eq!(out, "", "{k}");
-        }
-        status_probe(&a, "zone", &mut out, 64);
-        assert_eq!(out, "0 0 165 165");
-        status_probe(&a, "front", &mut out, 64);
-        assert_eq!(out, "0", "no notebook page in front");
-        let l = layout_of(0, 0, 1860, 2480, 1700000000, false, &Battery { percent: 9, charging: true }, None);
-        set_drawn(Some(&l));
-        status_probe(&a, "shown", &mut out, 64);
-        assert_eq!(out, "1");
-        status_probe(&a, "text", &mut out, 64);
-        assert_eq!(out, "Nov 14, 22:13  9%");
-        status_probe(&a, "charging", &mut out, 64);
-        assert_eq!(out, "1");
-        status_probe(&a, "rect", &mut out, 64);
-        assert_eq!(out, format!("{} {} {} {}", l.rect.x, l.rect.y, l.rect.w, l.rect.h));
-        let ir = l.icon.unwrap();
-        status_probe(&a, "icon", &mut out, 64);
-        assert_eq!(out, format!("{} {} {} {}", ir.x, ir.y, ir.w, ir.h));
-        status_probe(&a, "fill", &mut out, 64);
-        assert_eq!(out, "1");
-        // no battery: no icon, no fill
-        let l = layout_of(0, 0, 1860, 2480, 1700000000, false, &Battery::default(), None);
-        set_drawn(Some(&l));
-        status_probe(&a, "icon", &mut out, 64);
-        assert_eq!(out, "");
-        status_probe(&a, "fill", &mut out, 64);
-        assert_eq!(out, "");
-        assert_eq!(status_probe(&a, "nope", &mut out, 64), -1);
-        status_reset();
-    }
-
-    #[test]
-    fn the_clock_is_in_the_font() {
-        up();
-        // The glyph the Display sheet's rows draw must exist in the embedded face, or they draw nothing.
-        for cp in [0xF0150u32] {
-            let mut c = Canvas::default();
-            assert_eq!(canvas_init(&mut c, 64, 64), 0);
-            canvas_fill(&mut c, Rect { x: 0, y: 0, w: 64, h: 64 }, 255);
-            font_draw_icon(&mut c, FontFace::Regular, cp, Rect { x: 0, y: 0, w: 64, h: 64 }, 0);
-            assert!(c.px.iter().any(|&p| p < 128), "U+{cp:X} draws nothing");
-        }
-    }
-
-    #[test]
-    fn the_pen_holds_the_refresh_back() {
-        status_reset();
-        let a = App::default();
+        let mut a = App::default();
         let ev = |t| InEvent { type_: t, ..Default::default() };
         assert!(!status_busy(&a));
         // near from its first event of any kind, until it leaves
@@ -1608,6 +533,13 @@ mod tests {
         // a finger or a power key is not the pen
         status_pen(&ev(InType::TouchDown));
         status_pen(&ev(InType::Power));
+        assert!(!status_busy(&a));
+        // a finger coming down takes back a "near" that nothing ended; its moves and its lift do not
+        status_pen(&ev(InType::PenHover));
+        status_touch(&mut a, &ev(InType::TouchMove));
+        status_touch(&mut a, &ev(InType::TouchUp));
+        assert!(status_busy(&a));
+        status_touch(&mut a, &ev(InType::TouchDown));
         assert!(!status_busy(&a));
         // a pen that was near when the Kindle slept is not near after it
         status_pen(&ev(InType::PenHover));
@@ -1624,232 +556,77 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_asked_for_join_where_they_touch_and_stay_apart_where_they_do_not() {
-        status_reset();
-        let near = |r: Rect| with(|s| s.pending.contains(&r));
-        let (a, b, c) = (Rect { x: 6, y: 6, w: 300, h: 50 }, Rect { x: 100, y: 20, w: 400, h: 60 }, Rect { x: 1554, y: 2424, w: 300, h: 50 });
-        ask(a);
-        ask(RECT_EMPTY);
-        assert_eq!(with(|s| s.pending.len()), 1);
-        // a corner's two boxes are two refreshes, never the screen between
-        ask(c);
-        assert_eq!(with(|s| s.pending.len()), 2);
-        assert!(near(a) && near(c));
-        // one that touches a joins it
-        ask(b);
-        assert_eq!(with(|s| s.pending.len()), 2);
-        assert!(near(rect_union(a, b)) && near(c));
-        // a presented refresh takes what it held
-        let reached = rect_union(a, b);
-        with(|s| s.pending.retain(|p| !rect_contains_rect(reached, *p)));
-        assert_eq!(with(|s| s.pending.clone()), vec![c]);
-        // regions to send join the same way
-        let mut v = Vec::new();
-        add_region(&mut v, a);
-        add_region(&mut v, c);
-        add_region(&mut v, b);
-        assert_eq!(v.len(), 2);
-        assert!(v.contains(&rect_union(a, b)) && v.contains(&c));
-        status_reset();
-    }
-
-    // (The host's panel is none, so a refresh is sent to nowhere here; the runner's panel is another
-    // thread's state in a test, and the scenario y_status_corner.qs covers that build.)
-    #[cfg(not(any(feature = "sim", feature = "kindle")))]
-    #[test]
-    fn a_refresh_waits_for_the_pen_and_goes_once() {
-        utc();
-        up();
-        status_reset();
-        front(true);
-        let mut a = App { w: 600, h: 400, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        assert_eq!(canvas_init(&mut a.screen, 600, 400), 0);
-        canvas_fill(&mut a.screen, Rect { x: 0, y: 0, w: 600, h: 400 }, 200);
-        let before = a.screen.px.clone();
-        a.settings.status_on = true;
-        let r = Rect { x: 6, y: 6, w: 300, h: 50 };
-        ask(r);
-        status_pen(&InEvent { type_: InType::PenHover, ..Default::default() });
-        status_flush(&mut a);
-        assert_eq!(with(|s| s.pending.clone()), vec![r], "kept while the pen is near");
-        assert!(rect_is_empty(with(|s| s.drawn)));
-        status_pen(&InEvent { type_: InType::PenLeave, ..Default::default() });
-        status_flush(&mut a);
-        assert!(with(|s| s.pending.is_empty()), "sent once the pen is gone");
-        assert!(!rect_is_empty(with(|s| s.drawn)));
-        assert_eq!(a.screen.px, before, "and the screen holds none of it");
-        // a corner moved: two small refreshes, the new place and the old, and none across the screen
-        a.settings.status_corner = 2;
-        ask_change(&a);
-        assert_eq!(with(|s| s.pending.len()), 2);
-        let old = with(|s| s.drawn);
-        let new = layout(&a).rect;
-        assert!(with(|s| s.pending.contains(&old) && s.pending.contains(&new)) && !rect_overlaps(old, new));
-        status_flush(&mut a);
-        assert!(with(|s| s.pending.is_empty()) && with(|s| s.drawn) == new, "the new place is what is on the panel now");
-        // off, what it covered goes with one more, and then nothing is asked for
-        a.settings.status_on = false;
-        ask_change(&a);
-        status_flush(&mut a);
-        assert!(with(|s| s.pending.is_empty()) && rect_is_empty(with(|s| s.drawn)));
-        status_flush(&mut a);
-        front(false);
-        status_reset();
+    fn part_of_the_strip_is_drawn_with_the_time_the_whole_strip_was() {
+        // (the clock here is the machine's, or the runner's, which follows it until a script sets it)
+        let now = sys_wall_clock();
+        let whole = status_bar_time(true);
+        assert!((now..=now + 5).contains(&whole), "{now} {whole}");
+        // an earlier whole draw: its time is repeated for a part, however often
+        BAR_TIME.with(|t| t.set(now - 600));
+        assert_eq!(status_bar_time(false), now - 600);
+        assert_eq!(status_bar_time(false), now - 600);
+        // the next whole draw takes the clock's again, and parts follow it
+        let whole = status_bar_time(true);
+        assert!((now..=now + 5).contains(&whole), "{now} {whole}");
+        assert_eq!(status_bar_time(false), whole);
+        // with no whole draw before it, a part takes the clock's too
+        BAR_TIME.with(|t| t.set(0));
+        let first = status_bar_time(false);
+        assert!((now..=now + 5).contains(&first), "{now} {first}");
     }
 
     #[test]
-    fn the_painted_indicator_is_put_back() {
-        utc();
+    fn the_retired_corner_reserves_nothing_and_takes_no_tap() {
         up();
-        status_reset();
-        front(true);
-        let mut a = App { w: 600, h: 400, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        assert_eq!(canvas_init(&mut a.screen, 600, 400), 0);
-        canvas_fill(&mut a.screen, Rect { x: 0, y: 0, w: 600, h: 400 }, 200);
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
         a.settings.status_on = true;
-        with(|s| s.battery = Battery { percent: 42, charging: true });
-        let before = a.screen.px.clone();
-        let mut dirty = Rect { x: 0, y: 0, w: 600, h: 400 };
-        let cover = status_cover(&mut a, &mut dirty).expect("covered");
-        // painted: the box is white inside and black at its text, the rest of the screen untouched
-        let r = cover.rect;
-        assert!(a.screen.px != before);
-        let outside = |x: i32, y: i32| !rect_contains(r, x, y);
-        for y in 0..400 {
-            for x in 0..600 {
-                if outside(x, y) {
-                    assert_eq!(a.screen.px[(y * a.screen.stride + x) as usize], 200);
-                }
-            }
-        }
-        assert!(a.screen.px.contains(&255) && a.screen.px.contains(&0));
-        // it is on the panel from here, with its text, its battery and its bolt
+        a.settings.status_in_notebooks = true;
+        assert_eq!(status_reserved(&a), 0);
+        assert!(rect_is_empty(status_square(&a)));
+        assert_eq!(status_zone(&a), Rect { x: 0, y: 0, w: 1860, h: crate::globalui::gui_status_h() });
+        assert!(!status_hit(&a, 70.0, 70.0));
+        assert!(!status_tapped());
         let mut out = String::new();
-        status_probe(&a, "shown", &mut out, 8);
-        assert_eq!(out, "1");
-        status_probe(&a, "charging", &mut out, 8);
-        assert_eq!(out, "1");
-        status_probe(&a, "fill", &mut out, 8);
-        assert_eq!(out, battery_fill(42).to_string());
-        status_uncover(&mut a, cover);
-        assert_eq!(a.screen.px, before);
-        // a refresh elsewhere does not touch it
-        let mut far = Rect { x: 300, y: 300, w: 50, h: 50 };
-        assert!(status_cover(&mut a, &mut far).is_none() && far == Rect { x: 300, y: 300, w: 50, h: 50 });
-        // in a bottom corner it is painted there, and the top's old place goes with its own refresh when
-        // the refresh does not reach it
-        a.settings.status_corner = 3;
-        let old = with(|s| s.drawn);
-        let mut low = Rect { x: 0, y: 300, w: 600, h: 100 };
-        let c = status_cover(&mut a, &mut low).expect("covered in the bottom corner");
-        assert!(rect_contains_rect(low, c.rect) && c.rect.y > 300 && c.rect.x < 100);
-        assert!(with(|s| s.pending.contains(&old)), "the old place is asked a refresh of its own");
-        status_uncover(&mut a, c);
-        // off, or the page not in front: it is not painted at all
-        a.settings.status_on = false;
-        let mut dirty = Rect { x: 0, y: 0, w: 600, h: 400 };
-        assert!(status_cover(&mut a, &mut dirty).is_none());
-        status_presented(&a, dirty);
-        status_probe(&a, "shown", &mut out, 8);
+        assert_eq!(status_probe(&a, "shown", &mut out, 32), 0);
         assert_eq!(out, "0");
-        a.settings.status_on = true;
-        front(false);
-        assert!(status_cover(&mut a, &mut dirty).is_none());
-        front(true);
-        status_reset();
-        front(false);
+        assert_eq!(status_probe(&a, "zone", &mut out, 32), 0);
+        assert_eq!(out, format!("0 0 1860 {}", crate::globalui::gui_status_h()));
     }
 
     #[test]
-    fn a_sheet_over_the_page_takes_the_indicator_down_where_it_is() {
-        utc();
+    fn the_page_number_has_a_place_right_of_the_time_and_date_in_a_notebook() {
+        use crate::globalui::{gui_status_group_widths, gui_status_groups_layout};
         up();
-        status_reset();
-        front(true);
-        let mut a = App { w: 600, h: 400, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        assert_eq!(canvas_init(&mut a.screen, 600, 400), 0);
-        a.settings.status_on = true;
-        let l = layout_of(0, 0, 600, 400, 1700000000, false, &Battery { percent: 80, charging: false }, None);
-        set_drawn(Some(&l));
-        // the page goes out of front (a sheet opened): the tick asks for the indicator's own rect, and a
-        // refresh that holds it takes it off the panel
-        front(false);
-        status_tick(&mut a, 1000);
-        assert_eq!(with(|s| s.pending.clone()), vec![l.rect]);
-        status_presented(&a, rect_inflate(l.rect, 4));
-        assert!(rect_is_empty(with(|s| s.drawn)) && with(|s| s.pending.is_empty()));
-        // and nothing more is asked while there is nothing on the panel
-        status_tick(&mut a, 1000);
-        assert!(with(|s| s.pending.is_empty()));
-        status_reset();
+        crate::globalui::gui_status_style(1, false);
+        let a = App { w: 1860, h: 2480, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
+        // no notebook open: no page number
+        assert_eq!(status_page_label(&a), None);
+        let (lw, rw) = gui_status_group_widths();
+        let home = gui_status_groups_layout(a.w, RECT_EMPTY, lw, rw);
+        assert_eq!(status_page_spot(&a, &home, &[]), None);
+        let mut out = String::new();
+        assert_eq!(status_probe(&a, "page", &mut out, 32), 0);
+        assert_eq!(out, "");
+        // the group sizes need the bar's own size: the bar's height and the text size follow the one setting
+        assert!(page_px() > 0 && page_gap() > 0 && page_px() > page_gap());
     }
 
     #[test]
-    fn status_tick_requests_a_refresh_when_the_page_number_changes() {
-        utc();
+    fn the_size_row_still_scales_the_shared_bar() {
         up();
-        status_reset();
-        front(true);
         let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        a.settings.status_on = true;
-        assert_eq!(canvas_init(&mut a.screen, 1860, 2480), 0);
-        with(|s| {
-            s.battery = Battery { percent: 87, charging: false };
-            s.read_at = 1000;
-        });
-        test_page(Some(Some((1, 3))));
-        let l1 = layout(&a);
-        assert_eq!(l1.page, "p. 1/3");
-        set_drawn(Some(&l1));
-        status_tick(&mut a, 1000);
-        if layout(&a).key == l1.key {
-            assert!(with(|s| s.pending.is_empty()), "no refresh when page is unchanged");
-        }
-        // page turn: (1, 3) -> (2, 3)
-        test_page(Some(Some((2, 3))));
-        status_tick(&mut a, 1000);
-        assert!(!with(|s| s.pending.is_empty()), "page turn must request refresh");
-        // total count change: (1, 3) -> (1, 4)
-        test_page(Some(Some((1, 3))));
-        let l13 = layout(&a);
-        set_drawn(Some(&l13));
-        with(|s| s.pending.clear());
-        test_page(Some(Some((1, 4))));
-        status_tick(&mut a, 1000);
-        assert!(!with(|s| s.pending.is_empty()), "page count change must request refresh");
-        test_page(None);
-        front(false);
-        status_reset();
-    }
-
-    /// With the page covered (Settings over it), the Clock settings page's corner row moves the corner with no
-    /// toast, and the status-corner shortcut moves it and names the new corner in one (issue #141).
-    #[test]
-    fn the_corner_row_moves_the_corner_without_a_toast_and_the_shortcut_names_it() {
-        up();
-        status_reset();
-        front(false);
-        let mut a = App { w: 600, h: 400, dpi: 300.0, ..Default::default() };
-        a.settings.status_mode = 1;
-        assert_eq!(canvas_init(&mut a.screen, 600, 400), 0);
-        status_cycle_corner(&mut a);
-        assert_eq!((a.settings.status_corner, a.toast_visible, a.toast.as_str()), (1, false, ""));
-        status_corner_shortcut(&mut a);
-        assert_eq!(a.settings.status_corner, 2);
-        assert!(a.toast_visible);
-        assert_eq!(a.toast.as_str(), "Clock and battery: bottom right corner of page");
-        // with the page in front the shortcut shows the corner itself, and no toast
-        front(true);
-        a.toast_visible = false;
-        a.toast.set_cut("");
-        status_corner_shortcut(&mut a);
-        assert_eq!((a.settings.status_corner, a.toast_visible, a.toast.as_str()), (3, false, ""));
-        front(false);
-        with(|s| s.save_due = false);
-        status_reset();
+        a.settings.status_size = 0;
+        crate::globalui::gui_status_style(0, false);
+        let small = crate::globalui::gui_status_h();
+        status_cycle_size(&mut a);
+        assert_eq!(a.settings.status_size, 1);
+        let medium = crate::globalui::gui_status_h();
+        status_cycle_size(&mut a);
+        assert_eq!(a.settings.status_size, 2);
+        let large = crate::globalui::gui_status_h();
+        assert!(small < medium && medium < large, "{small} {medium} {large}");
+        status_cycle_size(&mut a);
+        assert_eq!(a.settings.status_size, 0);
+        crate::globalui::gui_status_style(1, false);
     }
 }

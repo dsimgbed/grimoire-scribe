@@ -140,19 +140,28 @@ fn the_zotero_bar_gives_way_to_widgets() {
     library_init(&mut a);
     a.scr = ScreenId::Editor;
     a.running = true;
+    // The shared status bar is on in a notebook, as on the Kindle (both are on by default; an `App` made by
+    // hand has them off): it spans the top, and the bar and a new widget both start under it.
+    a.settings.status_on = true;
+    a.settings.status_in_notebooks = true;
+    grimoire::globalui::gui_status_shown(true);
     editor_open_notebook(&mut a, nb.id.as_str());
     editor_zotero_bar_refresh(&mut a);
 
-    // With no widget the bar keeps its usual place, at the top right.
+    // With no widget the bar keeps its usual place, at the top right, just under the status bar (which
+    // spans the top and is never covered by it).
     let home = bar(&mut a);
-    assert!(home.x + home.w > W - ui_px(60.0) && home.y < ui_px(60.0), "{home:?}");
+    let status = status_zone(&a);
+    assert!(!rect_is_empty(status), "the status bar is shown");
+    assert!(!rect_overlaps(home, status), "the bar {home:?} lies over the status bar {status:?}");
+    assert!(home.x + home.w > W - ui_px(60.0) && home.y >= status.h && home.y < status.h + ui_px(60.0), "{home:?}");
 
     // A new widget opens in the same corner; the bar moves aside.
     tap_name(&mut a, "widgets");
     tap_name(&mut a, &format!("widgets.{CALC}"));
     assert!(probe(&mut a, "widgets") == format!("1 {CALC}"));
     let opened = widget(&mut a, 0);
-    assert!(rect_overlaps(home, opened), "the widget opened where the bar was: {opened:?}");
+    assert!(rect_overlaps(home, opened), "the widget opened where the bar was: {opened:?}, bar {home:?}");
     check_screen(&mut a, 1, "opened");
 
     // Dragged down by its title bar, the widget leaves the corner and the bar comes back.
@@ -196,6 +205,14 @@ fn the_zotero_bar_gives_way_to_widgets() {
     let middle = (W / 2 - r.w / 2 + r.w / 3, r.y + ui_px(30.0));
     drag(&mut a, (r.x + r.w / 3, r.y + ui_px(30.0)), middle);
     check_screen(&mut a, 1, "top middle");
+
+    // With the status bar hidden the bar goes back up to the top edge, still clear of the widget.
+    a.settings.status_on = false;
+    grimoire::globalui::gui_status_shown(false);
+    editor_zotero_bar_refresh(&mut a);
+    assert!(rect_is_empty(status_zone(&a)));
+    assert!(bar(&mut a).y < ui_px(60.0), "hidden status bar: {:?}", bar(&mut a));
+    check_screen(&mut a, 1, "status bar hidden");
 
     display_close();
     std::env::remove_var("GRIMOIRE_SCRIPT");

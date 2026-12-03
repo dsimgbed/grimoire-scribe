@@ -48,6 +48,7 @@ pub mod i18n;
 pub mod json_min;
 pub mod koreader;
 pub mod md5; // MD5 and KOReader's partial MD5, a book's key (2.1)
+pub mod nbk; // Kindle Scribe notebooks: .notebooks/<id>/nbk read into pages (2.3, issue #196)
 pub mod sha256; // SHA-256, the digest of a file's whole contents (2.2.0)
 pub mod latency;
 pub mod linkoutline;
@@ -80,11 +81,14 @@ pub mod bgwork_template; // templates.h + bg_template, bg_import_folder
 pub mod bgwork_copy; // a file copied into Grimoire's folders for the user's files: BgKind::CopyFile (2.2)
 pub mod bgwork_previews; // Files' previews and the Covers view's tiles: BgKind::FilePreviews and its cache (2.2)
 pub mod bgwork_tplpdf; // PDFs as templates: a PDF in grimoire/templates made into one template a page (2.2)
+pub mod bgwork_empty; // Files' Empty trash: the trash entries listed, deleted inside the trash: BgKind::EmptyTrash (2.3)
+pub mod pkgpics; // packages' pictures: an app's icon and the Package Store's pictures, by the worker: BgKind::PackagePictures and its cache (2.3)
 pub mod brush;
 pub mod compact; // compact.h's surface (bodies in bgwork_compact.rs)
 pub mod export;
 pub mod childcaps; // oom_score_adj and RLIMIT_AS for every background child (2.1, lane L9)
 pub mod pdfcache; // the notebook PDF's page streams (2.1, lane L9)
+pub mod zpieces; // stb's zlib compressor with the same bytes out, in pieces of a fixed size (issue 79)
 pub mod history;
 pub mod lasso; // lasso select, copy, cut, paste, move (the pure part)
 pub mod lasso_live; // the lasso's live selection preview (the pure part)
@@ -136,12 +140,20 @@ pub mod pensettings;
 pub mod settingsmenu; // Settings' categories and rows as data (Rust only)
 pub mod share;
 pub mod status; // not a port: the clock and battery corner, Rust only (2.0.0-beta.5)
+pub mod globalui; // the global themed UI elements (2.3, issue #209)
+pub mod quick; // the global quick settings panel (2.3)
 pub mod ui;
 pub mod upload; // Send a PDF from the Share page: the request's rules, the name shown, the temporary file (2.2, #175)
 pub mod widgets; // the editor's widget windows and widgets.ini (2.2, issue #200)
+pub mod wasmhost; // what the widget host and the app host share: the rules of a call, written once (Rust only)
+pub mod kithost; // the package kit both hosts link: `grimoire_kit`, the theme's sizes and elements (2.3, #267)
 pub mod widgetwasm; // the generic WebAssembly widget host (2.2, issue #200)
 pub mod widgetpkg; // widget packages: manifests, platforms, installs and the packages index (2.2, #200)
-pub mod widgetpkgui; // the Packages page: installed widgets, install from a repository (2.2, #200)
+pub mod widgetpkgui; // the Packages page: installed widgets and apps, install from a repository (2.2, #200)
+pub mod apppkg; // app packages: manifests, installs, the apps index and app settings (2.3)
+pub mod appicon; // built-in and bundled .ico icons for app launchers (2.3)
+pub mod apphost; // the full-screen web app host and its safe close (2.3)
+pub mod packagestore; // the Package Store: a GitHub catalog of apps and widgets, with screenshots (Rust only)
 
 // ---- wave 4: the platform and the main loop ----
 pub mod display; // display.h: the types; the functions are the build's platform's
@@ -254,6 +266,10 @@ pub mod prelude {
     pub use crate::widgetwasm::*;
     pub use crate::widgetpkg::*;
     pub use crate::widgetpkgui::*;
+    pub use crate::apppkg::*;
+    pub use crate::appicon::*;
+    pub use crate::apphost::*;
+    pub use crate::packagestore::*;
     pub use crate::util::*;
     pub use crate::{buf_printf, cformat, csnprintf, qlog};
 }

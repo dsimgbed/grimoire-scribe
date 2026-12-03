@@ -7,6 +7,7 @@
 #   make kindle    static armhf binary (cargo zigbuild) -> build/kindle/grimoire
 #   make package   Kindle zip (scriptlet + app)      -> build/dist/Grimoire.zip
 #   make dev       build a separate "Grimoire (dev)" and copy it over MTP (tools/kindle-dev)
+#   make prod      build and update the installed release over MTP, in place (tools/kindle-dev --prod)
 #   make dev-ssh   build, patch and start a separate "Grimoire (dev)" over SSH (tools/kindle-dev-ssh;
 #                  --release replaces the release launcher instead)
 #   make wifieap   local WPA2/WPA3-Enterprise test AP on this computer (tools/wifieap)
@@ -62,7 +63,7 @@ HDRS := $(wildcard src/*.h) third_party/qrcodegen/qrcodegen.h VERSION Makefile
 SDL_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl3 2>/dev/null)
 
-.PHONY: all sim headless test tools tablet kindle package dev dev-ssh dev-check wifieap scenarios check clean icon logo l10n l10n-check
+.PHONY: all sim headless test tools tablet kindle package dev prod dev-ssh dev-check wifieap scenarios check clean icon logo l10n l10n-check
 .PHONY: c-headless c-test c-tools c-kindle c-check c-package c-icon c-logo
 all: sim headless test tools kindle dist
 
@@ -169,19 +170,20 @@ $(CBUILD)/host/grimoire-headless: $(CORE_SRC) $(UI_SRC) $(APP_SRC) $(SIM_PLAT) $
 # its root has finished. Each run's output is in build/scen-logs/NAME.log; one line per run is
 # printed as it ends, the failed runs' logs whole at the end, then "SCENARIOS FAILED: ..." as before.
 SIM_HOOKS := GRIMOIRE_WIFI_SCRIPT GRIMOIRE_HOST GRIMOIRE_PASSCODE GRIMOIRE_SIM_ADDRS GRIMOIRE_HTTPD_DELAY_MS GRIMOIRE_BG_DELAY_MS GRIMOIRE_SIM_PRESSURE \
-             GRIMOIRE_SIM_PEN_BUTTON2 GRIMOIRE_SIM_TOUCH_SLOTS GRIMOIRE_SIM_NO_SERVICES GRIMOIRE_SIM_NO_LIGHT GRIMOIRE_SIM_LIGHT_SENSOR GRIMOIRE_SIM_DEVICE_NAME GRIMOIRE_TOUCH_TUNE SIM_TOUCH_SLOTS TOUCH_TUNE \
+             GRIMOIRE_SIM_PEN_BUTTON2 GRIMOIRE_SIM_TOUCH_SLOTS GRIMOIRE_SIM_NO_SERVICES GRIMOIRE_SIM_NO_LIGHT GRIMOIRE_SIM_LIGHT_SENSOR GRIMOIRE_SIM_SYSTEM_STATUS GRIMOIRE_SIM_DEVICE_NAME GRIMOIRE_TOUCH_TUNE SIM_TOUCH_SLOTS TOUCH_TUNE \
              GRIMOIRE_BT_API GRIMOIRE_UPDATE_SCRIPT GRIMOIRE_UPDATE_REQUEST FAKE_UPDATE_PREVIEW FAKE_UPDATE_STABLE FAKE_UPDATE_FAIL \
              GRIMOIRE_SIM_STATS GRIMOIRE_SIM_SIZE GRIMOIRE_CHECK_FIT GRIMOIRE_LANG GRIMOIRE_L10N_DIR GRIMOIRE_ANNOTATE \
              GRIMOIRE_SLEEP_MINUTE_MS GRIMOIRE_SIM_RAWPEN GRIMOIRE_SIM_RAWPEN_MAIN GRIMOIRE_SIM_STALL_MS \
              GRIMOIRE_LIVE_PEN_SOURCE GRIMOIRE_SIM_MAP_NOMEM GRIMOIRE_KEEP_RENDER_MS GRIMOIRE_PAGE_VIEWS GRIMOIRE_SIM_LATE_MS GRIMOIRE_SIM_CLOCK GRIMOIRE_SIM_UPTIME_MS \
-             GRIMOIRE_SIM_DENSE_DRAW_MS GRIMOIRE_SIM_CORES GRIMOIRE_SIM_BACKLINKS_STEP_MS GRIMOIRE_CACHE_WINDOW_MS GRIMOIRE_STORAGE \
+             GRIMOIRE_SIM_DENSE_DRAW_MS GRIMOIRE_SIM_PREVIEWS_CURRENT GRIMOIRE_SIM_CORES GRIMOIRE_SIM_BACKLINKS_STEP_MS GRIMOIRE_CACHE_WINDOW_MS GRIMOIRE_STORAGE \
+             GRIMOIRE_PLACE_DOCUMENTS GRIMOIRE_PLACE_DOWNLOADS GRIMOIRE_PLACE_FONTS GRIMOIRE_STORAGE_SYSTEM \
              GRIMOIRE_COPY_FREE_BYTES GRIMOIRE_COPY_FAIL_AFTER GRIMOIRE_IMPORT_STABLE GRIMOIRE_PDF_SLICE_PAGES GRIMOIRE_PDF_BANDS GRIMOIRE_PDF_NO_MAP GRIMOIRE_PDF_FREE_BYTES GRIMOIRE_PDF_WATCHDOG_MS \
              GRIMOIRE_PDF_TEST_CRASH_PAGE GRIMOIRE_PDF_TEST_HANG_PAGE GRIMOIRE_PDF_TEST_ALLOC_PAGE GRIMOIRE_PDF_TEST_TRAP_PAGE GRIMOIRE_PDF_TEST_LINKS GRIMOIRE_PDF_TEST_WOKE GRIMOIRE_PDF_JOB_CPU_SECS GRIMOIRE_FILL_STEP_PAGES GRIMOIRE_BOOK_STEP_PAGES GRIMOIRE_WORK_FAIL_STEP GRIMOIRE_WORK_EXE GRIMOIRE_SANDBOX \
              GRIMOIRE_PIC_WATCHDOG_MS GRIMOIRE_PIC_TEST_CRASH GRIMOIRE_PIC_TEST_HANG GRIMOIRE_PIC_TEST_TRAP \
              GRIMOIRE_FONT_WATCHDOG_MS GRIMOIRE_FONT_SLICE_MS GRIMOIRE_FONT_JOB_MS GRIMOIRE_FONT_TEST_CRASH GRIMOIRE_FONT_TEST_HANG \
              GRIMOIRE_FONT_TEST_TRAP GRIMOIRE_FONT_TEST_DRAW_CRASH GRIMOIRE_FONT_MEM_AVAILABLE \
              GRIMOIRE_STATE GRIMOIRE_STATE_FREE_BYTES GRIMOIRE_FONT_GLYPH_US GRIMOIRE_FONT_TEST_SLOW \
-             GRIMOIRE_PREVIEW_MS GRIMOIRE_PREVIEWS_MAX \
+             GRIMOIRE_PREVIEW_MS GRIMOIRE_PREVIEWS_MAX GRIMOIRE_EMPTY_TEST_BUSY \
              GRIMOIRE_CAPS_PROBE GRIMOIRE_CAPS_NO_STATM
 # The scenarios tap by coordinates and check English text: they run in English whatever the
 # caller's LANG says (GRIMOIRE_LANG ranks first), unless a scenario's "# env:" line sets another.
@@ -227,7 +229,7 @@ scenario-times: scenarios
 # v_gestures_4e_single checks what one click of the pen's side button has NOT done yet, 200 ms after it:
 # by the script's clock (GRIMOIRE_SIM_CLOCK=script), which a late wait does not move, where by the real
 # clock a wait that ended late ended after the click had acted (issue #86).
-LATE_SCENARIOS := y_status_press s_shape_4_guards z_pages_drag_hold u_keyboard_hold_delete y_status_corner z_rc8_pages_refresh \
+LATE_SCENARIOS := s_shape_4_guards z_pages_drag_hold u_keyboard_hold_delete z_rc8_pages_refresh \
   z_links_3_bar_learns v_gestures_4e_single
 .PHONY: scenarios-late
 scenarios-late: $(BUILD)/host/grimoire-headless
@@ -359,6 +361,13 @@ $(BUILD)/host/scribe-tablet: tools/scribe-tablet.c
 dev:
 	tools/kindle-dev
 
+# MTP, the release itself: build and copy the zip's own documents/Grimoire.sh over the installed
+# documents/Grimoire.sh, in place (no (dev) copy, no patch: /mnt/us/grimoire and its notebooks stay,
+# and updates stay on). The zip is this branch's build, and its version (README.txt) must be this
+# branch's VERSION: a downloaded release of another version is refused rather than installed.
+prod:
+	tools/kindle-dev --prod
+
 # SSH: build, patch and start a separate "Grimoire (dev)" on a Kindle over SSH (tools/kindle-dev-ssh:
 # GRIMOIRE_HOST, default "kindle"; --release replaces the release launcher, keeping a backup;
 # --no-build, --zip and --logs).
@@ -448,6 +457,20 @@ font-fixtures:
 .PHONY: widget-fixtures
 widget-fixtures:
 	$(call RCARGO,GRIMOIRE_WRITE_WIDGET_FIXTURES="$(abspath tests/fixtures)") test --test test_widget_fixtures
+
+# The installed app packages the scenarios copy (tests/fixtures/apphost/), made by the fixture writer in
+# rust/tests/appfix, never edited by hand; rust/tests/test_app_fixtures.rs checks the committed bytes are what
+# it makes now.
+.PHONY: app-fixtures
+app-fixtures:
+	$(call RCARGO,GRIMOIRE_WRITE_APP_FIXTURES="$(abspath tests/fixtures)") test --test test_app_fixtures
+
+# The installed widget and app packages the package kit's scenarios copy (tests/fixtures/kit/,
+# tests/fixtures/kitinput/ and tests/fixtures/kitpanel/), made by the fixture writer in rust/tests/kitfix,
+# never edited by hand; rust/tests/test_kit_fixtures.rs checks the committed bytes are what it makes now.
+.PHONY: kit-fixtures
+kit-fixtures:
+	$(call RCARGO,GRIMOIRE_WRITE_KIT_FIXTURES="$(abspath tests/fixtures)") test --test test_kit_fixtures
 
 # The C tree's unit tests (core + ui only; no platform).
 TESTS := $(patsubst tests/%.c,$(CBUILD)/test/%,$(wildcard tests/test_*.c))

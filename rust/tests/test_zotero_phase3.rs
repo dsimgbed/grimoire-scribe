@@ -6,7 +6,7 @@
 mod testlib;
 
 use grimoire::editor::{
-    editor_close_zotero_sheet, editor_page_number, editor_replay_point, editor_zotero_bar_refresh,
+    editor_bar_groups, editor_bar_page_spot, editor_close_zotero_sheet, editor_page_number, editor_replay_point, editor_zotero_bar_refresh,
     editor_zotero_control,
 };
 use grimoire::prelude::*;
@@ -848,7 +848,12 @@ fn test_3_themes_layout_and_screenshots(a: &mut App, fx: &Fixtures, zk_home: &Pa
     let orig_theme = ui_theme();
     let orig_status_on = a.settings.status_on;
     let orig_status_corner = a.settings.status_corner;
+    let orig_status_in_notebooks = a.settings.status_in_notebooks;
     a.settings.status_on = true;
+    // The shared status bar (2.3) is shown in a notebook, as on the Kindle (an `App` made by hand has this off):
+    // the PDF bar must stand clear of it.
+    a.settings.status_in_notebooks = true;
+    grimoire::globalui::gui_status_shown(true);
 
     for (theme, suffix) in [(UiTheme::Gothic, "gothic"), (UiTheme::Classic, "classic")] {
         a.settings.theme = theme as i32;
@@ -890,12 +895,25 @@ fn test_3_themes_layout_and_screenshots(a: &mut App, fx: &Fixtures, zk_home: &Pa
         check!(!rect_overlaps(back_r, cite_r));
         check!(!rect_overlaps(bar_r, status_z0));
         check!(!rect_overlaps(bar_r, panel_r));
+        // 2.3's full-width status bar: its zone is the whole top strip, the bar stands right under it, and
+        // neither of its groups (time and date, Wi-Fi and battery) nor the page number's box is covered.
+        check!(!rect_is_empty(status_z0) && status_z0.y == 0 && status_z0.w == W);
+        check!(bar_r.y >= status_z0.h);
+        let groups = editor_bar_groups(a).expect("the status bar is drawn over the notebook");
+        for g in groups.boxes() {
+            check!(!rect_overlaps(bar_r, g));
+        }
+        if let Some((page_r, label)) = editor_bar_page_spot(a) {
+            check!(label.starts_with("p. "));
+            check!(!rect_overlaps(bar_r, page_r));
+        }
 
         if let Some(ref dir) = shot_dir {
             save_png(a, &dir.join(format!("phase3_pdf_bar_{suffix}.png")));
         }
 
-        // Move status_corner = 1 (top-right): bar must shift cleanly with ZERO overlap with status_zone or panel!
+        // `status_corner` is kept only so settings.ini reads and writes the same: in 2.3 the bar is the same wherever
+        // it points, so the PDF bar stays exactly where it was, clear of the status bar and the panel.
         a.settings.status_corner = 1;
         editor_zotero_bar_refresh(a);
         status_tick(a, now_ms());
@@ -914,7 +932,7 @@ fn test_3_themes_layout_and_screenshots(a: &mut App, fx: &Fixtures, zk_home: &Pa
         check!(!rect_overlaps(back_r1, cite_r1));
         check!(!rect_overlaps(bar_r1, status_z1));
         check!(!rect_overlaps(bar_r1, panel_r1));
-        check!(bar_r1.x < bar_r.x);
+        check!(bar_r1 == bar_r);
 
         // Restore status_corner = 0
         a.settings.status_corner = 0;
@@ -968,6 +986,7 @@ fn test_3_themes_layout_and_screenshots(a: &mut App, fx: &Fixtures, zk_home: &Pa
     a.settings.theme = orig_theme as i32;
     ui_set_theme(orig_theme);
     a.settings.status_on = orig_status_on;
+    a.settings.status_in_notebooks = orig_status_in_notebooks;
     a.settings.status_corner = orig_status_corner;
     assert_no_zk_sync(zk_home);
 }

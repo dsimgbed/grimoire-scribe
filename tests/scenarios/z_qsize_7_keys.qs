@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: shortcuts_enabled=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # copy: tests/fixtures/keys-2-1-starter .
 # rust-only
 # The size keys from the starter map (2.2). A shortcuts.ini that is byte for byte the starter 2.0.0-beta.2 to 2.1

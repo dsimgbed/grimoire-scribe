@@ -5,11 +5,13 @@
 # it is zoomed or moved, and a turn lands on it.
 # settings: shortcuts_enabled=1
 # settings: mirror_pdf=0
+# settings: status_size=1
 # copy: tests/fixtures/index-keys .
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 1564 2254
 wait 200
@@ -63,7 +65,7 @@ expect toast is
 # the Display sheet's row: the width again, at once, even pinched in
 pinch 1240 930 300 900 6
 wait 400
-pentap panel display
+action display
 wait 300
 expect editor.modal is display
 expect display.presents not clear
@@ -95,16 +97,16 @@ expect editor.modal is none
 rotate 0
 wait 1200
 expect editor.scale is 1.00
-pentap panel display
+action display
 wait 300
 expect display.presents not clear
 tap panel display.fit
 wait 300
 expect settings.landscape_fit is 1
 expect toast is
-expect display.presents is fast 80 548 1700 120, ui 0 0 1860 2480
+expect display.presents is fast 80 550 1700 120, ui 0 0 1860 2480
 tap panel display.fit
 wait 300
 expect settings.landscape_fit is 0
 expect toast is
-expect display.presents is fast 80 548 1700 120, ui 0 0 1860 2480
+expect display.presents is fast 80 550 1700 120, ui 0 0 1860 2480

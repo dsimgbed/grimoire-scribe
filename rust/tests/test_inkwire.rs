@@ -26,7 +26,7 @@ fn pen_stroke_follows_the_settings() {
     settings_default(&mut s);
     // Defaults: ink with the pen's tool, the eraser takes whole strokes, the button highlights.
     let mut p = pen_stroke(&s, false, false);
-    check!(p.act == PenAct::Ink && p.tool == TOOL_PENCIL);
+    check!(p.act == PenAct::Ink && p.tool == TOOL_INK_PEN);
     check!(pen_stroke(&s, true, false).act == PenAct::Whole);
     p = pen_stroke(&s, false, true);
     check!(p.act == PenAct::Ink && p.tool == TOOL_HIGHLIGHTER);

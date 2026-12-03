@@ -4,9 +4,12 @@
 # on the collapsed panel too, and draws white ink, an erase stroke with the pen's own look. The
 # eraser in use shows no mark. Black again: the pen draws ink, and the mark goes.
 # settings: mirror_pdf=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # rust-only
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
