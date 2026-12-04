@@ -19,7 +19,7 @@ use crate::ai_job::{
 };
 use crate::ai_presets::ai_load_or_init;
 use crate::digest::{digest_load, digest_path, digest_save, reading_load, reading_save, Digest, DigestEntry, ReadingPos, DIGEST_MAX, FAILED_TRIES_AUTO};
-use crate::digest_plan::{index_of_pdf_page, is_book, pdf_page_of, plan_chapters, user_names, Chapter, PlanInput};
+use crate::digest_plan::{index_of_pdf_page, is_book, pdf_page_of, plan_chapters, user_names, Chapter, ChapterSource, PlanInput};
 use crate::net_curl::scrub;
 use crate::prelude::*;
 use crate::send_record::send_utc_iso;
@@ -952,7 +952,11 @@ fn build_chapters(env: &AiEnv, nb: &NotebookInfo, settings: &crate::ai_presets::
         ledger_append(env, now, "digest", &model, &answer.usage, searches, cost);
         match parse_answer(&answer.text) {
             Some(a) => {
-                let title = if a.title.trim().is_empty() { ch.title.clone() } else { cut_chars(a.title.trim(), TITLE_MAX) };
+                // The reader's names, the PDF outline and an accepted split give the title as it is; Gemini's
+                // title is kept only where the plan has none of its own: a drawn link (it reads the handwriting)
+                // and a page chunk.
+                let model_names_it = matches!(ch.source, ChapterSource::Links | ChapterSource::Chunk);
+                let title = if !model_names_it || a.title.trim().is_empty() { ch.title.clone() } else { cut_chars(a.title.trim(), TITLE_MAX) };
                 let entry = DigestEntry {
                     first: ch.first,
                     last: ch.last,
@@ -960,9 +964,9 @@ fn build_chapters(env: &AiEnv, nb: &NotebookInfo, settings: &crate::ai_presets::
                     source: ch.source.as_str().to_string(),
                     model: model.clone(),
                     built: send_utc_iso(now),
-                    summary: cut_chars(&one_line(a.summary.trim()), SUMMARY_MAX),
-                    terms: cut_chars(&one_line(a.terms.trim()), TERMS_MAX),
-                    argument: cut_chars(&one_line(a.argument.trim()), ARGUMENT_MAX),
+                    summary: cut_chars(&one_line(drop_single_stars(&a.summary).trim()), SUMMARY_MAX),
+                    terms: cut_chars(&one_line(drop_single_stars(&a.terms).trim()), TERMS_MAX),
+                    argument: cut_chars(&one_line(drop_single_stars(&a.argument).trim()), ARGUMENT_MAX),
                 };
                 // (on top of the file as it is now; a file over three quarters full is pruned of unplanned ranges)
                 if let Err(e) = save_merged(env, digest, |d| {
@@ -1086,6 +1090,34 @@ fn book_title(nb: &NotebookInfo) -> String {
     one_line(&t)
 }
 
+/// The page typesetter draws `**bold**` only, so a single-star pair (`*On Liberty*`, Markdown italics) loses its
+/// stars; a lone `*` (a bullet, a footnote mark) stays.
+pub fn drop_single_stars(s: &str) -> String {
+    s.split('\n')
+        .map(|line| {
+            let c: Vec<char> = line.chars().collect();
+            let lone = |i: usize| c[i] == '*' && (i == 0 || c[i - 1] != '*') && c.get(i + 1) != Some(&'*');
+            // the line's leading `* ` is a bullet, not emphasis
+            let lead = line.len() - line.trim_start().len();
+            let skip = if line.trim_start().starts_with("* ") { lead } else { usize::MAX };
+            let stars: Vec<usize> = (0..c.len()).filter(|&i| i != skip && lone(i)).collect();
+            let mut drop = vec![false; c.len()];
+            for pair in stars.chunks(2) {
+                if let [a, b] = *pair {
+                    let opens = c.get(a + 1).is_some_and(|ch| !ch.is_whitespace());
+                    let closes = b > 0 && !c[b - 1].is_whitespace();
+                    if opens && closes && b > a + 1 {
+                        drop[a] = true;
+                        drop[b] = true;
+                    }
+                }
+            }
+            c.iter().enumerate().filter(|(i, _)| !drop[*i]).map(|(_, ch)| *ch).collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A chapter title without the number it may start with ("3. The Telegram" -> "The Telegram"): the outline
 /// numbers its lines itself.
 fn strip_number(title: &str) -> &str {
@@ -1098,11 +1130,24 @@ fn strip_number(title: &str) -> &str {
 }
 
 /// The first sentence of `s` (up to the first full stop followed by a space), cut to 160 characters.
-fn first_sentence(s: &str) -> String {
+pub fn first_sentence(s: &str) -> String {
     let s = s.trim();
     let end = s.char_indices().find(|&(i, c)| c == '.' && s[i + 1..].starts_with(' ')).map_or(s.len(), |(i, _)| i + 1);
-    cut_chars(&s[..end], 160)
+    let sentence = &s[..end];
+    if sentence.chars().count() <= OUTLINE_LINE_MAX {
+        return sentence.to_string();
+    }
+    // (a longer one ends at a word, with an ellipsis, not in the middle of a word or a quote)
+    let cut = cut_chars(sentence, OUTLINE_LINE_MAX - 1);
+    let at_word = match cut.rfind(' ') {
+        Some(i) if i >= cut.len() / 2 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    format!("{}\u{2026}", at_word.trim_end_matches([',', ';', ':', ' ', '\u{2014}', '-']))
 }
+
+/// The longest one-line summary a chapter gets on the outline page, in characters.
+const OUTLINE_LINE_MAX: usize = 160;
 
 /// The notebook page before index `at` (its id), 0 for the first page.
 fn page_before(nb: &NotebookInfo, at: usize) -> u32 {
@@ -1243,7 +1288,7 @@ fn run_recap(b: &mut PageJob, req_upto: u32, at_page_id: u32, now: i64) -> Resul
     }
     let greq = GeminiRequest {
         model: b.settings.digest_model.clone(),
-        system: "You help a reader pick a book up again after a break. Write about 250 words in plain text or light Markdown (short paragraphs, a few bullets at most, no tables): what has happened or been argued in the book so far, where the reader stopped, and what the current chapter is doing. Use only the chapter digests and the pages you are given, and invent nothing. Write in the language of the book.".to_string(),
+        system: "You help a reader pick a book up again after a break. Write about 250 words in plain text or light Markdown (short paragraphs, a few bullets at most, no tables; for emphasis **bold** only, never single *asterisks* or _underscores_): what has happened or been argued in the book so far, where the reader stopped, and what the current chapter is doing. Use only the chapter digests and the pages you are given, and invent nothing. Write in the language of the book.".to_string(),
         parts,
         web_search: false,
         json_schema: None,
@@ -1253,7 +1298,7 @@ fn run_recap(b: &mut PageJob, req_upto: u32, at_page_id: u32, now: i64) -> Resul
     let reply = ask_gemini(b.env, &work, &b.settings, &greq, "recap", now)?;
     // TRANSLATORS: the title of the recap page Gemini writes when the reader comes back to a book (about 1000 px at 44 px bold); also the Ask sheet's row that makes it.
     let mut blocks = vec![Block::Heading(tr("Where was I?").to_string())];
-    blocks.extend(parse_light_markdown(&strip_undrawable(&reply)));
+    blocks.extend(parse_light_markdown(&strip_undrawable(&drop_single_stars(&reply))));
     if blocks.len() < 2 {
         return Err("bad_answer: the recap is empty".to_string());
     }

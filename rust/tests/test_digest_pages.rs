@@ -316,7 +316,7 @@ fn recap_inserted_before_current_page() {
     let body = log_field(&calls[1], "body");
     check!(body.contains("\"media_resolution\":{\"level\":\"MEDIA_RESOLUTION_MEDIUM\"}") && !body.contains("MEDIA_RESOLUTION_HIGH") && !body.contains("MEDIA_RESOLUTION_LOW"));
     // what came before goes with the pages of the current chapter read so far (one page here), paper only
-    check!(body.contains("What came before (chapter digests of this book):") && body.contains("The Beginning (pp. 1"));
+    check!(body.contains("What came before (chapter digests of this book):") && body.contains("1. Introduction (pp. 1"));
     check!(body.contains("A first chapter. It sets out the problem and the people in it."));
     check!(body.contains("Where the reader is: PDF page 3") && body.contains("paper only"));
     check!(body.matches("inline_data").count() == 1 || body.matches("inlineData").count() == 1);
@@ -592,6 +592,36 @@ fn split_proposal_then_accept_writes_names_only_on_unnamed() {
     check!(text.contains("name.1=1. Introduction") && text.contains("name.3=Beta") && text.contains("name.4=2. The Reconquista"));
 }
 
+/// Once the proposal is settled its page goes, unless it is the open page (the editor turns off it first) or the
+/// reader made it theirs; the name goes with it.
+fn settled_proposal_page_is_retired() {
+    let f = split_fx("retire");
+    check!(matches!(run_job(&f, DigestKind::Split { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    let mut nb = f.nb.clone();
+    check!(apply(&f, &mut nb) == 1 && nb.npages() == 5);
+    let page = page_of_tag(&f, "split")[0];
+    // open on it: it stays, as the reader's page now
+    nb.last_page = nb.page_ids.iter().position(|&p| p == page).unwrap() as i32;
+    let mut held = nb.clone();
+    check!(grimoire::ai_job::ai_retire_digest_pages(&mut held, &f.env, "split") == Ok(0));
+    check!(held.page_ids.contains(&page) && page_of_tag(&f, "split").is_empty());
+    // again, with another page open: it goes, and its name with it
+    let f = split_fx("retire2");
+    check!(matches!(run_job(&f, DigestKind::Split { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    let mut nb = f.nb.clone();
+    check!(apply(&f, &mut nb) == 1);
+    let page = page_of_tag(&f, "split")[0];
+    nb.last_page = 0;
+    check!(digest_discard_split(&nb, &f.env).is_ok());
+    check!(grimoire::ai_job::ai_retire_digest_pages(&mut nb, &f.env, "split") == Ok(1));
+    check!(!nb.page_ids.contains(&page) && nb.npages() == 4 && page_of_tag(&f, "split").is_empty());
+    check!(nav_name(&f.names(), page).is_empty());
+    let mut disk = NotebookInfo::default();
+    check!(store_load_info("spain", &mut disk) == 0 && !disk.page_ids.contains(&page));
+    // nothing tagged: nothing to do
+    check!(grimoire::ai_job::ai_retire_digest_pages(&mut nb, &f.env, "split") == Ok(0) && nb.npages() == 4);
+}
+
 fn discard_split_clears() {
     let f = split_fx("discard");
     check!(matches!(run_job(&f, DigestKind::Split { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
@@ -797,7 +827,7 @@ fn a_chapter_build_leaves_a_waiting_result_alone() {
     let png = f.jobs().join("spain.digest/answer-1.png");
     check!(png.exists());
     let text = digest_before_ask(&f.env, &f.nb, 3, NOW);
-    check!(text.as_ref().is_ok_and(|t| t.contains("The Beginning")));
+    check!(text.as_ref().is_ok_and(|t| t.contains("1. Introduction")));
     check!(png.exists() && f.calls().len() == 1);
     check!(matches!(digest_read_result(&f.env, "spain"), Some(DigestOutcome::Pages { .. })));
 }
@@ -868,6 +898,7 @@ fn test_digest_pages() {
     run!(split_proposal_not_used_until_accepted);
     run!(split_proposal_then_accept_writes_names_only_on_unnamed);
     run!(discard_split_clears);
+    run!(settled_proposal_page_is_retired);
     run!(page_kind_replaces_pending_upto);
     run!(waiting_pages_survive_a_later_job);
     run!(pashto_title_typesets);

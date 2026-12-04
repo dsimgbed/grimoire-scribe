@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
-use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retry_queued, AskRequest};
+use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retire_digest_pages, ai_retry_queued, AskRequest};
 use crate::digest_job::{digest_accept_split, digest_added_message, digest_apply_pending, digest_discard_split, digest_leave, digest_open_check, digest_queue, digest_take_landed, DigestKind, DigestRequest};
 use crate::ai_prompts::{prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
 use crate::ai_sheet::*;
@@ -148,6 +148,35 @@ fn added_message(n: u32) -> String {
     }
 }
 
+/// The Proposed chapters pages go once Use these chapters or Discard settled the proposal (the ones the reader
+/// wrote on, linked or renamed stay, as theirs). When one of them is open, the editor first turns to the nearest
+/// other page, the way a page turn does, so the page it holds in memory is never one that was deleted. // fork: Digest
+fn retire_proposal(a: &mut App) {
+    let s = ed_ref(a);
+    let nb_id = s.nb.id.as_str().to_string();
+    let split_ids: Vec<u32> = with_answers(&nb_id, |st| st.digest_pages.iter().filter(|(_, t)| t.as_str() == "split").map(|(p, _)| *p).collect()).unwrap_or_default();
+    if split_ids.is_empty() {
+        return;
+    }
+    let (ids, at) = (s.nb.page_ids.clone(), s.index);
+    if ids.get(at.max(0) as usize).is_some_and(|p| split_ids.contains(p)) {
+        let other = |i: &i32| ids.get(*i as usize).is_some_and(|p| !split_ids.contains(p));
+        let to = (at + 1..ids.len() as i32).find(other).or_else(|| (0..at).rev().find(other));
+        match to {
+            Some(i) => {
+                go_to_page(a, i);
+            }
+            None => return,
+        }
+    }
+    if let Err(e) = apply_open(a, |nb, env| match ai_retire_digest_pages(nb, env, "split") {
+        Ok(_) => (0, None),
+        Err(e) => (0, Some(e)),
+    }) {
+        qlog!("digest: the proposed chapters page could not go: %s", e.as_str());
+    }
+}
+
 /// A Book row was tapped (the sheet is closed): Use these chapters and Discard are done now (small files), the
 /// other kinds are queued as a background job, after an earlier page that still waits to go in. // fork: Digest
 fn digest_submit(a: &mut App, req: &DigestRequest) {
@@ -160,6 +189,7 @@ fn digest_submit(a: &mut App, req: &DigestRequest) {
                 Err(e) => (0, Some(e)),
             }) {
                 Ok(n) => {
+                    retire_proposal(a);
                     // (the plan is made again from the names, in the background, so the sheet's counts follow)
                     digest_queue(&env, &DigestRequest { nb_id, kind: DigestKind::Upto, upto_pdf_page: 0, auto: false });
                     if n > 0 {
@@ -183,6 +213,7 @@ fn digest_submit(a: &mut App, req: &DigestRequest) {
                 qlog!("digest: could not discard the proposal: %s", e.as_str());
             }
             if done.is_ok() {
+                retire_proposal(a);
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the chapters Gemini proposed were thrown away.
                 app_toast(a, tr("Proposed chapters discarded"), 3000);
             } else {

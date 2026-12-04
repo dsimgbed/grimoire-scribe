@@ -188,10 +188,10 @@ fn build_upto_writes_entries_and_ledger() {
 
     let d = digest_load(&f.env.ai_dir, "nb-spain");
     check!(d.entries.len() == 2 && d.pages == 3);
-    check!(d.entries[0].first == 1 && d.entries[0].last == 2 && d.entries[0].title == "The Beginning");
+    check!(d.entries[0].first == 1 && d.entries[0].last == 2 && d.entries[0].title == "1. Introduction");
     check!(d.entries[0].source == "names" && d.entries[0].model == "gemini-3.1-flash-lite");
     check!(d.entries[0].built == "2026-12-15T12:00:00Z" && d.entries[0].summary.starts_with("A first chapter."));
-    check!(d.entries[1].first == 3 && d.entries[1].last == 3 && d.entries[1].title == "Chapter 2");
+    check!(d.entries[1].first == 3 && d.entries[1].last == 3 && d.entries[1].title == "2. The Reconquista");
     check!(f.digest_file("nb-spain").exists());
     let u = f.usage();
     check!(u.lines().count() == 2);
@@ -383,9 +383,44 @@ fn the_source_pdfs_outline_names_chapters() {
     check!(digest_build_upto(&f.env, &f.nb, u32::MAX, NOW) == Ok(1));
     let d = digest_load(&f.env.ai_dir, &key);
     check!(d.entries.len() == 1 && d.entries[0].source == "outline" && d.entries[0].first == 1 && d.entries[0].last == 3);
+    // the outline's title stands, whatever title the reply gives ("Chapter 2")
+    check!(d.entries[0].title == "Alpha");
     let body = log_field(&f.calls()[0], "body");
     check!(body.contains("Chapter: \\\"Alpha\\\""));
     check!(!f.work().exists());
+}
+
+/// A page chunk has no title of its own ("Pages 1–2"), so Gemini's title is kept.
+fn chunk_chapters_take_the_models_title() {
+    let f = fx("chunktitle", &[&good(1)]);
+    std::fs::write(f.nb_dir().join("nav.ini"), "# Grimoire: page names\n").unwrap();
+    check!(digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(1));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entries.len() == 1 && d.entries[0].source == "chunk" && d.entries[0].first == 1 && d.entries[0].last == 2);
+    check!(d.entries[0].title == "The Beginning");
+}
+
+/// The outline's one line: the first sentence, and a long one ends at a word with an ellipsis.
+fn outline_line_is_the_first_sentence_cut_at_a_word() {
+    check!(first_sentence("Short one. And more.") == "Short one.");
+    let long = "Mill differentiates between liberty as a struggle against political rulers and the emerging need to protect individual freedom from the 'tyranny of the majority' and the crushing weight of social custom. Next.";
+    let got = first_sentence(long);
+    check!(got.ends_with('\u{2026}') && got.chars().count() <= 160);
+    check!(got.starts_with("Mill differentiates") && !got.contains("Next"));
+    // the word before the ellipsis is whole
+    let last = got.trim_end_matches('\u{2026}').rsplit(' ').next().unwrap().to_string();
+    check!(long.split(' ').any(|w| w == last));
+    let one_word = "x".repeat(300);
+    check!(first_sentence(&one_word).chars().count() == 160);
+}
+
+/// Markdown italics lose their stars (the pages draw `**bold**` only); bold, bullets and lone stars stay.
+fn single_star_italics_are_dropped() {
+    check!(drop_single_stars("Welcome back to *On Liberty*.") == "Welcome back to On Liberty.");
+    check!(drop_single_stars("**Where you are** and *this*") == "**Where you are** and this");
+    check!(drop_single_stars("* a bullet with *one* word") == "* a bullet with one word");
+    check!(drop_single_stars("2 * 3 = 6, a footnote*") == "2 * 3 = 6, a footnote*");
+    check!(drop_single_stars("line *one*\nline *two*") == "line one\nline two");
 }
 
 // ---- lazy triggers, the plan file and the Digest context level ----
@@ -601,14 +636,14 @@ fn ask_digest_level_builds_missing_first_then_asks() {
     let calls = f.calls();
     check!(calls.len() == 2);
     let d = digest_load(&f.env.ai_dir, "nb-spain");
-    check!(d.entries.len() == 1 && d.entries[0].first == 1 && d.entries[0].last == 2 && d.entries[0].title == "The Beginning");
+    check!(d.entries.len() == 1 && d.entries[0].first == 1 && d.entries[0].last == 2 && d.entries[0].title == "1. Introduction");
     let first = log_field(&calls[0], "body");
     check!(first.contains("paper only") && first.contains("PDF pages 1-2"));
     // the Ask's own request carries what came before, ahead of the pictures
     let body = log_field(&calls[1], "body");
     let at = body.find("What came before (chapter digests of this book):").unwrap_or(usize::MAX);
     check!(at != usize::MAX && body.find("inline_data").is_some_and(|i| at < i));
-    check!(body.contains("The Beginning (pp. 1") && body.contains("2): A first chapter. It sets out the problem and the people in it. Key terms: alpha"));
+    check!(body.contains("1. Introduction (pp. 1") && body.contains("2): A first chapter. It sets out the problem and the people in it. Key terms: alpha"));
     check!(body.contains("Argument: The claim is that the beginning explains the rest."));
     // the plan file now says the first chapter is built
     check!(plan_file_load(&f.env.ai_dir, "spain").unwrap().chapters.iter().map(|c| c.2).collect::<Vec<_>>() == vec![true, false]);
@@ -796,7 +831,7 @@ fn ask_retries_a_failed_chapter_once_more() {
     check!(digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(0) && f.calls().is_empty());
     // an Ask's Digest level does
     let text = digest_before_ask(&f.env, &f.nb, 3, NOW);
-    check!(f.calls().len() == 1 && text.is_ok_and(|t| t.contains("The Beginning")));
+    check!(f.calls().len() == 1 && text.is_ok_and(|t| t.contains("1. Introduction")));
     check!(digest_load(&f.env.ai_dir, "nb-spain").failed.is_empty());
 }
 
@@ -1000,6 +1035,9 @@ fn test_digest_job() {
     run!(cap_reached_stops_before_call);
     run!(bad_json_answer_skips_entry_file_intact);
     run!(title_crop_sent_for_links_chapters);
+    run!(chunk_chapters_take_the_models_title);
+    run!(single_star_italics_are_dropped);
+    run!(outline_line_is_the_first_sentence_cut_at_a_word);
     run!(bg_kind_digest_runs_job);
     run!(the_source_pdfs_outline_names_chapters);
     run!(page_turn_past_chapter_queues_once);

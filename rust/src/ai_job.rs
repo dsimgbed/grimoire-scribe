@@ -1356,6 +1356,33 @@ pub fn ai_apply_inserts(nb: &mut NotebookInfo, env: &AiEnv, inserts: &[PendingIn
     }
 }
 
+/// The digest pages tagged `tag` go, as a new recap, outline or list of chapters takes the old one's place: for
+/// the proposed chapters once Use these chapters or Discard settled them. A page the reader wrote on, linked or
+/// renamed stays and loses its tag; so does the open page (`nb.last_page`): the caller moves off it first.
+/// Returns how many pages were deleted.
+pub fn ai_retire_digest_pages(nb: &mut NotebookInfo, env: &AiEnv, tag: &str) -> Result<u32, String> {
+    let nb_id = nb.id.as_str().to_string();
+    let mut state = answers_load(&env.ai_dir, &nb_id);
+    if !state.digest_pages.values().any(|t| t.as_str() == tag) {
+        return Ok(0);
+    }
+    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    if nav_load(&nb_id, &mut nav) != 0 || !nav.writable {
+        return Err("the page names cannot be read".to_string());
+    }
+    let (deleted, _) = retire_digest_pages(nb, &mut state, &nav, tag, open_id);
+    // (the deleted pages' names go from nav.ini; their links were none, or the page would have stayed)
+    if !deleted.is_empty() && nav_save(&nb_id, &mut nav, nb) != 0 {
+        qlog!("digest: deleted pages' names left for a later save");
+    }
+    if answers_save(&env.ai_dir, &nb_id, &state) != 0 {
+        return Err("cannot save the answer state".to_string());
+    }
+    Ok(deleted.len() as u32)
+}
+
 /// The tagged pages (`tag`) of the notebook that are no longer the digest's: pages with ink, links or the open
 /// page keep, and lose the tag in `state`; the rest are deleted (the page file goes to the trash). Returns the
 /// ids of the pages deleted and of the pages kept.
