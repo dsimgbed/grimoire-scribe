@@ -96,17 +96,17 @@ pub fn ai_env() -> AiEnv {
     AiEnv { ai_dir, curl: curl_from_env() }
 }
 
-fn curl_from_env() -> String {
+pub(crate) fn curl_from_env() -> String { // fork: Digest — the digest child takes the same curl
     env_nonempty("GRIMOIRE_AI_CURL").unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "" }.to_string())
 }
 
 // The folder the source PDF may be in besides the import's: none outside the Kindle unless the env names one.
-fn docs_dir() -> PathBuf {
+pub(crate) fn docs_dir() -> PathBuf { // fork: Digest — shared with the digest job
     PathBuf::from(env_nonempty("GRIMOIRE_AI_DOCS").unwrap_or_else(|| if cfg!(feature = "kindle") { "/mnt/us/documents" } else { "" }.to_string()))
 }
 
 /// The API key: `<ai_dir>/gemini_key` trimmed. None when it is missing or empty.
-fn read_key(ai_dir: &Path) -> Option<String> {
+pub(crate) fn read_key(ai_dir: &Path) -> Option<String> { // fork: Digest
     let bytes = read_file_max(&ai_dir.join("gemini_key").to_string_lossy(), KEY_MAX)?;
     let key = String::from_utf8_lossy(&bytes).trim().to_string();
     (!key.is_empty()).then_some(key)
@@ -302,7 +302,7 @@ fn month_prefix(now: i64) -> String {
 }
 
 /// (searches, cost) of each `usage.tsv` row of `now`'s month (UTC); a damaged line is skipped.
-fn month_rows(env: &AiEnv, now: i64) -> Vec<(u64, f64)> {
+pub(crate) fn month_rows(env: &AiEnv, now: i64) -> Vec<(u64, f64)> { // fork: Digest
     let Ok(f) = std::fs::File::open(env.ai_dir.join(USAGE_FILE)) else { return Vec::new() };
     let month = month_prefix(now);
     let mut out = Vec::new();
@@ -333,7 +333,7 @@ pub fn cap_allows(env: &AiEnv, s: &AiSettings, est: f64, now: i64) -> bool {
 /// What a run cost: its tokens at the model's prices, and its searches above the month's free ones.
 /// The whole prompt is charged at the full input price (the discount on cached tokens is not taken off: an
 /// estimate must not be low); thinking counts as output.
-fn run_cost(model: &str, u: &Usage, searches: u64, month_searches: u64, s: &AiSettings) -> f64 {
+pub(crate) fn run_cost(model: &str, u: &Usage, searches: u64, month_searches: u64, s: &AiSettings) -> f64 { // fork: Digest
     let pr = price_of(s, model);
     let tokens = (u.prompt as f64 + u.tool_prompt as f64) * pr.input_per_m / 1e6 + (u.output as f64 + u.thoughts as f64) * pr.output_per_m / 1e6;
     let free = pr.free_searches as u64;
@@ -347,7 +347,7 @@ fn tsv_cell(s: &str) -> String {
 
 /// Appends one row: `utc_iso preset model prompt cached output thoughts searches_est cost_est`. A row that
 /// cannot be written is logged and lost (the cap is an estimate).
-fn ledger_append(env: &AiEnv, now: i64, preset: &str, model: &str, u: &Usage, searches: u64, cost: f64) {
+pub(crate) fn ledger_append(env: &AiEnv, now: i64, preset: &str, model: &str, u: &Usage, searches: u64, cost: f64) { // fork: Digest
     let line = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\n",
         send_utc_iso(now),

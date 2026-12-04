@@ -258,6 +258,7 @@ pub(super) fn ask_on_open(a: &mut App) {
     let env = ai_env();
     answers_reload(ed_ref(a).nb.id.as_str());
     ai_retry_queued(&env);
+    crate::digest_job::digest_retry_queued(&env); // fork: Digest
     match ask_apply_open(a) {
         Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
         Ok(_) => {}

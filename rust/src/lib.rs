@@ -116,6 +116,7 @@ pub mod ai_prompts; // Ask: prompt boxes (overlays) store and painting // fork: 
 pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto Naskh Arabic) // fork: Ask
 pub mod digest; // Book digest: the per-PDF digest file, its store and the reading position // fork: Digest
 pub mod digest_plan; // Book digest: chapter boundaries (links, names, PDF outline, smart split, chunks; pure) // fork: Digest
+pub mod digest_job; // Book digest: background job, PDF outline walk and digest queue // fork: Digest
 pub mod send_config; // "Send to…": destinations.ini parsing, folder matching, upload path templates
 pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, the .grimoire.json info file
 pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git Data API, one commit per send)

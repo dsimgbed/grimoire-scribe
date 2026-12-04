@@ -11,12 +11,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// Gemini's `media_resolution` for an inline picture (digest pages use Medium, title crops Low). // fork: Digest
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaRes {
+    /// `MEDIA_RESOLUTION_LOW`: about 280 tokens a page.
+    Low,
+    /// `MEDIA_RESOLUTION_MEDIUM`: about 560 tokens a page, for document text.
+    Medium,
+    /// `MEDIA_RESOLUTION_HIGH`: the level Ask's pages have always used.
+    High,
+}
+
 /// One piece of the user turn, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text(String),
     /// A PNG file, sent inline at high media resolution.
     Png(PathBuf),
+    /// A PNG file sent inline at the given media resolution. // fork: Digest
+    PngAt(PathBuf, MediaRes),
     /// A PDF file, sent inline.
     Pdf(PathBuf),
     /// A file already uploaded through the Files API.
@@ -101,13 +114,19 @@ fn json_str(s: &str, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(buf.as_bytes())
 }
 
-fn inline_part(path: &PathBuf, mime: &str, resolution: bool, out: &mut dyn Write) -> io::Result<()> {
+fn inline_part(path: &PathBuf, mime: &str, resolution: Option<MediaRes>, out: &mut dyn Write) -> io::Result<()> {
     let mut f = std::fs::File::open(path)?;
     write!(out, "{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"")?;
     base64_encode_to(&mut f, out)?;
     out.write_all(b"\"}")?;
-    if resolution {
-        out.write_all(b",\"media_resolution\":{\"level\":\"MEDIA_RESOLUTION_HIGH\"}")?;
+    if let Some(res) = resolution {
+        // fork: Digest — Ask's Part::Png still emits HIGH; the digest's pages emit Low or Medium.
+        let level = match res {
+            MediaRes::Low => "MEDIA_RESOLUTION_LOW",
+            MediaRes::Medium => "MEDIA_RESOLUTION_MEDIUM",
+            MediaRes::High => "MEDIA_RESOLUTION_HIGH",
+        };
+        write!(out, ",\"media_resolution\":{{\"level\":\"{level}\"}}")?;
     }
     out.write_all(b"}")
 }
@@ -131,8 +150,9 @@ pub fn write_request_body(r: &GeminiRequest, out: &mut dyn Write) -> io::Result<
                 json_str(t, out)?;
                 out.write_all(b"}")?;
             }
-            Part::Png(path) => inline_part(path, "image/png", true, out)?,
-            Part::Pdf(path) => inline_part(path, "application/pdf", false, out)?,
+            Part::Png(path) => inline_part(path, "image/png", Some(MediaRes::High), out)?,
+            Part::PngAt(path, res) => inline_part(path, "image/png", Some(*res), out)?, // fork: Digest
+            Part::Pdf(path) => inline_part(path, "application/pdf", None, out)?,
             Part::FileUri { uri, mime } => {
                 out.write_all(b"{\"file_data\":{\"mime_type\":")?;
                 json_str(mime, out)?;
