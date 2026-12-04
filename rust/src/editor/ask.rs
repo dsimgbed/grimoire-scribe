@@ -148,26 +148,32 @@ fn added_message(n: u32) -> String {
     }
 }
 
-/// The Proposed chapters pages go once Use these chapters or Discard settled the proposal (the ones the reader
-/// wrote on, linked or renamed stay, as theirs). When one of them is open, the editor first turns to the nearest
-/// other page, the way a page turn does, so the page it holds in memory is never one that was deleted. // fork: Digest
-fn retire_proposal(a: &mut App) {
+/// When the open page is one of the digest's pages tagged `tag`, the editor turns to the nearest other page (the
+/// next one, else the one before), the way a page turn does, so that the page about to be replaced is not the one
+/// it holds in memory (an open page is kept as the reader's). False when there is no other page. // fork: Digest
+fn step_off_tagged(a: &mut App, tag: &str) -> bool {
     let s = ed_ref(a);
     let nb_id = s.nb.id.as_str().to_string();
-    let split_ids: Vec<u32> = with_answers(&nb_id, |st| st.digest_pages.iter().filter(|(_, t)| t.as_str() == "split").map(|(p, _)| *p).collect()).unwrap_or_default();
-    if split_ids.is_empty() {
-        return;
-    }
+    let tagged: Vec<u32> = with_answers(&nb_id, |st| st.digest_pages.iter().filter(|(_, t)| t.as_str() == tag).map(|(p, _)| *p).collect()).unwrap_or_default();
     let (ids, at) = (s.nb.page_ids.clone(), s.index);
-    if ids.get(at.max(0) as usize).is_some_and(|p| split_ids.contains(p)) {
-        let other = |i: &i32| ids.get(*i as usize).is_some_and(|p| !split_ids.contains(p));
-        let to = (at + 1..ids.len() as i32).find(other).or_else(|| (0..at).rev().find(other));
-        match to {
-            Some(i) => {
-                go_to_page(a, i);
-            }
-            None => return,
+    if !ids.get(at.max(0) as usize).is_some_and(|p| tagged.contains(p)) {
+        return true;
+    }
+    let other = |i: &i32| ids.get(*i as usize).is_some_and(|p| !tagged.contains(p));
+    match (at + 1..ids.len() as i32).find(other).or_else(|| (0..at).rev().find(other)) {
+        Some(i) => {
+            go_to_page(a, i);
+            true
         }
+        None => false,
+    }
+}
+
+/// The Proposed chapters pages go once Use these chapters or Discard settled the proposal (the ones the reader
+/// wrote on, linked or renamed stay, as theirs); the editor first turns off one that is open. // fork: Digest
+fn retire_proposal(a: &mut App) {
+    if !step_off_tagged(a, "split") {
+        return;
     }
     if let Err(e) = apply_open(a, |nb, env| match ai_retire_digest_pages(nb, env, "split") {
         Ok(_) => (0, None),
@@ -231,6 +237,20 @@ fn digest_submit(a: &mut App, req: &DigestRequest) {
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a Book row was tapped while the digest is still busy with an earlier one for this notebook.
                 app_toast(a, tr("Digest is busy, try again in a moment"), 4000);
                 return;
+            }
+            // (a new recap, outline or list replaces the old one when it comes, and an open page would stay: asked
+            // from the old one, the editor turns off it now)
+            match kind {
+                DigestKind::Recap { .. } => {
+                    step_off_tagged(a, "recap");
+                }
+                DigestKind::Outline => {
+                    step_off_tagged(a, "outline");
+                }
+                DigestKind::Split { .. } => {
+                    step_off_tagged(a, "split");
+                }
+                _ => {}
             }
             let msg = match kind {
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Gemini builds the digest of the book's chapters in the background; the pen keeps working.
