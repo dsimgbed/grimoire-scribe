@@ -8,7 +8,7 @@
 # settings: white=1
 # rust-only (it opens Pen feel by its Settings row's name: the rows moved in 2.0.0-beta.2)
 wait 300
-tap 1535 95
+tap library settings
 wait 200
 expect library.sheet is settings
 tap library settings.cat.3
@@ -78,10 +78,12 @@ wait 300
 tap 2312 289
 wait 200
 shot 07-eraser-row-landscape
-tap 2089 1440
+expect penset.ui_at.2232.680 is eraser.1
+tap 2232 680
 wait 200
 expect settings.eraser_mode is 1
-tap 1389 1440
+expect penset.ui_at.1837.680 is eraser.0
+tap 1837 680
 wait 200
 expect settings.eraser_mode is 0
 rotate 0

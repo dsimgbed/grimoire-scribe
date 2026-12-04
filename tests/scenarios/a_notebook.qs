@@ -1,11 +1,14 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # Library -> new medium-rule notebook -> write with all three tools -> erase/undo/redo -> pages -> panel
 # rust-only
 wait 300
 shot 01-library-empty
 expect screen is library
 expect library.items is 0
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 200
 shot 02-new-sheet
 expect library.sheet is new

@@ -1,4 +1,6 @@
 # settings: status_mode=1
+# settings: current_tool=0
+# settings: draw_tool=0
 # A notebook whose own paper is one of its pictures and that has no thumbnail yet (as a notebook
 # made on a template will be): its Library card shows that picture (library.card.1 is "picture",
 # with the grid's mean, not white paper's 255), never another paper. The picture was made for a
@@ -14,7 +16,7 @@ expect screen is library
 expect library.items is 1
 expect library.card.1 is picture
 expect library.card.1.luma is 245
-tap 326 608
+tap library card.1
 wait 600
 shot 02-page
 expect screen is editor

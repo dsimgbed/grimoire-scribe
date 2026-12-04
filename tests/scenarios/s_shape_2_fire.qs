@@ -1,11 +1,14 @@
 # rust-only
 # settings: status_mode=1
 # settings: mirror_pdf=0
+# settings: current_tool=0
+# settings: draw_tool=0
 # root: s_shape_1_record
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 200
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 1564 2254
 wait 200

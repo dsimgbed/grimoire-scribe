@@ -2,6 +2,7 @@
 //! tweakable parameter, a live pressure curve, a raw-vs-mapped readout, and a test pad that
 //! draws with the tool being tuned.
 
+use crate::globalui::{gui_gothic, gui_head_h, gui_margin, gui_page_title_px, gui_row_min_h, gui_status_h, gui_top_button_h};
 use crate::prelude::*;
 use std::f32::consts::PI;
 use std::rc::Rc;
@@ -15,6 +16,25 @@ const H_PAD: i32 = 6;
 const H_ERASER_MODE: i32 = 7;
 /// The X at the top right: back to the screen Settings was opened over, closing all of Settings.
 const H_CLOSE: i32 = 8;
+/// The sliders' page arrows, where they take more than one page (PenFit::Stacked, PenFit::Columns).
+const H_PREV: i32 = 9;
+const H_NEXT: i32 = 10;
+
+/// How Pen feel lays itself out (#362). Roomy is the layout it always had: the curve and the test
+/// pad side by side, 500 px high, the readout under them and every slider under that, sharing what
+/// is left. Where that leaves a row less than a touch target (6 mm: sideways on a Scribe, either way
+/// on a 1404 x 1872 screen, where the rows were 43 px and 7 px apart and the knobs lay over each
+/// other), the sliders keep the smallest control's height and page instead: Stacked (upright) keeps
+/// Roomy's order with a smaller curve and pad, Columns (sideways) puts the curve, the readout and the
+/// pad in a column at the left and the sliders in a column at the right. The mode is the screen's,
+/// decided by a drawing tool's thirteen sliders, so changing tabs never moves the curve or the pad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PenFit {
+    #[default]
+    Roomy,
+    Stacked,
+    Columns,
+}
 
 /// The screen's state (pensettings.c's, which app.h keeps opaque): pensettings_init makes it, in a.ps.
 /// Its fields are the translator's, from the C struct, by the rules of PORTING.md.
@@ -67,6 +87,23 @@ pub struct PenSetState {
     pub slider_rows: [Rect; 16],
     pub slider_param: [i32; 16],
     pub nsliders: i32,
+    // Where room is short (#362)
+    pub fit: PenFit,
+    /// the height each slider row is given (its hit is 10 px in from each edge)
+    pub row_h: i32,
+    /// the sliders' page shown, from 0, and how many the tab's sliders take (1 when they all fit)
+    pub page: i32,
+    pub pages: i32,
+    /// the page arrows, empty with one page
+    pub prev: Rect,
+    pub next: Rect,
+    /// the sliders' label and value part (Slider::text_w), 0 for the slider's own 42% (Roomy)
+    pub text_w: i32,
+    /// the Eraser row's two choices and the note under it, as drawn (empty on the other tabs)
+    pub eraser_row: Rect,
+    pub eraser_note: Rect,
+    /// the size the title is drawn at here, 0 when the header draws it at its own
+    pub title_px: f32,
 }
 
 /// The screen's state (the C's `S`, a->ps).
@@ -181,19 +218,54 @@ fn draw_readout(a: &mut App) {
             csnprintf!(&mut line, 200, tr("pressure %.2f -> %.2f  %s  width %.2f mm  ink %.2f"), s.live_raw, brush_pressure(p, s.live_raw), &tilt, r * 2.0 * 25.4 / dpi, op);
         }
     }
-    font_draw_left(c, FontFace::Regular, ui_small_size(), s.readout, &line, 0);
+    if s.fit == PenFit::Columns {
+        // (beside the curve, in the left column: as many lines as the readings take, centred on it)
+        let lh = (font_ascent(FontFace::Regular, ui_small_size()) + font_descent(FontFace::Regular, ui_small_size())).max(1);
+        ui_text(c, FontFace::Regular, ui_small_size(), ui_small_size(), s.readout, &line, s.readout.h / lh, false, 0);
+    } else {
+        font_draw_left(c, FontFace::Regular, ui_small_size(), s.readout, &line, 0);
+    }
+}
+
+/// A slider's name on a tab: its own, or the calligraphy pen's for the tilt sliders.
+fn slider_label(p: &ParamInfo, tab: ToolKind) -> &'static str {
+    // The calligraphy nib turns with the pen's lean once the pen tilts this far.
+    // TRANSLATORS: the calligraphy pen's names for "Tilt starts at" and "Tilt full at" (570 px at
+    // 44 px in Gothic, 600 in Classic, beside an angle).
+    if tab == TOOL_CALLIGRAPHY && p.key == "tilt_min_deg" { return tr("Nib follows lean from"); }
+    if tab == TOOL_CALLIGRAPHY && p.key == "tilt_max_deg" { return tr("Nib fully follows at"); }
+    tr(p.label)
+}
+
+/// Where room is short, the sliders' label and value part: what the widest name and value of any
+/// tab take (both the calligraphy pen's names and the plain ones, each slider's widest value), so a
+/// name is never cut and the tracks start at one place on every tab; never less than the slider's
+/// own 42% of the row, and leaving the track at least 300 px.
+fn short_text_w(row_w: i32) -> i32 {
+    let ts = ui_text_size();
+    let mut need = 0;
+    let mut vt = String::new();
+    for p in tool_param_table() {
+        let mut vw = 0;
+        for v in [p.min, p.max] {
+            vt.clear();
+            value_text(p, v, &mut vt, 32);
+            vw = vw.max(font_measure(FontFace::Bold, ts, &vt));
+        }
+        let lw = font_measure(FontFace::Regular, ts, slider_label(p, TOOL_PENCIL)).max(font_measure(FontFace::Regular, ts, slider_label(p, TOOL_CALLIGRAPHY)));
+        // (ui_slider_draw keeps 16 px between the name and the value)
+        need = need.max(lw + ui_px(16.0) + vw);
+    }
+    let own = row_w * 42 / 100;
+    clampi(need + ui_px(8.0), own, (row_w - 2 * ui_px(26.0) - ui_px(300.0)).max(own))
 }
 
 fn draw_slider_row(a: &mut App, i: usize) {
     let App { screen, settings, ps, .. } = &mut *a;
     let s = ps.as_deref().expect("Pen feel's state");
     let p = &tool_param_table()[s.slider_param[i] as usize];
-    let mut sl = Slider { min: p.min, max: p.max, step: p.step, label: tr(p.label), unit: p.unit, ..Default::default() };
-    // The calligraphy nib turns with the pen's lean once the pen tilts this far.
-    // TRANSLATORS: the calligraphy pen's names for "Tilt starts at" and "Tilt full at" (570 px at
-    // 44 px in Gothic, 600 in Classic, beside an angle).
-    if s.tab == TOOL_CALLIGRAPHY && p.key == "tilt_min_deg" { sl.label = tr("Nib follows lean from"); }
-    if s.tab == TOOL_CALLIGRAPHY && p.key == "tilt_max_deg" { sl.label = tr("Nib fully follows at"); }
+    let sl_label = slider_label(p, s.tab);
+    let mut sl = Slider { min: p.min, max: p.max, step: p.step, label: sl_label, unit: p.unit, text_w: s.text_w, ..Default::default() };
     sl.value = settings.tools[s.tab.0 as usize].get(p.field);
     ui_slider_layout(&mut sl, s.slider_rows[i]);
     let mut vt = String::new();
@@ -267,7 +339,12 @@ fn pad_targets_seed(a: &mut App) {
         return;
     }
     let pad = st(a).pad;
-    let area = Rect { x: pad.x + ui_px(30.0), y: pad.y + ui_px(130.0), w: pad.w - ui_px(60.0), h: pad.h - ui_px(260.0) };
+    let mut area = Rect { x: pad.x + ui_px(30.0), y: pad.y + ui_px(130.0), w: pad.w - ui_px(60.0), h: pad.h - ui_px(260.0) };
+    if st(a).fit != PenFit::Roomy {
+        // (a shorter pad: the ink takes the room under the Reset pad card down to the pad's foot, as
+        // the white ink's swatch does)
+        area.h = pad.h - ui_px(160.0);
+    }
     let scale = (area.w as f32 / ink.w as f32).min(area.h as f32 / ink.h as f32);
     // (area.w - ink.w * scale: the product is contracted with the subtraction, see fmla)
     let x = area.x as f32 + fmla(-(ink.w as f32), scale, area.w as f32) / 2.0;
@@ -367,6 +444,98 @@ fn draw_pad_frame(a: &mut App) {
     }
 }
 
+/// The header's title room (gui_header's, with Back and the X alone at the right): a title too long
+/// for it at the title size is drawn here, in it, at a smaller step (#362).
+fn header_title_rect(aw: i32) -> Rect {
+    let m = gui_margin();
+    let bh = gui_top_button_h();
+    let tx = m + bh + ui_px(22.0);
+    let rx = aw - m - bh - ui_px(12.0);
+    Rect::new(tx, gui_status_h(), (rx - tx - ui_px(20.0)).max(0), gui_head_h())
+}
+
+/// Where Pen feel's parts go (PenFit), from the screen's size and the page's frame.
+struct PenLayout {
+    fit: PenFit,
+    graph: Rect,
+    pad: Rect,
+    readout: Rect,
+    /// the sliders' column: its first row's top and the room down to the rows' foot
+    list: Rect,
+    /// the rule over the sliders (across the page), or between the columns (Columns)
+    rule: Rect,
+    /// short room only: each row's height and how many a page holds
+    row_h: i32,
+    per: i32,
+}
+
+fn pen_layout(aw: i32, ah: i32, m: i32, ty: i32, tabh: i32, pad_label: &str) -> PenLayout {
+    // (the tools' strip runs the page's full width; the curve and pad leave a little room above
+    // them for their labels)
+    let top = ty + tabh + ui_px(60.0);
+    let gs = ui_px(500.0);
+    let foot = ah - ui_px(190.0); // (the foot: Reset tool, as Settings' pages leave it)
+    let graph = Rect { x: m + ui_px(10.0), y: top, w: gs, h: gs };
+    let pad = Rect { x: graph.x + gs + ui_px(70.0), y: top, w: aw - m - (graph.x + gs + ui_px(70.0)), h: gs };
+    let readout = Rect { x: m, y: top + gs + ui_px(70.0), w: aw - 2 * m, h: ui_px(70.0) };
+    let rule_y = readout.y + readout.h + ui_px(30.0);
+    let list = Rect { x: m, y: rule_y + ui_px(16.0), w: aw - 2 * m, h: foot - (rule_y + ui_px(16.0)) };
+    let roomy = PenLayout { fit: PenFit::Roomy, graph, pad, readout, list, rule: Rect::new(m, rule_y, aw - 2 * m, ui_px(3.0)), row_h: 0, per: 0 };
+    // A drawing tool's tab has every slider: the layout is the one its rows fit.
+    let n = tool_param_table().len() as i32;
+    if list.h / n >= ui_px(72.0) {
+        return roomy;
+    }
+    let rmin = gui_row_min_h();
+    if aw <= ah {
+        // Stacked: Roomy's order. The curve and the pad give up height (down to 300 px) for the
+        // fewest pages of rows at the smallest control's height; room left over goes to the rows.
+        let under = ui_px(70.0) + ui_px(70.0) + ui_px(30.0) + ui_px(16.0);
+        let room = foot - top - under;
+        let gmin = ui_px(300.0);
+        let mut pages = 1;
+        let mut per = n;
+        while per > 1 && per * rmin + gmin > room {
+            pages += 1;
+            per = (n + pages - 1) / pages;
+        }
+        let g = clampi(room - per * rmin, gmin, gs);
+        let row_h = ((room - g) / per).min(ui_px(118.0));
+        let graph = Rect { x: m + ui_px(10.0), y: top, w: g, h: g };
+        let px = graph.x + g + ui_px(70.0);
+        let pad = Rect { x: px, y: top, w: aw - m - px, h: g };
+        let readout = Rect { x: m, y: top + g + ui_px(70.0), w: aw - 2 * m, h: ui_px(70.0) };
+        let rule_y = readout.y + readout.h + ui_px(30.0);
+        let ly = rule_y + ui_px(16.0);
+        let list = Rect { x: m, y: ly, w: aw - 2 * m, h: foot - ly };
+        return PenLayout { fit: PenFit::Stacked, graph, pad, readout, list, rule: Rect::new(m, rule_y, aw - 2 * m, ui_px(3.0)), row_h, per };
+    }
+    // Columns: the sliders in the right 58% from under the strip to the foot, paged when they do not
+    // all fit at the smallest control's height; the curve with the readout beside it and the pad
+    // under them in the left 42% (the parts of a slider's row), a rule between.
+    let gap = ui_px(40.0);
+    let lw = (aw - 2 * m) * 42 / 100 - gap / 2;
+    let rx = m + lw + gap;
+    let ly = ty + tabh + ui_px(30.0);
+    let list = Rect { x: rx, y: ly, w: aw - m - rx, h: foot - ly };
+    let pages = (n + (list.h / rmin).max(1) - 1) / (list.h / rmin).max(1);
+    let per = (n + pages - 1) / pages;
+    let row_h = (list.h / per).min(ui_px(118.0));
+    // (the curve's labels and the pad's take 110 px between them, a line more where the pad's label
+    // takes two lines in the column)
+    let mut labels = ui_px(110.0);
+    if font_measure(FontFace::Regular, ui_small_size(), pad_label) > m + lw - (m + ui_px(10.0)) {
+        labels += font_ascent(FontFace::Regular, ui_small_size()) + font_descent(FontFace::Regular, ui_small_size());
+    }
+    let g = clampi((foot - top - labels) / 2, 0, gs);
+    let graph = Rect { x: m + ui_px(10.0), y: top, w: g, h: g };
+    let ox = graph.x + g + gap;
+    let readout = Rect { x: ox, y: top, w: m + lw - ox, h: g };
+    let pad = Rect { x: graph.x, y: top + g + labels, w: m + lw - graph.x, h: (foot - (top + g + labels)).min(gs) };
+    let rule = Rect::new(m + lw + gap / 2 - ui_px(1.0), ly, ui_px(3.0), foot - ly);
+    PenLayout { fit: PenFit::Columns, graph, pad, readout, list, rule, row_h, per }
+}
+
 fn draw_all(a: &mut App) {
     let (aw, ah) = (a.w, a.h);
     hits_clear(&mut st(a).hits);
@@ -374,17 +543,38 @@ fn draw_all(a: &mut App) {
     // TRANSLATORS: the title of the screen where each tool's pressure and tilt are tuned, with the
     // tool's name.
     csnprintf!(&mut title, 128, tr("Pen feel: %s"), tool_label(st(a).tab));
-    let page = crate::library::settings_page(&mut a.screen, aw, ah, &title, true, true);
+    // Gothic's header cuts a title too long for it with "...": this one, a tool's long name on a
+    // narrow screen (or in a longer language), is drawn whole at the largest smaller step that holds
+    // it, as Classic's header draws one (gui_page_title).
+    let title_r = header_title_rect(aw);
+    let mut title_px = 0.0;
+    if gui_gothic() && font_measure(FontFace::Title, gui_page_title_px(), &title) > title_r.w {
+        let px = font_fit_px(FontFace::Title, gui_page_title_px(), ui_small_size(), &title, title_r.w);
+        title_px = if px > 0.0 { px } else { ui_small_size() };
+    }
+    let page = crate::library::settings_page(&mut a.screen, aw, ah, if title_px > 0.0 { "" } else { &title }, true, true);
+    if title_px > 0.0 {
+        font_draw_left_name(&mut a.screen, FontFace::Title, title_px, title_r, &title, 0);
+    }
     let m = page.content.x;
     let ty = page.content.y;
     let tabh = ui_px(150.0);
-    // (the tools' strip runs the page's full width; the curve and pad leave a little room above
-    // them for their labels)
-    let top = ty + tabh + ui_px(60.0);
-    let gs = ui_px(500.0);
+    // TRANSLATORS: over Pen feel's test pad, which the pen draws on with the tool (1180 px at 34 px).
+    let mut pad_label = tr("test pad");
+    // TRANSLATORS: the same while the pens draw white ink, which shows only over ink: the pad then
+    // has a black part to try it on (1180 px at 34 px).
+    if pad_white(a) { pad_label = tr("test pad (white ink: try it on the black)"); }
+    let lay = pen_layout(aw, ah, m, ty, tabh, pad_label);
     {
         let App { screen: c, ps, .. } = &mut *a;
         let s = ps.as_deref_mut().expect("Pen feel's state");
+        s.title_px = title_px;
+        s.fit = lay.fit;
+        s.text_w = if lay.fit == PenFit::Roomy { 0 } else { short_text_w(lay.list.w - 2 * ui_px(10.0)) };
+        s.prev = RECT_EMPTY;
+        s.next = RECT_EMPTY;
+        s.eraser_row = RECT_EMPTY;
+        s.eraser_note = RECT_EMPTY;
         hits_add(&mut s.hits, page.back, H_BACK, 0);
         hits_add(&mut s.hits, page.close, H_CLOSE, 0);
         let pad = crate::library::settings_pad();
@@ -412,7 +602,7 @@ fn draw_all(a: &mut App) {
         // use is the strip's dark segment, and one rule separates each two.
         let strip = Rect { x: m, y: ty, w: aw - 2 * m, h: tabh };
         let sel = TOOL_ORDER.iter().position(|&t| t == s.tab).map(|i| i as i32).unwrap_or(-1);
-        let segs = crate::library::settings_strip(c, strip, TOOL_COUNT as i32, sel);
+        let segs = crate::library::settings_strip(c, strip, TOOL_ORDER.len() as i32, sel);
         for (i, &t) in TOOL_ORDER.iter().enumerate() {
             let r = segs[i];
             // With this many tools the tabs are icons only; the title names the selected one.
@@ -421,9 +611,9 @@ fn draw_all(a: &mut App) {
             hits_add(&mut s.hits, r, H_TAB, t.0);
         }
         // Graph + pad.
-        s.graph = Rect { x: m + ui_px(10.0), y: top, w: gs, h: gs };
-        s.pad = Rect { x: s.graph.x + gs + ui_px(70.0), y: top, w: aw - m - (s.graph.x + gs + ui_px(70.0)), h: gs };
-        s.readout = Rect { x: m, y: top + gs + ui_px(70.0), w: aw - 2 * m, h: ui_px(70.0) };
+        s.graph = lay.graph;
+        s.pad = lay.pad;
+        s.readout = lay.readout;
     }
     draw_graph(a);
     draw_pad_frame(a);
@@ -432,51 +622,118 @@ fn draw_all(a: &mut App) {
         hits_add(&mut s.hits, s.pad, H_PAD, 0);
         hits_add(&mut s.hits, clear_rect(s.pad), H_CLEAR, 0);
     }
-    // TRANSLATORS: over Pen feel's test pad, which the pen draws on with the tool (1180 px at 34 px).
-    let mut pad_label = tr("test pad");
-    // TRANSLATORS: the same while the pens draw white ink, which shows only over ink: the pad then
-    // has a black part to try it on (1180 px at 34 px).
-    if pad_white(a) { pad_label = tr("test pad (white ink: try it on the black)"); }
     let pad = st(a).pad;
-    font_draw(&mut a.screen, FontFace::Regular, ui_small_size(), pad.x, pad.y - ui_px(14.0), pad_label, 60);
+    if lay.fit == PenFit::Columns {
+        // (the left column's width: a longer label drops to two lines at most, over the pad)
+        let lh = font_ascent(FontFace::Regular, ui_small_size()) + font_descent(FontFace::Regular, ui_small_size());
+        let r = Rect { x: pad.x, y: pad.y - ui_px(14.0) - font_ascent(FontFace::Regular, ui_small_size()) - lh, w: pad.w, h: 2 * lh };
+        let one = font_measure(FontFace::Regular, ui_small_size(), pad_label) <= pad.w;
+        if one {
+            font_draw(&mut a.screen, FontFace::Regular, ui_small_size(), pad.x, pad.y - ui_px(14.0), pad_label, 60);
+        } else {
+            ui_text(&mut a.screen, FontFace::Regular, ui_small_size(), ui_small_size(), r, pad_label, 2, false, 60);
+        }
+    } else {
+        font_draw(&mut a.screen, FontFace::Regular, ui_small_size(), pad.x, pad.y - ui_px(14.0), pad_label, 60);
+    }
     draw_readout(a);
     // Sliders.
     let pi = tool_param_table();
     let tab = st(a).tab;
-    let mut y = st(a).readout.y + st(a).readout.h + ui_px(30.0);
-    canvas_hline(&mut a.screen, m, aw - m, y, ui_px(3.0), 0);
-    y += ui_px(16.0);
-    let avail = ah - y - ui_px(190.0); // (the foot: Reset tool, as Settings' pages leave it)
-    let mut count = 0;
-    for p in pi.iter() {
-        count += visible_param(p, tab) as i32;
-    }
-    let mut rh = if count != 0 { avail / count } else { avail };
-    if rh > ui_px(118.0) {
-        rh = ui_px(118.0);
-    }
-    st(a).nsliders = 0;
-    let mut i = 0;
-    while i < pi.len() && st(a).nsliders < 16 {
-        if !visible_param(&pi[i], tab) {
+    let mut y;
+    if lay.fit == PenFit::Roomy {
+        y = st(a).readout.y + st(a).readout.h + ui_px(30.0);
+        canvas_hline(&mut a.screen, m, aw - m, y, ui_px(3.0), 0);
+        y += ui_px(16.0);
+        let avail = ah - y - ui_px(190.0); // (the foot: Reset tool, as Settings' pages leave it)
+        let mut count = 0;
+        for p in pi.iter() {
+            count += visible_param(p, tab) as i32;
+        }
+        let mut rh = if count != 0 { avail / count } else { avail };
+        if rh > ui_px(118.0) {
+            rh = ui_px(118.0);
+        }
+        {
+            let s = st(a);
+            s.row_h = rh;
+            s.page = 0;
+            s.pages = 1;
+        }
+        st(a).nsliders = 0;
+        let mut i = 0;
+        while i < pi.len() && st(a).nsliders < 16 {
+            if !visible_param(&pi[i], tab) {
+                i += 1;
+                continue;
+            }
+            let ns = st(a).nsliders;
+            let outer = Rect { x: m, y, w: aw - 2 * m, h: rh };
+            {
+                let s = st(a);
+                s.slider_rows[ns as usize] = rect_inflate(outer, -ui_px(10.0));
+                s.slider_param[ns as usize] = i as i32;
+            }
+            draw_slider_row(a, ns as usize);
+            {
+                let s = st(a);
+                hits_add(&mut s.hits, s.slider_rows[ns as usize], H_SLIDER, ns);
+                s.nsliders += 1;
+            }
+            y += rh;
             i += 1;
-            continue;
         }
-        let ns = st(a).nsliders;
-        let outer = Rect { x: m, y, w: aw - 2 * m, h: rh };
+    } else {
+        // Short room: a page of the tab's sliders, each at the layout's height, and the arrows at the
+        // footer's right, under the sliders (ui_row_pager's, as a paged Settings list has them).
+        canvas_fill(&mut a.screen, lay.rule, 0);
+        let vis: Vec<usize> = (0..pi.len()).filter(|&i| visible_param(&pi[i], tab)).take(16).collect();
+        let per = lay.per.max(1) as usize;
+        let pages = vis.len().div_ceil(per).max(1) as i32;
+        let pg = clampi(st(a).page, 0, pages - 1);
         {
             let s = st(a);
-            s.slider_rows[ns as usize] = rect_inflate(outer, -ui_px(10.0));
-            s.slider_param[ns as usize] = i as i32;
+            s.row_h = lay.row_h;
+            s.page = pg;
+            s.pages = pages;
+            s.nsliders = 0;
         }
-        draw_slider_row(a, ns as usize);
-        {
+        y = lay.list.y;
+        for &i in vis.iter().skip(pg as usize * per).take(per) {
+            let ns = st(a).nsliders;
+            let outer = Rect { x: lay.list.x, y, w: lay.list.w, h: lay.row_h };
+            {
+                let s = st(a);
+                s.slider_rows[ns as usize] = rect_inflate(outer, -ui_px(10.0));
+                s.slider_param[ns as usize] = i as i32;
+            }
+            draw_slider_row(a, ns as usize);
+            {
+                let s = st(a);
+                hits_add(&mut s.hits, s.slider_rows[ns as usize], H_SLIDER, ns);
+                s.nsliders += 1;
+            }
+            y += lay.row_h;
+        }
+        if pages > 1 {
+            let (bw, bh) = ui_row_pager_button();
+            let f = page.footer;
+            let by = f.y + (f.h - bh) / 2;
+            let next = Rect::new(f.x + f.w - bw, by, bw, bh);
+            let prev = Rect::new(next.x - bw - bw, by, bw, bh);
+            let rp = RowPage { rows: Vec::new(), first: pg as usize * per, page: pg, pages, prev, next };
+            ui_row_pager(&mut a.screen, &rp);
             let s = st(a);
-            hits_add(&mut s.hits, s.slider_rows[ns as usize], H_SLIDER, ns);
-            s.nsliders += 1;
+            s.prev = prev;
+            s.next = next;
+            // (an arrow with no page that way is drawn disabled, with no hit)
+            if pg > 0 {
+                hits_add(&mut s.hits, prev, H_PREV, 0);
+            }
+            if pg + 1 < pages {
+                hits_add(&mut s.hits, next, H_NEXT, 0);
+            }
         }
-        y += rh;
-        i += 1;
     }
     if tab != TOOL_ERASER {
         return;
@@ -487,7 +744,8 @@ fn draw_all(a: &mut App) {
     let eraser_mode = a.settings.eraser_mode;
     let App { screen: c, ps, .. } = &mut *a;
     let s = ps.as_deref_mut().expect("Pen feel's state");
-    let row = Rect { x: m, y: y + ui_px(24.0), w: aw - 2 * m, h: ui_px(120.0) };
+    let short = lay.fit != PenFit::Roomy;
+    let row = if short { Rect { x: lay.list.x, y: y + ui_px(24.0), w: lay.list.w, h: ui_px(120.0) } } else { Rect { x: m, y: y + ui_px(24.0), w: aw - 2 * m, h: ui_px(120.0) } };
     let name_w = row.w * 42 / 100;
     // TRANSLATORS: Pen feel's eraser tab: the name of the row that picks how the eraser works, left
     // of its two choices, as a slider's name is left of it (720 px at 44 px, or two lines at 34 px).
@@ -521,11 +779,22 @@ fn draw_all(a: &mut App) {
         );
         hits_add(&mut s.hits, r, H_ERASER_MODE, i);
     }
+    s.eraser_row = strip;
     y = row.y + row.h;
     let mut note = tr("The eraser removes whole strokes; harder pressure = bigger reach.");
     // TRANSLATORS: under Pen feel's Eraser row while the precise eraser is picked (1760 px at 44 px).
     if eraser_mode == 1 { note = tr("The eraser takes away only what it touches; harder pressure = bigger reach."); }
-    font_draw_left(c, FontFace::Regular, ui_text_size(), Rect { x: m, y: y + ui_px(30.0), w: aw - 2 * m, h: ui_px(80.0) }, note, 60);
+    if short {
+        // (the sliders' column: a note longer than it drops to the smaller size, then to more lines)
+        let lh = font_ascent(FontFace::Regular, ui_small_size()) + font_descent(FontFace::Regular, ui_small_size());
+        let one = font_fit_px(FontFace::Regular, ui_text_size(), ui_small_size(), note, row.w) > 0.0;
+        let r = Rect { x: row.x, y: y + ui_px(30.0), w: row.w, h: if one { ui_px(80.0) } else { 3 * lh } };
+        ui_text(c, FontFace::Regular, ui_text_size(), ui_small_size(), r, note, 3, false, 60);
+        s.eraser_note = r;
+    } else {
+        font_draw_left(c, FontFace::Regular, ui_text_size(), Rect { x: m, y: y + ui_px(30.0), w: aw - 2 * m, h: ui_px(80.0) }, note, 60);
+        s.eraser_note = Rect { x: m, y: y + ui_px(30.0), w: aw - 2 * m, h: ui_px(80.0) };
+    }
 }
 
 /// switch to SCR_PENSET (returns to prev_scr)
@@ -534,6 +803,7 @@ pub fn pensettings_open(a: &mut App, tab: ToolKind) {
     let s = st(a);
     s.tab = tab;
     s.ret = scr;
+    s.page = 0; // (the sliders' first page; turning the Kindle keeps the page shown)
     app_switch(a, ScreenId::Penset);
 }
 
@@ -600,7 +870,7 @@ fn set_slider(a: &mut App, row: i32, ev: &InEvent, first: bool, m: RefreshMode) 
         let App { settings, ps, .. } = &mut *a;
         let s = ps.as_deref_mut().expect("Pen feel's state");
         let p = &tool_param_table()[s.slider_param[row as usize] as usize];
-        let mut sl = Slider { min: p.min, max: p.max, step: p.step, ..Default::default() };
+        let mut sl = Slider { min: p.min, max: p.max, step: p.step, text_w: s.text_w, ..Default::default() };
         sl.value = settings.tools[s.tab.0 as usize].get(p.field);
         ui_slider_layout(&mut sl, s.slider_rows[row as usize]);
         let changed;
@@ -935,6 +1205,12 @@ pub fn pensettings_event(a: &mut App, ev: &InEvent) {
             draw_all(a);
             app_invalidate_all(a, RefreshMode::Ui);
         }
+        H_PREV | H_NEXT => {
+            // The sliders' next or previous page (short room): the page stays as tabs change.
+            st(a).page += if h.id == H_NEXT { 1 } else { -1 };
+            draw_all(a);
+            app_invalidate_all(a, RefreshMode::Ui);
+        }
         _ => {}
     }
 }
@@ -979,6 +1255,55 @@ fn scan_dot_pair(s: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// A control's name for the probes (penset.ui_at, penset.clash): back, close, tab.TOOL (as
+/// editor.tool names it), reset, pad, clear, slider.PARAM (its settings.ini key), eraser.N (the Eraser
+/// row's choice, as settings.ini eraser_mode), prev, next.
+fn hit_name(s: &PenSetState, h: &Hit) -> String {
+    match h.id {
+        H_BACK => "back".into(),
+        H_CLOSE => "close".into(),
+        H_TAB => format!("tab.{}", app_probe_tool(ToolKind(h.arg)).unwrap_or("")),
+        H_RESET => "reset".into(),
+        H_PAD => "pad".into(),
+        H_CLEAR => "clear".into(),
+        H_SLIDER => format!("slider.{}", tool_param_table()[s.slider_param[h.arg as usize] as usize].key),
+        H_ERASER_MODE => format!("eraser.{}", h.arg),
+        H_PREV => "prev".into(),
+        H_NEXT => "next".into(),
+        _ => String::new(),
+    }
+}
+
+/// The screen's controls, the curve, the readout and the Eraser row's note that overlap one another,
+/// as "a/b", or leave the screen, as "a/screen" (Clear is on the pad by design, and not counted).
+fn clashes(s: &PenSetState, w: i32, h: i32) -> Vec<String> {
+    let mut parts: Vec<(String, Rect)> = s.hits.h.iter().filter(|x| x.id != H_CLEAR).map(|x| (hit_name(s, x), x.r)).collect();
+    parts.push(("graph".into(), s.graph));
+    parts.push(("readout".into(), s.readout));
+    if !rect_is_empty(s.eraser_note) {
+        parts.push(("note".into(), s.eraser_note));
+    }
+    // (the page arrows' places with one page are empty; a disabled arrow has no hit but is drawn)
+    for (n, r) in [("prev", s.prev), ("next", s.next)] {
+        if !rect_is_empty(r) && !parts.iter().any(|p| p.0 == n) {
+            parts.push((n.into(), r));
+        }
+    }
+    let screen = Rect::new(0, 0, w, h);
+    let mut out = Vec::new();
+    for (i, (a, ra)) in parts.iter().enumerate() {
+        if ra.w <= 0 || ra.h <= 0 || !rect_contains_rect(screen, *ra) {
+            out.push(format!("{a}/screen"));
+        }
+        for (b, rb) in parts.iter().skip(i + 1) {
+            if rect_overlaps(*ra, *rb) {
+                out.push(format!("{a}/{b}"));
+            }
+        }
+    }
+    out
+}
+
 /// "penset.*": the pen feel pad (app_probe's contract, without the prefix)
 // Tests (app_probe's "penset." keys), while the pad keeps its copy of itself drawn bare (the precise
 // eraser on, or white ink): "pad_ink" 1 while ink shows on the pad (a pixel darker than the bare
@@ -1006,6 +1331,48 @@ pub fn pensettings_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
                     return 0;
                 }
             }
+        }
+        // The layout (#362): "fit" roomy, stacked or columns; "rows" the slider rows shown, "row_h" the
+        // height each is given, "page" the page shown of how many ("1/2"); "ui_at.X.Y" the control at a
+        // screen point; "clash" the controls that overlap another or leave the screen, as "a/b" pairs
+        // (empty for none); "title_cut" 1 when the title as drawn is cut short.
+        if key == "fit" {
+            csnprintf!(out, cap, "%s", match s.fit { PenFit::Roomy => "roomy", PenFit::Stacked => "stacked", PenFit::Columns => "columns" });
+            return 0;
+        }
+        if key == "rows" {
+            csnprintf!(out, cap, "%d", s.nsliders);
+            return 0;
+        }
+        if key == "row_h" {
+            csnprintf!(out, cap, "%d", s.row_h);
+            return 0;
+        }
+        if key == "page" {
+            csnprintf!(out, cap, "%d/%d", s.page + 1, s.pages.max(1));
+            return 0;
+        }
+        if let Some(rest) = key.strip_prefix("ui_at.") {
+            let name = scan_dot_pair(rest).and_then(|(x, y)| hits_find(&s.hits, x as f32, y as f32)).map(|h| hit_name(s, h)).unwrap_or_default();
+            csnprintf!(out, cap, "%s", &name);
+            return 0;
+        }
+        if key == "clash" {
+            csnprintf!(out, cap, "%s", &clashes(s, screen.w, screen.h).join(", "));
+            return 0;
+        }
+        if key == "title_cut" {
+            let mut title = String::new();
+            csnprintf!(&mut title, 128, tr("Pen feel: %s"), tool_label(s.tab));
+            let px = if s.title_px > 0.0 { s.title_px } else { gui_page_title_px() };
+            let cut = if s.title_px > 0.0 || gui_gothic() {
+                font_measure(FontFace::Title, px, &title) > header_title_rect(screen.w).w
+            } else {
+                // (Classic's header takes a smaller step, down to the small size, before it cuts)
+                font_fit_px(FontFace::Title, px, ui_small_size(), &title, header_title_rect(screen.w).w) <= 0.0
+            };
+            csnprintf!(out, cap, "%d", cut as i32);
+            return 0;
         }
         if key == "pad_strokes" {
             csnprintf!(out, cap, "%d", s.sample.as_ref().map_or(0, |p| p.strokes.len() as i32));
@@ -1077,6 +1444,42 @@ pub fn pensettings_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #362: the layout changes only where the rows would be short. Upright at the Scribe's sizes it is
+    // the one it always was, at every status bar size; sideways there, and both ways at 1404 x 1872, the
+    // rows keep the smallest control's height, the sliders take one page or two, and the curve, the pad,
+    // the readout and the rows stay apart and on the screen.
+    #[test]
+    fn pen_feel_pages_its_sliders_only_where_room_is_short() {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (m, tabh) = (gui_margin(), ui_px(150.0));
+        for (w, h) in [(1860, 2480), (1920, 2560), (1986, 2648)] {
+            for status in [72, 78, 92] {
+                let ty = status + gui_head_h();
+                assert_eq!(pen_layout(w, h, m, ty, tabh, "test pad").fit, PenFit::Roomy, "{w}x{h} status {status}");
+                let side = pen_layout(h, w, m, ty, tabh, "test pad");
+                assert_eq!((side.fit, side.per), (PenFit::Columns, 13), "{h}x{w} status {status}");
+                assert!(side.row_h >= gui_row_min_h());
+            }
+        }
+        for (w, h, fit) in [(1404, 1872, PenFit::Stacked), (1872, 1404, PenFit::Columns)] {
+            for status in [72, 78, 92] {
+                let l = pen_layout(w, h, m, status + gui_head_h(), tabh, "test pad");
+                assert_eq!(l.fit, fit);
+                assert!(l.row_h >= gui_row_min_h(), "{w}x{h}: rows of {}", l.row_h);
+                assert_eq!(13usize.div_ceil(l.per as usize), 2, "{w}x{h}");
+                let rows = Rect { h: l.per * l.row_h, ..l.list };
+                let parts = [l.graph, l.pad, l.readout, rows];
+                for (i, a) in parts.iter().enumerate() {
+                    assert!(rect_contains_rect(Rect::new(0, 0, w, h - ui_px(190.0)), *a), "{w}x{h}: {a:?}");
+                    for b in parts.iter().skip(i + 1) {
+                        assert!(!rect_overlaps(*a, *b), "{w}x{h}: {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
 
     // Ctrl+S in Pen feel writes the settings, with no toast since the owner's toast pass (2026-11-04): a setting
     // changed in memory is in settings.ini after it.

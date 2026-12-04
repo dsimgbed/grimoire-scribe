@@ -26,13 +26,14 @@ const ICONS: [IconKind; IconKind::COUNT - 1] = [
     IconKind::Share, IconKind::Trash, IconKind::Check, IconKind::Back, IconKind::Target,
     IconKind::Exit, IconKind::Tune, IconKind::Rename, IconKind::FolderMove, IconKind::FolderPlus,
     IconKind::Download, IconKind::Highlighter, IconKind::Broom, IconKind::Brightness,
-    IconKind::Invert, IconKind::Fountain, IconKind::Fineliner, IconKind::Marker, IconKind::Up,
+    IconKind::Invert, IconKind::Fountain, IconKind::InkPen, IconKind::Marker, IconKind::Up,
     IconKind::Down, IconKind::Music, IconKind::Castle, IconKind::Charcoal, IconKind::Calligraphy,
     IconKind::Language, IconKind::Pin, IconKind::Grid, IconKind::Copy, IconKind::Link,
     IconKind::Live, IconKind::Gamepad, IconKind::Update, IconKind::Clock, IconKind::Search, IconKind::Eye, IconKind::LinkPlus, IconKind::Bubbles, IconKind::Gestures, IconKind::Lasso,
     IconKind::Hourglass, IconKind::Font, IconKind::Ban, IconKind::Files, IconKind::Image, IconKind::Pdf,
     IconKind::FileOther, IconKind::LinkOff, IconKind::Sort, IconKind::FolderOpen, IconKind::Home,
-    IconKind::Calculator, IconKind::Package,
+    IconKind::Calculator, IconKind::Package, IconKind::Calendar, IconKind::Agenda,
+    IconKind::Browser, IconKind::Wifi, IconKind::Bluetooth, IconKind::Keyboard,
 ];
 
 fn slider_snap() {
@@ -309,12 +310,13 @@ fn toasts_fit_the_live_view_layer() {
 // that offers choices).
 fn every_hold_reads_hold_ms() {
     check!(HOLD_MS == 600);
-    let sites: [(&str, &str, usize); 5] = [
+    let sites: [(&str, &str, usize); 6] = [
         ("editor.rs", include_str!("../src/editor.rs"), 3), // a link's card, a Links bar row's card, the toolbar's +
         ("editor/select.rs", include_str!("../src/editor/select.rs"), 1), // the paste (the finger lasso is editor.rs's link hold)
         ("library.rs", include_str!("../src/library.rs"), 2), // a Buttons or Gestures row
         ("pagesview.rs", include_str!("../src/pagesview.rs"), 4), // New page and a tile, at the tick and the lift
         ("linkbar.rs", include_str!("../src/linkbar.rs"), 1), // a chip held: neither a peek nor a stay
+        ("kithost.rs", include_str!("../src/kithost.rs"), 1), // a package's PRESS (the kit's recogniser)
     ];
     for (name, src, uses) in sites {
         for old in ["LINK_HOLD_MS", "PASTE_HOLD_MS", "ROW_HOLD_MS", "ADD_HOLD_MS", "CARD_HOLD_MS"] {

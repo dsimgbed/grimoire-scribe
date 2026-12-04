@@ -112,6 +112,21 @@ const TOOLS: [ToolKind; 11] = [
     ToolKind(12),
 ];
 
+/// The C build's picker order, which the fixture hashed: the build's own but for the Ink pen (2.3), which took the
+/// fineliner's place and which the C never had.
+const ORDER_C: [ToolKind; 10] = [
+    TOOL_PENCIL,
+    TOOL_MECH_PENCIL,
+    TOOL_CHARCOAL,
+    TOOL_BALLPOINT,
+    TOOL_FINELINER,
+    TOOL_MARKER,
+    TOOL_FOUNTAIN,
+    TOOL_CALLIGRAPHY,
+    TOOL_HIGHLIGHTER,
+    TOOL_ERASER,
+];
+
 fn gradient(px: &mut [u8]) {
     for y in 0..CH {
         for x in 0..CW {
@@ -255,8 +270,8 @@ fn pure(out: &mut String) {
             h = fnv_u32(h, brush_tip_known(t, v) as u32);
         }
     }
-    for i in 0..TOOL_COUNT {
-        h = fnv_u32(h, TOOL_ORDER[i].0 as u32);
+    for t in ORDER_C {
+        h = fnv_u32(h, t.0 as u32);
     }
     out.push_str(&format!("table {:016x}\n", h));
 }
@@ -337,6 +352,27 @@ fn brush_matches_the_c_build() {
     }
 }
 
+// The Ink pen is the picker's middle pen, where the fineliner was, and its line follows the pressure: a hairline at a
+// light touch, about a third of a millimetre at the owner's median pressure (0.55), its full 0.55 mm pressed; black
+// all the way, and drawn Solid.
+fn the_ink_pen_takes_the_fineliners_place() {
+    let want: Vec<ToolKind> = ORDER_C.iter().map(|&t| if t == TOOL_FINELINER { TOOL_INK_PEN } else { t }).collect();
+    check!(TOOL_ORDER[..] == want[..] && TOOL_ORDER[TOOL_PENS / 2] == TOOL_INK_PEN);
+    let mut p = ToolParams::default();
+    tool_params_default(TOOL_INK_PEN, &mut p);
+    let mm = |q: f32| {
+        let (mut r, mut o) = (0.0f32, 0.0f32);
+        brush_dab(TOOL_INK_PEN, &p, &PenSample { pressure: q, ..Default::default() }, 300.0, &mut r, &mut o);
+        (2.0 * r * 25.4 / 300.0, o)
+    };
+    let (light, mid, full) = (mm(0.0), mm(0.55), mm(1.0));
+    check!((light.0 - 0.15).abs() < 0.01 && (mid.0 - 0.33).abs() < 0.02 && (full.0 - 0.55).abs() < 0.01);
+    check!(light.1 == 1.0 && mid.1 == 1.0 && full.1 == 1.0);
+    check!(brush_ink_solid(TOOL_INK_PEN, 0, &p, 0));
+    // In a page file it is the fineliner's variant 1, drawn with the fineliner's look by every version.
+    check!(brush_ink_solid(TOOL_FINELINER, TIP_FINELINER_INK, &p, 0) && brush_rim(TOOL_INK_PEN) == brush_rim(TOOL_FINELINER));
+}
+
 // Pen feel's table: field i is the ToolParams field named by the key (the C's offsetof).
 fn the_param_table_names_its_fields() {
     let tab = tool_param_table();
@@ -369,5 +405,6 @@ fn the_param_table_names_its_fields() {
 fn test_brush() {
     run!(brush_matches_the_c_build);
     run!(the_param_table_names_its_fields);
+    run!(the_ink_pen_takes_the_fineliners_place);
     done();
 }

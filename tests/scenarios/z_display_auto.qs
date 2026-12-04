@@ -5,13 +5,14 @@
 # sensor has the row; GRIMOIRE_SIM_LIGHT_SENSOR gives the simulator one. The light itself is the
 # power service's, which follows its sensor while the row is ticked.
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
 wait 300
 expect screen is editor
-pentap panel display
+action display
 wait 300
 expect editor.modal is display
 expect light.auto is 0

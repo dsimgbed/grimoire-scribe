@@ -1,6 +1,7 @@
 # settings: status_mode=1
 # settings: theme=classic
 # settings: shortcuts_enabled=1
+# settings: status_size=1
 # env: GRIMOIRE_CHECK_FIT=1
 # Settings > Font (2.1, Classic only; the Font row of Settings' Display category since the new Settings
 # menu, #115): the row opens the Font sheet with the font in use highlighted; a tap on a family applies it at
@@ -16,7 +17,7 @@ wait 100
 clock 1700000000
 expect settings.font is terminess
 expect font is terminess
-tap 1535 95
+tap library settings
 wait 50
 expect library.sheet is settings
 tap library settings.cat.1
@@ -94,11 +95,11 @@ expect display.presents has full 0 0 1860 2480
 tap library font.done
 wait 100
 expect library.sheet is none
-expect display.presents is fast 1660 20 150 150, ui 0 0 1860 2480
+expect display.presents is fast 1702 93 120 120, ui 0 0 1860 2480
 expect font is atkinson
 expect settings.font is atkinson
 # Settings again, in Atkinson, its Font row naming it
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.1
 wait 50
@@ -118,7 +119,7 @@ expect library.sheet is none
 expect font is atkinson
 expect settings.font is atkinson
 # Gothic has no Font row, and keeps its own faces; the font stays picked for Classic
-tap 1535 95
+tap library settings
 wait 50
 tap library settings.cat.1
 wait 50

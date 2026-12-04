@@ -85,12 +85,13 @@ unit, the shards and l10n to Linux runners, which start sooner and of which a fr
 at once (macOS: 5); it stays off until a run passes there (docs/BACKLOG.md).
 
 **Tests that read the documents.** A docs-only pull request runs no test, and a few tests read the
-documents: `rust/tests/test_sec_invariants.rs` (DESIGN.md, FORMAT.md, KINDLE.md, TESTING.md, BACKLOG.md and
-RELEASING.md: sentences about the safe loader and the font check that must not come back, the names
+documents: `rust/tests/test_sec_invariants.rs` (DESIGN.md, FORMAT.md, KINDLE.md, TESTING.md, BACKLOG.md,
+RELEASING.md and APPS.md: sentences about the safe loader and the font check that must not come back, the names
 `RECORDS_MAX_BYTES`, `<key>.slow` and `<key>.no`, the font check's glyph limit with its figure, the number in
 a font verdict's first line and in a `<key>.slow` mark's line, the font check's other placeholders with
-their values, a few sentences that hold only while another one stands, and what must not come back about
-Files' rename, delete and restore), `mapview.rs` (the Graph's keys)
+their values, a few sentences that hold only while another one stands, what must not come back about
+Files' rename, delete and restore, and what is said of packages' pictures, which the launcher and the Package
+Store never decode), `mapview.rs` (the Graph's keys)
 and
 `test_scenarios.rs` with `sim_sdl.rs` (SIM.md). After rewording a sentence they hold, run `make test-sim`
 by hand: otherwise the push to main is the first run to say so.
@@ -226,10 +227,12 @@ is drawn, as a notebook opens on it and as the page is turned to; never for a li
 z_previews_4_picker (the destination picker does the same), z_previews_5_turn (a screen turned to while a
 batch runs gets its previews after it), z_previews_6_beside (with the cores, beside it), z_previews_7_once
 (Pages opened over the idle warm-up of its own screen waits on it: no second process draws the dense page
-again) and z_previews_8_moved (a page deleted while a batch runs, the view opened again: the page moved into
-the screen is asked for, not left with its number). The dense pages make the job slow with
-GRIMOIRE_SIM_DENSE_DRAW_MS, as a Kindle draws them; tests/pages_cache_check.py still
-holds that page turns and saves write no preview. Each batch logs `previews: nb=... pages=... cached=...
+again), z_previews_8_moved (a page deleted while a batch runs, the view opened again: the page moved into
+the screen is asked for, not left with its number) and z_previews_10_renderer (a preview an earlier version
+drew, current for its page file, is drawn again after the update, as its stamp names no renderer: 2.3.0,
+#314; the ghost fixture's scenarios keep theirs with GRIMOIRE_SIM_PREVIEWS_CURRENT=1, docs/SIM.md). The dense
+pages make the job slow with GRIMOIRE_SIM_DENSE_DRAW_MS, as a Kindle draws them; tests/pages_cache_check.py
+still holds that page turns and saves write no preview. Each batch logs `previews: nb=... pages=... cached=...
 kept=... drawn=... keep=... ms=... first=... slow=... cores=...` in grimoire.log.
 
 On the Kindle, in a notebook with dense pages (2.0-b1 DEMO: pages 1, 7, 8 and 12 are 0.6 to 2.6 MB): open
@@ -2655,7 +2658,9 @@ character; in `test_import_queue.rs` also the scan that imports a file which too
 imported); and the scenario
 `tests/scenarios/z_files_3_imports.qs` (the has-notes card, and Import as notebook on it). CI's `sandbox` job
 also runs `test_sec_import_names.rs` and `test_sec_import_io.rs`, on Linux as root, where the file system tells
-names apart by case; the unit jobs run on a file system that folds case.
+names apart by case; the unit jobs run on a file system that folds case. The same job runs the app host's
+module tests (`apphost.rs`, issue #235) on Linux as root: one of them runs only there, and reads back from the
+child a request starts its `oom_score_adj`, its file-size and address-space limits and its parent-death signal.
 
 **Not run on a Scribe.**
 
@@ -3667,6 +3672,115 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.3.1
+
+From `release/2.3.1`, cut from main at 02a4ad44: 2.3.0 with the 1404x1872 layout fixes (#360: #361 to #365, merged as
+#366 to #370) and #371's test fix, after the owner chose (2026-12-01) a core 2.3.1 for the Supernote build's 2.3 stable
+and its Nomad support. What's new is docs/whatsnew/2.3.1.md (the owner's choice of text). Polish and Japanese still
+show 54 of the 1,276 texts in English each. Automated: each fix's own gate, the five merged with the test fix in one
+gate (tree df7d0fbf, main's), and the full gate on the release commit with the pinned toolchain. At the Kindle
+Scribe's sizes every screen the fixes touch was compared byte for byte before and after; the differences are the
+CHANGELOG's "On the Kindle Scribe too". Crate ages: `rust/Cargo.lock` is 2.3.0's; wasmi, wasmi_collections,
+wasmi_core and wasmi_ir 2.0.3 (2026-11-24) are still younger than two weeks at the tag, the same versions 2.2.0 and
+2.3.0 shipped under the owner's waiver of 2026-11-25. The bump commit's build (`7d96ece5`, build `1899505585ad`, the
+gate's KPM package, its sha256 checked on the Mac and the Scribe) was installed on the owner's Scribe (firmware
+5.20.1.0.2) on 2026-12-01 through KPM (uninstall, then install from the file), which kept the notebooks, settings and
+app cache, with the Scribe left on the stable feed. Asked to look at What's new opening by itself on 2.3.1's notes,
+Pen feel held sideways (sliders in a column beside the curve and test pad, on one page), the link strip held sideways
+clear of the toolbar's Library and Settings buttons, and everything else as in 2.3.0, the owner said: "looks good".
+That build was made with Homebrew's zig 0.17.0 (the `zig` on the Mac's PATH), not the pinned 0.16.0: the CI dry run
+on the commit that recorded it built another Grimoire.sh (14,199,898 bytes against 14,210,138), so nothing was tagged.
+The same tree gated again from an empty `build/` with zig 0.16.0 and rustc 1.97.1 (`81f61887`, build `b0cb6acf43d0`)
+made the dry run's five files byte for byte. That build was installed the same way the same day (the package's sha256
+checked on the Scribe, its Grimoire.sh the gate's), and after a look at writing, a turn sideways and Pen feel held
+sideways, the owner said: "all good go ahead". The tagged commit is that tree with this TESTING text added; its binary
+is byte for byte the one the owner tested (the release gate's cmp).
+
+## 2.3.0
+
+The first stable release of 2.3, from `release/2.3.0`: 2.3.0-beta.2 (tag `v2.3.0-beta.2` on c2f5de1b, the owner's
+device test below) with main's opening of the 2.3.0 section, then the bump, after the owner chose (2026-11-30) to make
+2.3 stable ("bump this to 2.3 stable everywhere"), with the Supernote build left on its beta until Nomad support is
+confirmed. The code is 2.3.0-beta.2's; the build differs in `VERSION` and What's new (docs/whatsnew/2.3.0.md, the
+owner's text: the betas' notes in one list for a 2.2.0 install). Polish and Japanese still show 54 of the 1,276 texts
+in English each. Automated: the full gate on the release commit with the pinned toolchain. Crate ages: no crate
+changed since 2.3.0-beta.1; wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3 (2026-11-24) are still younger
+than two weeks at the tag, the same versions 2.2.0 and the 2.3 betas shipped under the owner's waiver of 2026-11-25
+(2.0.0 to 2.0.2 are yanked; 2.0.3 is two weeks old on 2026-12-08). The bump commit's build
+(`7ef00554`, build `6d21a3f38184`) was installed on the owner's Scribe (firmware 5.20.1.0.2) on 2026-11-30 after a
+backup, with the notebooks unchanged and KOReader left alone, over 2.3.0-beta.2's test build and with the Scribe on
+the stable feed, which the install put back. Asked to look at What's new opening by itself on 2.3.0 (the stable text,
+signed, on one page) and 2.3.0 at the top of its list above the betas, the owner said: "good". The tagged commit is
+that tree with this TESTING text added; its binary is byte for byte the one the owner tested (the release gate's cmp).
+
+## 2.3.0-beta.2
+
+The second beta of 2.3, from `release/2.3.0` on top of 2.3.0-beta.1, after the owner chose (2026-11-30) a beta.2 with
+the Ink pen on both platforms before 2.3.0 ("i want the next release to be a beta.2 with the new tool on both
+platforms, ready for upgrade to stable when beta.2 is pushed"). It holds CHANGELOG's 2.3.0-beta.2 section: main
+brought in (#352: #345's merge back, the README's Supernote section #346, the status bar's follow-ups #348), Spanish
+for every text (#351, with Empty trash's texts, which the template on main had missed until the Ink pen's change made
+it from the sources again), the Ink pen (#350, through #354) and the Fountain and Calligraphy pens' new icons (#355,
+through #356, which the owner chose from a mockup: "a is fine"). Four scenarios that named this version now hold
+What's new without naming one (#302). Automated: the full gate on the release commit with the pinned toolchain.
+Crate ages: no crate changed since 2.3.0-beta.1; wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3
+(2026-11-24) are still younger than two weeks at the tag, the same versions 2.2.0 and 2.3.0-beta.1 shipped under the
+owner's waiver of 2026-11-25. Two gated integrations of release/2.3.0 with #354 and the commits above were installed
+on the owner's Scribe (firmware 5.20.1.0.2) on 2026-11-30, each after a backup, with the notebooks unchanged and
+KOReader left alone: `5ec2612f` (build `2f87c678e0a5`, without the new icons) and `0b7fbac0` (build `1fe494a659a6`,
+with #356 too, the tree of this release's code). Asked to look at the new pen icons, the Ink pen and its taper,
+pages written with the fineliner and a pinned fineliner, the owner said: "it's good". The tagged commit is that tree
+with this TESTING text added; its binary is byte for byte the one the owner tested (the release gate's cmp).
+
+## 2.3.0-beta.1
+
+The first beta of 2.3, from `release/2.3.0`: cut from `main` at `ef80193a` on 2026-11-26, after the owner chose a
+beta before 2.3.0 ("a 2.3 beta 1 is fine -- full release can have the strings"), with the work merged into it
+since: the home's app row, the bat and the small status bar (#319), Ink edges (#320), and `main` again through
+#310 and the steadier scenarios of #323 (#302), then, after the owner's device test below, Solid and the small status bar
+as the defaults (#329), Empty trash (#330), the folder icons drawn filled (#331), the home without the bat, with
+Search before Settings, even app squares and ruled parts (#332), and no Quick settings panel on a device without a
+front light (#326, which a Scribe never is), then, after the owner's later tests below, the folder icons' joins made clean
+(#338) and the icons drawn in outline (#339), the home's outer rules edge to edge, the notebook's status bar
+remembered and on the first time after updating, the toolbar drawn above the bar, sheets below it and the bar's
+text at one size (#337; a gray band behind the bar and a sideways mode with the bar's items in the page's margins
+were built, tested and dropped), and the battery and radios from a platform's own system where the Kindle's
+helpers give nothing (#343, the Kindle unchanged); the earlier merges brought a page a little smaller than the screen at 100% (#303), even paper lines below 100%
+(#308) and six changes for platforms kept in other crates (#274, #275, #278, #280, #281, #282), of which a Kindle
+shows one toast (Warmth down or up on a light without warmth says "This Kindle has no warmth control."). It holds
+everything in CHANGELOG's 2.3.0-beta.1 section: the home redesign, Apps and the Package Store
+(#225), folder icons (#230), Kindle notebooks (#196), typing on a paired keyboard (#266), the package kit and its
+input (#267, #272, #307), darker papers (#314), nebuff's Polish and Japanese (#315, #316) and the update-channel
+toast (#312). Where the two lines of work met, the merge's own tests hold it (#302): Ink edges at Solid in a view
+that draws the paper's lines at its own scale (editor.rs's unit tests of the ruled view, the Links bar and the
+Kindle's copy of its frames; `z_ink_edges_16_ruled_view`, `_17_rulings`) and on a page at 100% a little smaller
+than the screen (`_14_near_page`), a solid word beside a widget's timed redraw (`_15_widget_unasked`), and the
+Status bar and Pen rows without the sleep service (`z_services_3_sleep`). Automated: the full gate on the
+release commit with the pinned toolchain. Crate ages: wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3
+(2026-11-24) are younger than two weeks at the tag, the same versions 2.2.0 shipped under the owner's waiver of
+2026-11-25 (two weeks old on 2026-12-08); every other crate is old enough. The bump commit's bundle (`c52c8352`,
+build `725feb9851ea`), from before the work above was merged, was installed on the owner's Scribe (firmware
+5.20.1.0.2) on 2026-11-26 after a backup, with the notebooks unchanged and KOReader left alone; the owner asked
+for the home's row, the bat and the smaller status bar (#319) and for Ink edges (#320) before the beta is
+published. The build of `c0132632` (build `73491137bcb4`), the release before #326 and #329 to #332, was installed on
+the owner's Scribe on 2026-11-27 after a backup, with the notebooks unchanged and KOReader left alone; the owner
+looked at What's new from the bat, the home's row, the status bar's small size, papers sideways, the Package Store
+and an older notebook, and ran the thirteen Ink edges device checks (docs/TESTING.md, 2.3, Ink edges): "the checks
+all look good". The Scribe's log over the session had none of the checks' failure lines in dmesg, the settles
+"quiet 30, part 5, whole 0" with no failed refresh and no whole answer, and five single pen samples dropped by the
+kernel, each right after a long step (an undo's redraw, a pen lift, a rotation), none at a settle, with no stroke
+missing its start. The owner then asked for the changes above. Each later build was a gated integration of
+release/2.3.0 with the pull requests then open, installed on the owner's Scribe after a backup with the notebooks
+unchanged and KOReader left alone: `bf257f5d` (build `6acf7c7fb37a`, 2026-11-27: the owner asked for the outer
+rules edge to edge, a gray band behind the status bar and the bar over a notebook's page; Empty trash emptied 298
+entries, 87 MB, in 0.7 s), `af285f2d` (build `2b34a8e3c44b`, 2026-11-28: the band one shade lighter, the bar
+remembered), `17d30d8d` (build `6b8efcdf82db`, 2026-11-28, with the sideways side mode: superseded when the owner
+dropped the band and side mode everywhere for the traces they left on another panel) and `dc2b9418` (build
+`39ea14770c78`, 2026-11-28, the tree of this release's code, 6ab96437): the owner looked at the plain bar, the
+toolbar above it, the one-size text, the remembered bar, the home's rules and the outline icons and said: "this is
+it". The tagged commit is that tree with this TESTING text added; its binary is byte for byte the one the owner
+tested (the release gate's cmp).
+
 ## 2.2.0
 
 The first release of 2.2, from `release/2.2.0`: cut from `main` at `75ec0993` on 2026-11-23, with the work merged
@@ -3687,3 +3801,287 @@ first start, the notebooks and settings after the update, a template preview, a 
 a font of their own being checked, KOReader's Open this book in Grimoire after the plugin's update, and a widget
 from the Package Store. The owner's verdict, 2026-11-25: "this is good." The device checks listed in #100 were not
 reported one by one.
+
+## 2.3, the home's rules and squares (issue #332): device checks
+
+Not run on a Scribe. The Mac's tests hold the layout and the taps: library.rs's unit tests (the squares and their
+step for 1 to 12 apps upright and sideways, the marks outside every hit at every status bar size in both themes,
+the foot rule's 40 px, the page arrows on the + button's centre line, a card's picture held to its corners, the
+header with no bat), globalui.rs's (Classic's + a rounded rectangle, a long name on a smaller size or two lines),
+and the scenarios `z_home_ruled` (a populated home in Gothic and Classic, upright and sideways, in a folder, the
+Apps page, at the small and the large status bar), `z_home_header` and `z_home_header_classic`. What only the panel
+shows:
+
+1. **The rules.** On the home in Gothic: under "Library" a black rule, thick over thin, from the screen's left edge to
+   its right (#337), with as much paper over it as under it; between the apps and the chips the lozenge divider, as much paper over it (to the
+   names) as under it (to the chips); under the chips a light gray rule that reads as one even gray line (not dotted,
+   not lost); over the page arrows and the + the title rule turned over, edge to edge too, with clear paper between it
+   and the +. In Classic the same places with single black lines and, at the main split, a plain gray line with no
+   dots, darker than the light rule under the chips. The divider and the light rule end at the margins.
+2. **Presses leave the rules alone.** Press and hold an app's square, a chip, Sort and a card, then let go: the
+   pressed part turns black and back, and no rule beside it flickers, turns grainy or keeps a ghost.
+3. **The squares.** The app row's squares are all one size with the same paper between every two, the first at the
+   left margin and Show All at the right one, upright and sideways; an installed app's own icon is sharp, its pixels
+   even (drawn at twice their size). The Apps page's squares stand in the same columns.
+4. **A long app name.** Settings > General > Language > Polski: Show All's name (Pokaż wszystko) is whole, on two
+   lines in Gothic and on one smaller line in Classic's Terminess, and ends inside the right margin, where the rules
+   end; in 日本語 the Package Store's name is whole. An installed app with a long name (two words) shows both, on two
+   lines if need be, never cut short. In English, hold
+   the Package Store's square: the pressed black covers its whole name and stops under it; a tap on the name's first
+   or last letter opens the Package Store.
+5. **Classic's +.** Settings > Display > Style > Classic: the + at the bottom right is a black rectangle with the
+   same round corners as the cards, the size it was; the page arrows and "Page 1 of 2" stand on its centre line. In
+   Gothic the + is the carved square, as before, with the arrows on its centre line too.
+6. **The cards' corners.** A folder with a picture (Folder icon > Picture...) and a notebook on Graph paper: nothing
+   of the picture or the grid shows past the card's cut corners (Gothic) or round ones (Classic).
+7. **No bat.** A tap on the title, or left of it, opens nothing; Show All > What's new opens What's new; after an
+   update What's new still opens by itself once.
+8. **Every status bar size.** Settings > Sleep & Clock > Status bar, small, medium and large: upright the cards are
+   two rows at each, nothing overlaps a rule, and sideways one row.
+
+## 2.3, the status bar, the toolbar above it and the home's rules edge to edge (issue #337): device checks
+
+Not run on a Scribe. The bar is the plain one, white, and in a notebook drawn over the page with no background. The
+Mac's tests hold the drawing and the taps: globalui.rs's unit tests (the bar white across its top and bottom rows at
+every size, both themes, upright and sideways, its time, date and percent one size, the time's, standing on the same
+rows and centred in the bar, the time black, the date gray 90 and an off radio gray 170; the date's box holding the
+widest time and date of a year in English, Spanish, Japanese and Polish on the narrow side, the fit check hearing of no
+cut; the groups' widest widths holding every minute, day and percent, a battery's room there from its first read; the
+groups stepping aside from the toolbar in the bar's rows, whole, or left out where there is no room; the notebook's bar
+drawn whole beside the toolbar and nothing of it inside the toolbar or a popup), library.rs's (the title and foot rules
+from x 0 to the screen's width and drawn to both ends, the two inner marks from margin to margin; the home's sheets and
+the editor's Paper sheet starting under the bar, New notebook and Custom music leaving the bar's rows as they were),
+browser.rs's (the Files Delete question never moving up into the bar's rows), editor.rs's (ink written under the bar
+goes into the page and shows through it, its live frames reaching the bar's rows; a tap hides the bar and a tap brings
+it back, each saved for the next notebook, a reopen and a restart, the Status bar row on while a tap has the bar hidden
+and turning it off bringing the bar back; the toolbar standing above the bar with a pinned pen from row 41 and dragged
+to row 0, upright and sideways, drawn whole there, also mid drag over the time and the date, its press look whole, its
+collapse button taking a finger and the pen, the tool picker taking the pen in the bar's rows; the bar's groups standing
+whole clear of the toolbar put down in its rows, upright, across the screen and zoomed in sideways, refreshed with it,
+and the tool picker leaving a group out while it is up), test_store.rs (a settings.ini of 2.2 or earlier with
+`status_on=0` read as on once and saved so, its `status_in_notebooks` kept; one of 2.3 keeping `status_on=0`; a fresh
+start on), and the scenarios `y_status_bar_over_ink` (writing under the bar, which shows through it while writing and
+after; dismissed, back, dismissed and reopened still hidden, brought back; sideways; Settings and Files),
+`y_status_bar_toolbar` (a pinned pen's toolbar dragged to the top right, Wi-Fi beside it and home again, its buttons by
+finger and pen), `y_status_bar_display_sheet` (the editor's Display sheet over that notebook showing Wi-Fi once, also a
+minute on), `z_toolbar_edges` (the toolbar at row 0 dark on the panel, also at each step of a drag along the top, its
+buttons in the bar's rows by finger and pen, the bar left shown), `y_status_restart_1_upgrade_off` to
+`y_status_restart_7_v3_mode2` (the update from 2.2's own settings.ini and restarts after it) and `z_home_ruled` (the
+marks' ends, the panel dark at both ends of the outer rules). What only the panel shows:
+
+1. **The bar and its one size of text.** On the home, Settings, Files and in a notebook, in Gothic and Classic, at each
+   bar size and on the 12-hour clock: the bar is white as before; the time, the date and the battery's percent are one
+   height (the time bold, the date gray), on one line, centred in the bar with room above and below, nothing cut
+   short; the date ends well before the middle of the screen upright. In Spanish, Japanese and Polish the same.
+   Sideways the bar runs across the whole width.
+2. **The rules.** The home's rule under "Library" and the rule over the page arrows reach both edges of the screen,
+   upright and sideways, in Gothic and Classic; the divider between the apps and the chips and the light rule under
+   the chips end at the margins.
+3. **On by default, then as left.** On 2.2, turn the clock and battery corner off with a tap in it, then update: the
+   first notebook opened shows the bar. Tap it away, open another notebook, open the first again, and restart Grimoire:
+   no bar in each; tap the top strip: the bar is back, and stays through the same steps. Settings > Sleep & Clock >
+   Status bar > Hide status bar inside Notebooks on: no bar in any notebook, also after a restart; off again: the bar is
+   back.
+4. **Writing under the bar.** In a notebook write across the bar's rows and just under them, then pause, with Ink edges
+   at Solid and again at Smooth: the ink shows through the bar at once and stays, the time and the date standing as
+   they were, with no trace left round them. Tap the bar: it goes and the ink written under it is there alone; tap the
+   top strip: the bar comes back over it. Tap the bar away, close the notebook and open it again: the bar is still
+   hidden and the ink is there. Failure: a patch or a ghost of the bar's items where they were, text that turns bolder
+   after writing near it, ink missing after the reopen.
+5. **The toolbar above the bar.** Drag the toolbar to the top, upright: it shows whole over the bar's rows, nothing of
+   the bar on it; its collapse button there works by a finger and by the pen, the bar staying shown, and its press
+   shows. With the toolbar at the top right, Wi-Fi, Bluetooth and the battery stand whole to its left, nothing of them
+   under it or cut at its edge, and nothing left where they were; drag it away and they are back at the right end. With
+   the tool picker open over them they are gone while it is up, and back whole when it closes. Pin a pen and turn the
+   Scribe sideways: the taller toolbar's head in the bar's rows shows whole and its buttons work the same way. Dragged
+   through the bar's rows the toolbar is drawn over the time and the date; let go near them, they step aside whole.
+6. **Sheets below the bar.** Open Paper sideways, and New notebook and its Custom music on the home upright and
+   sideways: each sheet starts below the bar, its title whole, and the bar's items are whole above it.
+7. **The minute.** Watch the time change (home and notebook): only the digits change, nothing else on the screen
+   flashes. In a notebook it changes only once the pen has left, as before.
+
+## 2.3, Ink edges (issue #320): device checks
+
+Not run on a Scribe. The Mac's tests cover the drawing and the settle's logic: `rust/tests/test_ink_edges.rs` (Solid
+is the threshold of Smooth over every background, the other tools unchanged, every way of drawing a page the same,
+exports Smooth), `test_fbpack.rs` (a solid word's live frames through the RAM shadow leave nothing to settle,
+`fbpack_level_span` in every rotation), `test_render_keep.rs`, `test_erase.rs` (compaction under both settings),
+`test_store.rs` (since #329 also the defaults: a fresh start and a 2.2 settings.ini read as Solid and the small status
+bar, medium moved to small once, a save writing `ink_edges=smooth` for Smooth and nothing for Solid),
+`test_tplsheet.rs` (a page made into a template's picture is Smooth), the editor's unit tests of the
+scaled view (black from half the weight, never lighter beside other ink, the page's own paper), of the view that
+draws a paper's lines at the screen's scale (the same rule, the Links bar, the Kindle's own copy of its frames) and
+of the settle's order and its hint, `display.rs`'s unit tests (the scan in strips of 64 rows: every row read once, the pump called after each
+full strip and before an empty answer, the answer one pass gives in every rotation, no answer for a row that would
+leave the record; the log's counts), and the scenarios
+`z_ink_edges_1_row` to `_18_fresh_defaults` (zoomed in and sideways, a card that follows a change when its
+notebook is next opened and left, a change over a dense page, a highlight beside a solid word in a scaled view,
+erasing with undo, redo and a reopen, a page a little smaller than the screen at 100%, a widget's timed redraw,
+line paper sideways, and Solid and the small status bar on a fresh start). The Kindle's own answer
+(display_fbink.rs `display_settle_area`: its row mapping, inversion, pen mode left when it answers empty) runs only
+on a device: it was read against the driver's rules and compiled, never run.
+
+The defaults (#329): after the update from 2.2, Settings > Pen > Ink edges says Solid and the status bar is small (a
+bar that was large stays large); a fresh start has both too.
+
+The drawing, with Solid (Settings > Pen > Ink edges): a ballpoint word goes on in black and nothing changes
+on the screen at the pause after writing; a pencil word still settles in grays; the status bar's minute still comes
+after writing stops; a word written, the notebook left and opened again looks the same; a highlight over a solid word
+leaves it as black as it was; zoomed in, and sideways with the page fitted, a ballpoint word also goes on in black and
+nothing changes at the pause; white ink traced along a solid word takes it away with no dark rim left; after a switch
+a notebook's card in the Library keeps its look until the notebook is opened and left, then shows the new one; the
+USB mirror's PDF of such a page has soft edges; and with Smooth everything is as in 2.2.0.
+
+The driver, in thirteen checks. Checks 2 to 6 and 9 must pass before Solid is offered, and check 6 failing holds the
+setting back. Start Grimoire fresh for checks 2 and 3 (the pen mode lines are logged only in a session's first 400
+refreshes, live frames included). Keep a root shell over SSH. Before each check empty the kernel's log with
+`dmesg -c > /dev/null`, and after it run:
+
+    dmesg | grep -i -E "hwtcon|lut collision|WARNING"
+    grep -E "display: (pen mode|settle|driver|refresh .* failed|refreshes so far|a clean still)|screen guard|main: .* took|input: " /mnt/us/grimoire/grimoire.log | tail -n 80
+
+A failure in dmesg is any of these lines: `wait marker[N] update timeout` (a wait sat out 5 s),
+`wait marker[N] submit timeout`, a WARNING with `BUG Here Find a pixel lut collision` (a pen update met a standard
+one), `No enough LUT for Stylus mode use`, `wait power down timeout`,
+`collision task(s) is pending but there is no active LUT`. A line the driver prints as stylus mode is turned off is
+not a failure.
+
+What the settles did is in grimoire.log: `display: settles so far: quiet N, part N, whole N (reason N, ...)`. A
+quiet settle sent nothing and left pen mode; a part one sent the box of what differed; a whole one refreshed its
+whole rect, as 2.2 does, for the reason in the brackets (no frame known, a refresh failed, colour panel, no record of
+the panel, row out of range, state changed during the scan). The line is written with `display: refreshes so far`,
+at the first refresh 30 s or more after the last such line, and only when a count rose: after a check wait half a
+minute and tap a tool, then read it. The first whole answer of each reason in a session also writes
+`display: settle answered all of it: <reason>`, at once. With Smooth no count rises (after a switch from Solid one
+`settles so far` line may still follow, with the counts that rose before it). This line is what to read for checks
+2, 4, 8 and 10.
+
+1. **Smooth is 2.2.** Ink edges at Smooth (chosen: Solid is the default since #329): a ballpoint word and a pencil
+   word, a pause after each. Dotted rims while writing, grays at the pause; `ui` in `refreshes so far` rises by one
+   for each pause, and the `settles` counts do not rise (no such line at all in a session where nothing was written
+   with Solid on). Failure: anything different from 2.2.0.
+2. **Solid, blank paper, upright.** Ink edges at Solid: five ballpoint words, the pen lifted well away after each.
+   Black ink at once, nothing changing at the pause. In the log `quiet` rises by five and `part` and `whole` do not,
+   and `display: pen mode off -> 0` follows the first pauses. Failure: a flicker at the pause; `whole` rising (its
+   `settle answered all of it` line says why: send it, and any `refresh ... failed` line); `part` rising for
+   ballpoint words on blank paper; `pen mode off refused`.
+3. **The clock.** With Solid, write across a change of minute, then lift the pen away: the status bar's minute
+   changes within a couple of seconds. Failure: it changes only after a tap on the toolbar or a page turn.
+4. **Ruled, grid and dotted paper, and a gray PDF page.** With Solid, words and long strokes across the lines.
+   The lines beside the strokes stay unbroken and of the same gray, with no dots, and nothing changes at the pause;
+   `quiet` rises with each pause. Failure: lines broken, lighter, darker or speckled in small boxes along a stroke
+   that do not heal; a flicker at each pause; `part` rising for ballpoint strokes alone. Photograph it, and the
+   same page written with Smooth to compare.
+5. **Many quick words.** With Solid, twenty short words, the pen out of range for about half a second between
+   them. Every word starts at once, none missing its start, and dmesg shows none of the lines above. (Optional: an
+   empty `/mnt/us/grimoire/ink-metrics` made before Grimoire starts logs `strokes kept on plain DU` every 10 s,
+   which stays near 0; remove it after.) Failure: a dmesg line from the list, or first strokes that lag.
+6. **Undo, erase, lasso right after writing.** With Solid: a word, the pen lifted away, 2 s, then Undo. Write
+   again, pause, and erase half of it with the Precise eraser; again with the Whole strokes eraser; again, lasso it
+   and move it. The ink goes completely each time, at once. Failure: black ink, or a clear gray ghost of it, stays
+   where it was until a page turn. Photograph it. This is the failure that holds Solid back.
+7. **Mixed burst.** With Solid, a ballpoint word, a pencil underline and a highlight over the word, with no pause.
+   At the pause only the pencil and the highlight settle into grays (`part` rises by one); the ballpoint does not
+   change, gets no outline and no lighter.
+8. **The four orientations, zoomed, inverted.** With Solid: upright, both sideways, upside down; zoomed in; and
+   with Invert colors on. In each, a ballpoint word (nothing at the pause: `quiet` rises) and a pencil word (it
+   settles fully into grays, with no dots left: `part` rises). Failure: pencil dots that stay in part of a word; ink
+   that flickers at every pause in one orientation only; `whole` rising there (`row out of range` names the
+   mapping, `no frame known` a whole frame that did not go out after the turn).
+9. **Sleep and exit right after writing.** With Solid: a word, the pen lifted away, and the power button within
+   about a second; wake. Again, waiting 5 s before the button. Then a word, and leave Grimoire at once. The sleep
+   screen comes as promptly as ever, and dmesg has no `update timeout`. Failure: sleep or exit that takes 5 s
+   longer, or that line.
+10. **A full page, sideways.** With Solid and the Scribe sideways, fill a good half of the page without pausing,
+    lift the pen away and bring it straight back down to write. The new stroke is whole from its start. In the log
+    that pause counts as `quiet` (or `part`), with no `input: pen events dropped by the kernel` or
+    `input: pressure/tilt events dropped by the kernel` line and no `state changed during the scan`. A
+    `main: app_tick took N ms` line at that pause is expected and is no failure by itself (send it with the rest):
+    that tick holds the settle's compose, its scan (which calls the pump every 64 rows) and, on a quiet answer, the
+    wait for the pen's last frame to end, longer on a cold panel. Failure: a missing start or a straight join, an
+    `input: ... dropped by the kernel` line, or `state changed during the scan`.
+11. **A long session.** With Solid, five minutes of ballpoint writing on one page. Expected, and new: no full
+    flash comes from writing. Look for anything building up on the page. Then erase a few words: the clean flash
+    still comes once a quarter of the screen was erased. With Smart shapes on, snap a few circles: is a faint
+    trace of the hand-drawn path left, and does it bother?
+12. **The look.** With Solid, write a word, then turn the page and back (a flash). Does the word change? Compare
+    its black with the same word written with Smooth and settled.
+13. **Line paper, sideways and zoomed out.** With Solid, a notebook on Medium rule and one on Seyes, the Scribe
+    sideways: first with the whole page fitted (zoomed out as far as it goes, the page at three quarters of its
+    size), then zoomed in a little from there (about nine tenths, the page's top and bottom just past the screen).
+    Upright, a page of the Scribe's own size never shows below 100%. In both views the lines are drawn at the
+    screen's own scale (#308). A ballpoint word between two lines settles with nothing sent (`quiet` rises). A
+    word across a line: nothing changes at the pause either, or at most a box over the line it crossed is sent
+    (`part`; never a refresh of the ink: the Mac's test of the Kindle's own copy of such frames finds no row to
+    send, where the simulator sends one box over the lines crossed and the rows between them). The lines beside
+    and under the stroke stay whole and as gray as elsewhere on the page, with no lighter or thicker piece beside
+    the ink. Write a pencil word across a line too: it settles into grays as ever. Failure: a flicker at each
+    pause, the ink refreshed in grays, or a line broken, lighter or thicker beside the stroke. Photograph it beside
+    the same page at Smooth.
+
+For any failure send the two commands' output, a photo, and the check's number.
+
+## 2.3, packages' pictures decoded by the worker (issue #236): device checks
+
+Not run on a Scribe. The picture worker's new command (`T`, a small gray picture of an `.ico` or a picture) has
+run on the Mac, where a worker has plain process isolation. The Mac's tests cover the logic: `rust/tests/test_picwork_small.rs` (the worker and what the writer takes of its
+answer), `test_package_pictures.rs` (the job and its cache), `test_app_icons.rs` (the launcher),
+`test_sec_invariants.rs` (no decoder named in the launcher's and the Store's files), and the scenarios `z_apps`,
+`z_apps_icon`, `z_package_store`, `z_package_store_pictures`, `z_package_store_refused`,
+`z_package_store_first_visit`, `z_package_store_page_first`, `z_pictures_under_a_press`, `z_pictures_no_worker`
+and `u_update_4_packages`, where the simulated panel counts the refreshes (`display.presents`). Under the
+sandbox's real steps `T` runs only in CI's Linux job, which has a case for it (`test_sandbox_linux.rs`,
+`small_pictures_are_made_in_the_real_sandbox`: an `.ico` with BMP entries, one with a PNG entry, a picture, one
+over the side, then the job for each form and a worker the filter ends). The `.ico` reader's PNG entries are
+decoded by stb_image, as every other picture the worker decodes is (`bgimage.rs`), so `T` runs no decoder that
+`D` does not: what that job and a Scribe have to show is the reader itself and the fit. What only the
+Scribe can tell (read grimoire.log over SSH; it names no file):
+
+1. **An app's icon**: install an app that bundles an `.ico` (from the Package Store).
+   Home: the app's tile shows its built-in icon for a moment and then its own, with a refresh of the tile's icon
+   alone (no flash of the screen). The log says `package pictures: app-icon made in T ms`: send T. Close Grimoire
+   and start it again: the icon is there at the first draw, and the log has no new `package pictures` line.
+2. **Many apps**: with ten or more apps that bundle icons installed, delete `/mnt/us/grimoire/.cache/packages`
+   and start Grimoire: every icon comes, a few at a time, and the pen and taps stay quick meanwhile. Note how
+   long until the last one shows.
+3. **The Package Store** with a network: open it with `.cache/packages` deleted. Each card's icon comes after its
+   download, the cards do not flash (a download's end refreshes nothing by itself; an icon is one refresh of its
+   own place), and a tap on a card opens its page at once while icons are still coming, with its screenshot
+   before the rest of the list's icons. Leave the Store open over a minute's change: the clock follows, with a
+   refresh of the clock alone. On
+   a package's page the icon and each screenshot come a moment after the page; send the `screenshot made in T ms`
+   lines (a Scribe page's screenshot is 4.6 MP) and `grep VmRSS /proc/$(pidof grimoire)/status` before and after
+   paging through a package's screenshots. Leave the Store and open it again: the pictures are there at once,
+   with no new `made` line.
+4. **The sandbox**: the first `package pictures` job of a start is followed by `work: sandboxed (uid 62001, ...)`
+   and never by `E sigsys`, `pictures wait` or `nothing made (no sandboxed worker can be had)`. If one of those
+   shows, send the line: the launcher and the Store must then show their glyphs, and nothing else changes.
+5. **Refused**: put a text file renamed `icon.ico` in place of an installed app's icon (over USB): after a start
+   the tile keeps its built-in icon and the log says `app-icon has no picture (refused), marked` once; a second
+   start makes no new line.
+6. **The cache**: `du -sh /mnt/us/grimoire/.cache/packages/icons /mnt/us/grimoire/.cache/packages/shots` after the
+   checks above (an icon of 64 x 64 px is about 4 kB, a Scribe page's screenshot 4.6 MB; screenshots are held to
+   32 files or 48 MiB). Remove an app: its icon's two files are gone from `icons/`.
+
+## 2.3, Empty trash (issue #330): device check
+
+Not run on a Scribe. The Mac's tests cover the rules: `rust/tests/test_empty_trash.rs` (exactly the entries named go
+and nothing outside the trash, links go as links, an entry a restore holds stays, an entry that comes meanwhile stays,
+a run cut short, names that are not the trash's own, the times), `browser.rs`'s unit tests and the scenarios
+`files_44_empty_trash` to `files_48_empty_trash_pl_fit` (docs/DESIGN.md, Files: Empty trash). What only the Scribe can
+tell (read grimoire.log over SSH; it names no file):
+
+1. **Before**: a trash of a few hundred entries (delete pages of a scratch notebook in its Pages view, or notebooks
+   you no longer need). Note `ls /mnt/us/grimoire/trash | wc -l`, `du -sk /mnt/us/grimoire/trash`, and the free space
+   Settings > System > About says.
+2. **The chip and the question**: Files > Trash. Empty trash shows at the path bar's right once the rows have their
+   sizes: note how long after the place opened. Tap it: "Empty the trash?" says how many entries (the `ls` count) and
+   their size (close to the `du` figure: `du` counts blocks).
+3. **Empty trash**: its Empty trash. "Emptying the trash..." shows while it works and the pen stays quick; note the time
+   from the tap to the toast ("Deleted N entries, freed X."), and send grimoire.log's `bg: the trash's emptying: ...`
+   lines (one a run, each run at most 2 s). The place says "The trash is empty."; `ls -a /mnt/us/grimoire/trash` shows
+   nothing (no `.grimoire-emptying`), and `/mnt/us/grimoire/.cache/trash-emptied` is gone (it stays only after a job
+   Grimoire's exit left to finish, until the next Empty trash). The log has no
+   `files: the storage keeps no advisory locks` line (if it has, send it).
+4. **The free space**: Settings > System > About right after: the free space grew by about the toast's figure (the
+   storage rounds each file up to its blocks, so About may show a little more).

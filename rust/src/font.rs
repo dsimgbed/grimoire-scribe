@@ -295,6 +295,9 @@ struct State {
     own_sets: usize,
     /// the one buffer custom faces' outlines are read into (256 KB, there from the first custom glyph on)
     own_out: Option<Outliner>,
+    /// the largest an icon is drawn, each way, in pixels (font_with_icon_side_max; i32::MAX: as large as
+    /// its rectangle)
+    icon_side_max: i32,
 }
 
 impl State {
@@ -316,6 +319,7 @@ impl State {
             own_drawn: 0,
             own_sets: 0,
             own_out: None,
+            icon_side_max: i32::MAX,
         }
     }
 }
@@ -789,7 +793,9 @@ fn make_pixel_glyph(st: &State, ttf: usize, k: i32, cp: u32) -> (Vec<u8>, i32, i
 
 /// The cache slot of the glyph, made on first use.
 fn glyph_get(st: &mut State, ttf: usize, px: f32, cp: u32) -> usize {
-    let size4 = if k_unit(ttf) != 0 { -pixel_k(st, ttf, px) } else { (px * 4.0).round_ties_even() as i32 };
+    // (an outline face's size in quarter pixels, never under nothing: a negative number here is a pixel face's,
+    // below, and a text drawn at a size under nothing has no glyphs to show)
+    let size4 = if k_unit(ttf) != 0 { -pixel_k(st, ttf, px) } else { (px.max(0.0) * 4.0).round_ties_even() as i32 };
     let hsh = cp.wrapping_mul(2654435761) ^ (size4 as u32).wrapping_mul(40503) ^ (ttf as u32).wrapping_mul(977);
     for probe in 0..16u32 {
         let slot = (hsh.wrapping_add(probe) % CACHE_SLOTS as u32) as usize;
@@ -1194,9 +1200,21 @@ fn missing_box(st: &State, px: f32) -> (f32, Rect, i32) {
     (adv, Rect { x: inset, y: -h, w: (adv.round_ties_even() as i32 - 2 * inset).max(1), h }, t)
 }
 
+/// One character of a text as `layout` measures it: what it adds to the pen, so that a part of the text can be
+/// measured again by adding the same numbers in the same order (`Word`), without laying it out again.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// a character that takes no room: the kerning goes on from the character before it
+    Unseen,
+    /// the box drawn for a character no face has: its advance; nothing is kerned against it
+    Boxed(f32),
+    /// a glyph: the kerning added before it when it follows a character of its face, and its advance
+    Glyph(Option<f32>, f32),
+}
+
 /// Lays out (and with a canvas, draws) the text from s[from] up to s[end] (None: its terminator).
 /// Measuring (no canvas) reads the advances straight from the font: no glyph is rendered or cached
-/// for it.
+/// for it. With `steps`, each character's end and what it adds to the pen are kept there.
 #[allow(clippy::too_many_arguments)]
 fn layout(
     st: &mut State,
@@ -1209,6 +1227,7 @@ fn layout(
     from: usize,
     end: Option<usize>,
     gray: u8,
+    mut steps: Option<&mut Vec<(usize, Step)>>,
 ) -> i32 {
     if !st.ready {
         return 0;
@@ -1236,7 +1255,12 @@ fn layout(
         // as it is drawn.
         if !has {
             match missing_as(cp) {
-                Missing::Nothing => continue,
+                Missing::Nothing => {
+                    if let Some(v) = steps.as_deref_mut() {
+                        v.push((i, Step::Unseen));
+                    }
+                    continue;
+                }
                 Missing::Space => {
                     cp = 0x20;
                     (ttf, gpx, _) = pick_face(st, m, px, fpx, cp);
@@ -1248,6 +1272,9 @@ fn layout(
                         canvas_rect_outline(cv, r, t, gray);
                     }
                     pen += adv;
+                    if let Some(v) = steps.as_deref_mut() {
+                        v.push((i, Step::Boxed(adv)));
+                    }
                     prev = 0;
                     prev_ttf = -1;
                     continue;
@@ -1255,8 +1282,11 @@ fn layout(
             }
         }
         // (kerning is stb's, inside one embedded face; a custom font has none)
+        let mut kern = None;
         if prev != 0 && prev_ttf == ttf as i32 && ttf < TTF_COUNT {
-            pen += units_to_px(st, ttf, gpx, kern_advance(&st.font[ttf], prev, cp));
+            let k = units_to_px(st, ttf, gpx, kern_advance(&st.font[ttf], prev, cp));
+            pen += k;
+            kern = Some(k);
         }
         let advance;
         if let Some(cv) = c.as_deref_mut() {
@@ -1281,7 +1311,11 @@ fn layout(
         } else {
             advance = face_advance(st, ttf, cp);
         }
-        pen += units_to_px(st, ttf, gpx, advance) + bold as f32;
+        let step = units_to_px(st, ttf, gpx, advance) + bold as f32;
+        pen += step;
+        if let Some(v) = steps.as_deref_mut() {
+            v.push((i, Step::Glyph(kern, step)));
+        }
         prev = cp;
         prev_ttf = ttf as i32;
     }
@@ -1290,7 +1324,7 @@ fn layout(
 
 /// The width of s[from..end] (end: None, its terminator) at px, drawing nothing.
 fn measure_n(f: FontFace, px: f32, s: &[u8], from: usize, end: Option<usize>) -> i32 {
-    with(|st| layout(st, None, f, px, 0, 0, s, from, end, 0))
+    with(|st| layout(st, None, f, px, 0, 0, s, from, end, 0, None))
 }
 
 fn measure(f: FontFace, px: f32, s: &[u8]) -> i32 {
@@ -1299,7 +1333,7 @@ fn measure(f: FontFace, px: f32, s: &[u8]) -> i32 {
 
 #[allow(clippy::too_many_arguments)]
 fn draw(c: &mut Canvas, f: FontFace, px: f32, x: i32, baseline_y: i32, s: &[u8], from: usize, end: Option<usize>, gray: u8) -> i32 {
-    with(|st| layout(st, Some(c), f, px, x, baseline_y, s, from, end, gray))
+    with(|st| layout(st, Some(c), f, px, x, baseline_y, s, from, end, gray, None))
 }
 
 /// Draws UTF-8 text with its baseline at y. Returns advance width in px.
@@ -1415,6 +1449,15 @@ pub fn font_set_overflow_hook(hook: Option<FontOverflowHook>) {
     with(|st| st.overflow = hook);
 }
 
+/// f run with no overflow hook, and the hook as it was again after it: for text that is not Grimoire's own (a
+/// package's, kithost.rs), which no translation's fit check has anything to say about.
+pub fn font_without_overflow_hook<R>(f: impl FnOnce() -> R) -> R {
+    let was = with(|st| st.overflow.take());
+    let r = f();
+    with(|st| st.overflow = was);
+    r
+}
+
 /// Tells the overflow hook, if there is one, outside the state's borrow: the hook may measure.
 fn overflow(utf8: &str, need: i32, have: i32) {
     if let Some(hook) = with(|st| st.overflow) {
@@ -1504,16 +1547,6 @@ fn skip_spaces(t: &[u8], mut s: usize) -> usize {
     s
 }
 
-fn next_char(t: &[u8], mut s: usize) -> usize {
-    if at(t, s) != 0 {
-        s += 1;
-    }
-    while (at(t, s) & 0xC0) == 0x80 {
-        s += 1;
-    }
-    s
-}
-
 /// True for a character Japanese breaks lines between: kana, kanji, CJK punctuation and fullwidth
 /// forms. (Latin words, including accented ones, must stay whole.) about.rs breaks a version's notes
 /// there too.
@@ -1521,13 +1554,111 @@ pub(crate) fn cjk(cp: u32) -> bool {
     (0x2E80..=0x9FFF).contains(&cp) || (0xF900..=0xFAFF).contains(&cp) || (0xFE30..=0xFE4F).contains(&cp) || (0xFF00..=0xFFEF).contains(&cp)
 }
 
-fn has_cjk(t: &[u8], mut s: usize, e: usize) -> bool {
+/// Where the last CJK character of t[s..e] starts, if it has one: a part of it from a character at or before
+/// there has a CJK character, a part from after it has none.
+fn last_cjk(t: &[u8], mut s: usize, e: usize) -> Option<usize> {
+    let mut last = None;
     while s < e {
+        let at = s;
         if cjk(utf8_next(t, &mut s)) {
-            return true;
+            last = Some(at);
         }
     }
-    false
+    last
+}
+
+/// A word wider than its line, laid out once: each of its characters' steps (`Step`), from which where each of its
+/// lines ends and how wide the rest of it is from a line are summed as `layout` sums them, the same numbers in the
+/// same order, so the widths are the ones measuring the text again gives.
+struct Word {
+    steps: Vec<(usize, Step)>,
+    /// every kerning and advance in it is 0 or more: a part of the word is never narrower than a part of that part
+    rising: bool,
+}
+
+impl Word {
+    /// t[s..e], a word of at least one character.
+    fn new(f: FontFace, px: f32, t: &[u8], s: usize, e: usize) -> Word {
+        let mut steps = Vec::new();
+        with(|st| layout(st, None, f, px, 0, 0, t, s, Some(e), 0, Some(&mut steps)));
+        if steps.is_empty() {
+            // (no font is ready: everything measures 0)
+            let mut i = s;
+            while i < e {
+                utf8_next(t, &mut i);
+                steps.push((i, Step::Glyph(None, 0.0)));
+            }
+        }
+        let rising = steps.iter().all(|&(_, step)| match step {
+            Step::Unseen => true,
+            Step::Boxed(a) => a >= 0.0,
+            Step::Glyph(k, a) => k.unwrap_or(0.0) >= 0.0 && a >= 0.0,
+        });
+        Word { steps, rising }
+    }
+
+    /// The pen after a character's step, as `layout` moves it; `first` while no character that takes room has come
+    /// yet in the part measured (the first is kerned against nothing).
+    fn on(pen: f32, first: &mut bool, step: Step) -> f32 {
+        match step {
+            Step::Unseen => pen,
+            Step::Boxed(a) => {
+                *first = false;
+                pen + a
+            }
+            Step::Glyph(k, a) => {
+                let pen = match k {
+                    Some(k) if !*first => pen + k,
+                    _ => pen,
+                };
+                *first = false;
+                pen + a
+            }
+        }
+    }
+
+    /// The width of the word from its character `k` to its end.
+    fn width(&self, k: usize) -> i32 {
+        let (mut pen, mut first) = (0.0f32, true);
+        for &(_, step) in &self.steps[k..] {
+            pen = Self::on(pen, &mut first, step);
+        }
+        pen.round_ties_even() as i32
+    }
+
+    /// Whether the word from its character `k` to its end is wider than `w`. In a rising word the sum stops at the
+    /// first character that takes it past `w`, since nothing after can bring it back.
+    fn wider(&self, k: usize, w: i32) -> bool {
+        if !self.rising {
+            return self.width(k) > w;
+        }
+        let (mut pen, mut first) = (0.0f32, true);
+        for &(_, step) in &self.steps[k..] {
+            pen = Self::on(pen, &mut first, step);
+            if pen.round_ties_even() as i32 > w {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Where a line of the word from its character `k` ends: after as many characters as fit `w`, one at least (the
+    /// character after the last on it).
+    fn line_end(&self, k: usize, w: i32) -> usize {
+        let mut first = true;
+        let mut pen = Self::on(0.0, &mut first, self.steps[k].1);
+        let mut j = k + 1;
+        while j < self.steps.len() {
+            let mut then = first;
+            let next = Self::on(pen, &mut then, self.steps[j].1);
+            if next.round_ties_even() as i32 > w {
+                break;
+            }
+            (pen, first) = (next, then);
+            j += 1;
+        }
+        j
+    }
 }
 
 /// As many whole words on each line as fit w; a word wider than w on its own is broken between its
@@ -1540,41 +1671,65 @@ fn wrap_greedy(f: FontFace, px: f32, t: &[u8], w: i32, out: &mut [Span], max: us
     let mut s = skip_spaces(t, 0);
     while at(t, s) != 0 {
         let mut fits: Option<usize> = None; // the end of the longest run of words that fits
+        let mut first_w = 0; // the width of the line's first word, when it alone does not fit
         let mut e = s;
         while at(t, skip_spaces(t, e)) != 0 {
             let mut we = skip_spaces(t, e);
             while at(t, we) != 0 && at(t, we) != b' ' {
                 we += 1;
             }
-            if measure_n(f, px, t, s, Some(we)) > w {
+            let lw = measure_n(f, px, t, s, Some(we));
+            if lw > w {
+                first_w = lw;
                 break;
             }
             fits = Some(we);
             e = we;
         }
-        let fits = match fits {
-            Some(x) => x,
-            None => {
-                let mut we = s;
-                while at(t, we) != 0 && at(t, we) != b' ' {
-                    we += 1;
-                }
-                let ww = measure_n(f, px, t, s, Some(we));
-                if ww > *broken && !has_cjk(t, s, we) {
+        if let Some(fits) = fits {
+            if n < max {
+                out[n] = Span { s, e: fits };
+            }
+            n += 1;
+            s = skip_spaces(t, fits);
+            continue;
+        }
+        // A word wider than the line on its own is laid out once (`Word`) and broken between its characters into
+        // lines of as many as fit, one at least, until the rest of it fits a line, where the words after it go on.
+        // *broken takes the width of the word, or of the rest of it from one of its lines, without a CJK character.
+        let mut we = s;
+        while at(t, we) != 0 && at(t, we) != b' ' {
+            we += 1;
+        }
+        let word = Word::new(f, px, t, s, we);
+        let cjk_at = last_cjk(t, s, we);
+        let (mut k, mut ls, mut rest_w) = (0, s, Some(first_w));
+        // (in a rising word the rest from a later line is never wider: the first rest without CJK is the widest)
+        let mut reported = false;
+        loop {
+            if !cjk_at.is_some_and(|c| c >= ls) && !(word.rising && reported) {
+                let ww = rest_w.unwrap_or_else(|| word.width(k));
+                if ww > *broken {
                     *broken = ww;
                 }
-                let mut fits = next_char(t, s);
-                while at(t, fits) != 0 && at(t, fits) != b' ' && measure_n(f, px, t, s, Some(next_char(t, fits))) <= w {
-                    fits = next_char(t, fits);
-                }
-                fits
+                reported = true;
             }
-        };
-        if n < max {
-            out[n] = Span { s, e: fits };
+            let j = word.line_end(k, w);
+            let le = word.steps[j - 1].0;
+            if n < max {
+                out[n] = Span { s: ls, e: le };
+            }
+            n += 1;
+            if j == word.steps.len() {
+                s = skip_spaces(t, le);
+                break;
+            }
+            (k, ls, rest_w) = (j, le, None);
+            if !word.wider(k, w) {
+                s = ls;
+                break;
+            }
         }
-        n += 1;
-        s = skip_spaces(t, fits);
     }
     n
 }
@@ -1767,11 +1922,31 @@ pub fn font_fit_px(f: FontFace, px: f32, min_px: f32, utf8: &str, maxw: i32) -> 
     lo
 }
 
+/// f run with no icon drawn larger than `side` pixels each way, and the size as it was again after it. An icon
+/// whose rectangle is larger is drawn at that size in the middle of the rectangle (font_draw_icon). For a
+/// caller that draws rectangles of someone else's choosing and shows an icon in each, whatever its size:
+/// outside such a run, the icon of a rectangle so large that its glyph would be past the greatest size
+/// (GLYPH_SIDE_MAX) is not drawn.
+pub fn font_with_icon_side_max<R>(side: i32, f: impl FnOnce() -> R) -> R {
+    let was = with(|st| std::mem::replace(&mut st.icon_side_max, side.max(1)));
+    let r = f();
+    with(|st| st.icon_side_max = was);
+    r
+}
+
 /// Draws one glyph (e.g. a Nerd Font icon code point) scaled so its ink box fits r, centered.
 pub fn font_draw_icon(c: &mut Canvas, f: FontFace, cp: u32, r: Rect, gray: u8) {
     if !with(|st| st.ready) || rect_is_empty(r) {
         return;
     }
+    // (no larger than the caller's largest, in the middle of r: font_with_icon_side_max)
+    let side = with(|st| st.icon_side_max);
+    let r = if r.w > side || r.h > side {
+        let (w, h) = (r.w.min(side), r.h.min(side));
+        Rect { x: r.x + (r.w - w) / 2, y: r.y + (r.h - h) / 2, w, h }
+    } else {
+        r
+    };
     // Icons are Terminess Nerd Font glyphs in every theme.
     let ttf = if f == FontFace::Bold || f == FontFace::FixedBold { TTF_TERM_BOLD } else { TTF_TERM };
     with(|st| {
@@ -1809,6 +1984,62 @@ mod tests {
     }
     fn hear(text: &str, need: i32, have: i32) {
         SEEN.with(|s| s.borrow_mut().push((text.to_string(), need, have)));
+    }
+
+    // font_with_icon_side_max: within it an icon in a rectangle larger than the size is the icon of a square
+    // of that size in the rectangle's middle, pixel for pixel; one in a smaller rectangle is as ever; and after
+    // it an icon is as large as its rectangle again.
+    #[test]
+    fn an_icon_is_no_larger_than_the_callers_largest() {
+        up();
+        let cp = 0xF0493; // md-cog
+        let icon = |r: Rect, side: Option<i32>| {
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, 900, 900), 0);
+            match side {
+                Some(side) => font_with_icon_side_max(side, || font_draw_icon(&mut c, FontFace::Regular, cp, r, 0)),
+                None => font_draw_icon(&mut c, FontFace::Regular, cp, r, 0),
+            }
+            c.px
+        };
+        let large = Rect { x: 50, y: 100, w: 800, h: 700 };
+        let middle = Rect { x: 50 + (800 - 200) / 2, y: 100 + (700 - 200) / 2, w: 200, h: 200 };
+        let small = Rect { x: 300, y: 300, w: 120, h: 90 };
+        assert!(icon(large, Some(200)) == icon(middle, None));
+        assert!(icon(large, Some(200)) != icon(large, None));
+        assert!(icon(small, Some(200)) == icon(small, None), "a smaller icon is drawn as ever");
+        assert!(icon(Rect { x: 0, y: 0, w: 2_000_000, h: 2_000_000 }, Some(200)) == icon(Rect { x: 999_900, y: 999_900, w: 200, h: 200 }, None));
+        // (one way larger: the size is each way's)
+        assert!(icon(Rect { x: 50, y: 100, w: 800, h: 90 }, Some(200)) == icon(Rect { x: 350, y: 100, w: 200, h: 90 }, None));
+        // The size is the one before again after the run, also when runs are inside one another.
+        let nested = font_with_icon_side_max(300, || {
+            let inner = font_with_icon_side_max(200, || icon(large, None));
+            (inner, icon(large, None))
+        });
+        assert!(nested.0 == icon(middle, None));
+        assert!(nested.1 == icon(Rect { x: 50 + 250, y: 100 + 200, w: 300, h: 300 }, None));
+        assert!(icon(large, None) != nested.1, "after the run an icon is as large as its rectangle");
+    }
+
+    // An outline face at a size under nothing has no glyphs to show: the text draws nothing, in every face of
+    // Classic, at every such size a caller reaches that works a label's size out from its rectangle's height
+    // (globalui.rs's chip and select, ui.rs's button: a rectangle a few pixels high, or one whose height is far
+    // under nothing).
+    #[test]
+    fn an_outline_face_at_a_size_under_nothing_draws_nothing() {
+        up();
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 600, 200), 0);
+        for f in [FontFace::Regular, FontFace::Bold, FontFace::Title, FontFace::Caps, FontFace::Fixed, FontFace::FixedBold] {
+            for px in [-0.25, -0.46, -1.0, -30.0, -60_000.0, -80_000.0, 0.0] {
+                font_draw(&mut c, f, px, 20, 120, "Label 12:34", 0);
+                font_draw_centered(&mut c, f, px, Rect { x: 0, y: 0, w: 600, h: 200 }, "Label 12:34", 0);
+                assert!(c.px.iter().all(|p| *p == 255), "{f:?} at {px}");
+            }
+            font_draw(&mut c, f, 30.0, 20, 120, "Label 12:34", 0);
+            assert!(c.px.iter().any(|p| *p != 255), "{f:?} at 30 px draws");
+            c.px.fill(255);
+        }
     }
 
     // ---- a glyph's bitmap has a greatest size (GLYPH_SIDE_MAX, CACHE_BYTES_MAX) ----
@@ -2286,6 +2517,121 @@ mod tests {
         // text that fits is one line; nothing but spaces is none
         assert_eq!(font_wrap_lines(FontFace::Regular, 34.0, text, 10000, Some(&mut widest)), 1);
         assert_eq!(font_wrap_lines(FontFace::Regular, 34.0, "   ", 10000, None), 0);
+    }
+
+    fn next_char(t: &[u8], mut s: usize) -> usize {
+        if at(t, s) != 0 {
+            s += 1;
+        }
+        while (at(t, s) & 0xC0) == 0x80 {
+            s += 1;
+        }
+        s
+    }
+
+    /// The lines of wrap_greedy as measuring each line from its start gives them: a word wider than the line
+    /// measured again from each of its lines, and the characters of each line measured one more at a time.
+    fn wrap_greedy_measuring_each_line(f: FontFace, px: f32, t: &[u8], w: i32, out: &mut [Span], max: usize, broken: &mut i32) -> usize {
+        let has_cjk = |mut s: usize, e: usize| {
+            while s < e {
+                if cjk(utf8_next(t, &mut s)) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut n = 0;
+        *broken = 0;
+        let mut s = skip_spaces(t, 0);
+        while at(t, s) != 0 {
+            let mut fits: Option<usize> = None;
+            let mut e = s;
+            while at(t, skip_spaces(t, e)) != 0 {
+                let mut we = skip_spaces(t, e);
+                while at(t, we) != 0 && at(t, we) != b' ' {
+                    we += 1;
+                }
+                if measure_n(f, px, t, s, Some(we)) > w {
+                    break;
+                }
+                fits = Some(we);
+                e = we;
+            }
+            let fits = match fits {
+                Some(x) => x,
+                None => {
+                    let mut we = s;
+                    while at(t, we) != 0 && at(t, we) != b' ' {
+                        we += 1;
+                    }
+                    let ww = measure_n(f, px, t, s, Some(we));
+                    if ww > *broken && !has_cjk(s, we) {
+                        *broken = ww;
+                    }
+                    let mut fits = next_char(t, s);
+                    while at(t, fits) != 0 && at(t, fits) != b' ' && measure_n(f, px, t, s, Some(next_char(t, fits))) <= w {
+                        fits = next_char(t, fits);
+                    }
+                    fits
+                }
+            };
+            if n < max {
+                out[n] = Span { s, e: fits };
+            }
+            n += 1;
+            s = skip_spaces(t, fits);
+        }
+        n
+    }
+
+    // A word wider than its line is laid out once and its lines summed from that: the lines, their count and the
+    // width the overflow report hears are the ones measuring each line again gives, in every face and size, both
+    // themes and each family, for words of kerned pairs, CJK, marks, controls, boxes and spaces of every kind.
+    #[test]
+    fn a_long_word_is_broken_where_measuring_each_line_again_breaks_it() {
+        up();
+        let words = [
+            "i".repeat(300),
+            "W".repeat(120),
+            "AVAVAWAYATAVTo".repeat(12),
+            format!("\u{6f22}\u{5b57}{}", "abcdefghij".repeat(12)),
+            format!("{}\u{3072}\u{3089}", "abcdefghij".repeat(12)),
+            "e\u{301}\u{200b}\u{200d}x\u{202e}".repeat(30),
+            // (two private-use characters, at the areas' bounds, and a symbol no face has)
+            format!("a{}b{}\t\u{3000}\u{a0}c\u{1d11e}", char::from_u32(0x10FFFD).unwrap(), char::from_u32(0xE000).unwrap()).repeat(20),
+            "\u{1f600}\u{fffd}\u{0}z".repeat(25),
+            "\u{3072}\u{3089}\u{304c}\u{306a}\u{30ab}\u{30bf}".repeat(20),
+        ];
+        let texts: Vec<String> = words
+            .iter()
+            .flat_map(|wd| [wd.clone(), format!("a {wd} b c"), format!("one two {wd}  {wd} three"), format!(" {wd} ")])
+            .chain(["Wide, no margin".to_string(), "x".to_string(), String::new()])
+            .collect();
+        let looks = [(UiTheme::Gothic, 0), (UiTheme::Classic, 0), (UiTheme::Classic, 1), (UiTheme::Classic, 2), (UiTheme::Classic, 3)];
+        let faces = [(FontFace::Regular, 34.0), (FontFace::Bold, 44.0), (FontFace::Title, 70.0), (FontFace::Fixed, 34.0), (FontFace::Caps, 30.0)];
+        let mut cases = 0;
+        for (theme, family) in looks {
+            ui_set_theme(theme);
+            font_set_family(family);
+            for (f, px) in faces {
+                for text in &texts {
+                    let t = cstr(text).as_bytes();
+                    for w in [-3, 0, 1, 5, 17, 40, 77, 150, 301, 1000] {
+                        let (mut a, mut b) = ([Span::default(); WRAP_MAX], [Span::default(); WRAP_MAX]);
+                        let (mut ba, mut bb) = (-1, -1);
+                        let na = wrap_greedy(f, px, t, w, &mut a, WRAP_MAX, &mut ba);
+                        let nb = wrap_greedy_measuring_each_line(f, px, t, w, &mut b, WRAP_MAX, &mut bb);
+                        assert_eq!((na, ba), (nb, bb), "{theme:?} {family} {f:?} {px} w {w}: {text:?}");
+                        let kept = na.min(WRAP_MAX);
+                        assert!(a[..kept].iter().zip(&b[..kept]).all(|(x, y)| (x.s, x.e) == (y.s, y.e)), "{theme:?} {family} {f:?} w {w}: {text:?}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 5 * 39 * 10);
+        font_set_family(0);
+        ui_set_theme(UiTheme::Classic);
     }
 
     #[test]

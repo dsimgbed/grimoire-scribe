@@ -191,7 +191,7 @@ U+2E2C
 # the replacement character
 U+FFFD
 
-# Icons: 86 code points
+# Icons: 88 code points
 # Icons: the app's icons (rust/src/ui.rs, the icon table)
 U+F064F  # md-lead_pencil: the Pencil tool
 U+F0CB6  # md-pencil_outline: the Mechanical pencil tool
@@ -230,15 +230,16 @@ U+F0652  # md-marker: the Highlighter tool
 U+F00E2  # md-broom: clearing a page
 U+F00DF  # md-brightness_6: the front light
 U+F0301  # md-invert_colors: inverting the screen
-U+F0D13  # md-fountain_pen_tip: the Fountain pen tool
-U+F0F49  # md-draw: the Fineliner tool
+U+F0D12  # md-fountain_pen: the Fountain pen tool (the whole pen)
+U+F0D13  # md-fountain_pen_tip: the Calligraphy tool (the nib; the Fountain pen's until #355)
+U+F0F49  # md-draw: the Ink pen tool (the Fineliner through 2.2)
 U+F0648  # md-grease_pencil: the Marker tool
 U+F0143  # md-chevron_up: moving up
 U+F0140  # md-chevron_down: moving down
 U+F075A  # md-music: music
 U+F011A  # md-castle: the Gothic style
 U+F00B5  # md-blur: the Charcoal tool
-U+F06D3  # md-feather: the Calligraphy tool
+U+F06D3  # md-feather: the C tree's Calligraphy tool (src/ui.c; the Rust tree's until #355)
 U+F05CA  # md-translate: Language
 U+F0403  # md-pin: pinning
 U+F0570  # md-view_grid: the page grid

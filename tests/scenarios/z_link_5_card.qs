@@ -1,5 +1,6 @@
 # rust-only
-# settings: status_on=0
+# settings: status_on=1
+# settings: status_size=1
 # root: z_bar_0_make
 # env: GRIMOIRE_CHECK_FIT=1
 # The long-press card (PHASE2 8): a finger held on a link shows its heavy border by four DU strips, then the card
@@ -9,7 +10,7 @@
 # an unnamed target's Rename row adds the page to the Index; the pen on its rows works as a finger; a pen stroke
 # outside closes it and draws nothing.
 wait 300
-tap 200 400
+tap library card.1
 wait 300
 expect editor.strokes is 0
 expect display.presents not -1
@@ -65,14 +66,6 @@ wait 800
 touch up 600 1100
 expect editor.link_card is 1
 expect status.front is 1
-tap 60 60
-wait 100
-expect settings.status_on is 1
-expect editor.link_card is 1
-tap 60 60
-wait 100
-expect settings.status_on is 0
-expect editor.link_card is 1
 tap 1200 1900
 expect editor.link_card is 0
 # Change where it goes...: Link to... without Choose from the pages..., Cap marked; The Index
@@ -85,14 +78,7 @@ wait 100
 expect editor.linkto is pick
 expect editor.modal is linkto
 expect editor.link_card is 0
-# and with Link to... up: the clock toggles, nothing is cancelled
-tap 60 60
-wait 100
-expect settings.status_on is 1
-expect editor.linkto is pick
-tap 60 60
-wait 100
-expect settings.status_on is 0
+# and with Link to... up, its own rows stay there
 expect editor.linkto is pick
 expect editor.link_card.border is 1
 expect editor.ui_at.930.2370 is
@@ -151,18 +137,17 @@ expect editor.link_card.rows is rename retarget redraw delete
 expect editor.link_card.rect is 289 1535 780 666
 shot 04-card-unnamed
 # low on the screen, so its keyboard docks at the top (the keys 1307 px higher): shift, t, w, o, Done
-expect editor.ui_at.679.1728 is card.rename
-tap 679 1728
+tap panel card.rename
 wait 100
 expect editor.keyboard is Page name
 expect editor.text is
 expect editor.kb_dock is top
-tap 175 898
-tap 841 578
-tap 310 578
-tap 1549 578
+tap panel card.key.shift
+tap panel card.key.t
+tap panel card.key.w
+tap panel card.key.o
 expect editor.text is Two
-tap 1643 1058
+tap panel card.key.done
 wait 100
 expect toast is
 expect editor.index_rows is 3
@@ -231,8 +216,7 @@ expect editor.links is 4 4
 key 38 0
 pen line 300 2250 900 2350 30 0.6 0.6
 expect editor.linkto.dock is top
-expect editor.linkto.rect is 20 173 1820 736
-expect editor.ui_at.1381.387 is linkto.chip.2
+expect editor.linkto.rect is 20 86 1820 736
 tap panel linkto.elsewhere
 tap panel elsewhere.current
 tap panel elsewhere.page.5

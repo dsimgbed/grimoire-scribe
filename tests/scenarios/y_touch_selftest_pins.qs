@@ -4,17 +4,20 @@
 # to fit: Undo, Redo and the pinned pens are found where they are drawn. A legacy four-pin
 # setting loads only its first three pins.
 # settings: mirror_pdf=0
-# settings: panel_tools=highlighter,fineliner,marker,charcoal
+# settings: panel_tools=highlighter,inkpen,marker,charcoal
+# settings: current_tool=0
+# settings: draw_tool=0
 wait 300
-tap 965 95
+tap library add
+tap library add.new-notebook
 wait 100
 tap 510 460
 tap 1564 2254
 wait 400
 expect screen is editor
-expect editor.pins is highlighter,fineliner,marker
+expect editor.pins is highlighter,inkpen,marker
 expect editor.panel_button is 100
-expect editor.panel_rect is 1704 220 128 2166
+expect editor.panel_rect is 1704 220 128 2058
 pen line 300 700 1300 720 20 0.6 0.6
 tap panel undo
 expect editor.strokes is 0
@@ -27,17 +30,17 @@ expect editor.tool is eraser
 pentap panel tool:marker
 wait 200
 expect editor.tool is marker
-# sideways: the Widgets button leaves 88 px buttons with three pins.
+# sideways: three pens pinned leave 93 px buttons.
 rotate 1
 wait 400
-expect editor.panel_button is 88
+expect editor.panel_button is 93
 expect editor.panel_fits is 0
 pen line 300 700 1300 720 20 0.6 0.6
 tap panel undo
 expect editor.strokes is 0
-pentap panel tool:fineliner
+pentap panel tool:inkpen
 wait 200
-expect editor.tool is fineliner
+expect editor.tool is inkpen
 pentap panel tool-picker
 wait 200
 expect editor.tool is pencil

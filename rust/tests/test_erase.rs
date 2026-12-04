@@ -45,9 +45,12 @@ fn tp(v: [f32; 13]) -> ToolParams {
     p
 }
 
+// The tools of the recorded renders: those of 1.1 to 2.2 (the Ink pen of 2.3 draws the fineliner's look).
+const LEGACY_TOOLS: usize = 10;
+
 // Profiles used to record the 1.1 erase renders. A stroke stores these values; current pen
 // defaults may change, but these profiles and the recorded CRCs must stay frozen.
-fn k_legacy_params() -> [ToolParams; TOOL_COUNT] {
+fn k_legacy_params() -> [ToolParams; LEGACY_TOOLS] {
     [
         tp([0.20, 0.45, 0.30, 0.95, 0.03, 0.85, 1.25, 15.0, 60.0, 1.6, 0.45, 0.65, 0.10]),
         tp([0.26, 0.36, 0.38, 0.85, 0.03, 0.80, 1.10, 25.0, 70.0, 0.35, 0.10, 0.50, 0.15]),
@@ -605,8 +608,10 @@ fn white_textures_are_deterministic() {
             stroke_free(draw_live(&mut live, Some(&paper), &pg.strokes[i], None));
         }
         let w = white(ToolKind(t), 100.0, 330.0, 800.0, 420.0, 60.0, 0.6, 1.0, 30.0, 25.0, 0x00C0FFEE + t as u32);
-        check!(stroke_render_tool(&w) == ToolKind(t));
-        check!(w.seed >> 24 == if ToolKind(t) == TOOL_ERASER { 0 } else { t as u32 + 1 });
+        // (white ink with the Ink pen has the fineliner's texture, the look it draws with)
+        let tex = if ToolKind(t) == TOOL_INK_PEN { TOOL_FINELINER } else { ToolKind(t) };
+        check!(stroke_render_tool(&w) == tex);
+        check!(w.seed >> 24 == if tex == TOOL_ERASER { 0 } else { tex.0 as u32 + 1 });
         let mut restored = false;
         stroke_free(draw_live(&mut live, Some(&paper), &w, Some(&mut restored)));
         check!(restored);
@@ -953,8 +958,14 @@ fn compaction_drops_only_what_changes_nothing() {
 // The compaction rule the slow way: in stroke order, ink first, then erase strokes, a stroke on the
 // page is marked when the page and its ink layer, drawn whole without it and the strokes marked
 // before it, are what they are without those alone. Only ink a later erase stroke's bbox reaches
-// is a candidate.
+// is a candidate. Under both Ink edges settings (2.3, #320): a stroke is marked only when that holds
+// under each.
 fn droppable_slowly(p: &Page, drop: &mut [bool]) -> i32 {
+    droppable_slowly_under(p, drop, &[InkEdges::Smooth, InkEdges::Solid])
+}
+
+// The same, under the settings given.
+fn droppable_slowly_under(p: &Page, drop: &mut [bool], edges: &[InkEdges]) -> i32 {
     let mut n = 0;
     let mut any = false;
     for i in 0..p.strokes.len() {
@@ -965,15 +976,23 @@ fn droppable_slowly(p: &Page, drop: &mut [bool]) -> i32 {
         return 0;
     }
     let all = Rect { x: 0, y: 0, w: p.w, h: p.h };
-    // the page and its ink layer, without the marked strokes / and stroke i
-    let mut with = [Canvas::default(), Canvas::default()];
+    // per setting, the page and its ink layer, without the marked strokes / and stroke i
+    let mut with: Vec<[Canvas; 2]> = Vec::new();
     let mut without = [Canvas::default(), Canvas::default()];
     for l in 0..2 {
-        canvas_init(&mut with[l], p.w, p.h);
         canvas_init(&mut without[l], p.w, p.h);
     }
-    page_render(&mut with[0], p, all, DPI);
-    page_render_layers(&mut with[1], p, all, DPI, PAGE_LAYER_INK);
+    for &e in edges {
+        let mut c = [Canvas::default(), Canvas::default()];
+        for l in 0..2 {
+            canvas_init(&mut c[l], p.w, p.h);
+        }
+        ink_edges_as(e, || {
+            page_render(&mut c[0], p, all, DPI);
+            page_render_layers(&mut c[1], p, all, DPI, PAGE_LAYER_INK);
+        });
+        with.push(c);
+    }
     for pass in 0..2 {
         for i in 0..p.strokes.len() {
             let s = &p.strokes[i];
@@ -989,17 +1008,19 @@ fn droppable_slowly(p: &Page, drop: &mut [bool]) -> i32 {
             }
             drop[i] = true;
             let v = page_without(p, drop);
-            page_render(&mut without[0], &v, all, DPI);
-            canvas_fill(&mut without[1], all, 255);
-            page_render_layers(&mut without[1], &v, all, DPI, PAGE_LAYER_INK);
+            let mut same = true;
+            for (k, &e) in edges.iter().enumerate() {
+                ink_edges_as(e, || {
+                    page_render(&mut without[0], &v, all, DPI);
+                    canvas_fill(&mut without[1], all, 255);
+                    page_render_layers(&mut without[1], &v, all, DPI, PAGE_LAYER_INK);
+                });
+                same = same && diff_px(&with[k][0], &without[0], all) == 0 && diff_px(&with[k][1], &without[1], all) == 0;
+            }
             view_free(v);
-            drop[i] = diff_px(&with[0], &without[0], all) == 0 && diff_px(&with[1], &without[1], all) == 0;
+            drop[i] = same;
             n += drop[i] as i32;
         }
-    }
-    for l in 0..2 {
-        canvas_free(&mut with[l]);
-        canvas_free(&mut without[l]);
     }
     n
 }
@@ -1091,13 +1112,73 @@ fn compaction_is_the_rule() {
         let nf = page_droppable(&p, DPI, &mut fast);
         let ns = droppable_slowly(&p, &mut slow);
         check!(nf == ns && fast == slow);
-        if nf != ns {
+        if nf != ns || fast != slow {
             eprintln!("  page {}: {} marked, the slow way {}", it, nf, ns);
         }
         marked += nf as i64;
         page_free(p);
     }
     check!(marked > 20); // the pages gave it plenty to mark
+}
+
+// Ink edges (2.3, #320): ink that Smooth buries and Solid shows is kept. A faint thin fineliner line under three
+// highlights: drawn Smooth its grays are all lighter than the highlighter's ink, and the highlights bring each of them
+// to the highlighter's own gray, as they bring the paper beside it; drawn Solid its black is below that ink, which
+// leaves it alone, so it shows through. A precise eraser across them makes it a candidate. Left out, the page would
+// read otherwise with Solid, so compaction keeps it; the slow rule with Smooth alone would not.
+fn compaction_keeps_what_solid_shows() {
+    let sized = |t: ToolKind, mm: f32, op: Option<f32>| {
+        let mut p = ToolParams::default();
+        tool_params_default(t, &mut p);
+        p.size_min_mm = mm;
+        p.size_max_mm = mm;
+        if let Some(op) = op {
+            p.opacity_min = op;
+            p.opacity_max = op;
+        }
+        p
+    };
+    let mut p = page_new(80, 50, PAPER_BLANK);
+    let mut s = stroke_new(TOOL_FINELINER, &sized(TOOL_FINELINER, 0.11, None), 5);
+    for k in 0..12 {
+        stroke_append(&mut s, &PenSample { x: 15.0 + k as f32 * 4.0, y: 25.0, pressure: 0.09, t_ms: k * 6, ..Default::default() }, DPI);
+    }
+    page_add(&mut p, s);
+    for i in 0..3 {
+        let mut hl = stroke_new(TOOL_HIGHLIGHTER, &sized(TOOL_HIGHLIGHTER, 1.4, Some(0.73)), 30 + i);
+        hl.ext[2] = TIP_FIRST;
+        for k in 0..16 {
+            stroke_append(&mut hl, &PenSample { x: 8.0 + k as f32 * 4.0, y: 25.0, pressure: 1.0, t_ms: k * 6, ..Default::default() }, DPI);
+        }
+        page_add(&mut p, hl);
+    }
+    let mut e = stroke_new(TOOL_ERASER, &sized(TOOL_ERASER, 1.0, None), erase_seed(TOOL_ERASER, 77));
+    for k in 0..12 {
+        stroke_append(&mut e, &PenSample { x: 40.0, y: 4.0 + k as f32 * 4.0, pressure: 1.0, t_ms: k * 6, ..Default::default() }, DPI);
+    }
+    page_add(&mut p, e);
+    let n = p.strokes.len();
+    let (mut fast, mut slow, mut smooth_only) = (vec![false; n], vec![false; n], vec![false; n]);
+    let nf = page_droppable(&p, DPI, &mut fast);
+    check!(nf == droppable_slowly(&p, &mut slow) && fast == slow);
+    check!(!fast[0]);
+    droppable_slowly_under(&p, &mut smooth_only, &[InkEdges::Smooth]);
+    check!(smooth_only[0]);
+    // without what it marked, the page draws the same under either setting
+    let v = page_without(&p, &fast);
+    for e in [InkEdges::Smooth, InkEdges::Solid] {
+        let (mut a, mut b) = (Canvas::default(), Canvas::default());
+        canvas_init(&mut a, p.w, p.h);
+        canvas_init(&mut b, p.w, p.h);
+        let all = Rect { x: 0, y: 0, w: p.w, h: p.h };
+        ink_edges_as(e, || {
+            page_render(&mut a, &p, all, DPI);
+            page_render(&mut b, &v, all, DPI);
+        });
+        check!(diff_px(&a, &b, all) == 0);
+    }
+    view_free(v);
+    page_free(p);
 }
 
 // Ink the page shows and the ink layer does not: a light pencil line along a staff line, under a
@@ -1343,6 +1424,7 @@ fn beta_opens_erase_strokes() {
     canvas_init(&mut back, W, H);
     for ki in 0..2 {
         let mut pg = page_new(W, H, kinds[ki]);
+        // (the Ink pen's strokes too: a page file holds them as the fineliner's, which the beta opens)
         for t in 0..TOOL_COUNT as i32 {
             if ToolKind(t) != TOOL_ERASER {
                 let ft = t as f32;
@@ -1362,7 +1444,8 @@ fn beta_opens_erase_strokes() {
         check!(beta_format::beta_page_deserialize(&d, &mut bp) == 0);
         check!(bp.strokes.len() == pg.strokes.len());
         for i in 0..bp.strokes.len().min(pg.strokes.len()) {
-            check!(bp.strokes[i].tool == pg.strokes[i].tool.0 as u8 && bp.strokes[i].seed == pg.strokes[i].seed);
+            let on_page = if pg.strokes[i].tool == TOOL_INK_PEN { TOOL_FINELINER } else { pg.strokes[i].tool };
+            check!(bp.strokes[i].tool == on_page.0 as u8 && bp.strokes[i].seed == pg.strokes[i].seed);
         }
         let mut d2: Vec<u8> = Vec::new();
         check!(beta_format::beta_resave(&d, &mut d2) == 0 && !d2.is_empty());
@@ -1375,9 +1458,12 @@ fn beta_opens_erase_strokes() {
             page_free(q0);
         }
         if let Some(q) = q {
+            // (its re-save writes 0 0 0 in the ext bytes: an Ink pen stroke comes back as a fineliner one with the
+            // same parameters, which draws the same, as the renders below show)
+            let look = |s: &Stroke| if stroke_render_tool(s) == TOOL_INK_PEN { TOOL_FINELINER } else { stroke_render_tool(s) };
             for i in 0..q.strokes.len().min(pg.strokes.len()) {
                 check!(q.strokes[i].seed == pg.strokes[i].seed);
-                check!(stroke_render_tool(&q.strokes[i]) == stroke_render_tool(&pg.strokes[i]));
+                check!(look(&q.strokes[i]) == look(&pg.strokes[i]));
             }
             page_render(&mut back, &q, FULL, DPI);
             check!(diff_px(&ours, &back, FULL) == 0);
@@ -1401,7 +1487,7 @@ fn beta_opens_erase_strokes() {
 // erase stroke by its texture's reach.
 fn reader_and_rescale_know_the_texture() {
     let mut pg = page_new(W, H, PAPER_MEDIUM);
-    for t in 0..TOOL_COUNT as i32 {
+    for t in 0..LEGACY_TOOLS as i32 {
         // Fixed historical widths establish that charcoal can reach beyond the round eraser.
         let mut s = stroke_new(TOOL_ERASER, &legacy(ToolKind(t)), erase_seed(ToolKind(t), 9 + t as u32));
         wave_points(&mut s, (150 + t * 170) as f32, 300.0, (200 + t * 170) as f32, 2000.0, 30.0, 0.5, 1.0, 80.0, 10.0);
@@ -1571,6 +1657,35 @@ fn crc_rect(c: &Canvas, r: Rect) -> u32 {
     crc
 }
 
+// 2.3.0 draws Medium rule's lines darker (issue #314, the owner's ask), and an erase stroke restores the paper
+// under it: the page's renders on Medium rule are these since, for these names only. The ink alone (", ink") and
+// every render on the grand staff are still the table's: how an erase stroke draws is unchanged.
+const K_DARKER_PAPERS: [(&str, u32); 13] = [
+    ("medium rule, white pencil", 0xed794721),
+    ("medium rule, white mechanical pencil", 0xeca72cbc),
+    ("medium rule, white ballpoint", 0xa9c3408f),
+    ("medium rule, round tip", 0x076e0fdf),
+    ("medium rule, white highlighter", 0x1ccedbdd),
+    ("medium rule, white highlighter, vertical tip", 0x88074d8e),
+    ("medium rule, white fountain pen", 0x350eb8fa),
+    ("medium rule, white fineliner", 0xdc3d57a8),
+    ("medium rule, white marker", 0x04085e7e),
+    ("medium rule, white charcoal", 0x2e456623),
+    ("medium rule, white calligraphy pen", 0xe15176e6),
+    ("medium rule, soft round tip", 0x90662afc),
+    ("medium rule, fine round tip", 0x9d961303),
+];
+
+// White ink in the highlighter's texture drawn with the vertical tip (TIP_HIGHLIGHTER_VERTICAL), as
+// strokes drawn since 2.0.0-beta.5 record it: what 2.0.0-beta.2 to beta.4 drew for every such
+// stroke (issue #5). K_LOOK is the round tip, which older strokes (no tip recorded) get.
+const K_VERTICAL: [(&str, u32); 4] = [
+    ("medium rule, white highlighter, vertical tip", 0x1d8309ca),
+    ("medium rule, white highlighter, vertical tip, ink", 0x14d61db0),
+    ("grand staff, white highlighter, vertical tip", 0x0a4bc45d),
+    ("grand staff, white highlighter, vertical tip, ink", 0x14d61db0),
+];
+
 fn look(name: &str, crc: u32) {
     if g_print() {
         println!("    (\"{}\", 0x{:08x}),", name, crc);
@@ -1579,16 +1694,7 @@ fn look(name: &str, crc: u32) {
     if !GOLDEN_HOST {
         return;
     }
-    // White ink in the highlighter's texture drawn with the vertical tip (TIP_HIGHLIGHTER_VERTICAL), as
-    // strokes drawn since 2.0.0-beta.5 record it: what 2.0.0-beta.2 to beta.4 drew for every such
-    // stroke (issue #5). The table above is the round tip, which older strokes (no tip recorded) get.
-    const VERTICAL: [(&str, u32); 4] = [
-            ("medium rule, white highlighter, vertical tip", 0x1d8309ca),
-            ("medium rule, white highlighter, vertical tip, ink", 0x14d61db0),
-            ("grand staff, white highlighter, vertical tip", 0x0a4bc45d),
-            ("grand staff, white highlighter, vertical tip, ink", 0x14d61db0),
-        ];
-    for &(n, expected) in VERTICAL.iter().chain(K_LOOK.iter()) {
+    for &(n, expected) in K_DARKER_PAPERS.iter().chain(K_VERTICAL.iter()).chain(K_LOOK.iter()) {
         if n != name {
             continue;
         }
@@ -1647,9 +1753,9 @@ fn wave(prm: &ToolParams, seed: u32, y0: f32) -> Box<Stroke> {
 
 // The erase strokes recorded: every texture (TOOL_ERASER: the round tip, with its default 2.5 to
 // 7 mm), the round tip at half strength (the per-pixel path) and at its smallest.
-const LOOK_SOFT: usize = TOOL_COUNT;
-const LOOK_FINE: usize = TOOL_COUNT + 1;
-const LOOK_COUNT: usize = TOOL_COUNT + 2;
+const LOOK_SOFT: usize = LEGACY_TOOLS;
+const LOOK_FINE: usize = LEGACY_TOOLS + 1;
+const LOOK_COUNT: usize = LEGACY_TOOLS + 2;
 const K_LOOK_KEY: [&str; LOOK_COUNT] = [
     "white pencil",
     "white mechanical pencil",
@@ -1668,6 +1774,11 @@ const K_LOOK_KEY: [&str; LOOK_COUNT] = [
 // How erase strokes draw: each one over ink of five tools, on ruled paper and a grand staff, the
 // page and its ink layer, compared with the recorded table (and each one erases plenty).
 fn erase_look_is_recorded() {
+    // (the darker papers replace recorded renders of a page on Medium rule, never one of the ink alone)
+    for &(name, crc) in &K_DARKER_PAPERS {
+        let was = K_LOOK.iter().chain(K_VERTICAL.iter()).find(|&&(n, _)| n == name).map(|&(_, v)| v);
+        check!(name.starts_with("medium rule, ") && !name.ends_with(", ink") && was.is_some_and(|v| v != crc));
+    }
     const PAPERS: [PaperKind; 2] = [PAPER_MEDIUM, PAPER_GRAND];
     const UNDER: [ToolKind; 5] = [TOOL_MARKER, TOOL_PENCIL, TOOL_CHARCOAL, TOOL_FOUNTAIN, TOOL_BALLPOINT];
     let y0: f32 = 1240.0;
@@ -1686,7 +1797,7 @@ fn erase_look_is_recorded() {
             if v == 0 && !g_print() {
                 page_render(&mut inked, &pg, band, DPI); // the ink before any erasing
             }
-            let tex = if v < TOOL_COUNT { ToolKind(v as i32) } else { TOOL_ERASER };
+            let tex = if v < LEGACY_TOOLS { ToolKind(v as i32) } else { TOOL_ERASER };
             let mut prm = legacy(tex);
             if v == LOOK_SOFT {
                 prm.opacity_min = 0.5;
@@ -1749,6 +1860,7 @@ fn test_erase() {
     run!(fully_erased_stroke_leaves_nothing);
     run!(compaction_drops_only_what_changes_nothing);
     run!(compaction_is_the_rule);
+    run!(compaction_keeps_what_solid_shows);
     run!(compaction_checks_the_page_too);
     run!(restored_is_the_page_only);
     run!(one_call_keeps_the_lines);

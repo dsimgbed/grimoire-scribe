@@ -98,22 +98,40 @@ pub fn paper_grid_cols(n: i32, avail_w: i32, avail_h: i32, gap: i32, label_h: i3
     let tw = tw.max(1);
     PaperGrid { cols, rows, tw, th: tw * 4 / 3, cell_h: tw * 4 / 3 + label_h }
 }
+/// The room a label wider than its tile keeps from the one beside it (at 300 dpi; paper_tile_label).
+const PAPER_LABEL_CLEAR: f32 = 16.0;
+/// The least room a paper tile and a gap beside it take where there is room for it (at 300 dpi): what the labels'
+/// longest words need (paper_tile_label: Polish "Izometryczny" is 178 px in Gothic) and PAPER_LABEL_CLEAR.
+pub const PAPER_LABEL_ROOM: f32 = 206.0;
+/// The gap between a grid's tiles, cols of them tw wide in a box w wide: 30 px, or wider where the tiles are narrower
+/// than PAPER_LABEL_ROOM and the box has the room, so that the labels' longest words keep whole (#361: the pickers
+/// sideways at 1404 x 1872, where the tiles take the height and leave width over).
+pub fn paper_label_gap(cols: i32, tw: i32, w: i32) -> i32 {
+    let gap = ui_px(30.0);
+    if cols < 2 {
+        return gap;
+    }
+    gap.max((ui_px(PAPER_LABEL_ROOM) - tw).min((w - cols * tw) / (cols - 1)))
+}
 /// The editor's Paper sheet on this screen, and the grid of its PAPER_SHEET_EDITOR_TILES tiles (the
 /// Templates sheet takes the same place and tiles).
 pub fn paper_sheet_rect(a: &App, g: &mut PaperGrid) -> Rect {
     let m = ui_px(70.0);
     let gap = ui_px(30.0);
-    // Beside the tiles: the title (120), the sheet's insets (72), its buttons (190), a margin (80).
+    // Beside the tiles: the title (120), the sheet's insets (72), its buttons (190), the status bar and a margin
+    // above (#337: the sheet never stands over the bar's items), a margin below (40).
+    let top = crate::globalui::gui_sheet_top();
     let avail_w = a.w - 2 * m - ui_px(72.0);
-    let avail_h = a.h - ui_px(120.0) - ui_px(72.0) - ui_px(190.0) - ui_px(80.0);
+    let avail_h = a.h - ui_px(120.0) - ui_px(72.0) - ui_px(190.0) - top - ui_px(40.0);
     *g = paper_grid_cols(PAPER_SHEET_EDITOR_TILES, avail_w, avail_h, gap, ui_px(100.0), a.w / 6, PAPER_PICKER_COLS);
     let sheet_h = ui_px(120.0) + ui_px(72.0) + g.rows * g.cell_h + ui_px(190.0);
-    Rect { x: m, y: (a.h - sheet_h) / 3, w: a.w - 2 * m, h: sheet_h }
+    Rect { x: m, y: ((a.h - sheet_h) / 3).max(top), w: a.w - 2 * m, h: sheet_h }
 }
 /// The Templates (and Photos) sheet's place: the paper picker's, and its rows exactly (issue #195: six columns,
 /// three rows, the same tiles), so More layouts... opens the paper picker's grid with the templates in it. Over the
 /// editor that is the Paper sheet's (tiles from the sheet's inside); over New notebook it is New notebook's card,
-/// the tiles where its Paper heading's are (a grid y of -1: the sheet's inside, below its title).
+/// the tiles where its Paper heading's are, or where its tiles start with no heading (#361: new_notebook_layout). (A
+/// grid y of -1: the sheet's inside, below its title.)
 fn templates_sheet_rect(a: &App, new_notebook: bool, g: &mut PaperGrid) -> (Rect, i32) {
     if new_notebook {
         let (card, ty) = crate::library::new_notebook_paper_place(a.w, a.h, g);
@@ -125,18 +143,22 @@ fn templates_sheet_rect(a: &App, new_notebook: bool, g: &mut PaperGrid) -> (Rect
 /// A paper tile's label, under the tile (tile: its rect; gap: the grid's): on one line, centred,
 /// or on two lines no wider than the tile when it is wider than the tile (a break after a comma
 /// preferred: "Narrow," over "no margin"), so that labels side by side never run into each other.
-/// In bold for the selected tile, on as many lines as it has in regular.
+/// In bold for the selected tile, on as many lines as it has in regular. Where two lines no wider than the tile
+/// would break a word, or take more than two, in the face it is drawn in (a tile narrower than its labels were made
+/// for, a longer word in another language, or the bold's wider lines: #361), they take the tile and the gap beside it
+/// less PAPER_LABEL_CLEAR, centred on the tile: two such labels side by side keep that much apart.
 pub fn paper_tile_label(c: &mut Canvas, tile: Rect, gap: i32, label: &str, selected: bool) {
     let tr = tile;
     let lf = if selected { FontFace::Bold } else { FontFace::Regular };
     let ls = ui_small_size() * 0.9;
     // By its regular width, so that a label keeps its lines when its tile is selected (in bold).
     if font_measure(FontFace::Regular, ls, label) > tr.w {
+        let w = if label_wraps_whole(lf, ls, label, tr.w) { tr.w } else { tr.w.max(tr.w + gap - ui_px(PAPER_LABEL_CLEAR)) };
         font_draw_wrapped(
             c,
             lf,
             ls,
-            Rect { x: tr.x, y: tr.y + tr.h + ui_px(8.0), w: tr.w, h: ui_px(80.0) },
+            Rect { x: tr.x + (tr.w - w) / 2, y: tr.y + tr.h + ui_px(8.0), w, h: ui_px(80.0) },
             label,
             2,
             ui_px(40.0),
@@ -146,6 +168,22 @@ pub fn paper_tile_label(c: &mut Canvas, tile: Rect, gap: i32, label: &str, selec
     } else {
         font_draw_centered(c, lf, ls, Rect { x: tr.x - gap / 2, y: tr.y + tr.h + ui_px(16.0), w: tr.w + gap, h: ui_px(64.0) }, label, 0);
     }
+}
+/// Whether a tile's label in face f at px goes on two lines w wide at most without breaking a word, as
+/// font_draw_wrapped breaks it. Japanese breaks between its characters by rule: of a word with them, only the part
+/// after its last one must stay whole, and a closing mark must not go alone on the second line ("中罫（余白なし" over
+/// "）", which the lines break between any two of its characters).
+fn label_wraps_whole(f: FontFace, px: f32, label: &str, w: i32) -> bool {
+    if let Some(last) = label.chars().last().filter(|&ch| "）」』】〕〉》、。".contains(ch)) {
+        if font_measure(f, px, &label[..label.len() - last.len_utf8()]) <= w {
+            return false;
+        }
+    }
+    font_wrap_lines(f, px, label, w, None) <= 2
+        && label.split(' ').all(|word| {
+            let tail = word.char_indices().filter(|&(_, ch)| crate::font::cjk(ch as u32)).last().map_or(word, |(i, ch)| &word[i + ch.len_utf8()..]);
+            font_measure(f, px, tail) <= w
+        })
 }
 /// The More papers... tile's picture when it has none to show (the paper is no picture): a blank
 /// page with the sign for more.
@@ -532,11 +570,11 @@ fn draw_empty(s: &TplSheet, a: &mut App, r: Rect) {
     if s.photos {
         // TRANSLATORS: under it, what to do, centred (up to 4 lines of 1560 px at 44 px, sideways
         // 2180); %s is the folder on the Kindle's storage.
-        csnprintf!(&mut text, 640, tr("Copy JPG or PNG photos into the %s folder over USB while Grimoire is closed."), "grimoire/photos");
+        csnprintf!(&mut text, 640, tr("Copy JPG or PNG photos into the %s folder over USB while Grimoire is closed."), crate::pdfimport::own_folder_shown("photos").as_str());
     } else {
         // TRANSLATORS: under it, what to do, centred (up to 4 lines of 1560 px at 44 px, sideways
         // 2180); %s is the folder on the Kindle's storage.
-        csnprintf!(&mut text, 640, tr("Copy PNG or JPG pictures into the %s folder over USB while Grimoire is closed."), "grimoire/templates");
+        csnprintf!(&mut text, 640, tr("Copy PNG or JPG pictures into the %s folder over USB while Grimoire is closed."), crate::pdfimport::own_folder_shown("templates").as_str());
     }
     let ts = ui_text_size();
     let line = ui_px(62.0);
@@ -589,7 +627,7 @@ pub fn tplsheet_draw(s: &mut TplSheet, a: &mut App) -> Rect {
     }
     let in_ = ui_sheet(c, s.rect, title);
     let ty = if grid_ty < 0 { in_.y } else { grid_ty };
-    let gap = ui_px(30.0);
+    let gap = paper_label_gap(g.cols, g.tw, in_.w);
     let bh = ui_px(140.0);
     let offered = usable(s);
     let from_notebook = offers_from_notebook(s);
@@ -659,8 +697,11 @@ pub fn tplsheet_draw(s: &mut TplSheet, a: &mut App) -> Rect {
         draw_from_notebook(s, c, cell(last + 1 - first), gap);
     }
     if s.pages > 1 {
+        // (the page line 440 px wide, or what is left beside Back where the row has not that room: #361, upright at
+        // 1404 x 1872 the page buttons stood over Back)
+        let lw = ui_px(440.0).min(in_.w - back.w - ui_px(30.0) - 2 * ui_px(220.0));
         let nr = Rect { x: in_.x + in_.w - ui_px(220.0), y: back.y, w: ui_px(220.0), h: bh };
-        let lr = Rect { x: nr.x - ui_px(440.0), y: back.y, w: ui_px(440.0), h: bh };
+        let lr = Rect { x: nr.x - lw, y: back.y, w: lw, h: bh };
         let pr = Rect { x: lr.x - ui_px(220.0), y: back.y, w: ui_px(220.0), h: bh };
         ui_button(c, pr, IconKind::Prev, "", if s.page > 0 { ButtonStyle::Plain } else { ButtonStyle::Disabled });
         ui_button(c, nr, IconKind::Next, "", if s.page < s.pages - 1 { ButtonStyle::Plain } else { ButtonStyle::Disabled });

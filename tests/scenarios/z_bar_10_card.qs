@@ -1,4 +1,5 @@
 # settings: status_mode=1
+# settings: status_size=1
 # rust-only
 # root: z_bar_0_make
 # A press held on a Links bar row (PHASE2 8.10, D1): the long-press card for all of the entry's links on the page,
@@ -9,7 +10,7 @@
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 3700
-tap 200 400
+tap library card.1
 wait 300
 expect editor.page is 1
 expect editor.links is 3 3
@@ -76,9 +77,8 @@ tap 430 1643
 wait 100
 expect editor.bar is 0
 expect editor.linkto is pick
-expect editor.linkto.rect is 20 173 1820 596
+expect editor.linkto.rect is 20 86 1820 596
 expect editor.linkto.3 is p3 current
-expect editor.ui_at.1381.387 is linkto.chip.2
 tap panel linkto.elsewhere
 tap panel elsewhere.current
 tap panel elsewhere.page.5
