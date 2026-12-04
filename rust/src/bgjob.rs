@@ -68,6 +68,8 @@ pub enum BgKind {
     /// most a few seconds a run. It ends 0, 3 while names are left (queued again, behind whatever ranks higher, as a
     /// PDF import's slice is), or 1 (the trash could not be opened as Grimoire's, or another Empty trash holds it).
     EmptyTrash = 13,
+    /// id: the notebook, path: the send dir; "Send to…" (send_job.rs) exports and uploads it. Ends 0 or 1.
+    SendGithub = 14, // fork: Send to GitHub (12 and 13 are upstream's, 2.3)
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -443,7 +445,7 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 14] = [
+const K_KIND_NAMES: [&str; 15] = [
     "export",
     "compaction",
     "template",
@@ -458,6 +460,7 @@ const K_KIND_NAMES: [&str; 14] = [
     "page template",
     "package pictures",
     "empty trash",
+    "send", // fork: Send to GitHub
 ];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
@@ -575,6 +578,7 @@ fn run_job(j: &Job) -> i32 {
         BgKind::FilePreviews => crate::bgwork_previews::bg_file_preview(j.dir.as_str()),
         BgKind::PackagePictures => crate::pkgpics::bg_package_picture(j.dir.as_str()),
         BgKind::EmptyTrash => crate::bgwork_empty::bg_empty_trash(j.dir.as_str()),
+        BgKind::SendGithub => crate::send_job::send_job_run(j.id.as_str(), j.dir.as_str()), // fork: Send to GitHub
     }
 }
 
