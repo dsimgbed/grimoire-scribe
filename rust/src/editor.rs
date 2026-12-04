@@ -6693,6 +6693,7 @@ fn go_to_page(a: &mut App, index: i32) -> bool {
     // page and 1250 ms on a dense one (issue #31). Another view (zoomed, another page size) is composed
     // as before. The 30th UI refresh flashes anyway (app_invalidate_all), so ghosts still clear.
     compose_all(a, if view_identity(a) { RefreshMode::Ui } else { RefreshMode::Full });
+    crate::digest_job::digest_note_page(&ed_ref(a).nb, index); // fork: Digest
     arrive_readonly(a);
     true
 }

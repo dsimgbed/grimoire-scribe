@@ -677,6 +677,51 @@ fn type_view_lays_out_and_takes_taps() {
     check!(tap_at(&mut a, &mut s, kr.x + kr.w / 2, kr.y + kr.h / 2) == AskResult::Changed && probe(&s, "view") == "main");
 }
 
+fn sheet_offers_digest_level_only_on_books() {
+    // three document pages: no book at the default 60, so the Context row is what it was
+    let f = fx("digest-short", true, true);
+    let mut s = open(&f, 3);
+    check!(taps(&mut s, "context", 4) == ["section", "whole-book", "nearby", "section"]);
+    check!(ask_sheet_set(&mut s, "context", "digest") == AskResult::None && probe(&s, "context") == "section");
+    // with digest_min_pages at 3 the notebook is a book: Digest sits between Section and Whole book
+    let f = fx("digest-book", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n[price gemini-3.1-flash-lite]\ninput_per_m = 1000\noutput_per_m = 1000\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(taps(&mut s, "context", 5) == ["section", "digest", "whole-book", "nearby", "section"]);
+    check!(ask_sheet_set(&mut s, "context", "nearby") == AskResult::Changed);
+    let nearby_line = probe(&s, "line");
+    check!(ask_sheet_set(&mut s, "context", "digest") == AskResult::Changed && probe(&s, "context") == "digest");
+    check!(probe(&s, "rows.context") == "Context: Nearby pages + book digest");
+    // the estimate adds the chapters not built yet (a plan file the child wrote: pages 1-2 are one chapter)
+    let line = probe(&s, "line");
+    check!(line.starts_with('~') && line != nearby_line);
+    check!(ask_sheet_set(&mut s, "context", "nearby") == AskResult::Changed && probe(&s, "line") == nearby_line);
+    // once the chapter is built nothing is added; Digest at the first chapter adds nothing either
+    std::fs::create_dir_all(f.env.ai_dir.join("digests/plans")).unwrap();
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), "key = nb-spain\nbook = 1\ndoc_pages = 3\nchapter = 1-2 1 A\nchapter = 3-3 0 B\n").unwrap();
+    let mut s = open(&f, 3);
+    ask_sheet_set(&mut s, "context", "nearby");
+    let nearby_line = probe(&s, "line");
+    ask_sheet_set(&mut s, "context", "digest");
+    check!(probe(&s, "line") == nearby_line);
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), "key = nb-spain\nbook = 1\ndoc_pages = 3\nchapter = 1-2 0 A\nchapter = 3-3 0 B\n").unwrap();
+    let mut s = open(&f, 3);
+    ask_sheet_set(&mut s, "context", "digest");
+    check!(probe(&s, "line") != nearby_line);
+    let mut s = open(&f, 0);
+    ask_sheet_set(&mut s, "context", "nearby");
+    let first = probe(&s, "line");
+    ask_sheet_set(&mut s, "context", "digest");
+    check!(probe(&s, "line") == first);
+    // a query that asks for Digest in queries.ini gets it on a book, and Nearby on a short notebook
+    std::fs::write(f.env.ai_dir.join("queries.ini"), "[dig]\ncontext = digest\nprompt = x\n").unwrap();
+    let s = open(&f, 3);
+    check!(probe(&s, "query") == "dig" && probe(&s, "context") == "digest");
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 60\n").unwrap();
+    let s = open(&f, 3);
+    check!(probe(&s, "query") == "dig" && probe(&s, "context") == "nearby");
+}
+
 #[test]
 fn test_ask_sheet() {
     // The simulator build (--features sim) presents a tap's press feedback into the display's own buffer, which
@@ -686,6 +731,7 @@ fn test_ask_sheet() {
     let _ = display_open(&mut dw, &mut dh, &mut ddpi);
     run!(defaults_and_resets);
     run!(rows_skip_what_cannot_work);
+    run!(sheet_offers_digest_level_only_on_books);
     run!(ask_is_off_when_it_cannot_run);
     run!(the_cost_line_and_the_request);
     run!(box_row_starts_box_mode);

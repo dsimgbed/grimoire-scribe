@@ -892,6 +892,14 @@ fn request_roundtrip_and_env() {
     let r = AskRequest { nb_id: "spain".into(), at_page_id: 4, preset_id: "check-notes".into(), pages: PagesSel::Section, context: ContextLevel::WholeBook, web: true, instruction: String::new() };
     check!(ai_write_request(&f.env, &r) == 0);
     check!(ai_read_request(&f.env, "spain") == Some(r));
+    for context in [ContextLevel::Nearby, ContextLevel::Section, ContextLevel::Digest, ContextLevel::WholeBook] {
+        let r = AskRequest { context, ..explain() };
+        check!(ai_write_request(&f.env, &r) == 0 && ai_read_request(&f.env, "spain") == Some(r));
+    }
+    let text = std::fs::read_to_string(f.jobs().join("spain.req")).unwrap();
+    check!(text.contains("context = whole-book"));
+    check!(ai_write_request(&f.env, &AskRequest { context: ContextLevel::Digest, ..explain() }) == 0);
+    check!(std::fs::read_to_string(f.jobs().join("spain.req")).unwrap().contains("context = digest"));
     check!(ai_read_request(&f.env, "nobody").is_none());
     std::env::set_var("GRIMOIRE_AI_DIR", "/x/ai");
     std::env::set_var("GRIMOIRE_AI_CURL", "/x/curl");

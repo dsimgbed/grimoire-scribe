@@ -159,7 +159,7 @@ impl Default for AskSheet {
             presets: Vec::new(),
             settings: AiSettings::default(),
             answers: NotebookAnswers::default(),
-            opts: AskOptions { section: None, whole_book: false },
+            opts: AskOptions { section: None, whole_book: false, digest: false },
             preset_ix: 0,
             pages: PagesSel::ThisPage,
             context: ContextLevel::Nearby,
@@ -207,12 +207,13 @@ fn context_ok(s: &AskSheet, c: ContextLevel) -> bool {
     match c {
         ContextLevel::Nearby => true,
         ContextLevel::Section => s.opts.section.is_some(),
+        ContextLevel::Digest => s.opts.digest, // fork: Digest
         ContextLevel::WholeBook => s.opts.whole_book,
     }
 }
 
 const PAGES_ORDER: [PagesSel; 3] = [PagesSel::ThisPage, PagesSel::NewMarks, PagesSel::Section];
-const CONTEXT_ORDER: [ContextLevel; 3] = [ContextLevel::Nearby, ContextLevel::Section, ContextLevel::WholeBook];
+const CONTEXT_ORDER: [ContextLevel; 4] = [ContextLevel::Nearby, ContextLevel::Section, ContextLevel::Digest, ContextLevel::WholeBook];
 
 fn pages_name(p: PagesSel) -> &'static str {
     match p {
@@ -226,6 +227,7 @@ fn context_name(c: ContextLevel) -> &'static str {
     match c {
         ContextLevel::Nearby => "nearby",
         ContextLevel::Section => "section",
+        ContextLevel::Digest => "digest",
         ContextLevel::WholeBook => "whole-book",
     }
 }
@@ -238,8 +240,21 @@ fn reset_to_preset(s: &mut AskSheet) {
     s.web = q.web;
 }
 
+/// What the Digest context level adds to the estimate: the chapters before this one that are not built yet. // fork: Digest
+fn digest_extra(s: &AskSheet) -> f64 {
+    if s.context != ContextLevel::Digest {
+        return 0.0;
+    }
+    let upto = crate::digest_job::digest_ask_upto(&s.nb, s.at, &s.ai_dir);
+    crate::digest_job::digest_estimate(&s.nb, upto, &s.settings, &s.ai_dir).1
+}
+
 fn replan(s: &mut AskSheet) {
     s.plan = preset(s).map(|q| plan_ask(&s.nb, s.at, q, s.pages, s.context, &s.settings, &s.answers));
+    let extra = digest_extra(s);
+    if let Some(p) = s.plan.as_mut() {
+        p.est_cost += extra;
+    }
     let est = s.plan.as_ref().map_or(0.0, |p| p.est_cost);
     let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
     s.over_cap = !cap_allows(&env, &s.settings, est, s.now);
@@ -247,7 +262,7 @@ fn replan(s: &mut AskSheet) {
 
 /// The estimate for a typed prompt about this page (the sheet's context), and whether the month's cap allows it.
 fn type_plan_cap(s: &AskSheet, instruction: &str) -> (f64, bool) {
-    let est = plan_ask(&s.nb, s.at, &typed_preset(instruction), PagesSel::ThisPage, s.context, &s.settings, &s.answers).est_cost;
+    let est = plan_ask(&s.nb, s.at, &typed_preset(instruction), PagesSel::ThisPage, s.context, &s.settings, &s.answers).est_cost + digest_extra(s);
     let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
     (est, cap_allows(&env, &s.settings, est, s.now))
 }
@@ -649,6 +664,9 @@ fn context_row(s: &AskSheet) -> String {
         ContextLevel::Nearby => cformat!(tr("Nearby pages (\u{b1} %d)"), s.settings.nearby_radius as i32),
         // TRANSLATORS: the Ask sheet's Context value (about 1000 px at 44 px): the pages from %d to %d, the part of the book the open page is in, are sent as reading.
         ContextLevel::Section => cformat!(tr("This section (pp. %d-%d)"), a, b),
+        // TRANSLATORS: the Ask sheet's Context value (about 1000 px at 44 px): the nearby pages are sent as reading, plus the short digests of the chapters
+        // before this one that Gemini wrote earlier, as "what came before".
+        ContextLevel::Digest => tr("Nearby pages + book digest").to_string(),
         // TRANSLATORS: the Ask sheet's Context value (about 1000 px at 44 px): the whole book's PDF is sent as reading.
         ContextLevel::WholeBook => tr("Whole book").to_string(),
     };
@@ -763,7 +781,7 @@ pub fn ask_sheet_setup_box(s: &mut AskSheet, env: &AiEnv, nb: &NotebookInfo, at:
         view,
         at,
         at_page_id,
-        opts: ask_options(nb, at, &answers),
+        opts: ask_options(nb, at, &answers, settings.digest_min_pages),
         nb: nb.clone(),
         now,
         spend: month_spend(env, now),

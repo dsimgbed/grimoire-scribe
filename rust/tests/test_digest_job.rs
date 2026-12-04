@@ -3,7 +3,8 @@
 
 mod testlib;
 use grimoire::ai_context::render_paper_grey;
-use grimoire::ai_job::AiEnv;
+use grimoire::ai_job::*;
+use grimoire::ai_presets::*;
 use grimoire::digest::*;
 use grimoire::digest_job::*;
 use grimoire::json_min::*;
@@ -385,6 +386,361 @@ fn the_source_pdfs_outline_names_chapters() {
     check!(!f.work().exists());
 }
 
+// ---- lazy triggers, the plan file and the Digest context level ----
+
+fn drain() {
+    let mut ms = 0;
+    while bg_busy() && ms < 60000 {
+        let _ = bg_poll_job(None, None);
+        sleep_ms(5);
+        ms += 5;
+    }
+}
+
+/// A digest job of another notebook keeps the one child busy (an ended child counts as running until it is
+/// reaped), so the jobs the hook queues for "spain" wait in the queue, where they merge.
+fn block_slot(f: &Fx) {
+    check!(digest_queue(&f.env, &DigestRequest { nb_id: "blocker".into(), kind: DigestKind::Upto, upto_pdf_page: 1 }));
+    check!(bg_pending(BgKind::Digest, "blocker"));
+}
+
+fn release(f: &Fx) {
+    let _ = bg_unqueue(BgKind::Digest, "spain", f.env.ai_dir.to_str().unwrap());
+    let _ = std::fs::remove_file(f.jobs().join("spain.digest.req"));
+    drain();
+}
+
+fn set_settings(f: &Fx, text: &str) {
+    std::fs::write(f.env.ai_dir.join("settings.ini"), text).unwrap();
+}
+
+/// The fixture with its plan file made by a plan-only run. `chunk1`: no reader names, one page a chapter, so
+/// the plan is [1-1] [2-2] [3-3]; else the fixture's names give [1-2] [3-3].
+fn lazy_fx(tag: &str, chunk1: bool) -> Fx {
+    let f = fx(tag, &[]);
+    if chunk1 {
+        set_settings(&f, "digest_min_pages = 3\ndigest_chunk = 1\n");
+        std::fs::write(f.nb_dir().join("nav.ini"), "# Grimoire: page names\n").unwrap();
+    }
+    digest_note_reset();
+    check!(digest_build_upto(&f.env, &f.nb, 0, NOW) == Ok(0));
+    check!(plan_file_load(&f.env.ai_dir, "spain").is_some_and(|p| p.book && p.chapters.len() == if chunk1 { 3 } else { 2 }));
+    f
+}
+
+fn queued_request(f: &Fx) -> Option<DigestRequest> {
+    digest_read_request(&f.env, "spain")
+}
+
+fn page_turn_past_chapter_queues_once() {
+    let f = lazy_fx("turn-past", true);
+    block_slot(&f);
+    // inside the first chapter (the notes page, not a document page, counts as page 1): nothing to build before it
+    for i in [0, 1, 0] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    // a burst of turns across two chapters: one waiting job, asked for the page before the chapter reached
+    for i in [2, 3, 2, 3, 3, 1, 3] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(bg_pending(BgKind::Digest, "spain") && bg_kind_count(BgKind::Digest) == 2); // (the blocker and this one)
+    check!(queued_request(&f) == Some(req(DigestKind::Upto, 2)));
+    // the same chapters again, and again after the job went: no new job for a target already asked this session
+    release(&f);
+    check!(!bg_pending(BgKind::Digest, "spain"));
+    for i in [2, 3, 0, 3] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    // a chapter built meanwhile, a new plan file read after the job finished: still nothing to ask for
+    digest_plan_invalidate("spain");
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain"));
+}
+
+fn page_turn_within_chapter_queues_nothing() {
+    let f = lazy_fx("turn-within", false);
+    // [1-2] [3-3]: pages 1..3 (indexes 0..2) are all the first chapter
+    for i in [0, 1, 2, 1, 0] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none() && f.calls().is_empty());
+    // and a page turned to in the second chapter asks for the first, once
+    block_slot(&f);
+    digest_note_page(&f.nb, 3);
+    digest_note_page(&f.nb, 3);
+    check!(queued_request(&f) == Some(req(DigestKind::Upto, 2)) && bg_kind_count(BgKind::Digest) == 2);
+    release(&f);
+}
+
+fn auto_off_queues_nothing() {
+    let f = lazy_fx("auto-off", false);
+    set_settings(&f, "digest_min_pages = 3\ndigest_chunk = 2\ndigest_auto = off\n");
+    digest_note_reset();
+    for i in [0, 3, 2] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    // not even a plan-only run for a notebook with no plan yet
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    digest_note_reset();
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    // no key: Ask is off, so is the digest
+    set_settings(&f, "digest_min_pages = 3\ndigest_chunk = 2\n");
+    std::fs::remove_file(f.env.ai_dir.join("gemini_key")).unwrap();
+    digest_note_reset();
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+}
+
+fn short_pdf_queues_nothing() {
+    let f = lazy_fx("short", false);
+    set_settings(&f, "digest_min_pages = 60\n");
+    digest_note_reset();
+    for i in [0, 3] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    digest_note_reset();
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    // and the child's plan for such a notebook says it is no book
+    check!(digest_build_upto(&f.env, &f.nb, 0, NOW) == Ok(0));
+    let p = plan_file_load(&f.env.ai_dir, "spain").unwrap();
+    check!(!p.book && p.chapters.is_empty() && p.doc_pages == 3);
+}
+
+fn no_plan_file_queues_plan_only_once() {
+    let f = fx("plan-only", &[]);
+    digest_note_reset();
+    check!(plan_file_load(&f.env.ai_dir, "spain").is_none());
+    block_slot(&f);
+    for i in [0, 3, 0, 2] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(bg_kind_count(BgKind::Digest) == 2 && queued_request(&f) == Some(req(DigestKind::Upto, 0)));
+    release(&f);
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain")); // (not asked again in one session)
+    // the job, run in the child's way: plans only, no Gemini call
+    check!(digest_write_request(&f.env, &req(DigestKind::Upto, 0)) == 0);
+    check!(digest_job_run("spain", f.env.ai_dir.to_str().unwrap()) == 0);
+    check!(f.calls().is_empty() && f.usage().is_empty() && !f.work().exists() && !f.digest_file("nb-spain").exists());
+    check!(matches!(digest_read_result(&f.env, "spain"), Some(DigestOutcome::Done { built: 0 })));
+    let p = plan_file_load(&f.env.ai_dir, "spain").unwrap();
+    check!(p.book && p.key == "nb-spain" && p.doc_pages == 3 && p.chapters.len() == 2);
+    // with the plan there, the next turn into the second chapter asks for the first
+    digest_plan_invalidate("spain");
+    block_slot(&f);
+    digest_note_page(&f.nb, 3);
+    check!(queued_request(&f) == Some(req(DigestKind::Upto, 2)));
+    release(&f);
+}
+
+fn plan_file_written_by_job() {
+    let f = fx("plan-job", &[&good(1)]);
+    check!(digest_write_request(&f.env, &req(DigestKind::Upto, 2)) == 0);
+    check!(digest_job_run("spain", f.env.ai_dir.to_str().unwrap()) == 0);
+    let p = plan_file_load(&f.env.ai_dir, "spain").unwrap();
+    check!(p.book && p.key == "nb-spain" && p.doc_pages == 3);
+    check!(p.chapters.len() == 2);
+    check!(p.chapters[0].0 == 1 && p.chapters[0].1 == 2 && p.chapters[0].2 && p.chapters[0].3 == "1. Introduction");
+    check!(p.chapters[1].0 == 3 && p.chapters[1].1 == 3 && !p.chapters[1].2 && p.chapters[1].3 == "2. The Reconquista");
+    let text = std::fs::read_to_string(f.env.ai_dir.join("digests/plans/spain.ini")).unwrap();
+    check!(text.contains("\nkey = nb-spain\n") && text.contains("\nbook = 1\n") && text.contains("\ndoc_pages = 3\n"));
+    check!(text.contains("\nchapter = 1-2 1 1. Introduction\n") && text.contains("\nchapter = 3-3 0 2. The Reconquista\n"));
+    // a later run that builds the rest updates the flags; one that finds nothing to build still leaves the plan
+    std::fs::write(f.replies.join("2.json"), good(2)).unwrap();
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(1));
+    check!(plan_file_load(&f.env.ai_dir, "spain").unwrap().chapters.iter().all(|c| c.2));
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0));
+    check!(plan_file_load(&f.env.ai_dir, "spain").unwrap().chapters.iter().all(|c| c.2));
+    // the file's own round trip: titles are one line and cut, a damaged file is none
+    let big = ChapterPlanFile { key: "k".into(), book: true, doc_pages: 9, chapters: vec![(1, 4, false, "Two\nlines\there".into()), (5, 9, true, "x".repeat(300))] };
+    check!(plan_file_save(&f.env.ai_dir, "spain", &big).is_ok());
+    let back = plan_file_load(&f.env.ai_dir, "spain").unwrap();
+    check!(back.chapters[0] == (1, 4, false, "Two lines here".to_string()) && back.chapters[1].3.chars().count() == 120);
+    check!(plan_file_save(&f.env.ai_dir, "../x", &big).is_err() && plan_file_load(&f.env.ai_dir, "../x").is_none());
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), "chapter = 1-2 0 No key\n").unwrap();
+    check!(plan_file_load(&f.env.ai_dir, "spain").is_none());
+}
+
+fn ask_req(at_page_id: u32, ctx: ContextLevel) -> AskRequest {
+    AskRequest { nb_id: "spain".into(), at_page_id, preset_id: "check-notes".into(), pages: PagesSel::ThisPage, context: ctx, web: false, instruction: String::new() }
+}
+
+fn digest_entry(first: u32, last: u32, title: &str) -> DigestEntry {
+    DigestEntry {
+        first,
+        last,
+        title: title.into(),
+        source: "names".into(),
+        model: "gemini-3.1-flash-lite".into(),
+        built: "2026-12-15T12:00:00Z".into(),
+        summary: format!("Summary of {title}."),
+        terms: format!("term of {title} — gloss"),
+        argument: format!("Claim of {title}."),
+    }
+}
+
+fn ask_digest_level_builds_missing_first_then_asks() {
+    let f = fx("ask-builds", &[&good(1), &reply("# Brief\n- one")]);
+    // asked on the second chapter's page (p4, index 3): the first chapter is built before the Ask itself
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Digest)) == 0);
+    let out = ai_run(&f.env, "spain", NOW);
+    check!(matches!(out, AskOutcome::Done { .. }));
+    let u = f.usage();
+    let presets: Vec<&str> = u.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+    check!(presets == vec!["digest", "check-notes"]);
+    let calls = f.calls();
+    check!(calls.len() == 2);
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entries.len() == 1 && d.entries[0].first == 1 && d.entries[0].last == 2 && d.entries[0].title == "The Beginning");
+    let first = log_field(&calls[0], "body");
+    check!(first.contains("paper only") && first.contains("PDF pages 1-2"));
+    // the Ask's own request carries what came before, ahead of the pictures
+    let body = log_field(&calls[1], "body");
+    let at = body.find("What came before (chapter digests of this book):").unwrap_or(usize::MAX);
+    check!(at != usize::MAX && body.find("inline_data").is_some_and(|i| at < i));
+    check!(body.contains("The Beginning (pp. 1") && body.contains("2): A first chapter. It sets out the problem and the people in it. Key terms: alpha"));
+    check!(body.contains("Argument: The claim is that the beginning explains the rest."));
+    // the plan file now says the first chapter is built
+    check!(plan_file_load(&f.env.ai_dir, "spain").unwrap().chapters.iter().map(|c| c.2).collect::<Vec<_>>() == vec![true, false]);
+    check!(!f.work().exists() && !f.jobs().join("spain.digest").exists());
+}
+
+fn ask_digest_text_part_lists_earlier_chapters_only() {
+    let f = fx("ask-text", &[&reply("# One"), &reply("# Two")]);
+    let mut d = Digest::new("nb-spain");
+    d.put(digest_entry(1, 2, "Alpha"));
+    d.put(digest_entry(3, 3, "Omega"));
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    // on the second chapter: the first is listed, the one being read is not, and nothing is built
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Digest)) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 1);
+    let body = log_field(&calls[0], "body");
+    check!(body.contains("What came before (chapter digests of this book):"));
+    check!(body.contains("Alpha (pp. 1") && body.contains("Summary of Alpha. Key terms: term of Alpha") && body.contains("Argument: Claim of Alpha."));
+    check!(!body.contains("Omega"));
+    // in the first chapter nothing came before: no such text, and still no digest call
+    check!(ai_take_result(&f.env, "spain").is_some());
+    check!(ai_write_request(&f.env, &ask_req(1, ContextLevel::Digest)) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    let calls = f.calls();
+    check!(calls.len() == 2);
+    let body = log_field(&calls[1], "body");
+    check!(!body.contains("What came before") && !body.contains("Alpha") && !body.contains("Omega"));
+    // the Nearby level never takes the digest along
+    check!(ai_take_result(&f.env, "spain").is_some());
+    std::fs::write(f.replies.join("3.json"), reply("# Three")).unwrap();
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Nearby)) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(!log_field(&f.calls()[2], "body").contains("What came before"));
+}
+
+fn ask_digest_text_drops_oldest_over_6000_chars() {
+    let ch = |first: u32, last: u32, title: &str| grimoire::digest_plan::Chapter { first, last, title: title.into(), source: grimoire::digest_plan::ChapterSource::Chunk, start_page_id: 0, title_ink: None };
+    let mut chapters = Vec::new();
+    let mut d = Digest::new("k");
+    for i in 0..40u32 {
+        chapters.push(ch(i * 2 + 1, i * 2 + 2, &format!("T{i}")));
+        let mut e = digest_entry(i * 2 + 1, i * 2 + 2, &format!("T{i}"));
+        e.summary = format!("{} {}", "word".repeat(80), i);
+        d.put(e);
+    }
+    chapters.push(ch(81, 90, "Now"));
+    let text = digest_before_text(&chapters, &d, 81);
+    check!(text.starts_with("What came before (chapter digests of this book):\n") && text.chars().count() <= 6000);
+    // the newest chapters are kept, the oldest dropped first
+    check!(text.contains("T39 (pp. 79\u{2013}80): ") && !text.contains("T0 (pp. 1\u{2013}2): "));
+    let kept = text.lines().skip(1).count();
+    check!(kept > 5 && kept < 40);
+    check!(text.contains(&format!("T{} (pp.", 40 - kept)) && !text.contains(&format!("T{} (pp.", 39 - kept)));
+    // before the chapter at 81 only: a chapter starting there or later is not listed
+    check!(digest_before_text(&chapters, &d, 1).is_empty());
+    check!(digest_before_text(&chapters, &d, 5).contains("T1 (pp.") && !digest_before_text(&chapters, &d, 5).contains("T2 (pp."));
+    // one entry bigger than the whole room is cut
+    let mut big = Digest::new("k");
+    let mut e = digest_entry(1, 2, "Huge");
+    e.summary = "x".repeat(9000);
+    big.put(e);
+    let t = digest_before_text(&chapters, &big, 3);
+    check!(t.starts_with("What came before") && t.chars().count() <= 6000 && t.contains("Huge (pp. 1"));
+}
+
+fn ask_digest_offline_queues_and_cap_fails() {
+    // the digest's own call cannot reach Gemini: the Ask waits, as it does for its own call
+    let f = fx("ask-offline", &["", &reply("# One")]);
+    std::fs::write(f.replies.join("1.exit"), "6").unwrap();
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Digest)) == 0);
+    check!(ai_run(&f.env, "spain", NOW) == AskOutcome::Queued);
+    check!(f.calls().len() == 1 && f.usage().is_empty());
+    // the monthly cap refuses before any call
+    let f = fx("ask-cap-hit", &[&good(1)]);
+    let month: String = send_utc_iso(wall_time()).chars().take(7).collect();
+    std::fs::write(f.env.ai_dir.join("usage.tsv"), format!("{month}-01T00:00:00Z\tdigest\tgemini-3.1-flash-lite\t0\t0\t0\t0\t0\t7.999999\n")).unwrap();
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Digest)) == 0);
+    check!(ai_run(&f.env, "spain", wall_time()) == AskOutcome::Failed("cap".into()));
+    check!(f.calls().is_empty());
+}
+
+fn ask_digest_failure_goes_on_without_it() {
+    // a digest answer that is not JSON leaves the chapter unbuilt; the Ask still goes out, with no digest text
+    let f = fx("ask-badjson", &[&reply("not json at all"), &reply("# One")]);
+    check!(ai_write_request(&f.env, &ask_req(4, ContextLevel::Digest)) == 0);
+    check!(matches!(ai_run(&f.env, "spain", NOW), AskOutcome::Done { .. }));
+    check!(f.calls().len() == 2 && !log_field(&f.calls()[1], "body").contains("What came before"));
+    check!(digest_load(&f.env.ai_dir, "nb-spain").entries.is_empty());
+}
+
+fn estimate_includes_missing_chapters() {
+    let f = lazy_fx("estimate", false);
+    let s = ai_load_or_init(&f.env.ai_dir).1;
+    let price = price_of_model(&s);
+    let one = |pages: f64, chapters: f64| pages * 560.0 * price.0 / 1e6 + chapters * 600.0 * price.1 / 1e6;
+    // [1-2] [3-3], none built: through page 3 both, through page 2 the first, before page 1 nothing
+    let (n, c) = digest_estimate(&f.nb, 3, &s, &f.env.ai_dir);
+    check!(n == 2);
+    check_near!(c, one(3.0, 2.0), 1e-12);
+    let (n, c) = digest_estimate(&f.nb, 2, &s, &f.env.ai_dir);
+    check!(n == 1);
+    check_near!(c, one(2.0, 1.0), 1e-12);
+    check!(digest_estimate(&f.nb, 0, &s, &f.env.ai_dir) == (0, 0.0));
+    // a built chapter is not charged again
+    check!(digest_build_upto_with_reply(&f));
+    let (n, c) = digest_estimate(&f.nb, 3, &s, &f.env.ai_dir);
+    check!(n == 1);
+    check_near!(c, one(1.0, 1.0), 1e-12);
+    // with no plan file yet: the document pages before the limit, in chunks of digest_chunk (2)
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    let (n, c) = digest_estimate(&f.nb, 3, &s, &f.env.ai_dir);
+    check!(n == 2);
+    check_near!(c, one(3.0, 2.0), 1e-12);
+    check!(digest_estimate(&f.nb, 1, &s, &f.env.ai_dir).0 == 1);
+    // the page an Ask builds through: before the chapter holding the page, from the plan file
+    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: true, doc_pages: 3, chapters: vec![(1, 2, false, "A".into()), (3, 3, false, "B".into())] }).is_ok());
+    check!(digest_ask_upto(&f.nb, 3, &f.env.ai_dir) == 2 && digest_ask_upto(&f.nb, 2, &f.env.ai_dir) == 0 && digest_ask_upto(&f.nb, 0, &f.env.ai_dir) == 0);
+    // no book: nothing
+    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: false, doc_pages: 3, chapters: Vec::new() }).is_ok());
+    check!(digest_estimate(&f.nb, 3, &s, &f.env.ai_dir) == (0, 0.0));
+}
+
+fn price_of_model(s: &AiSettings) -> (f64, f64) {
+    let p = grimoire::ai_context::price_of(s, &s.digest_model);
+    (p.input_per_m, p.output_per_m)
+}
+
+fn digest_build_upto_with_reply(f: &Fx) -> bool {
+    std::fs::write(f.replies.join("1.json"), good(1)).unwrap();
+    digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(1)
+}
+
 #[test]
 fn test_digest_job() {
     run!(build_upto_writes_entries_and_ledger);
@@ -396,5 +752,17 @@ fn test_digest_job() {
     run!(title_crop_sent_for_links_chapters);
     run!(bg_kind_digest_runs_job);
     run!(the_source_pdfs_outline_names_chapters);
+    run!(page_turn_past_chapter_queues_once);
+    run!(page_turn_within_chapter_queues_nothing);
+    run!(auto_off_queues_nothing);
+    run!(short_pdf_queues_nothing);
+    run!(no_plan_file_queues_plan_only_once);
+    run!(plan_file_written_by_job);
+    run!(ask_digest_level_builds_missing_first_then_asks);
+    run!(ask_digest_text_part_lists_earlier_chapters_only);
+    run!(ask_digest_text_drops_oldest_over_6000_chars);
+    run!(ask_digest_offline_queues_and_cap_fails);
+    run!(ask_digest_failure_goes_on_without_it);
+    run!(estimate_includes_missing_chapters);
     done();
 }

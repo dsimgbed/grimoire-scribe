@@ -728,10 +728,31 @@ fn todays_date_opens_the_text() {
     check!(digits.len() == 10 && digits.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }));
 }
 
+fn digest_level_reads_like_nearby() {
+    let (nb, _root) = open_fixture("digest-level");
+    let a = NotebookAnswers::default();
+    let s = AiSettings::default();
+    for at in [0, 1, 3] {
+        let near = plan_ask(&nb, at, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &s, &a);
+        let dig = plan_ask(&nb, at, &preset(None), PagesSel::ThisPage, ContextLevel::Digest, &s, &a);
+        check!(dig.targets == near.targets && dig.context_pages == near.context_pages);
+        check!(dig.whole_book.is_none() && !dig.want_whole_book && dig.est_images == near.est_images);
+        check_near!(dig.est_cost, near.est_cost, 1e-12);
+    }
+    // the radius is the settings' own
+    let wide = AiSettings { nearby_radius: 2, ..AiSettings::default() };
+    let dig = plan_ask(&nb, 3, &preset(None), PagesSel::ThisPage, ContextLevel::Digest, &wide, &a);
+    check!(dig.context_pages.iter().map(|r| r.index).collect::<Vec<_>>() == vec![1, 2]);
+    // a book is a notebook with digest_min_pages document pages (the fixture has three)
+    check!(ask_options(&nb, 0, &a, 3).digest && ask_options(&nb, 0, &a, 2).digest);
+    check!(!ask_options(&nb, 0, &a, 4).digest && !ask_options(&nb, 0, &a, 60).digest);
+}
+
 #[test]
 fn test_ask_context() {
     run!(section_from_names);
     run!(nearby_includes_notes_page);
+    run!(digest_level_reads_like_nearby);
     run!(section_pages_and_context);
     run!(new_marks_targets);
     run!(new_marks_plan_is_stat_only);

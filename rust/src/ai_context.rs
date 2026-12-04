@@ -503,13 +503,16 @@ fn followup_of(book: &Book, a: &NotebookAnswers, target: u32) -> FollowUp {
 pub struct AskOptions {
     pub section: Option<(i32, i32)>,
     pub whole_book: bool,
+    /// The notebook is a book (at least `digest_min_pages` document pages): the Digest level can be offered. // fork: Digest
+    pub digest: bool,
 }
 
-pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers) -> AskOptions {
+pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers, digest_min_pages: u32) -> AskOptions {
     let book = Book::load(nb, a);
     let at = at.clamp(0, (book.n() - 1).max(0));
     let whole_book = zotero_pdf(nb).is_some() || nb_dir_of(nb).and_then(|d| source_record(&d)).is_some();
-    AskOptions { section: book.section(at), whole_book }
+    let digest = crate::digest_plan::is_book(&book.doc, digest_min_pages); // fork: Digest
+    AskOptions { section: book.section(at), whole_book, digest }
 }
 
 /// In the child, before `build_parts`: for a whole-book plan, finds the source PDF by hash when the Zotero

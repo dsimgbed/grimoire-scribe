@@ -19,7 +19,7 @@ use crate::ai_job::{
 };
 use crate::ai_presets::ai_load_or_init;
 use crate::digest::{digest_load, digest_save, Digest, DigestEntry};
-use crate::digest_plan::{index_of_pdf_page, is_book, plan_chapters, user_names, Chapter, PlanInput};
+use crate::digest_plan::{index_of_pdf_page, is_book, pdf_page_of, plan_chapters, user_names, Chapter, PlanInput};
 use crate::net_curl::scrub;
 use crate::prelude::*;
 use crate::send_record::send_utc_iso;
@@ -484,18 +484,129 @@ fn plan_for(env: &AiEnv, nb: &NotebookInfo, digest: &Digest, settings: &crate::a
     BookPlan { chapters: plan_chapters(&input), doc_pages }
 }
 
+// ---- the chapter plan file (what the UI thread reads) ----
+
+/// The most chapter lines one plan file may hold.
+const PLAN_CHAPTERS_MAX: usize = 4096;
+const PLAN_MAX: usize = 1 << 20;
+const PLAN_TITLE_MAX: usize = 120;
+
+/// What the child learned of a book's chapters, for the UI thread: `<ai_dir>/digests/plans/<nb>.ini`. The PDF
+/// outline can only be read in the background, so the UI never plans chapters itself; it reads this small file
+/// instead. `chapters` are (first PDF page, last PDF page, built, title); empty when the notebook is no book.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChapterPlanFile {
+    /// The digest file key the built flags come from.
+    pub key: String,
+    /// The notebook has at least `digest_min_pages` document pages.
+    pub book: bool,
+    /// How many document pages the notebook had when the plan was made.
+    pub doc_pages: u32,
+    pub chapters: Vec<(u32, u32, bool, String)>,
+}
+
+fn plan_file_path(ai_dir: &Path, nb_id: &str) -> Option<PathBuf> {
+    id_ok(nb_id).then(|| ai_dir.join("digests").join("plans").join(format!("{nb_id}.ini")))
+}
+
+/// Reads the plan file of `nb_id`. None when it is missing, too big or has no `key`.
+pub fn plan_file_load(ai_dir: &Path, nb_id: &str) -> Option<ChapterPlanFile> {
+    let bytes = crate::util::read_file_max(&plan_file_path(ai_dir, nb_id)?.to_string_lossy(), PLAN_MAX)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = ChapterPlanFile::default();
+    let mut has_key = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "key" => {
+                out.key = v.to_string();
+                has_key = true;
+            }
+            "book" => out.book = v == "1",
+            "doc_pages" => out.doc_pages = v.parse().unwrap_or(0),
+            "chapter" if out.chapters.len() < PLAN_CHAPTERS_MAX => {
+                let mut it = v.splitn(3, ' ');
+                let range = it.next().and_then(|r| r.split_once('-'));
+                let (Some((a, b)), Some(flag)) = (range, it.next()) else { continue };
+                if let (Ok(first), Ok(last)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                    out.chapters.push((first, last, flag == "1", it.next().unwrap_or("").trim().to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    has_key.then_some(out)
+}
+
+/// Writes the plan file atomically (titles made one line and cut), making `digests/plans/` if needed.
+pub fn plan_file_save(ai_dir: &Path, nb_id: &str, p: &ChapterPlanFile) -> Result<(), String> {
+    let path = plan_file_path(ai_dir, nb_id).ok_or_else(|| "bad notebook id".to_string())?;
+    let mut text = format!("; Grimoire book digest: chapter plan\nkey = {}\nbook = {}\ndoc_pages = {}\n", one_line(&p.key), u8::from(p.book), p.doc_pages);
+    for (first, last, built, title) in p.chapters.iter().take(PLAN_CHAPTERS_MAX) {
+        text.push_str(&format!("chapter = {first}-{last} {} {}\n", u8::from(*built), cut_chars(one_line(title).trim(), PLAN_TITLE_MAX)));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not make the plan folder: {e}"))?;
+    }
+    if crate::util::write_file_atomic(&path.to_string_lossy(), text.as_bytes()) != 0 {
+        return Err("could not write the plan file".to_string());
+    }
+    Ok(())
+}
+
+fn plan_file_of(key: &str, plan: &BookPlan, digest: &Digest, settings: &crate::ai_presets::AiSettings) -> ChapterPlanFile {
+    let book = is_book(&plan.doc_pages, settings.digest_min_pages);
+    ChapterPlanFile {
+        key: key.to_string(),
+        book,
+        doc_pages: plan.doc_pages.iter().filter(|&&d| d).count() as u32,
+        chapters: if book { plan.chapters.iter().map(|c| (c.first, c.last, digest.entry(c.first, c.last).is_some(), c.title.clone())).collect() } else { Vec::new() },
+    }
+}
+
+fn write_plan_file(env: &AiEnv, nb_id: &str, key: &str, plan: &BookPlan, digest: &Digest, settings: &crate::ai_presets::AiSettings) {
+    if let Err(e) = plan_file_save(&env.ai_dir, nb_id, &plan_file_of(key, plan, digest, settings)) {
+        qlog!("digest: %s: plan file: %s", nb_id, e.as_str());
+    }
+}
+
+/// The index of the chapter (as (first, last) ranges) that holds PDF page `p`, else the last one that starts
+/// before it. None before the first chapter.
+fn chapter_holding(ranges: &[(u32, u32)], p: u32) -> Option<usize> {
+    ranges.iter().position(|&(a, b)| a <= p && p <= b).or_else(|| ranges.iter().rposition(|&(a, _)| a <= p))
+}
+
+/// The PDF page the notebook page `index` is in: its own when it is a document page, else the one before.
+fn pdf_page_at(docs: &[bool], index: usize) -> Option<u32> {
+    let upto = index.min(docs.len().checked_sub(1)?);
+    let at = docs[..=upto].iter().rposition(|&d| d)?;
+    pdf_page_of(docs, at)
+}
+
+// ---- building ----
+
 /// Builds the missing chapters of `nb` that end at or before `upto_pdf_page` (All passes `u32::MAX`), one
 /// Gemini call each, saving each entry at once. Returns how many chapters were built, or an error key:
-/// `cap`, `offline`, or a `setup:`/`gemini:` detail. Runs in the child; nothing here touches the UI.
+/// `cap`, `offline`, or a `setup:`/`gemini:` detail. Runs in the child; nothing here touches the UI. With 0
+/// it only plans: no Gemini call, only the plan file is written. Every run leaves the plan file behind.
 pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now: i64) -> Result<u32, String> {
-    if env.curl.is_empty() {
+    if upto_pdf_page > 0 && env.curl.is_empty() {
         return Err("setup: GRIMOIRE_AI_CURL not set".to_string());
     }
     let key = digest_key(nb, env);
     let (_, settings, _) = ai_load_or_init(&env.ai_dir);
     let mut digest = digest_load(&env.ai_dir, &key);
-    let BookPlan { chapters, doc_pages } = plan_for(env, nb, &digest, &settings);
-    if !is_book(&doc_pages, settings.digest_min_pages) {
+    let plan = plan_for(env, nb, &digest, &settings);
+    build_with_plan(env, nb, &key, &settings, &mut digest, &plan, upto_pdf_page, now)
+}
+
+fn build_with_plan(env: &AiEnv, nb: &NotebookInfo, key: &str, settings: &crate::ai_presets::AiSettings, digest: &mut Digest, plan: &BookPlan, upto_pdf_page: u32, now: i64) -> Result<u32, String> {
+    if upto_pdf_page > 0 && env.curl.is_empty() {
+        return Err("setup: GRIMOIRE_AI_CURL not set".to_string());
+    }
+    if upto_pdf_page == 0 || !is_book(&plan.doc_pages, settings.digest_min_pages) {
+        write_plan_file(env, nb.id.as_str(), key, plan, digest, settings);
         return Ok(0);
     }
     if digest.pdf.is_empty() {
@@ -504,8 +615,17 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
         }
     }
     if digest.pages == 0 {
-        digest.pages = doc_pages.iter().filter(|&&d| d).count() as u32;
+        digest.pages = plan.doc_pages.iter().filter(|&&d| d).count() as u32;
     }
+    // (the plan is there even when the first call never comes back)
+    write_plan_file(env, nb.id.as_str(), key, plan, digest, settings);
+    let res = build_chapters(env, nb, settings, digest, plan, upto_pdf_page, now);
+    write_plan_file(env, nb.id.as_str(), key, plan, digest, settings);
+    res
+}
+
+fn build_chapters(env: &AiEnv, nb: &NotebookInfo, settings: &crate::ai_presets::AiSettings, digest: &mut Digest, plan: &BookPlan, upto_pdf_page: u32, now: i64) -> Result<u32, String> {
+    let BookPlan { chapters, doc_pages } = plan;
     let work = Work { dir: work_dir(env, nb.id.as_str()) };
     work.fresh()?;
     let dpi = if store_dpi() > 0.0 { store_dpi() } else { 300.0 };
@@ -516,16 +636,16 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
         }
         let mut pages = Vec::new();
         for p in ch.first..=ch.last {
-            if let Some(at) = index_of_pdf_page(&doc_pages, p) {
+            if let Some(at) = index_of_pdf_page(doc_pages, p) {
                 pages.push(at);
             }
         }
         if pages.is_empty() {
             continue;
         }
-        let price = price_of(&settings, &settings.digest_model);
+        let price = price_of(settings, &settings.digest_model);
         let est = (pages.len() as f64 * EST_IN_PER_PAGE) * price.input_per_m / 1e6 + EST_OUT * price.output_per_m / 1e6;
-        if !cap_allows(env, &settings, est, now) {
+        if !cap_allows(env, settings, est, now) {
             return Err("cap".to_string());
         }
         let mut text = format!("Today's date is {}.\n", today_utc(now));
@@ -533,7 +653,7 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
         text.push_str(&format!("Book: \"{}\".\n", one_line(&title)));
         text.push_str(&format!("Chapter: \"{}\" (PDF pages {}-{}, from {}).\n", one_line(&ch.title), ch.first, ch.last, ch.source.as_str()));
         text.push_str(&format!("The images are the book's pages {} to {}, paper only, in order.\n", ch.first, ch.last));
-        text.push_str(&previous_text(&digest, ch));
+        text.push_str(&previous_text(digest, ch));
         text.push_str("Answer as a JSON object with the fields title, summary, terms and argument. Nothing else.\n");
         let mut parts = vec![Part::Text(text)];
         for (k, &at) in pages.iter().enumerate() {
@@ -574,7 +694,7 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
         };
         let searches = answer.queries.len() as u64;
         let month_searches: u64 = month_rows(env, now).iter().map(|r| r.0).sum();
-        let cost = run_cost(&model, &answer.usage, searches, month_searches, &settings);
+        let cost = run_cost(&model, &answer.usage, searches, month_searches, settings);
         ledger_append(env, now, "digest", &model, &answer.usage, searches, cost);
         match parse_answer(&answer.text) {
             Some(a) => {
@@ -590,7 +710,7 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
                     terms: one_line(a.terms.trim()),
                     argument: one_line(a.argument.trim()),
                 });
-                if let Err(e) = digest_save(&env.ai_dir, &digest) {
+                if let Err(e) = digest_save(&env.ai_dir, digest) {
                     return Err(format!("setup: {e}"));
                 }
                 built += 1;
@@ -599,6 +719,63 @@ pub fn digest_build_upto(env: &AiEnv, nb: &NotebookInfo, upto_pdf_page: u32, now
         }
     }
     Ok(built)
+}
+
+/// The longest "what came before" text an Ask takes along (characters).
+const BEFORE_MAX: usize = 6000;
+
+/// The digest text for an Ask at a page of the chapter starting at PDF page `cur_first`: one paragraph per
+/// built chapter that ends before it, oldest first, and the oldest dropped first when it passes `BEFORE_MAX`.
+/// Empty when no earlier chapter has an entry.
+pub fn digest_before_text(chapters: &[Chapter], d: &Digest, cur_first: u32) -> String {
+    let mut lines: Vec<String> = chapters
+        .iter()
+        .filter(|c| c.last < cur_first)
+        .filter_map(|c| d.entry(c.first, c.last).map(|e| (c, e)))
+        .map(|(c, e)| format!("{} (pp. {}\u{2013}{}): {} Key terms: {}. Argument: {}", one_line(&e.title), c.first, c.last, one_line(&e.summary), one_line(&e.terms), one_line(&e.argument)))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let head = "What came before (chapter digests of this book):\n";
+    let total = |l: &[String]| head.chars().count() + l.iter().map(|s| s.chars().count() + 1).sum::<usize>();
+    while lines.len() > 1 && total(&lines) > BEFORE_MAX {
+        lines.remove(0);
+    }
+    if let Some(only) = lines.first_mut() {
+        if total(std::slice::from_ref(only)) > BEFORE_MAX {
+            *only = cut_chars(only, BEFORE_MAX.saturating_sub(head.chars().count() + 1));
+        }
+    }
+    format!("{head}{}\n", lines.join("\n"))
+}
+
+/// In the Ask child, for the Digest context level: builds the missing chapters that end before the one the
+/// asked page (index `at`) is in, then returns the text for the request ("What came before ..."), empty when
+/// the notebook is no book or nothing came before. `Err("offline")` and `Err("cap")` stop the Ask (queued,
+/// or failed as for any cap); any other failure of the digest is logged and the Ask goes on with the entries
+/// there are.
+pub fn digest_before_ask(env: &AiEnv, nb: &NotebookInfo, at: i32, now: i64) -> Result<String, String> {
+    let key = digest_key(nb, env);
+    let (_, settings, _) = ai_load_or_init(&env.ai_dir);
+    let mut digest = digest_load(&env.ai_dir, &key);
+    let plan = plan_for(env, nb, &digest, &settings);
+    if !is_book(&plan.doc_pages, settings.digest_min_pages) {
+        return Ok(String::new());
+    }
+    let ranges: Vec<(u32, u32)> = plan.chapters.iter().map(|c| (c.first, c.last)).collect();
+    let Some(cur) = pdf_page_at(&plan.doc_pages, at.max(0) as usize).and_then(|p| chapter_holding(&ranges, p)) else { return Ok(String::new()) };
+    let cur_first = plan.chapters[cur].first;
+    let target = cur_first.saturating_sub(1);
+    if target == 0 {
+        return Ok(String::new());
+    }
+    match build_with_plan(env, nb, &key, &settings, &mut digest, &plan, target, now) {
+        Ok(_) => {}
+        Err(e) if e == "offline" || e == "cap" => return Err(e),
+        Err(e) => qlog!("digest: %s: the Ask goes on without the missing chapters: %s", nb.id.as_str(), e.as_str()),
+    }
+    Ok(digest_before_text(&plan.chapters, &digest, cur_first))
 }
 
 // ---- the run and its result ----
@@ -682,6 +859,175 @@ pub fn digest_finished_message(env: &AiEnv, nb_id: &str) -> String {
 
 /// `poll_jobs`' end of a digest job: one toast, then the result files are cleared unless it is queued.
 pub fn digest_job_finished(a: &mut App, nb_id: &str) {
-    let msg = digest_finished_message(&crate::ai_job::ai_env(), nb_id);
-    app_toast(a, &msg, 6000);
+    let env = crate::ai_job::ai_env();
+    // (the job wrote a new plan file: the page-turn hook reads it again)
+    digest_plan_invalidate(nb_id);
+    // A background run that only planned, or found nothing to build, says nothing: the reader did not ask.
+    let quiet = matches!(digest_read_request(&env, nb_id), Some(r) if r.kind == DigestKind::Upto) && digest_read_result(&env, nb_id) == Some(DigestOutcome::Done { built: 0 });
+    let msg = digest_finished_message(&env, nb_id);
+    if !quiet {
+        app_toast(a, &msg, 6000);
+    }
+}
+
+// ---- the UI thread's side: page turns and the Ask sheet's estimate ----
+
+/// What the page-turn hook keeps of one notebook for the session. Nothing here is read from disk on a page turn
+/// except after `digest_plan_invalidate`, and then it is the one small plan file.
+#[derive(Default)]
+struct NoteCache {
+    /// The settings, availability and document pages below are loaded (once per notebook open).
+    loaded: bool,
+    ai_dir: PathBuf,
+    settings: crate::ai_presets::AiSettings,
+    available: bool,
+    /// The ids of the notebook's document pages (bg/pages.ini).
+    docs: std::collections::HashSet<u32>,
+    /// The notebook has `digest_min_pages` document pages.
+    book: bool,
+    plan: Option<ChapterPlanFile>,
+    plan_loaded: bool,
+    /// A plan-only job was queued this session.
+    planned: bool,
+    /// The highest PDF page an Upto job was queued for this session.
+    queued_upto: u32,
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<std::collections::HashMap<String, NoteCache>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The notebook the hook saw last: another one means a notebook was opened, so its cache is loaded again.
+    static LAST_NOTE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Forgets the plan file the hook has for `nb_id`; the next page turn reads it again. Called when a digest or an
+/// Ask job of the notebook has finished (either may have written it).
+pub fn digest_plan_invalidate(nb_id: &str) {
+    NOTES.with(|n| {
+        if let Some(e) = n.borrow_mut().get_mut(nb_id) {
+            e.plan_loaded = false;
+        }
+    });
+}
+
+/// The notebook page `index` was turned or jumped to (or the notebook was opened there). Cheap: on the UI
+/// thread only a cached chapter plan is looked at. Queues a background `Upto` run for the chapters before the
+/// one the page is in when one of them is unbuilt, at most once per new target in a session; a notebook with
+/// no plan file yet gets one plan-only run (`upto_pdf_page` 0) when it is a book. Does nothing unless
+/// `digest_auto` is on and Ask is available (a key and a curl).
+pub fn digest_note_page(nb: &NotebookInfo, index: i32) {
+    let id = nb.id.as_str();
+    if !id_ok(id) {
+        return;
+    }
+    let fresh = LAST_NOTE.with(|l| {
+        let mut l = l.borrow_mut();
+        let same = l.as_str() == id;
+        if !same {
+            *l = id.to_string();
+        }
+        !same
+    });
+    let queue = NOTES.with(|n| {
+        let mut notes = n.borrow_mut();
+        let e = notes.entry(id.to_string()).or_default();
+        if fresh {
+            e.loaded = false;
+            e.plan_loaded = false;
+        }
+        if !e.loaded {
+            let env = crate::ai_job::ai_env();
+            e.available = crate::ai_job::ai_available(&env);
+            let (_, settings, _) = ai_load_or_init(&env.ai_dir);
+            let docs = document_pages(nb);
+            e.book = nb.page_ids.iter().filter(|p| docs.contains(p)).count() >= settings.digest_min_pages as usize;
+            e.docs = docs;
+            e.settings = settings;
+            e.ai_dir = env.ai_dir;
+            e.loaded = true;
+        }
+        if !e.settings.digest_auto || !e.available || !e.book {
+            return None;
+        }
+        if !e.plan_loaded {
+            e.plan = plan_file_load(&e.ai_dir, id);
+            e.plan_loaded = true;
+        }
+        let Some(plan) = e.plan.as_ref() else {
+            if e.planned {
+                return None;
+            }
+            e.planned = true;
+            return Some(0);
+        };
+        if !plan.book {
+            return None;
+        }
+        let flags: Vec<bool> = nb.page_ids.iter().map(|p| e.docs.contains(p)).collect();
+        let page = pdf_page_at(&flags, index.max(0) as usize)?;
+        let ranges: Vec<(u32, u32)> = plan.chapters.iter().map(|c| (c.0, c.1)).collect();
+        let cur = chapter_holding(&ranges, page)?;
+        let target = plan.chapters[cur].0.saturating_sub(1);
+        if target == 0 || target <= e.queued_upto || !plan.chapters.iter().any(|c| c.1 <= target && !c.2) {
+            return None;
+        }
+        e.queued_upto = target;
+        Some(target)
+    });
+    if let Some(upto) = queue {
+        let env = crate::ai_job::ai_env();
+        digest_queue(&env, &DigestRequest { nb_id: id.to_string(), kind: DigestKind::Upto, upto_pdf_page: upto });
+    }
+}
+
+/// Forgets everything the page-turn hook knows (what a new session starts with): tests, and a changed AI folder.
+pub fn digest_note_reset() {
+    NOTES.with(|n| n.borrow_mut().clear());
+    LAST_NOTE.with(|l| l.borrow_mut().clear());
+}
+
+/// `digest_note_page` for a notebook that has just been opened: its settings, availability and document pages
+/// are read again first (a key may have been added since it was last open).
+pub fn digest_note_open(nb: &NotebookInfo, index: i32) {
+    LAST_NOTE.with(|l| l.borrow_mut().clear());
+    digest_note_page(nb, index);
+}
+
+/// The PDF page an Ask at notebook page `index` builds the digest through: the page before the chapter the
+/// page is in (the plan file's), or, with no plan file yet, the page before the page itself. 0: nothing to build.
+pub fn digest_ask_upto(nb: &NotebookInfo, index: i32, ai_dir: &Path) -> u32 {
+    let docs = document_pages(nb);
+    let flags: Vec<bool> = nb.page_ids.iter().map(|p| docs.contains(p)).collect();
+    let Some(page) = pdf_page_at(&flags, index.max(0) as usize) else { return 0 };
+    match plan_file_load(ai_dir, nb.id.as_str()) {
+        Some(p) if !p.book => 0,
+        Some(p) => {
+            let ranges: Vec<(u32, u32)> = p.chapters.iter().map(|c| (c.0, c.1)).collect();
+            chapter_holding(&ranges, page).map_or(0, |c| p.chapters[c].0.saturating_sub(1))
+        }
+        None => page.saturating_sub(1),
+    }
+}
+
+/// What building the digest through PDF page `upto_pdf_page` would cost: (missing chapters, dollars). From the
+/// plan file: the chapters ending at or before it that are not built, 560 input tokens a page and 600 output
+/// tokens a chapter at the digest model's price. With no plan file the document pages before `upto_pdf_page`
+/// count as chunks of `digest_chunk` pages. Cheap: two small files.
+pub fn digest_estimate(nb: &NotebookInfo, upto_pdf_page: u32, s: &crate::ai_presets::AiSettings, ai_dir: &Path) -> (u32, f64) {
+    if upto_pdf_page == 0 {
+        return (0, 0.0);
+    }
+    let (chapters, pages) = match plan_file_load(ai_dir, nb.id.as_str()) {
+        Some(p) if !p.book => return (0, 0.0),
+        Some(p) => {
+            let missing: Vec<&(u32, u32, bool, String)> = p.chapters.iter().filter(|c| c.1 <= upto_pdf_page && !c.2).collect();
+            (missing.len() as u32, missing.iter().map(|c| c.1 + 1 - c.0).sum::<u32>())
+        }
+        None => {
+            let docs = document_pages(nb);
+            let n = (nb.page_ids.iter().filter(|p| docs.contains(p)).count() as u32).min(upto_pdf_page);
+            (n.div_ceil(s.digest_chunk.max(1)), n)
+        }
+    };
+    let price = price_of(s, &s.digest_model);
+    (chapters, (pages as f64 * EST_IN_PER_PAGE) * price.input_per_m / 1e6 + chapters as f64 * EST_OUT * price.output_per_m / 1e6)
 }

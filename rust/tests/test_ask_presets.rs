@@ -172,6 +172,10 @@ fn query_defaults_and_overrides() {
     check!(p[0].label == "Q" && p[0].output == OutputKind::Marks && p[0].pages == PagesSel::Section);
     check!(p[0].context == ContextLevel::WholeBook && !p[0].web && p[0].placement == Placement::BeforeDocument);
     check!(p[0].model.as_deref() == Some("gemini-3.5-flash-lite"));
+    let (p, w) = parse_queries("[q]\ncontext = digest\nprompt = x\n");
+    check!(w.is_empty() && p[0].context == ContextLevel::Digest);
+    let (_, w) = parse_queries("[q]\ncontext = whole\nprompt = x\n");
+    check!(w.len() == 1);
     let (p, w) = parse_queries("");
     check!(p.is_empty() && w.is_empty());
 }

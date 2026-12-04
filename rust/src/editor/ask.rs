@@ -259,6 +259,7 @@ pub(super) fn ask_on_open(a: &mut App) {
     answers_reload(ed_ref(a).nb.id.as_str());
     ai_retry_queued(&env);
     crate::digest_job::digest_retry_queued(&env); // fork: Digest
+    crate::digest_job::digest_note_open(&ed_ref(a).nb, ed_ref(a).index); // fork: Digest (opened at page N: plan or queue)
     match ask_apply_open(a) {
         Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
         Ok(_) => {}

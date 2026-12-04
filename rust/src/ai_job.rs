@@ -197,6 +197,7 @@ fn context_name(c: ContextLevel) -> &'static str {
     match c {
         ContextLevel::Nearby => "nearby",
         ContextLevel::Section => "section",
+        ContextLevel::Digest => "digest",
         ContextLevel::WholeBook => "whole-book",
     }
 }
@@ -235,6 +236,7 @@ pub fn ai_read_request(env: &AiEnv, nb_id: &str) -> Option<AskRequest> {
     let context = match kv_get(&kv, "context")? {
         "nearby" => ContextLevel::Nearby,
         "section" => ContextLevel::Section,
+        "digest" => ContextLevel::Digest,
         "whole-book" => ContextLevel::WholeBook,
         _ => return None,
     };
@@ -853,12 +855,24 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0, prompts: Vec::new() });
     }
+    // The Digest level: the missing digests of the chapters before this one are built first (their own cost is
+    // in the ledger as "digest"), and what came before goes in front of the pages. // fork: Digest
+    let mut send_parts = built.parts.clone();
+    if req.context == ContextLevel::Digest {
+        match crate::digest_job::digest_before_ask(env, &nb, at, now) {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => send_parts.insert(1.min(send_parts.len()), Part::Text(text)),
+            Err(e) if e == "offline" => return Err(Stop::Retry),
+            Err(e) if e == "cap" => return Err(fail("cap", "")),
+            Err(e) => qlog!("ask: the digest step failed, going on without it: %s", e.as_str()),
+        }
+    }
     if !cap_allows(env, &settings, plan.est_cost, now) {
         return Err(fail("cap", ""));
     }
     let net = AiNet { curl: env.curl.clone(), key: key.clone(), work_dir: work.dir.clone() };
     let mut files = FileCache::load(env, now);
-    let (parts, reused) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
+    let (parts, reused) = upload_big_pdfs(&net, &mut files, send_parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
     let model = model_for(preset, &settings).to_string();
     let marks = preset.output == OutputKind::Marks;
     let mut greq = GeminiRequest {
@@ -878,7 +892,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             for id in &reused {
                 files.forget(id);
             }
-            let (parts, _) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, true).map_err(gem_stop)?;
+            let (parts, _) = upload_big_pdfs(&net, &mut files, send_parts.clone(), plan.whole_book.as_deref(), now, true).map_err(gem_stop)?;
             greq.parts = parts;
             result = gemini_generate(&net, &greq);
         }
@@ -1440,6 +1454,7 @@ pub fn ai_added_message(pages: u32) -> String {
 /// poll_jobs's end of an Ask: its result as one toast. When that notebook is the one open, its answer is put in
 /// at once (the pages, then the toast says how many); else it waits for the notebook's next open.
 pub fn ai_job_finished(a: &mut App, nb_id: &str) {
+    crate::digest_job::digest_plan_invalidate(nb_id); // fork: Digest (a Digest-level run writes the plan file)
     let msg = ai_finished_message(&ai_env(), nb_id);
     let msg = match crate::editor::editor_ask_apply(a, nb_id) {
         Some(Ok(n)) if n > 0 => ai_added_message(n),

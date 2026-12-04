@@ -58,6 +58,8 @@ pub enum PagesSel {
 pub enum ContextLevel {
     Nearby,
     Section,
+    /// The nearby pages plus the chapter digests of the book before the current chapter. // fork: Digest
+    Digest,
     WholeBook,
 }
 
@@ -186,6 +188,7 @@ fn parse_context(v: &str) -> Option<ContextLevel> {
     match v {
         "nearby" => Some(ContextLevel::Nearby),
         "section" => Some(ContextLevel::Section),
+        "digest" => Some(ContextLevel::Digest),
         "whole-book" => Some(ContextLevel::WholeBook),
         _ => None,
     }
@@ -895,7 +898,7 @@ pub const DEFAULT_QUERIES: &str = "\
 ; label     what the Ask sheet shows
 ; output    marks (one answer per mark, with badges) | page (one typeset page)
 ; pages     this-page | new-marks (marks output only) | section
-; context   nearby | section | whole-book
+; context   nearby | section | digest (books only) | whole-book
 ; web       on | off (Google search)
 ; placement after (right after the page asked about) | before-document
 ; model     optional; defaults to the model in settings.ini
