@@ -208,6 +208,45 @@ fn digest_split_status_round_trip() {
     check!(!digest_to_text(&cleared).contains("split"));
 }
 
+fn digest_failures_round_trip() {
+    let mut d = Digest::new("sha256:abcdef");
+    d.pdf = "sha256:abcdef:12345".to_string();
+    d.pages = 100;
+    d.put(entry(1, 20, "One"));
+    d.note_failure(21, 40, "2026-12-04T10:00:00Z");
+    d.note_failure(21, 40, "2026-12-05T11:30:00Z");
+    d.note_failure(41, 60, "2026-12-05T11:31:00Z");
+    check!(d.failure(21, 40).map(|f| (f.tries, f.last_try.as_str())) == Some((2, "2026-12-05T11:30:00Z")));
+    check!(d.failure(41, 60).map(|f| f.tries) == Some(1) && d.failure(1, 20).is_none());
+    let text = digest_to_text(&d);
+    check!(text.contains("[failed 21-40]\ntries = 2\nlast = 2026-12-05T11:30:00Z\n"));
+    check!(text.contains("[failed 41-60]"));
+    let p = digest_parse(&text);
+    check!(p.failed == d.failed && p.entries.len() == 1);
+    check!(digest_to_text(&p) == text);
+
+    // a key this version does not know inside a failure section is kept; a bad range is an unknown section
+    let more = format!("{text}\n[failed 0-3]\ntries = 9\n\n[failed 8-5]\ntries = 9\n");
+    let q = digest_parse(&more);
+    check!(q.failed == d.failed);
+    let again = digest_to_text(&q);
+    check!(again.contains("[failed 0-3]\ntries = 9") && again.contains("[failed 8-5]\ntries = 9"));
+    let odd = text.replace("last = 2026-12-05T11:30:00Z\n", "last = 2026-12-05T11:30:00Z\nnote = kept\n");
+    check!(digest_to_text(&digest_parse(&odd)) == odd);
+
+    // a build clears the record; retain_ranges drops what the plan no longer has
+    d.put(entry(21, 40, "Two"));
+    check!(d.failure(21, 40).is_none() && d.failure(41, 60).is_some());
+    d.put(entry(61, 80, "Four"));
+    check!(d.retain_ranges(&[(1, 20), (21, 40)]) == 1 && d.entries.len() == 2 && d.failed.is_empty());
+
+    let ai = tmp_dir("failed");
+    let mut e = Digest::new("sha256:fail");
+    e.note_failure(3, 9, "2026-12-04T10:00:00Z");
+    check!(digest_save(&ai, &e).is_ok());
+    check!(digest_load(&ai, "sha256:fail").failure(3, 9).map(|f| f.tries) == Some(1));
+}
+
 #[test]
 fn test_digest_format() {
     run!(digest_round_trip);
@@ -218,5 +257,6 @@ fn test_digest_format() {
     run!(digest_save_refuses_over_256k);
     run!(reading_round_trip);
     run!(digest_split_status_round_trip);
+    run!(digest_failures_round_trip);
     done();
 }

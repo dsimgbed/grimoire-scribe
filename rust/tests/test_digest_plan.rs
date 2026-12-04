@@ -40,7 +40,7 @@ fn links_contents_page_wins_over_names() {
     ];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &links,
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     let chs = plan_chapters(&input);
     check!(rows(&chs) == expected(&[
@@ -64,7 +64,7 @@ fn links_contents_spans_two_pages() {
     ];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &links,
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "links"),
@@ -83,7 +83,7 @@ fn two_links_is_not_contents_page() {
     let names = vec![(21u32, "A".to_string()), (41, "B".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &links,
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "names"),
@@ -101,7 +101,7 @@ fn cross_notebook_links_ignored() {
     let names = vec![(21u32, "A".to_string()), (41, "B".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &links,
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "names"),
@@ -118,7 +118,7 @@ fn names_beat_outline() {
     ];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: Some(&outline), split: &[], chunk: 20,
+        outline: Some(&outline), split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "names"),
@@ -141,7 +141,7 @@ fn import_names_detected_by_outline_match() {
     let (ids, doc, skip) = pages(80);
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &kept, links: &[],
-        outline: Some(&outline), split: &[], chunk: 20,
+        outline: Some(&outline), split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &50, "Front matter", "names"),
@@ -156,7 +156,7 @@ fn no_pdf_all_names_are_users() {
     let (ids, doc, skip) = pages(60);
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "names"),
@@ -173,7 +173,7 @@ fn outline_merges_under_8_pages() {
     ];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &[],
-        outline: Some(&outline), split: &[], chunk: 20,
+        outline: Some(&outline), split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &10, "Front matter", "outline"),
@@ -183,12 +183,45 @@ fn outline_merges_under_8_pages() {
     ]));
 }
 
+fn unfiltered_names_merge_like_the_outline() {
+    // The PDF could not be found, so the import's own names cannot be told from the reader's: they are the
+    // outline's sub-sections, and the short ones merge as the Outline source does, so the ranges match what
+    // the outline gives once the PDF is found again.
+    let (ids, doc, skip) = pages(100);
+    let names = vec![
+        (11u32, "Eleven".to_string()), (15, "Fifteen".to_string()), (30, "Thirty".to_string()),
+        (32, "Thirty Two".to_string()), (60, "Sixty".to_string()),
+    ];
+    let mut input = PlanInput {
+        page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
+        outline: None, split: &[], chunk: 20, names_unfiltered: true,
+    };
+    let merged = rows(&plan_chapters(&input));
+    check!(merged == expected(&[
+        (&1, &10, "Front matter", "names"),
+        (&11, &31, "Fifteen", "names"),
+        (&32, &59, "Thirty Two", "names"),
+        (&60, &100, "Sixty", "names"),
+    ]));
+    // the same book with the outline found: same ranges and titles
+    let outline = names.clone();
+    input.outline = Some(&outline);
+    input.names = &[];
+    input.names_unfiltered = false;
+    let by_outline: Vec<(u32, u32, String)> = plan_chapters(&input).iter().map(|c| (c.first, c.last, c.title.clone())).collect();
+    check!(by_outline == merged.iter().map(|r| (r.0, r.1, r.2.clone())).collect::<Vec<_>>());
+    // names known to be the reader's (the PDF was found and filtered them) are not merged
+    input.outline = None;
+    input.names = &names;
+    check!(plan_chapters(&input).len() == 6);
+}
+
 fn chapter_over_60_split_in_parts() {
     let (ids, doc, skip) = pages(150);
     let names = vec![(61u32, "Long chapter".to_string()), (141, "End".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     let chs = plan_chapters(&input);
     check!(rows(&chs) == expected(&[
@@ -205,7 +238,7 @@ fn front_matter_before_first_start() {
     let names = vec![(31u32, "Chapter".to_string()), (61, "Second".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &30, "Front matter", "names"),
@@ -215,7 +248,7 @@ fn front_matter_before_first_start() {
     let names = vec![(1u32, "First".to_string()), (31, "Second".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &30, "First", "names"),
@@ -228,7 +261,7 @@ fn chunks_of_20_when_nothing() {
     let (ids, doc, skip) = pages(45);
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Pages 1\u{2013}20", "chunk"),
@@ -241,7 +274,7 @@ fn one_chunk_when_book_shorter_than_chunk() {
     let (ids, doc, skip) = pages(15);
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &15, "Pages 1\u{2013}15", "chunk"),
@@ -253,7 +286,7 @@ fn smart_split_used_when_no_other() {
     let split = vec![(21u32, "Smart one".to_string()), (41, "Smart two".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &[],
-        outline: None, split: &split, chunk: 20,
+        outline: None, split: &split, chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Front matter", "smart"),
@@ -271,7 +304,7 @@ fn answer_pages_between_documents_dont_shift_pdf_pages() {
     let names = vec![(12u32, "Second".to_string()), (6u32, "First".to_string())];
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &names, links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(pdf_page_of(&doc, 10).is_none()); // page id 11 is the answer page
     check!(pdf_page_of(&doc, 9) == Some(10) && pdf_page_of(&doc, 11) == Some(11));
@@ -296,7 +329,7 @@ fn short_pdf_not_a_book() {
     let (ids, doc, skip) = pages(30);
     let input = PlanInput {
         page_ids: &ids, doc_pages: &doc, skip_pages: &skip, names: &[], links: &[],
-        outline: None, split: &[], chunk: 20,
+        outline: None, split: &[], chunk: 20, names_unfiltered: false,
     };
     check!(rows(&plan_chapters(&input)) == expected(&[
         (&1, &20, "Pages 1\u{2013}20", "chunk"),
@@ -314,6 +347,7 @@ fn test_digest_plan() {
     run!(import_names_detected_by_outline_match);
     run!(no_pdf_all_names_are_users);
     run!(outline_merges_under_8_pages);
+    run!(unfiltered_names_merge_like_the_outline);
     run!(chapter_over_60_split_in_parts);
     run!(front_matter_before_first_start);
     run!(chunks_of_20_when_nothing);

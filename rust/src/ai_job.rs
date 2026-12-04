@@ -1367,7 +1367,7 @@ fn retire_digest_pages(nb: &mut NotebookInfo, state: &mut NotebookAnswers, nav: 
     for pid in tagged {
         state.digest_pages.remove(&pid);
         let Some(at) = nb.page_ids.iter().position(|&p| p == pid) else { continue };
-        if !digest_page_replaceable(nb, nav, pid, empty) || open_id == Some(pid) || nb.page_ids.len() <= 1 || store_delete_page(nb, at as i32) != 0 {
+        if !digest_page_replaceable(nb, nav, pid, empty, tag) || open_id == Some(pid) || nb.page_ids.len() <= 1 || store_delete_page(nb, at as i32) != 0 {
             kept.push(pid);
         } else {
             deleted.push(pid);
@@ -1376,13 +1376,35 @@ fn retire_digest_pages(nb: &mut NotebookInfo, state: &mut NotebookAnswers, nav: 
     (deleted, kept)
 }
 
-/// Whether the digest page `pid` of `nb` may be replaced by a new one: it has no strokes (its file is no bigger
-/// than an empty page's, `empty` = `empty_page_file_len()`; a stat only, a size that cannot be read counts as
-/// written on) and no link goes from or to it (`nav`: links.ini).
-pub(crate) fn digest_page_replaceable(nb: &NotebookInfo, nav: &Nav, pid: u32, empty: u64) -> bool {
+/// Whether `name` is one the book digest gives its pages tagged `tag` (a missing name counts: the digest named it,
+/// the reader cleared it): the recap's "Where was I? ... date", the outline's "Book outline" and the proposal's
+/// "Proposed chapters", with " (2)", " (3)" on the later pages of one made of several.
+pub fn digest_given_name(tag: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return true;
+    }
+    let base = match tag {
+        "recap" => return name.starts_with(tr("Where was I? \u{b7} %s").split("%s").next().unwrap_or("").trim_end()),
+        "outline" => tr("Book outline"),
+        _ => tr("Proposed chapters"),
+    };
+    match name.strip_prefix(base) {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// Whether the digest page `pid` of `nb`, tagged `tag`, may be replaced by a new one: it has no strokes (its file
+/// is no bigger than an empty page's, `empty` = `empty_page_file_len()`; a stat only, a size that cannot be read
+/// counts as written on), no link goes from or to it (`nav`: links.ini) and its name is still the one the digest
+/// gave it (a page the reader renamed is theirs, as one they wrote on).
+pub(crate) fn digest_page_replaceable(nb: &NotebookInfo, nav: &Nav, pid: u32, empty: u64, tag: &str) -> bool {
     let inked = file_stat(Path::new(&store_page_file_path(nb, pid))).is_none_or(|(len, _)| len > empty);
     let linked = nav.links.iter().any(|l| l.pid == pid || crate::nav::target_page(l.target.as_bytes()) == pid);
-    !inked && !linked
+    let renamed = !digest_given_name(tag, nav_name(nav, pid));
+    !inked && !linked && !renamed
 }
 
 /// `after` as it is once the pages in `deleted` are gone from `old_ids`: the nearest page before it that is not.

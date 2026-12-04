@@ -247,6 +247,9 @@ fn settings_digest_keys_parse() {
     }
     let (s, w) = parse_settings("digest_chunk = 0\nrecap_after_days = 366\n");
     check!(s.digest_chunk == 20 && s.recap_after_days == 3 && w.len() == 2);
+    // a book of at least one page: 0 would make every notebook a book (and an empty one a plan of nothing)
+    let (s, w) = parse_settings("digest_min_pages = 0\n");
+    check!(s.digest_min_pages == 1 && w.len() == 1 && w[0].contains("digest_min_pages"));
     digest_auto_accepts_common_spellings();
 }
 

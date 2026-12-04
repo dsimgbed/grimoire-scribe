@@ -41,6 +41,24 @@ pub struct DigestEntry {
     pub argument: String,
 }
 
+/// A chapter range whose build failed (an answer that could not be read, or a Gemini error that a retry does not
+/// cure): kept so a paid-for failure is not paid for again at every later chapter crossing and restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestFailure {
+    /// First PDF page of the range.
+    pub first: u32,
+    /// Last PDF page of the range (inclusive).
+    pub last: u32,
+    /// How many builds of the range have failed.
+    pub tries: u32,
+    /// UTC time of the last failure.
+    pub last_try: String,
+}
+
+/// Automatic builds (reading on) leave a range alone once it has failed this many times; a tap on Build digest, or a
+/// Digest-level Ask, still tries it again.
+pub const FAILED_TRIES_AUTO: u32 = 2;
+
 /// A whole digest file. `extra` holds lines this version does not understand (see `digest_to_text`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Digest {
@@ -52,6 +70,8 @@ pub struct Digest {
     pub pages: u32,
     /// Built chapters, one per exact page range.
     pub entries: Vec<DigestEntry>,
+    /// Ranges whose build failed (`[failed A-B]`), one per exact page range.
+    pub failed: Vec<DigestFailure>,
     /// A smart-split proposal or accepted result: PDF start page and title.
     pub split: Vec<(u32, String)>,
     /// True once the reader took the proposal (`split_status = accepted`); until then the planner ignores `split`.
@@ -73,12 +93,44 @@ impl Digest {
 
     /// Stores `e`, replacing the entry for the same exact page range. Entries stay in page order.
     pub fn put(&mut self, e: DigestEntry) {
+        self.clear_failure(e.first, e.last);
         if let Some(old) = self.entries.iter_mut().find(|x| x.first == e.first && x.last == e.last) {
             *old = e;
             return;
         }
         self.entries.push(e);
         self.entries.sort_by_key(|e| (e.first, e.last));
+    }
+}
+
+impl Digest {
+    /// The failure record of the exact page range `first..=last`, if a build of it has failed.
+    pub fn failure(&self, first: u32, last: u32) -> Option<&DigestFailure> {
+        self.failed.iter().find(|f| f.first == first && f.last == last)
+    }
+
+    /// Notes that a build of `first..=last` failed at `when` (UTC): one more try on its record.
+    pub fn note_failure(&mut self, first: u32, last: u32, when: &str) {
+        if let Some(f) = self.failed.iter_mut().find(|f| f.first == first && f.last == last) {
+            f.tries = f.tries.saturating_add(1);
+            f.last_try = when.to_string();
+            return;
+        }
+        self.failed.push(DigestFailure { first, last, tries: 1, last_try: when.to_string() });
+        self.failed.sort_by_key(|f| (f.first, f.last));
+    }
+
+    /// Forgets the failures of `first..=last` (it was built).
+    pub fn clear_failure(&mut self, first: u32, last: u32) {
+        self.failed.retain(|f| !(f.first == first && f.last == last));
+    }
+
+    /// Drops the entries and failure records whose exact range is not in `ranges`; how many entries went.
+    pub fn retain_ranges(&mut self, ranges: &[(u32, u32)]) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| ranges.contains(&(e.first, e.last)));
+        self.failed.retain(|f| ranges.contains(&(f.first, f.last)));
+        before - self.entries.len()
     }
 }
 
@@ -115,6 +167,18 @@ fn extra_line(section: &str, raw: &str) -> String {
 /// The section id used in `extra` for the entry being parsed.
 fn entry_section(e: &DigestEntry) -> String {
     format!("chapter {}-{}", e.first, e.last)
+}
+
+fn failure_section(f: &DigestFailure) -> String {
+    format!("failed {}-{}", f.first, f.last)
+}
+
+/// `A-B` read as a page range: both numbers at least 1 and the second not before the first.
+fn parse_range(range: &str) -> Option<(u32, u32)> {
+    let mut parts = range.split('-');
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else { return None };
+    let (first, last) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+    (first >= 1 && last >= first).then_some((first, last))
 }
 
 /// A value as one line: `\` and newlines escaped.
@@ -156,6 +220,7 @@ fn unescape_value(s: &str) -> String {
 enum Sec {
     Top,
     Chapter(DigestEntry),
+    Failed(DigestFailure),
     Split,
     Unknown(String),
 }
@@ -166,6 +231,7 @@ impl Sec {
         match self {
             Sec::Top => String::new(),
             Sec::Chapter(e) => entry_section(e),
+            Sec::Failed(f) => failure_section(f),
             Sec::Split => "split".to_string(),
             Sec::Unknown(name) => format!("{UNKNOWN_SECTION}{name}"),
         }
@@ -206,28 +272,31 @@ pub fn digest_parse(text: &str) -> Digest {
         }
         if let Some(rest) = line.strip_prefix('[') {
             // a new section: finish the one being read
-            if let Sec::Chapter(e) = std::mem::replace(&mut sec, Sec::Top) {
-                d.entries.push(e);
+            match std::mem::replace(&mut sec, Sec::Top) {
+                Sec::Chapter(e) => d.entries.push(e),
+                Sec::Failed(f) => d.failed.push(f),
+                _ => {}
             }
             let name = rest.split(']').next().unwrap_or("").trim();
             if name == "split" {
                 sec = Sec::Split;
             } else if let Some(range) = name.strip_prefix("chapter ") {
-                let mut parts = range.split('-');
-                let (Some(first), Some(last), None) = (parts.next().and_then(|x| x.trim().parse::<u32>().ok()), parts.next().and_then(|x| x.trim().parse::<u32>().ok()), parts.next()) else {
+                let Some((first, last)) = parse_range(range) else {
                     sec = Sec::Unknown(name.to_string());
                     d.extra.push(extra_line(&sec.id(), raw));
                     continue;
                 };
-                if first == 0 || last < first {
-                    sec = Sec::Unknown(name.to_string());
-                    d.extra.push(extra_line(&sec.id(), raw));
-                    continue;
-                }
                 let mut e = blank_entry();
                 e.first = first;
                 e.last = last;
                 sec = Sec::Chapter(e);
+            } else if let Some(range) = name.strip_prefix("failed ") {
+                let Some((first, last)) = parse_range(range) else {
+                    sec = Sec::Unknown(name.to_string());
+                    d.extra.push(extra_line(&sec.id(), raw));
+                    continue;
+                };
+                sec = Sec::Failed(DigestFailure { first, last, tries: 0, last_try: String::new() });
             } else {
                 sec = Sec::Unknown(name.to_string());
                 d.extra.push(extra_line(&sec.id(), raw));
@@ -262,6 +331,15 @@ pub fn digest_parse(text: &str) -> Digest {
                 "argument" => e.argument = unescape_value(v),
                 _ => d.extra.push(extra_line(&entry_section(e), raw)),
             },
+            Sec::Failed(f) => match k {
+                "tries" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        f.tries = n;
+                    }
+                }
+                "last" => f.last_try = unescape_value(v),
+                _ => d.extra.push(extra_line(&failure_section(f), raw)),
+            },
             Sec::Split => match k.parse::<u32>() {
                 Ok(page) if page > 0 => d.split.push((page, unescape_value(v))),
                 _ => d.extra.push(extra_line("split", raw)),
@@ -269,10 +347,13 @@ pub fn digest_parse(text: &str) -> Digest {
             Sec::Unknown(_) => d.extra.push(extra_line(&sec.id(), raw)),
         }
     }
-    if let Sec::Chapter(e) = sec {
-        d.entries.push(e);
+    match sec {
+        Sec::Chapter(e) => d.entries.push(e),
+        Sec::Failed(f) => d.failed.push(f),
+        _ => {}
     }
     d.entries.sort_by_key(|e| (e.first, e.last));
+    d.failed.sort_by_key(|f| (f.first, f.last));
     d.split.sort_by_key(|(page, _)| *page);
     d
 }
@@ -308,6 +389,21 @@ pub fn digest_to_text(d: &Digest) -> String {
         ] {
             out.push_str(&format!("{k} = {}\n", escape_value(v)));
         }
+        for line in &d.extra {
+            if let Some((sec, raw)) = split_extra(line) {
+                if sec == id {
+                    out.push_str(raw);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    for f in &d.failed {
+        let id = failure_section(f);
+        out.push('\n');
+        out.push_str(&format!("[{id}]\n"));
+        out.push_str(&format!("tries = {}\n", f.tries));
+        out.push_str(&format!("last = {}\n", escape_value(&f.last_try)));
         for line in &d.extra {
             if let Some((sec, raw)) = split_extra(line) {
                 if sec == id {
@@ -365,6 +461,7 @@ pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
     d.pdf = parsed.pdf;
     d.pages = parsed.pages;
     d.entries = parsed.entries;
+    d.failed = parsed.failed;
     d.split = parsed.split;
     d.split_accepted = parsed.split_accepted;
     d.extra = parsed.extra;

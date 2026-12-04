@@ -229,7 +229,9 @@ fn two_notebooks_share_one_digest() {
     let key = "0".repeat(64);
     check!(digest_key(&f.nb, &f.env) == key);
     check!(digest_write_request(&f.env, &req(DigestKind::Upto, 3)) == 0);
-    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(2));
+    // (an imported book whose PDF is not found: its two names are taken for the import's sub-sections, which
+    // merge as the outline's would, so there is one chapter)
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(1));
     let first = std::fs::read(f.digest_file(&key)).unwrap();
 
     let second_dir = f.base.join("root/notebooks/portugal");
@@ -238,9 +240,9 @@ fn two_notebooks_share_one_digest() {
     check!(store_load_info("portugal", &mut nb2) == 0);
     check!(digest_key(&nb2, &f.env) == key);
     check!(digest_build_upto(&f.env, &nb2, 3, NOW) == Ok(0));
-    check!(f.calls().len() == 2);
+    check!(f.calls().len() == 1);
     check!(std::fs::read(f.digest_file(&key)).unwrap() == first);
-    check!(digest_load(&f.env.ai_dir, &key).entries.len() == 2);
+    check!(digest_load(&f.env.ai_dir, &key).entries.len() == 1);
 }
 
 fn offline_returns_queued_and_keeps_request() {
@@ -741,6 +743,254 @@ fn digest_build_upto_with_reply(f: &Fx) -> bool {
     digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(1)
 }
 
+// ---- review fixes ----
+
+/// The digest the chapters of the fixture notebook ([1-2], [3-3]) would make.
+fn failed_chapters_are_not_paid_for_again() {
+    // an answer that is no JSON fails the chapter; reading on (automatic builds) tries it once more, then leaves it
+    let f = fx("failed", &[&good(1), &reply("no json"), &reply("still none"), &reply("nothing"), &good(2)]);
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(1));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.failure(3, 3).map(|x| x.tries) == Some(1) && d.failure(1, 2).is_none());
+    check!(std::fs::read_to_string(f.digest_file("nb-spain")).unwrap().contains("[failed 3-3]\ntries = 1\nlast = 2026-12-15T12:00:00Z\n"));
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0));
+    check!(digest_load(&f.env.ai_dir, "nb-spain").failure(3, 3).map(|x| x.tries) == Some(2));
+    check!(f.calls().len() == 3);
+    // twice failed: later crossings and restarts leave it alone, no call
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0) && digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0));
+    check!(f.calls().len() == 3 && f.usage().lines().count() == 3);
+    check!(digest_load(&f.env.ai_dir, "nb-spain").failure(3, 3).map(|x| x.tries) == Some(2));
+    // a tap on Build digest tries it again (and a failure then counts)
+    check!(digest_build_explicit(&f.env, &f.nb, u32::MAX, NOW) == Ok(0));
+    check!(f.calls().len() == 4 && digest_load(&f.env.ai_dir, "nb-spain").failure(3, 3).map(|x| x.tries) == Some(3));
+    check!(digest_build_explicit(&f.env, &f.nb, u32::MAX, NOW) == Ok(1));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(f.calls().len() == 5 && d.entry(3, 3).is_some() && d.failed.is_empty());
+    check!(!std::fs::read_to_string(f.digest_file("nb-spain")).unwrap().contains("[failed"));
+}
+
+fn a_gemini_error_that_a_retry_does_not_cure_is_remembered() {
+    let f = fx("failed-http", &[&good(1), "{\"error\":{\"message\":\"The request is invalid\"}}", &good(2)]);
+    std::fs::write(f.replies.join("2.status"), "400").unwrap();
+    check!(matches!(digest_build_upto(&f.env, &f.nb, 3, NOW), Err(m) if m.starts_with("gemini")));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entry(1, 2).is_some() && d.failure(3, 3).map(|x| x.tries) == Some(1));
+    // a failure that was written twice is left to the reader's tap: nothing is called
+    let mut d = d;
+    d.note_failure(3, 3, "2026-12-15T12:00:00Z");
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0) && f.calls().len() == 2);
+    check!(digest_build_explicit(&f.env, &f.nb, 3, NOW) == Ok(1) && f.calls().len() == 3);
+    check!(digest_load(&f.env.ai_dir, "nb-spain").failed.is_empty());
+}
+
+fn ask_retries_a_failed_chapter_once_more() {
+    let f = fx("failed-ask", &[&good(1)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    d.note_failure(1, 2, "2026-12-14T12:00:00Z");
+    d.note_failure(1, 2, "2026-12-14T12:01:00Z");
+    d.note_failure(1, 2, "2026-12-14T12:02:00Z");
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    // reading on does not pay for it
+    check!(digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(0) && f.calls().is_empty());
+    // an Ask's Digest level does
+    let text = digest_before_ask(&f.env, &f.nb, 3, NOW);
+    check!(f.calls().len() == 1 && text.is_ok_and(|t| t.contains("The Beginning")));
+    check!(digest_load(&f.env.ai_dir, "nb-spain").failed.is_empty());
+}
+
+fn the_answer_is_asked_to_be_short() {
+    let f = fx("short", &[&good(1)]);
+    check!(digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(1));
+    let call = f.calls()[0].clone();
+    let body = log_field(&call, "body");
+    check!(body.contains("under about 120 words") && body.contains("at most about 15"));
+    check!(body.contains("\"maxOutputTokens\":4096") || body.contains("\"max_output_tokens\":4096"));
+}
+
+fn big_entry(first: u32, last: u32, chars: usize) -> DigestEntry {
+    let mut e = digest_entry(first, last, "Old");
+    e.summary = "w".repeat(chars);
+    e
+}
+
+fn a_full_digest_stops_before_the_paid_call() {
+    // no room for another entry, and nothing of the file that the plan does not use: no call, "full"
+    let f = fx("full", &[&good(1), &good(2)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    d.split = vec![(1, "x".repeat(259_000))];
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Err("full".to_string()));
+    check!(f.calls().is_empty() && f.usage().is_empty());
+    check!(digest_result_message(&DigestOutcome::Failed("full".into())) == "Digest: the digest file is full");
+    // the same fullness, made of entries for ranges this notebook's plan does not have: pruned, then built
+    let f = fx("full-prune", &[&good(1), &good(2)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    for i in 0..13u32 {
+        d.put(big_entry(1000 + i * 10, 1005 + i * 10, 19_800));
+    }
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(std::fs::metadata(f.digest_file("nb-spain")).unwrap().len() > 258_048);
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(2));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entries.len() == 2 && d.entry(1, 2).is_some() && d.entry(3, 3).is_some());
+    check!(f.calls().len() == 2);
+}
+
+fn entries_of_other_plans_are_pruned_only_when_the_file_fills_up() {
+    // under three quarters: other notebooks on the same PDF may still use them
+    let f = fx("prune-no", &[&good(1), &good(2)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    d.put(big_entry(100, 101, 20_000));
+    d.put(big_entry(200, 205, 20_000));
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(2));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entries.len() == 4 && d.entry(100, 101).is_some() && d.entry(200, 205).is_some());
+    // over three quarters after a build: the ranges the plan does not have go, the plan's stay
+    let f = fx("prune-yes", &[&good(1), &good(2)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    for i in 0..10u32 {
+        d.put(big_entry(1000 + i * 10, 1005 + i * 10, 20_000));
+    }
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(std::fs::metadata(f.digest_file("nb-spain")).unwrap().len() > 196_608);
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(2));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(d.entries.len() == 2 && d.entry(1, 2).is_some() && d.entry(3, 3).is_some());
+}
+
+/// A curl that, on its second call (the second chapter), accepts the split proposal in the digest file the way the
+/// UI thread's Use these chapters does, then answers as the fake curl.
+fn accepting_curl(f: &Fx, file: &Path) -> String {
+    let script = f.base.join("curl_accepts.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$(wc -l < '{log}')\" -eq 1 ]; then sed -i 's/^split_status = proposed/split_status = accepted/' '{file}'; fi\nexec '{real}' \"$@\"\n",
+            log = f.log.display(),
+            file = file.display(),
+            real = fake_curl()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script.to_string_lossy().into_owned()
+}
+
+fn a_split_accepted_between_two_saves_survives() {
+    let f = fx("lost-update", &[&good(1), &good(2)]);
+    let mut d = Digest::new("nb-spain");
+    d.pages = 3;
+    d.split = vec![(1, "Alpha".to_string()), (3, "Gamma".to_string())];
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    let env = AiEnv { ai_dir: f.env.ai_dir.clone(), curl: accepting_curl(&f, &f.digest_file("nb-spain")) };
+    check!(digest_build_upto(&env, &f.nb, 3, NOW) == Ok(2));
+    let d = digest_load(&f.env.ai_dir, "nb-spain");
+    // the child's later save was made on top of the file as the accept left it, not of its own older copy
+    check!(d.entries.len() == 2 && d.split_accepted && d.split.len() == 2);
+    check!(std::fs::read_to_string(f.digest_file("nb-spain")).unwrap().contains("split_status = accepted"));
+}
+
+fn an_entry_made_elsewhere_between_saves_survives() {
+    // another notebook's chapter, written between this run's saves, is kept
+    let f = fx("lost-entry", &[&good(1), &good(2)]);
+    let file = f.digest_file("nb-spain");
+    let script = f.base.join("curl_other.sh");
+    let section = "\n[chapter 500-520]\ntitle = Elsewhere\nsource = names\nmodel = m\nbuilt = 2026-12-15T12:00:00Z\nsummary = s\nterms = t\nargument = a\n";
+    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$(wc -l < '{}')\" -eq 1 ]; then printf '{}' >> '{}'; fi\nexec '{}' \"$@\"\n", f.log.display(), section.replace('\n', "\\n"), file.display(), fake_curl())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = AiEnv { ai_dir: f.env.ai_dir.clone(), curl: script.to_string_lossy().into_owned() };
+    check!(digest_build_upto(&env, &f.nb, 3, NOW) == Ok(2));
+    let got = digest_load(&f.env.ai_dir, "nb-spain");
+    check!(got.entry(1, 2).is_some() && got.entry(3, 3).is_some() && got.entry(500, 520).map(|e| e.title.as_str()) == Some("Elsewhere"));
+}
+
+fn a_changed_page_count_gets_its_own_digest() {
+    let f = fx("pages", &[&good(1)]);
+    write_source_record(&f.nb_dir());
+    let key = "0".repeat(64);
+    check!(digest_key(&f.nb, &f.env) == key);
+    // a digest made for a PDF of 3 document pages: this notebook has 3, so it shares it
+    let mut d = Digest::new(&key);
+    d.pages = 3;
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(digest_key(&f.nb, &f.env) == key);
+    // one made for 5: this notebook's pages are numbered differently, so entries are its own
+    d.pages = 5;
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    let own = format!("{key}-n3");
+    check!(digest_key(&f.nb, &f.env) == own);
+    check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(1));
+    check!(f.digest_file(&own).exists() && digest_load(&f.env.ai_dir, &own).entries.len() == 1 && digest_load(&f.env.ai_dir, &own).pages == 3);
+    check!(digest_load(&f.env.ai_dir, &key).entries.is_empty());
+    check!(plan_file_load(&f.env.ai_dir, "spain").map(|p| p.key) == Some(own.clone()));
+    // a digest that never said (0) is shared, and a notebook with no hash key is its own anyway
+    d.pages = 0;
+    check!(digest_save(&f.env.ai_dir, &d).is_ok());
+    check!(digest_key(&f.nb, &f.env) == key);
+}
+
+fn the_pdf_is_hashed_again_only_when_it_changed() {
+    let f = fx("sha-cache", &[]);
+    let pdf = f.base.join("book.pdf");
+    std::fs::write(&pdf, outline_pdf()).unwrap();
+    let meta = format!("{{\"schema_version\":1,\"title\":\"A\",\"authors\":\"B\",\"year\":\"1991\",\"pdf_local_path\":\"{}\"}}", pdf.display());
+    std::fs::write(f.nb_dir().join("zotero_source.json"), meta).unwrap();
+    let key = digest_key(&f.nb, &f.env);
+    check!(key.len() == 64 && key != "nb-spain");
+    let cache = f.env.ai_dir.join("sources/spain.sha");
+    let text = std::fs::read_to_string(&cache).unwrap();
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    check!(fields.len() == 3 && fields[0].parse::<u64>() == Ok(std::fs::metadata(&pdf).unwrap().len()) && fields[2] == key);
+    // size and time as they were: the cached hash is used, the file is not read (a marked hash proves it)
+    let marked = "ab".repeat(32);
+    std::fs::write(&cache, format!("{} {} {marked}\n", fields[0], fields[1])).unwrap();
+    check!(digest_key(&f.nb, &f.env) == marked);
+    // the file changed: hashed again, and the cache follows
+    let mut bytes = outline_pdf();
+    bytes.extend_from_slice(b"\n% appended\n");
+    std::fs::write(&pdf, bytes).unwrap();
+    let again = digest_key(&f.nb, &f.env);
+    check!(again.len() == 64 && again != marked && again != key);
+    check!(std::fs::read_to_string(&cache).unwrap().split_whitespace().last() == Some(again.as_str()));
+    // a cache an older version wrote (the hash alone) is hashed over once, then in the new form
+    std::fs::write(&cache, format!("{marked}\n")).unwrap();
+    check!(digest_key(&f.nb, &f.env) == again && std::fs::read_to_string(&cache).unwrap().split_whitespace().count() == 3);
+    // the PDF gone: the cached hash stands
+    std::fs::remove_file(&pdf).unwrap();
+    check!(digest_key(&f.nb, &f.env) == again);
+}
+
+fn the_plan_file_and_estimate_reject_bad_ranges() {
+    let f = lazy_fx("bad-ranges", false);
+    let text = "key = nb-spain\nbook = 1\ndoc_pages = 3\nchapter = 0-5 0 Zero start\nchapter = 9-3 0 Backwards\nchapter = 1-2 0 Good\nchapter = x-2 0 Junk\nchapter = 3-3 1 Also good\n";
+    std::fs::create_dir_all(f.env.ai_dir.join("digests/plans")).unwrap();
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), text).unwrap();
+    let p = plan_file_load(&f.env.ai_dir, "spain").unwrap();
+    check!(p.chapters == vec![(1, 2, false, "Good".to_string()), (3, 3, true, "Also good".to_string())]);
+    // a key that could leave the digests folder is no key
+    for bad in ["../evil", "a/b", "", "x\\y"] {
+        std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), format!("key = {bad}\nbook = 1\n")).unwrap();
+        check!(plan_file_load(&f.env.ai_dir, "spain").is_none());
+    }
+    // saved with bad rows (a damaged writer), the estimate skips them as the loader does
+    let rows = vec![(0, 7, false, "A".to_string()), (5, 2, false, "B".to_string()), (1, 2, false, "C".to_string())];
+    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: true, doc_pages: 3, chapters: rows, ..Default::default() }).is_ok());
+    let s = ai_load_or_init(&f.env.ai_dir).1;
+    let price = price_of_model(&s);
+    let (n, c) = digest_estimate(&f.nb, 9, &s, &f.env.ai_dir);
+    check!(n == 1);
+    check_near!(c, 2.0 * 560.0 * price.0 / 1e6 + 600.0 * price.1 / 1e6, 1e-12);
+}
+
 #[test]
 fn test_digest_job() {
     run!(build_upto_writes_entries_and_ledger);
@@ -764,5 +1014,16 @@ fn test_digest_job() {
     run!(ask_digest_offline_queues_and_cap_fails);
     run!(ask_digest_failure_goes_on_without_it);
     run!(estimate_includes_missing_chapters);
+    run!(failed_chapters_are_not_paid_for_again);
+    run!(a_gemini_error_that_a_retry_does_not_cure_is_remembered);
+    run!(ask_retries_a_failed_chapter_once_more);
+    run!(the_answer_is_asked_to_be_short);
+    run!(a_full_digest_stops_before_the_paid_call);
+    run!(entries_of_other_plans_are_pruned_only_when_the_file_fills_up);
+    run!(a_split_accepted_between_two_saves_survives);
+    run!(an_entry_made_elsewhere_between_saves_survives);
+    run!(a_changed_page_count_gets_its_own_digest);
+    run!(the_pdf_is_hashed_again_only_when_it_changed);
+    run!(the_plan_file_and_estimate_reject_bad_ranges);
     done();
 }

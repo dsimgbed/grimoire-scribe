@@ -440,6 +440,10 @@ pub fn parse_settings(text: &str) -> (AiSettings, Vec<String>) {
                     None => warns.push(format!("settings: bad digest_auto '{v}'")),
                 },
                 "digest_min_pages" => match v.parse::<u32>() {
+                    Ok(0) => {
+                        s.digest_min_pages = 1;
+                        warns.push("settings: digest_min_pages 0 is too small, using 1".to_string());
+                    }
                     Ok(n) => s.digest_min_pages = n,
                     Err(_) => warns.push(format!("settings: bad digest_min_pages '{v}'")),
                 },

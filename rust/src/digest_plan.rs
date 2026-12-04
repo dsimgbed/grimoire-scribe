@@ -71,6 +71,10 @@ pub struct PlanInput<'a> {
     pub split: &'a [(u32, String)],
     /// Pages per fixed chunk (from `digest_chunk`).
     pub chunk: u32,
+    /// The source PDF could not be found, so `names` could not be filtered of the names the PDF import wrote
+    /// (its sub-sections). The Names source then gets the same short-section merge the Outline source has, so its
+    /// ranges match what the outline gives once the PDF is found again.
+    pub names_unfiltered: bool,
 }
 
 /// A chapter start as found in one source, before its end is known.
@@ -399,7 +403,7 @@ pub fn plan_chapters(i: &PlanInput) -> Vec<Chapter> {
         // Chunks are the last resort: one chunk (a book shorter than `chunk`) is still a plan.
         if starts.len() >= 2 || (source == ChapterSource::Chunk && !starts.is_empty()) {
             let mut chs = chapters_from_starts(&starts, n, source);
-            if source == ChapterSource::Outline {
+            if source == ChapterSource::Outline || (source == ChapterSource::Names && i.names_unfiltered) {
                 chs = merge_short(chs);
             }
             return finish(i, chs);

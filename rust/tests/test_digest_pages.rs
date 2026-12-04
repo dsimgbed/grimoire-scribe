@@ -745,6 +745,113 @@ fn auto_recap_cap_is_silent() {
     check!(digest_result_message(&DigestOutcome::Failed("cap".into())) == "Digest: monthly limit reached");
 }
 
+// ---- review fixes ----
+
+fn failed_apply_keeps_the_open_page_by_its_id() {
+    // A new recap replaces the old one (deleted, no ink) before its inserts go in; when every insert is then
+    // left out (its picture is gone) nothing is added, yet the open page is at another index. The editor re-syncs
+    // by the id whenever the page list changed, not only when pages were added, else the next save writes the
+    // open page's strokes into its neighbour's file.
+    let f = fx("resync", &[&chapter(), &reply_for_recap(), &reply("Another recap, in other words.")]);
+    let mut nb = f.nb.clone();
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    check!(apply(&f, &mut nb) == 1);
+    let old = page_of_tag(&f, "recap")[0];
+    let open = 4u32;
+    let before = ix(&nb, open);
+    nb.last_page = before as i32;
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    // its pictures are gone: every insert is skipped
+    for e in std::fs::read_dir(f.jobs().join("spain.digest")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".png") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let ids_before = nb.page_ids.clone();
+    let added = digest_apply_pending(&mut nb, &f.env);
+    check!(added == Ok(0));
+    check!(!nb.page_ids.contains(&old) && nb.page_ids != ids_before && nb.npages() == ids_before.len() as i32 - 1);
+    let after = ix(&nb, open);
+    check!(after + 1 == before);
+    // the editor's index is what the id says, however many pages went before it
+    check!(digest_open_index(&nb.page_ids, open, before as i32) == after as i32);
+    check!(digest_open_index(&nb.page_ids, 4242, 99) == nb.npages() - 1 && digest_open_index(&[], 7, 3) == 0);
+    check!(f.reload().page_ids == nb.page_ids && f.reload().last_page == after as i32);
+}
+
+fn a_chapter_build_leaves_a_waiting_result_alone() {
+    // The Outline job's pictures wait in jobs/<nb>.digest/ for the notebook; a chapter build (an automatic one,
+    // or an Ask's Digest level) works in a folder of its own and clears that one only.
+    let f = fx("build-keeps", &[&chapter()]);
+    check!(matches!(run_job(&f, DigestKind::Outline, 0), Some(DigestOutcome::Pages { .. })));
+    let png = f.jobs().join("spain.digest/answer-1.png");
+    check!(png.exists());
+    check!(digest_build_upto(&f.env, &f.nb, 2, NOW) == Ok(1));
+    check!(png.exists() && !f.jobs().join("spain.digest-build").exists());
+    check!(matches!(digest_read_result(&f.env, "spain"), Some(DigestOutcome::Pages { tag, .. }) if tag == "outline"));
+    let mut nb = f.nb.clone();
+    check!(apply(&f, &mut nb) == 1 && nb.npages() == 5);
+
+    let f = fx("ask-keeps", &[&chapter()]);
+    check!(matches!(run_job(&f, DigestKind::Outline, 0), Some(DigestOutcome::Pages { .. })));
+    let png = f.jobs().join("spain.digest/answer-1.png");
+    check!(png.exists());
+    let text = digest_before_ask(&f.env, &f.nb, 3, NOW);
+    check!(text.as_ref().is_ok_and(|t| t.contains("The Beginning")));
+    check!(png.exists() && f.calls().len() == 1);
+    check!(matches!(digest_read_result(&f.env, "spain"), Some(DigestOutcome::Pages { .. })));
+}
+
+fn renamed_digest_page_is_the_readers() {
+    let f = fx("renamed", &[&chapter(), &reply_for_recap(), &reply("Another recap, in other words."), &reply("A third one.")]);
+    let mut nb = f.nb.clone();
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    check!(apply(&f, &mut nb) == 1);
+    let old = page_of_tag(&f, "recap")[0];
+    // the reader names it themselves
+    let mut nav = f.names();
+    check!(nav_set_name(&mut nav, old, "My own summary") == 0 && nav_save("spain", &mut nav, &nb) == 0);
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    check!(apply(&f, &mut nb) == 1 && nb.npages() == 6);
+    // kept (and no longer the digest's), the new recap after it
+    let new = page_of_tag(&f, "recap");
+    check!(nb.page_ids.contains(&old) && new.len() == 1 && new[0] != old && !f.answers().digest_pages.contains_key(&old));
+    check!(nav_name(&f.names(), old) == "My own summary");
+    // a recap that still has the name the digest gave it is replaced, as before
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    check!(apply(&f, &mut nb) == 1 && nb.npages() == 6 && !nb.page_ids.contains(&new[0]));
+    // the names the digest gives
+    check!(digest_given_name("outline", "Book outline") && digest_given_name("outline", "Book outline (2)") && digest_given_name("outline", ""));
+    check!(!digest_given_name("outline", "Book outline of mine") && !digest_given_name("outline", "Notes") && !digest_given_name("split", "Book outline"));
+    check!(digest_given_name("split", "Proposed chapters (12)") && !digest_given_name("split", "Proposed chapters ()"));
+    check!(digest_given_name("recap", "Where was I? \u{b7} Dec 4") && !digest_given_name("recap", "Chapter 3 recap"));
+}
+
+fn background_runs_toast_nothing_offline() {
+    let f = fx("quiet", &[]);
+    let say = |kind: DigestKind, auto: bool, o: &DigestOutcome| {
+        let mut r = req(kind, 2);
+        r.auto = auto;
+        assert_eq!(digest_write_request(&f.env, &r), 0);
+        assert_eq!(digest_write_result(&f.env, "spain", o), 0);
+        let m = digest_finished_message(&f.env, "spain");
+        let _ = std::fs::remove_file(f.jobs().join("spain.digest.req"));
+        let _ = std::fs::remove_file(f.jobs().join("spain.digest.result"));
+        m
+    };
+    // a background build (Upto) that ends offline or with nothing to do says nothing
+    check!(say(DigestKind::Upto, false, &DigestOutcome::Queued).is_empty());
+    check!(say(DigestKind::Upto, false, &DigestOutcome::Done { built: 0 }).is_empty());
+    check!(say(DigestKind::Upto, false, &DigestOutcome::Done { built: 2 }) == "Digest: 2 chapters added");
+    // a tap on Build digest, or a recap asked for, is told
+    check!(say(DigestKind::All, false, &DigestOutcome::Queued) == "Digest: no connection, will retry later");
+    check!(say(DigestKind::All, false, &DigestOutcome::Done { built: 0 }) == "Digest: no new chapters to build");
+    check!(say(DigestKind::Recap { at_page_id: 4 }, false, &DigestOutcome::Queued) == "Digest: no connection, will retry later");
+    check!(say(DigestKind::Outline, false, &DigestOutcome::Queued) == "Digest: no connection, will retry later");
+    // the automatic recap is not
+    check!(say(DigestKind::Recap { at_page_id: 4 }, true, &DigestOutcome::Queued).is_empty());
+}
+
 #[test]
 fn test_digest_pages() {
     run!(outline_page_is_template_role_and_named);
@@ -766,5 +873,9 @@ fn test_digest_pages() {
     run!(pashto_title_typesets);
     run!(gemini_failures_leave_no_page);
     run!(auto_recap_cap_is_silent);
+    run!(failed_apply_keeps_the_open_page_by_its_id);
+    run!(a_chapter_build_leaves_a_waiting_result_alone);
+    run!(renamed_digest_page_is_the_readers);
+    run!(background_runs_toast_nothing_offline);
     done();
 }

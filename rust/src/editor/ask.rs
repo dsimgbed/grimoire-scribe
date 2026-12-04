@@ -333,8 +333,12 @@ fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job
     s.nb.last_page = s.index;
     let nb_id = s.nb.id.as_str().to_string();
     let boxes_before = with_answers(&nb_id, |st| st.prompts.clone());
+    let ids_before = s.nb.page_ids.clone(); // fork: Digest
     let (added, failure) = change(&mut s.nb, &env);
     let s = ed(a);
+    // (a change that failed half way still did what it did: a recap deleted before every insert failed leaves the
+    // open page at another index, and names written before a later save failed are on disk) // fork: Digest
+    let resync = added > 0 || failure.is_some() || s.nb.page_ids != ids_before;
     // (a page the change deleted, an old recap: its history and page in memory go too, as the Pages view's delete does)
     let gone: Vec<u32> = s.hist.iter().map(|e| e.page_id).filter(|p| !s.nb.page_ids.contains(p)).collect();
     for pid in &gone {
@@ -344,8 +348,8 @@ fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job
         s.thumb_dirty = true;
         s.changed = true;
     }
-    if added > 0 {
-        s.index = s.nb.page_ids.iter().position(|&p| p == open).map_or(s.index.min(s.nb.npages() - 1), |i| i as i32);
+    if resync {
+        s.index = crate::digest_job::digest_open_index(&s.nb.page_ids, open, s.index); // fork: Digest (by id, as before)
         s.nb.last_page = s.index;
         s.pv.current = s.index;
         nav_load(s.nb.id.as_str(), &mut s.nav);
@@ -356,7 +360,7 @@ fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job
     answers_reload(&id);
     // (boxes the apply marked asked are painted lighter, whether or not a page was added)
     let boxes_changed = boxes_before.is_some_and(|b| with_answers(&id, |st| st.prompts != b).unwrap_or(false));
-    if (added > 0 || boxes_changed) && a.scr == ScreenId::Editor && !a.asleep {
+    if (resync || boxes_changed) && a.scr == ScreenId::Editor && !a.asleep {
         compose_all(a, RefreshMode::Ui);
     }
     match failure {
