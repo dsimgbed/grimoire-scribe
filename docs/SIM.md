@@ -197,7 +197,20 @@ v_storage_full.qs leaves with a page that cannot be saved.
 The editor panel's buttons, by the names `tap panel` and `editor.panel_at.X.Y` use: `grip`, `collapse` and
 `expand` (the collapsed panel is one `expand` button), `tool-picker` (the tool button, or the grid when its pen
 is pinned), `tool:NAME` (a pinned pen, NAME as `editor.tool` has it), `eraser`, `undo`, `redo`, `clear`,
-`previous`, `pages` (the page chip), `next`, `links` (the Links button), `widgets`, `paper`, `pen-feel` and `library`. (The Display sheet has had no toolbar button since 2.3: `action display` opens it.) The
+`previous`, `pages` (the page chip), `next`, `links` (the Links button), `widgets`, `paper`, `pen-feel`, `library` and, where Ask is set up (ai/gemini_key and a curl), `ask`. (The Display sheet has had no toolbar button since 2.3: `action display` opens it.) The
+Ask sheet (fork: Ask), open over the page, has `ask.query`, `ask.pages`, `ask.context`, `ask.web`, `ask.cancel` and `ask.ask`
+(none while Ask is disabled) for `tap panel`, and the probes `editor.ask.state` (closed|open), `editor.ask.query` (the
+query's id), `.pages` (this-page|new-marks|section), `.context` (nearby|section|whole-book), `.web` (on|off),
+`.ask` (enabled|disabled) and `.line` (the cost line); tests/scenarios/zz_ask.qs drives it. Prompt boxes (a dashed box
+the reader draws on the page, asked with the Handwritten query) add `ask.box` (the Draw a prompt box row, which closes the
+sheet and starts box mode: the pen's next drag on the page is the box), `ask.delete` (the Delete button of an own preset
+on the Query row), the box menu a finger's tap on a box's tag or border opens (`ask.menu.ask`, `ask.menu.save`,
+`ask.menu.delete`), `ask.confirm` (Delete in the "Delete the preset?" view) and the save card's keyboard
+(`ask.kb.KEY`: a character, `ask.kb.del`, `ask.kb.done`, `ask.kb.cancel`), and the probes `editor.ask.view`
+(main|box-menu|save|confirm), `.menu.ask` (Ask|Ask again), `.menu.save` (enabled|disabled), `.query.label`,
+`.kb.title`, `.kb.text`, and the editor's own `editor.ask.box_mode` (on|off) and `editor.ask.boxes` (how many boxes
+the open page has); tests/scenarios/zz_ask_prompt.qs drives them, and zz_ask_followup.qs the follow-up questions
+written on an answer page. The
 Widgets popup's rows are `widgets.ID` (`widgets.com.example.timer`), and an open frame's parts are
 `widget.ID.title`, `.close`, `.min` (or `.minimize`), `.resize` and `.body`. A frame can also be
 named by its index in the open list, which is how a scenario reaches the controls a package draws:

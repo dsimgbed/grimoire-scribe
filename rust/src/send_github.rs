@@ -55,33 +55,7 @@ pub fn send_read_token(send_dir: &Path) -> Result<String, SendError> {
     Ok(t.to_string())
 }
 
-/// Standard-alphabet, padded base64, streamed.
-pub fn base64_encode_to(r: &mut dyn Read, w: &mut dyn Write) -> std::io::Result<()> {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut buf = [0u8; 3 * 4096];
-    let mut have = 0usize;
-    loop {
-        let n = r.read(&mut buf[have..])?;
-        have += n;
-        // Encode whole triples; keep the rest unless at the end.
-        let full = if n == 0 { have } else { have - have % 3 };
-        let mut out = Vec::with_capacity(full / 3 * 4 + 4);
-        for c in buf[..full].chunks(3) {
-            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
-            let v = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            out.push(A[(v >> 18) as usize & 63]);
-            out.push(A[(v >> 12) as usize & 63]);
-            out.push(if c.len() > 1 { A[(v >> 6) as usize & 63] } else { b'=' });
-            out.push(if c.len() > 2 { A[v as usize & 63] } else { b'=' });
-        }
-        w.write_all(&out)?;
-        buf.copy_within(full..have, 0);
-        have -= full;
-        if n == 0 {
-            return Ok(());
-        }
-    }
-}
+pub use crate::net_curl::base64_encode_to; // fork: Ask
 
 /// Text safe to log or show: the token replaced by `***`, at most 160 characters.
 pub fn gh_scrub(text: &str, token: &str) -> String {

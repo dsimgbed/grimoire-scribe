@@ -1553,7 +1553,8 @@ pub fn store_note_papers_in(bgdir: &str, pids: &[u32], papers: &[PaperKind]) -> 
 /// document page's picture (an imported page image, paper_is_document) belongs to that page alone:
 /// then the notebook's own paper (Blank if that is a document page's too). A template stays.
 pub fn store_new_page_paper(nb: &NotebookInfo, after: PaperKind) -> PaperKind {
-    if !paper_is_document(after) {
+    // An answer page (Ask) is a template-role picture only so Zotero ink sync does not count it, not a template.
+    if !paper_is_document(after) && !crate::ai_job::ai_is_answer_paper(nb, after) { // fork: Ask
         return after;
     }
     if paper_is_document(nb.paper) {

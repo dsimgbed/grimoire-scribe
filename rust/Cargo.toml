@@ -105,6 +105,15 @@ png = "=0.18.1"
 # fails if a build would ever take it, and tests/test_sec_invariants.rs holds the lock, this pin and that
 # ban together.
 skrifa = "=0.46.2"
+# Ask's answer pages draw Pashto and other Arabic-script text (ai_script.rs): letters join and change shape by
+# position, so a run of them is shaped, not drawn character by character. rustybuzz is a pure-Rust port of
+# HarfBuzz's shaper (no C, so it follows the app to the Kindle's armv7 target), pinned exactly: 0.20.1 is over two
+# weeks old (the rule hayro's pin follows). With default features off and only `std` it adds rustybuzz and
+# ttf-parser 0.25.1 (which reads the one embedded face, assets/NotoNaskhArabic-Regular.ttf, never a file of the
+# owner's: those stay with skrifa above, and the glyphs are drawn through the same safe outliner), plus
+# core_maths, unicode-bidi-mirroring, unicode-ccc, unicode-properties and unicode-script, all MIT or
+# Apache-2.0; no crate appears in a second version, so deny.toml needs no new skip.
+rustybuzz = { version = "=0.20.1", default-features = false, features = ["std"] }
 
 [build-dependencies]
 cc = "1"

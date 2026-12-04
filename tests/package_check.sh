@@ -293,11 +293,12 @@ done
 # The size guard (the owner's decision D23, raised by the owner for 2.1.0-beta.2, for 2.2, and on main after 2.2
 # for the Kindle binary, #253): the Kindle binary stays under 14 MB and the zip under 7 MB (the binary is on the
 # Kindle twice: in documents/Grimoire.sh's archive and as app/grimoire). The Zotero bridge fork allows the zip 7.5 MB
-# (raised for the 2.3.1 merge: upstream's 2.3 growth plus the bridge's code put it at 7.09 MB).
+# (raised for the 2.3.1 merge: upstream's 2.3 growth plus the bridge's code put it at 7.09 MB), and 8.5 MB with
+# the binary under 16 MB once Ask came in (its Noto Naskh Arabic font and rustybuzz: 15.08 MB and 7.71 MB).
 BIN_SIZE=$(wc -c <"$B/app/grimoire" | tr -d ' ')
 ZIP_SIZE=$(wc -c <"$ZIP" | tr -d ' ')
-check "the Kindle binary is under 14 MB ($BIN_SIZE bytes)" [ "$BIN_SIZE" -lt 14000000 ]
-check "the zip is under 7.5 MB ($ZIP_SIZE bytes)" [ "$ZIP_SIZE" -lt 7500000 ]
+check "the Kindle binary is under 16 MB ($BIN_SIZE bytes)" [ "$BIN_SIZE" -lt 16000000 ]
+check "the zip is under 8.5 MB ($ZIP_SIZE bytes)" [ "$ZIP_SIZE" -lt 8500000 ]
 
 if [ $fail = 0 ]; then
     rm -rf "$B"

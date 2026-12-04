@@ -1,0 +1,45 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "parts": [
+     {
+      "text": "{\n  \"items\": [\n    {\n      \"page\": 2,\n      \"box\": [591, 19, 652, 163],\n      \"quote\": \"1. Corruption charges -> inner circle\\n2. Coddling of separatist regional parties\",\n      \"question\": \"need explanation\",\n      \"answer\": \"Sánchez faced corruption investigations involving his close associates and his wife (Begoña Gómez), which undermined his anti-corruption image. Meanwhile, to maintain a governing majority in parliament, Sánchez relied on Catalan and Basque pro-independence parties, offering controversial concessions such as a contentious amnesty law for Catalan separatists, sparking widespread public backlash.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 2,\n      \"box\": [655, 34, 690, 79],\n      \"quote\": \"3. Migrant surge in Ceuta\",\n      \"question\": \"explain\",\n      \"answer\": \"Ceuta is a Spanish enclave on the North African coast bordering Morocco. Repeated spikes in irregular border crossings and asylum seekers there fueled intense public debate and voter anger over national border control and immigration policy, boosting right-wing parties.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [6, 313, 80, 464],\n      \"quote\": \"snap elections\",\n      \"question\": \"What is a snap election?\",\n      \"answer\": \"An election called earlier than scheduled, usually decided by the head of government to capitalize on a perceived political opportunity or break a parliamentary impasse.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [159, 99, 183, 348],\n      \"quote\": \"separatist regional parties\",\n      \"question\": \"explain\",\n      \"answer\": \"Political parties advocating for regional autonomy or full independence from Spain, primarily in Catalonia (e.g., Junts, ERC) and the Basque Country (e.g., EH Bildu). Sánchez depended on their legislative votes to sustain his minority government.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [278, 100, 303, 367],\n      \"quote\": \"Franco dictatorship in 1975.\",\n      \"question\": \"explain\",\n      \"answer\": \"Francisco Franco ruled Spain as an authoritarian military dictator from 1939 until his death in 1975. A coalition featuring the far-right Vox marks the first time a far-right movement would hold national executive power since Spain transitioned to democracy.\",\n      \"source_kind\": \"background\",\n      \"sources\": []\n    },\n    {\n      \"page\": 3,\n      \"box\": [816, 388, 843, 546],\n      \"quote\": \"three center-left governments\",\n      \"question\": \"Which ones?\",\n      \"answer\": \"Following the defeat of Spain's Socialist-led government, the only three EU member states led by center-left prime ministers are Denmark, Lithuania, and Malta.\",\n      \"source_kind\": \"web\",\n      \"sources\": [0]\n    }\n  ],\n  \"sources\": [\n    {\n      \"title\": \"Spain's election delivers another blow to Europe's shrinking left. Who's still standing?\",\n      \"url\": \"https://localnews8.com/news/2026/11/30/spains-election-delivers-another-blow-to-europes-shrinking-left-whos-still-standing/\"\n    }\n  ]\n} "
+     }
+    ],
+    "role": "model"
+   },
+   "finishReason": "STOP",
+   "index": 0
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 5716,
+  "candidatesTokenCount": 888,
+  "totalTokenCount": 6604,
+  "cachedContentTokenCount": 2334,
+  "promptTokensDetails": [
+   {
+    "modality": "IMAGE",
+    "tokenCount": 5320
+   },
+   {
+    "modality": "TEXT",
+    "tokenCount": 396
+   }
+  ],
+  "cacheTokensDetails": [
+   {
+    "modality": "TEXT",
+    "tokenCount": 161
+   },
+   {
+    "modality": "IMAGE",
+    "tokenCount": 2173
+   }
+  ],
+  "serviceTier": "standard"
+ },
+ "modelVersion": "gemini-3.8-flash",
+ "responseId": "B-4Oa53eKIWo28oP9M3RkAU"
+}

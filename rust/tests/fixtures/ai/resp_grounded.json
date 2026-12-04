@@ -1,0 +1,28 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          { "text": "Centre-left parties lead in " },
+          { "text": "four member states." }
+        ]
+      },
+      "finishReason": "STOP",
+      "groundingMetadata": {
+        "webSearchQueries": ["EU center-left governments 2026"],
+        "groundingChunks": [
+          { "web": { "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AAA", "title": "politico.eu" } },
+          { "web": { "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/BBB", "title": "Reuters" } }
+        ]
+      }
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 3100,
+    "cachedContentTokenCount": 500,
+    "candidatesTokenCount": 220,
+    "thoughtsTokenCount": 300,
+    "toolUsePromptTokenCount": 640
+  }
+}

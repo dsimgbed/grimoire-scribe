@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"items\": [{\"page\": 2, \"box\": [200, 100, 260, 300], \"quote\": \"Reconquista\", \"question\": \"What was it?\", \"answer\": \"The centuries-long Christian campaign to retake Iberia from the Moors.\\n\\nIt ended in 1492 with the fall of Granada.\", \"source_kind\": \"web\", \"sources\": [0]}, {\"page\": 3, \"box\": [20, 10, 40, 30], \"quote\": \"Catholic Monarchs\", \"question\": \"Who were they?\", \"answer\": \"Isabella of Castile and Ferdinand of Aragon, whose marriage joined the two crowns.\", \"source_kind\": \"text\", \"sources\": []}], \"sources\": [{\"title\": \"Britannica: Reconquista\", \"url\": \"https://example.com/reconquista\"}]}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 6200,
+  "candidatesTokenCount": 900,
+  "thoughtsTokenCount": 1400
+ }
+}

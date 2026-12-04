@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"items\": [{\"page\": 1, \"box\": [323, 215, 444, 538], \"quote\": \"\", \"question\": \"Who were the Catholic Monarchs?\", \"answer\": \"Isabella of Castile and Ferdinand of Aragon, whose marriage in 1469 joined the two crowns.\\n\\nTogether they finished the Reconquista and sent Columbus west in 1492.\", \"source_kind\": \"background\", \"sources\": []}], \"sources\": [], \"prompts\": [{\"id\": 1, \"text\": \"Who were the Catholic Monarchs?\"}]}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 6200,
+  "candidatesTokenCount": 900,
+  "thoughtsTokenCount": 1400
+ }
+}

@@ -71,9 +71,13 @@ all: sim headless test tools kindle dist
 FONTS := TerminessNerdFontMono-Regular.ttf TerminessNerdFontMono-Bold.ttf Jacquard24-Regular.ttf \
          Jersey10-Regular.ttf DotGothic16-Regular.ttf
 # The Classic fonts the Font sheet offers beside Terminess (2.1, Rust only: rust/src/assets.rs embeds
-# them; the C tree's build/gen/fonts.c keeps FONTS alone). Made by make fonts-subset.
+# them; the C tree's build/gen/fonts.c keeps FONTS alone). Made by make fonts-subset. The last one is
+# no Classic font: Noto Naskh Arabic, which Ask's answer pages draw Arabic script in (ai_script.rs, a fork
+# addition, taken whole from its release, not made by make fonts-subset); it is listed so that
+# tests/package_check.sh holds it to the same rules (its OFL text in the package, embedded by assets.rs).
 FONTS_CLASSIC := AtkinsonHyperlegibleNext-Regular.ttf AtkinsonHyperlegibleNext-Bold.ttf \
-         NotoSans-Regular.ttf NotoSans-Bold.ttf Literata-Regular.ttf Literata-Bold.ttf
+         NotoSans-Regular.ttf NotoSans-Bold.ttf Literata-Regular.ttf Literata-Bold.ttf \
+         NotoNaskhArabic-Regular.ttf
 $(BUILD)/gen/fonts.c: $(addprefix assets/,$(FONTS))
 	@mkdir -p $(BUILD)/gen
 	( cd assets && for f in $(FONTS); do xxd -i $$f; done ) > $@.tmp && mv $@.tmp $@
