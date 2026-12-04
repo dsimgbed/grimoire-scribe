@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"title\": \"The Catholic Monarchs\", \"summary\": \"Isabella of Castile and Ferdinand of Aragon marry in 1469 and join two crowns. Their rule is built on the Santa Hermandad and a standing army.\", \"terms\": \"Santa Hermandad: a royal police force. Union of crowns: two kingdoms, one dynasty.\", \"argument\": \"Dynastic marriage, not conquest, made Spain a single power.\"}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 1200,
+  "candidatesTokenCount": 420,
+  "thoughtsTokenCount": 80
+ }
+}

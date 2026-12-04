@@ -172,6 +172,10 @@ fn query_defaults_and_overrides() {
     check!(p[0].label == "Q" && p[0].output == OutputKind::Marks && p[0].pages == PagesSel::Section);
     check!(p[0].context == ContextLevel::WholeBook && !p[0].web && p[0].placement == Placement::BeforeDocument);
     check!(p[0].model.as_deref() == Some("gemini-3.5-flash-lite"));
+    let (p, w) = parse_queries("[q]\ncontext = digest\nprompt = x\n");
+    check!(w.is_empty() && p[0].context == ContextLevel::Digest);
+    let (_, w) = parse_queries("[q]\ncontext = whole\nprompt = x\n");
+    check!(w.len() == 1);
     let (p, w) = parse_queries("");
     check!(p.is_empty() && w.is_empty());
 }
@@ -185,6 +189,91 @@ fn settings_defaults() {
     check!(pr.input_per_m == 0.75 && pr.output_per_m == 3.75 && pr.search_per_k == 14.0 && pr.free_searches == 5000);
     let (e, w) = parse_settings("");
     check!(w.is_empty() && e.monthly_cap == 8.0 && e.prices.contains_key("gemini-3.8-flash") && e.thinking == "low");
+}
+
+// fork: Digest
+fn settings_digest_defaults() {
+    let (s, w) = parse_settings("");
+    check!(w.is_empty());
+    check!(s.digest_model == "gemini-3.1-flash-lite" && s.digest_auto);
+    check!(s.digest_min_pages == 60 && s.digest_chunk == 20 && s.recap_after_days == 3);
+    let (d, w) = parse_settings(DEFAULT_SETTINGS);
+    check!(w.is_empty());
+    check!(d.digest_model == "gemini-3.1-flash-lite" && d.digest_auto && d.digest_min_pages == 60 && d.digest_chunk == 20 && d.recap_after_days == 3);
+    for k in ["digest_model", "digest_auto", "digest_min_pages", "digest_chunk", "recap_after_days"] {
+        check!(DEFAULT_SETTINGS.contains(k));
+    }
+    // the built-in prices are there without a [price] section in the file
+    for (m, input, output) in [
+        ("gemini-3.8-flash", 0.75, 3.75),
+        ("gemini-3.5-flash-lite", 0.30, 2.50),
+        ("gemini-3.1-flash-lite", 0.25, 1.50),
+    ] {
+        let p = s.prices.get(m);
+        check!(p.map(|x| x.input_per_m) == Some(input));
+        check!(p.map(|x| x.output_per_m) == Some(output));
+        check!(p.map(|x| (x.search_per_k, x.free_searches)) == Some((14.0, 5000)));
+    }
+}
+
+// fork: Digest
+fn settings_digest_keys_parse() {
+    let text = concat!(
+        "digest_model = gemini-3.5-flash-lite\n",
+        "digest_auto = off\n",
+        "digest_min_pages = 90\n",
+        "digest_chunk = 15\n",
+        "recap_after_days = 0\n",
+        "[price gemini-3.1-flash-lite]\n",
+        "input_per_m = 0.40\n",
+        "output_per_m = 2.00\n",
+    );
+    let (s, w) = parse_settings(text);
+    check!(w.is_empty());
+    check!(s.digest_model == "gemini-3.5-flash-lite" && !s.digest_auto);
+    check!(s.digest_min_pages == 90 && s.digest_chunk == 15 && s.recap_after_days == 0);
+    let p = &s.prices["gemini-3.1-flash-lite"];
+    check!(p.input_per_m == 0.40 && p.output_per_m == 2.00 && p.search_per_k == 14.0 && p.free_searches == 5000);
+    // the override is only for that model
+    let q = &s.prices["gemini-3.8-flash"];
+    check!(q.input_per_m == 0.75 && q.output_per_m == 3.75);
+
+    // bad values keep their defaults and say which key was bad
+    let (s, w) = parse_settings("digest_model =\ndigest_auto = maybe\ndigest_min_pages = x\ndigest_chunk = 300\nrecap_after_days = 999\n");
+    check!(s.digest_model == "gemini-3.1-flash-lite" && s.digest_auto);
+    check!(s.digest_min_pages == 60 && s.digest_chunk == 20 && s.recap_after_days == 3);
+    for k in ["digest_model", "digest_auto", "digest_min_pages", "digest_chunk", "recap_after_days"] {
+        check!(w.iter().any(|x| x.contains(k)));
+    }
+    let (s, w) = parse_settings("digest_chunk = 0\nrecap_after_days = 366\n");
+    check!(s.digest_chunk == 20 && s.recap_after_days == 3 && w.len() == 2);
+    // a book of at least one page: 0 would make every notebook a book (and an empty one a plan of nothing)
+    let (s, w) = parse_settings("digest_min_pages = 0\n");
+    check!(s.digest_min_pages == 1 && w.len() == 1 && w[0].contains("digest_min_pages"));
+    digest_auto_accepts_common_spellings();
+}
+
+// fork: Digest
+fn digest_auto_accepts_common_spellings() {
+    for (v, want) in [("on", true), ("yes", true), ("1", true), ("off", false), ("no", false), ("0", false)] {
+        let (s, w) = parse_settings(&format!("digest_auto = {v}\n"));
+        check!(w.is_empty() && s.digest_auto == want);
+    }
+}
+
+// fork: Digest
+fn price_of_flash_lite_builtin() {
+    use grimoire::ai_context::price_of;
+    let s = AiSettings::default();
+    let p = price_of(&s, "gemini-3.1-flash-lite");
+    check!(p.input_per_m == 0.25 && p.output_per_m == 1.50);
+    let (s, w) = parse_settings("");
+    check!(w.is_empty());
+    let p = price_of(&s, "gemini-3.5-flash-lite");
+    check!(p.input_per_m == 0.30 && p.output_per_m == 2.50);
+    // an unlisted model is still charged at the dearest listed price
+    let p = price_of(&s, "not-listed");
+    check!(p.input_per_m == 0.75 && p.output_per_m == 3.75);
 }
 
 fn thinking_setting_and_preset_override() {
@@ -404,6 +493,9 @@ fn test_ask_presets() {
     run!(multiline_prompt);
     run!(query_defaults_and_overrides);
     run!(settings_defaults);
+    run!(settings_digest_defaults); // fork: Digest
+    run!(settings_digest_keys_parse); // fork: Digest
+    run!(price_of_flash_lite_builtin); // fork: Digest
     run!(settings_overrides_and_warnings);
     run!(thinking_setting_and_preset_override);
     run!(init_writes_defaults);

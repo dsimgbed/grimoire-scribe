@@ -96,17 +96,17 @@ pub fn ai_env() -> AiEnv {
     AiEnv { ai_dir, curl: curl_from_env() }
 }
 
-fn curl_from_env() -> String {
+pub(crate) fn curl_from_env() -> String { // fork: Digest — the digest child takes the same curl
     env_nonempty("GRIMOIRE_AI_CURL").unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "" }.to_string())
 }
 
 // The folder the source PDF may be in besides the import's: none outside the Kindle unless the env names one.
-fn docs_dir() -> PathBuf {
+pub(crate) fn docs_dir() -> PathBuf { // fork: Digest — shared with the digest job
     PathBuf::from(env_nonempty("GRIMOIRE_AI_DOCS").unwrap_or_else(|| if cfg!(feature = "kindle") { "/mnt/us/documents" } else { "" }.to_string()))
 }
 
 /// The API key: `<ai_dir>/gemini_key` trimmed. None when it is missing or empty.
-fn read_key(ai_dir: &Path) -> Option<String> {
+pub(crate) fn read_key(ai_dir: &Path) -> Option<String> { // fork: Digest
     let bytes = read_file_max(&ai_dir.join("gemini_key").to_string_lossy(), KEY_MAX)?;
     let key = String::from_utf8_lossy(&bytes).trim().to_string();
     (!key.is_empty()).then_some(key)
@@ -197,6 +197,7 @@ fn context_name(c: ContextLevel) -> &'static str {
     match c {
         ContextLevel::Nearby => "nearby",
         ContextLevel::Section => "section",
+        ContextLevel::Digest => "digest",
         ContextLevel::WholeBook => "whole-book",
     }
 }
@@ -235,6 +236,7 @@ pub fn ai_read_request(env: &AiEnv, nb_id: &str) -> Option<AskRequest> {
     let context = match kv_get(&kv, "context")? {
         "nearby" => ContextLevel::Nearby,
         "section" => ContextLevel::Section,
+        "digest" => ContextLevel::Digest,
         "whole-book" => ContextLevel::WholeBook,
         _ => return None,
     };
@@ -302,7 +304,7 @@ fn month_prefix(now: i64) -> String {
 }
 
 /// (searches, cost) of each `usage.tsv` row of `now`'s month (UTC); a damaged line is skipped.
-fn month_rows(env: &AiEnv, now: i64) -> Vec<(u64, f64)> {
+pub(crate) fn month_rows(env: &AiEnv, now: i64) -> Vec<(u64, f64)> { // fork: Digest
     let Ok(f) = std::fs::File::open(env.ai_dir.join(USAGE_FILE)) else { return Vec::new() };
     let month = month_prefix(now);
     let mut out = Vec::new();
@@ -333,7 +335,7 @@ pub fn cap_allows(env: &AiEnv, s: &AiSettings, est: f64, now: i64) -> bool {
 /// What a run cost: its tokens at the model's prices, and its searches above the month's free ones.
 /// The whole prompt is charged at the full input price (the discount on cached tokens is not taken off: an
 /// estimate must not be low); thinking counts as output.
-fn run_cost(model: &str, u: &Usage, searches: u64, month_searches: u64, s: &AiSettings) -> f64 {
+pub(crate) fn run_cost(model: &str, u: &Usage, searches: u64, month_searches: u64, s: &AiSettings) -> f64 { // fork: Digest
     let pr = price_of(s, model);
     let tokens = (u.prompt as f64 + u.tool_prompt as f64) * pr.input_per_m / 1e6 + (u.output as f64 + u.thoughts as f64) * pr.output_per_m / 1e6;
     let free = pr.free_searches as u64;
@@ -347,7 +349,7 @@ fn tsv_cell(s: &str) -> String {
 
 /// Appends one row: `utc_iso preset model prompt cached output thoughts searches_est cost_est`. A row that
 /// cannot be written is logged and lost (the cap is an estimate).
-fn ledger_append(env: &AiEnv, now: i64, preset: &str, model: &str, u: &Usage, searches: u64, cost: f64) {
+pub(crate) fn ledger_append(env: &AiEnv, now: i64, preset: &str, model: &str, u: &Usage, searches: u64, cost: f64) { // fork: Digest
     let line = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\n",
         send_utc_iso(now),
@@ -581,16 +583,23 @@ fn resolve_page_name(name: &str, nb: &NotebookInfo, after: u32) -> String {
 /// picture files across the whole run.
 fn make_inserts(work: &Path, blocks: &[Block], size: (i32, i32), dpi: f32, k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, Stop> {
     let pages = typeset_pages(blocks, size.0, size.1, dpi);
+    pictures_to_inserts(work, &pages, size, k, after, name, items).map_err(|e| fail("setup", e))
+}
+
+/// The typeset pages `pages` (grey, `size` px) as PNG files `answer-<k>.png` in `work`, listed as inserts after
+/// `after`: the first named `name`, the later ones `name (2)`, `name (3)`; `items` go with the first. The text
+/// of the error is for the caller's own failure. (The book digest's pages are made the same way.)
+pub(crate) fn pictures_to_inserts(work: &Path, pages: &[Vec<u8>], size: (i32, i32), k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, String> {
     let mut out = Vec::new();
     let mut items = Some(items);
     for (i, px) in pages.iter().enumerate() {
         let png = encode_png_gray(px, size.0, size.1);
         if png.is_empty() {
-            return Err(fail("setup", "cannot encode an answer picture"));
+            return Err("cannot encode an answer picture".to_string());
         }
         *k += 1;
         let path = work.join(format!("answer-{k}.png"));
-        std::fs::write(&path, &png).map_err(|e| fail("setup", format!("cannot write an answer picture: {e}")))?;
+        std::fs::write(&path, &png).map_err(|e| format!("cannot write an answer picture: {e}"))?;
         let name = if i == 0 { name.to_string() } else { format!("{name} ({})", i + 1) };
         out.push(PendingInsert { after_page_id: after, png: path, name, bg_key: png_bg_key(&png), items: items.take().unwrap_or_default() });
     }
@@ -853,12 +862,24 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     if built.nothing_new() {
         return Ok(Ran { inserts: Vec::new(), pages: built.confirmed, sent: 0, prompts: Vec::new() });
     }
+    // The Digest level: the missing digests of the chapters before this one are built first (their own cost is
+    // in the ledger as "digest"), and what came before goes in front of the pages. // fork: Digest
+    let mut send_parts = built.parts.clone();
+    if req.context == ContextLevel::Digest {
+        match crate::digest_job::digest_before_ask(env, &nb, at, now) {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => send_parts.insert(1.min(send_parts.len()), Part::Text(text)),
+            Err(e) if e == "offline" => return Err(Stop::Retry),
+            Err(e) if e == "cap" => return Err(fail("cap", "")),
+            Err(e) => qlog!("ask: the digest step failed, going on without it: %s", e.as_str()),
+        }
+    }
     if !cap_allows(env, &settings, plan.est_cost, now) {
         return Err(fail("cap", ""));
     }
     let net = AiNet { curl: env.curl.clone(), key: key.clone(), work_dir: work.dir.clone() };
     let mut files = FileCache::load(env, now);
-    let (parts, reused) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
+    let (parts, reused) = upload_big_pdfs(&net, &mut files, send_parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
     let model = model_for(preset, &settings).to_string();
     let marks = preset.output == OutputKind::Marks;
     let mut greq = GeminiRequest {
@@ -878,7 +899,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             for id in &reused {
                 files.forget(id);
             }
-            let (parts, _) = upload_big_pdfs(&net, &mut files, built.parts.clone(), plan.whole_book.as_deref(), now, true).map_err(gem_stop)?;
+            let (parts, _) = upload_big_pdfs(&net, &mut files, send_parts.clone(), plan.whole_book.as_deref(), now, true).map_err(gem_stop)?;
             greq.parts = parts;
             result = gemini_generate(&net, &greq);
         }
@@ -1284,66 +1305,8 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     let Some(AskOutcome::Done { inserts, pages }) = ai_take_result(env, &nb_id) else { return Ok(0) };
     // (the result file stays until ai_clear_work, so the prompt lines can be read at any point before it)
     let prompts = ai_result_prompts(env, &nb_id);
-    let mut bgdir = String::new();
-    if bgimage_dir(&nb_id, &mut bgdir, 700) != 0 {
-        return Err("no such notebook".to_string());
-    }
     let mut state = answers_load(&env.ai_dir, &nb_id);
-    let mut papers: Vec<PaperKind> = (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect();
-    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
-    let mut nav = Nav::default();
-    nav_init(&mut nav);
-    if nav_load(&nb_id, &mut nav) != 0 {
-        qlog!("ask: page names could not be read; the answer pages stay unnamed");
-    }
-    let (mut added, mut failure) = (0u32, None);
-    let mut prev: Option<(u32, usize)> = None;
-    if state.legacy_continuations {
-        // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
-        state.continuations = guess_continuations(&state, &nb.page_ids);
-        state.legacy_continuations = false;
-    }
-    for ins in &inserts {
-        // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
-        // run are in it, so a follow-up never lands between them)
-        let anchor = followup_anchor(&state, &nb.page_ids, ins.after_page_id);
-        // (an insert that goes on after the one before it is a long answer's next page)
-        let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
-        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
-            Ok(Applied::Skipped) => {}
-            Ok(Applied::Page { at, added: new, paper }) => {
-                let pid = nb.page_ids[at];
-                added += new as u32;
-                prev = Some((ins.after_page_id, at));
-                if nav_name(&nav, pid).is_empty() {
-                    // (the number is the answered page's now, with the answers before this one already in)
-                    let _ = nav_set_name(&mut nav, pid, &resolve_page_name(&ins.name, nb, ins.after_page_id));
-                }
-                state.pictures.insert(paper_image_id(paper));
-                state.answer_pages.insert(pid, ins.after_page_id);
-                if chained {
-                    state.continuations.insert(pid);
-                }
-                for it in &ins.items {
-                    state.items.retain(|o| o.n != it.n);
-                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
-                    state.next_n = state.next_n.max(it.n.saturating_add(1));
-                }
-            }
-            Err(e) => {
-                failure = Some(e);
-                break;
-            }
-        }
-    }
-    let _ = nav_save(&nb_id, &mut nav, nb);
-    // the notebook is left on the page it was left on, wherever the new pages went before it
-    if let Some(i) = open_id.and_then(|id| nb.page_ids.iter().position(|&p| p == id)) {
-        if i as i32 != nb.last_page {
-            nb.last_page = i as i32;
-            let _ = store_save_info(nb);
-        }
-    }
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, &inserts, None)?;
     if let Some(e) = failure {
         // (what was done is kept, the pages the run covered are not recorded: the result is still to apply)
         let _ = answers_save(&env.ai_dir, &nb_id, &state);
@@ -1371,6 +1334,205 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     }
     ai_clear_work(env, &nb_id);
     Ok(added)
+}
+
+/// Puts `inserts` (typeset pictures) into `nb` as template-role picture pages, the way `ai_apply_pending` puts
+/// an Ask's answers in, but for pages that are no answers (the book digest's recap, outline and proposed
+/// chapters). `tag` is `recap`, `outline` or `split`: the pages are recorded under it in `answers/<nb>.ini`
+/// (`digest_pages`, and `pictures`), not as answer pages, and before they go in the pages that carry the same tag
+/// and have not been written on are deleted (an old recap is replaced). A tagged page that has strokes, or a
+/// link from or to it, or is the open page, is the reader's: it stays and loses its tag. An insert that was to go
+/// after a page deleted this way goes after the page before that one. Returns how many pages it added; the
+/// picture files and the result they came from are the caller's to clear. `tag` None is no digest page (Ask's own).
+pub fn ai_apply_inserts(nb: &mut NotebookInfo, env: &AiEnv, inserts: &[PendingInsert], tag: Option<&str>) -> Result<u32, String> {
+    let nb_id = nb.id.as_str().to_string();
+    let mut state = answers_load(&env.ai_dir, &nb_id);
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, inserts, tag)?;
+    let saved = answers_save(&env.ai_dir, &nb_id, &state) == 0;
+    match failure {
+        Some(e) => Err(e),
+        None if saved => Ok(added),
+        None => Err("cannot save the answer state".to_string()),
+    }
+}
+
+/// The digest pages tagged `tag` go, as a new recap, outline or list of chapters takes the old one's place: for
+/// the proposed chapters once Use these chapters or Discard settled them. A page the reader wrote on, linked or
+/// renamed stays and loses its tag; so does the open page (`nb.last_page`): the caller moves off it first.
+/// Returns how many pages were deleted.
+pub fn ai_retire_digest_pages(nb: &mut NotebookInfo, env: &AiEnv, tag: &str) -> Result<u32, String> {
+    let nb_id = nb.id.as_str().to_string();
+    let mut state = answers_load(&env.ai_dir, &nb_id);
+    if !state.digest_pages.values().any(|t| t.as_str() == tag) {
+        return Ok(0);
+    }
+    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    if nav_load(&nb_id, &mut nav) != 0 || !nav.writable {
+        return Err("the page names cannot be read".to_string());
+    }
+    let (deleted, _) = retire_digest_pages(nb, &mut state, &nav, tag, open_id);
+    // (the deleted pages' names go from nav.ini; their links were none, or the page would have stayed)
+    if !deleted.is_empty() && nav_save(&nb_id, &mut nav, nb) != 0 {
+        qlog!("digest: deleted pages' names left for a later save");
+    }
+    if answers_save(&env.ai_dir, &nb_id, &state) != 0 {
+        return Err("cannot save the answer state".to_string());
+    }
+    Ok(deleted.len() as u32)
+}
+
+/// The tagged pages (`tag`) of the notebook that are no longer the digest's: pages with ink, links or the open
+/// page keep, and lose the tag in `state`; the rest are deleted (the page file goes to the trash). Returns the
+/// ids of the pages deleted and of the pages kept.
+fn retire_digest_pages(nb: &mut NotebookInfo, state: &mut NotebookAnswers, nav: &Nav, tag: &str, open_id: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+    let empty = empty_page_file_len();
+    let mut tagged: Vec<u32> = state.digest_pages.iter().filter(|(_, t)| t.as_str() == tag).map(|(p, _)| *p).collect();
+    tagged.sort_unstable();
+    let (mut deleted, mut kept) = (Vec::new(), Vec::new());
+    for pid in tagged {
+        state.digest_pages.remove(&pid);
+        let Some(at) = nb.page_ids.iter().position(|&p| p == pid) else { continue };
+        if !digest_page_replaceable(nb, nav, pid, empty, tag) || open_id == Some(pid) || nb.page_ids.len() <= 1 || store_delete_page(nb, at as i32) != 0 {
+            kept.push(pid);
+        } else {
+            deleted.push(pid);
+        }
+    }
+    (deleted, kept)
+}
+
+/// Whether `name` is one the book digest gives its pages tagged `tag` (a missing name counts: the digest named it,
+/// the reader cleared it): the recap's "Where was I? ... date", the outline's "Book outline" and the proposal's
+/// "Proposed chapters", with " (2)", " (3)" on the later pages of one made of several.
+pub fn digest_given_name(tag: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return true;
+    }
+    let base = match tag {
+        "recap" => return name.starts_with(tr("Where was I? \u{b7} %s").split("%s").next().unwrap_or("").trim_end()),
+        "outline" => tr("Book outline"),
+        _ => tr("Proposed chapters"),
+    };
+    match name.strip_prefix(base) {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// Whether the digest page `pid` of `nb`, tagged `tag`, may be replaced by a new one: it has no strokes (its file
+/// is no bigger than an empty page's, `empty` = `empty_page_file_len()`; a stat only, a size that cannot be read
+/// counts as written on), no link goes from or to it (`nav`: links.ini) and its name is still the one the digest
+/// gave it (a page the reader renamed is theirs, as one they wrote on).
+pub(crate) fn digest_page_replaceable(nb: &NotebookInfo, nav: &Nav, pid: u32, empty: u64, tag: &str) -> bool {
+    let inked = file_stat(Path::new(&store_page_file_path(nb, pid))).is_none_or(|(len, _)| len > empty);
+    let linked = nav.links.iter().any(|l| l.pid == pid || crate::nav::target_page(l.target.as_bytes()) == pid);
+    let renamed = !digest_given_name(tag, nav_name(nav, pid));
+    !inked && !linked && !renamed
+}
+
+/// `after` as it is once the pages in `deleted` are gone from `old_ids`: the nearest page before it that is not.
+pub(crate) fn after_deleted(after: u32, deleted: &[u32], old_ids: &[u32]) -> u32 {
+    let mut after = after;
+    while deleted.contains(&after) {
+        after = match old_ids.iter().position(|&p| p == after) {
+            Some(i) if i > 0 => old_ids[i - 1],
+            _ => 0,
+        };
+    }
+    after
+}
+
+/// The pages of `inserts` put into `nb`, named, and recorded in `state` (the caller saves it): how many were
+/// added, and the error that stopped the run, if one did (what was done is kept). Err only for a notebook that is
+/// not there. See `ai_apply_pending` and `ai_apply_inserts`.
+fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers, inserts: &[PendingInsert], tag: Option<&str>) -> Result<(u32, Option<String>), String> {
+    let mut bgdir = String::new();
+    if bgimage_dir(nb_id, &mut bgdir, 700) != 0 {
+        return Err("no such notebook".to_string());
+    }
+    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    if nav_load(nb_id, &mut nav) != 0 {
+        qlog!("ask: page names could not be read; the answer pages stay unnamed");
+    }
+    // A new recap, outline or list of chapters replaces the one before it, if the reader did not write on that.
+    let mut kept: Vec<u32> = Vec::new();
+    let mut remapped: Vec<PendingInsert> = Vec::new();
+    if let Some(t) = tag {
+        let old_ids = nb.page_ids.clone();
+        let (deleted, k) = retire_digest_pages(nb, state, &nav, t, open_id);
+        kept = k;
+        if !deleted.is_empty() {
+            remapped = inserts.iter().map(|i| PendingInsert { after_page_id: after_deleted(i.after_page_id, &deleted, &old_ids), ..i.clone() }).collect();
+        }
+    }
+    let inserts = if remapped.is_empty() { inserts } else { &remapped[..] };
+    let mut papers: Vec<PaperKind> = (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect();
+    // (a page of the reader's that stays is not the page of a new picture, even with the same one)
+    for pid in &kept {
+        if let Some(i) = nb.page_ids.iter().position(|p| p == pid) {
+            papers[i] = PAPER_BLANK;
+        }
+    }
+    let (mut added, mut failure) = (0u32, None);
+    let mut prev: Option<(u32, usize)> = None;
+    if state.legacy_continuations {
+        // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
+        state.continuations = guess_continuations(state, &nb.page_ids);
+        state.legacy_continuations = false;
+    }
+    for ins in inserts {
+        // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
+        // run are in it, so a follow-up never lands between them)
+        let anchor = followup_anchor(state, &nb.page_ids, ins.after_page_id);
+        // (an insert that goes on after the one before it is a long answer's next page)
+        let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
+        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
+            Ok(Applied::Skipped) => {}
+            Ok(Applied::Page { at, added: new, paper }) => {
+                let pid = nb.page_ids[at];
+                added += new as u32;
+                prev = Some((ins.after_page_id, at));
+                if nav_name(&nav, pid).is_empty() {
+                    // (the number is the answered page's now, with the answers before this one already in)
+                    let _ = nav_set_name(&mut nav, pid, &resolve_page_name(&ins.name, nb, ins.after_page_id));
+                }
+                state.pictures.insert(paper_image_id(paper));
+                if let Some(t) = tag {
+                    // (a digest page answers no page: it is no follow-up's anchor and has no badge to come from)
+                    state.digest_pages.insert(pid, t.to_string());
+                    continue;
+                }
+                state.answer_pages.insert(pid, ins.after_page_id);
+                if chained {
+                    state.continuations.insert(pid);
+                }
+                for it in &ins.items {
+                    state.items.retain(|o| o.n != it.n);
+                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
+                    state.next_n = state.next_n.max(it.n.saturating_add(1));
+                }
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = nav_save(nb_id, &mut nav, nb);
+    // the notebook is left on the page it was left on, wherever the new pages went before it
+    if let Some(i) = open_id.and_then(|id| nb.page_ids.iter().position(|&p| p == id)) {
+        if i as i32 != nb.last_page {
+            nb.last_page = i as i32;
+            let _ = store_save_info(nb);
+        }
+    }
+    Ok((added, failure))
 }
 
 // ---- what the user is told ----
@@ -1440,6 +1602,7 @@ pub fn ai_added_message(pages: u32) -> String {
 /// poll_jobs's end of an Ask: its result as one toast. When that notebook is the one open, its answer is put in
 /// at once (the pages, then the toast says how many); else it waits for the notebook's next open.
 pub fn ai_job_finished(a: &mut App, nb_id: &str) {
+    crate::digest_job::digest_plan_invalidate(nb_id); // fork: Digest (a Digest-level run writes the plan file)
     let msg = ai_finished_message(&ai_env(), nb_id);
     let msg = match crate::editor::editor_ask_apply(a, nb_id) {
         Some(Ok(n)) if n > 0 => ai_added_message(n),

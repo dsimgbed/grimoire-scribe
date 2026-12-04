@@ -959,7 +959,7 @@ fn paginate(items: &[Item], lines: &[Line], g: &Geom) -> Vec<Vec<Placed>> {
     pages
 }
 
-fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usize, total: usize) -> Vec<u8> {
+fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usize, total: usize, footer: &dyn Fn(usize, usize) -> String) -> Vec<u8> {
     let mut c = Canvas::default();
     if canvas_init(&mut c, g.w, g.h) != 0 {
         return vec![255u8; (g.w.max(0) as usize) * (g.h.max(0) as usize)];
@@ -1005,9 +1005,7 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
     }
     // the footer, centred in the column under the text
     in_fam(Fam::Head, || {
-        // TRANSLATORS: footer of a typeset answer page, centred at 37 px in a 1500 px line: the page
-        // number and the page count (the first %d is the page, the second the count), e.g. "Answers · 2/3".
-        let label = cformat!(tr("Answers · %d/%d"), n as i32, total as i32);
+        let label = footer(n, total);
         let w = font_measure(FontFace::Regular, g.footer_px, &label);
         let desc = font_descent(FontFace::Regular, g.footer_px);
         let base = g.h - g.margin - desc - (g.footer_px * 0.1) as i32;
@@ -1020,6 +1018,15 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
 /// margins and continue on the next page when one runs out; each page has a footer "Answers · n/total".
 /// Always at least one page.
 pub fn typeset_pages(blocks: &[Block], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>> {
+    typeset_pages_with(blocks, w, h, dpi, &|n, total| {
+        // TRANSLATORS: footer of a typeset answer page, centred at 37 px in a 1500 px line: the page
+        // number and the page count (the first %d is the page, the second the count), e.g. "Answers · 2/3".
+        cformat!(tr("Answers · %d/%d"), n as i32, total as i32)
+    })
+}
+
+/// `typeset_pages` with the footer's words given: `footer(page, pages)` (the book digest's pages have their own). // fork: Digest
+pub fn typeset_pages_with(blocks: &[Block], w: i32, h: i32, dpi: f32, footer: &dyn Fn(usize, usize) -> String) -> Vec<Vec<u8>> {
     let (w, h) = (w.max(1), h.max(1));
     font_init();
     let was_gothic = font_gothic();
@@ -1041,7 +1048,7 @@ pub fn typeset_pages(blocks: &[Block], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>>
     }
     let pages = paginate(&items, &lines, &g);
     let total = pages.len();
-    let out = pages.iter().enumerate().map(|(i, p)| draw_page(&items, &lines, p, &g, i + 1, total)).collect();
+    let out = pages.iter().enumerate().map(|(i, p)| draw_page(&items, &lines, p, &g, i + 1, total, footer)).collect();
     font_set_gothic(was_gothic);
     out
 }
@@ -1130,11 +1137,16 @@ pub struct NotebookAnswers {
     /// `followup_anchor` then guesses the continuation pages (`guess_continuations`). `ai_apply_pending` turns
     /// the guess into a recorded set the first time it changes such a state. // fork: Ask
     pub legacy_continuations: bool,
+    /// The pages the book digest made (`[digest]` in the file): page id -> `recap`, `outline` or `split`. They are
+    /// no answers (no follow-up goes on them, no badge leads to them), so they are not in `answer_pages`, but
+    /// every place that skips an answer page as the reader's own (Ask's context, new marks, chapter planning)
+    /// skips these too. Their pictures are also in `pictures`. // fork: Digest
+    pub digest_pages: HashMap<u32, String>,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false, digest_pages: HashMap::new() }
     }
 }
 
@@ -1350,7 +1362,7 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             seen_continuations |= name == "continuations";
             section = match name {
-                "fingerprints" | "items" | "answer_pages" | "stats" | "pictures" | "continuations" => name,
+                "fingerprints" | "items" | "answer_pages" | "stats" | "pictures" | "continuations" | "digest" => name,
                 _ => "",
             };
             continue;
@@ -1385,6 +1397,11 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
             "answer_pages" => {
                 if let (Ok(id), Ok(of)) = (k.parse::<u32>(), v.parse::<u32>()) {
                     a.answer_pages.insert(id, of);
+                }
+            }
+            "digest" => {
+                if let (Ok(id), true) = (k.parse::<u32>(), matches!(v, "recap" | "outline" | "split")) {
+                    a.digest_pages.insert(id, v.to_string());
                 }
             }
             "items" if k == "item" => {
@@ -1456,6 +1473,12 @@ pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     conts.sort();
     for id in conts {
         out.push_str(&format!("{id}=1\n"));
+    }
+    out.push_str("\n[digest]\n"); // fork: Digest
+    let mut dps: Vec<(&u32, &String)> = a.digest_pages.iter().collect();
+    dps.sort();
+    for (id, tag) in dps {
+        out.push_str(&format!("{id}={tag}\n"));
     }
     crate::util::write_file_atomic(&path.to_string_lossy(), out.as_bytes())
 }

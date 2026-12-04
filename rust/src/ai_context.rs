@@ -151,7 +151,7 @@ pub fn section_range(names: &[(i32, String)], doc_pages: &[bool], answer_pages: 
 /// The ids of the pages whose paper is a document page's picture (an imported PDF page), from the notebook's
 /// `bg/pages.ini` (`p<page id>=<paper value>` for every page with an image paper): one small file, and no
 /// page file is opened. A page that is not listed has no image paper.
-fn document_pages(nb: &NotebookInfo) -> HashSet<u32> {
+pub(crate) fn document_pages(nb: &NotebookInfo) -> HashSet<u32> { // fork: Digest — shared with the digest job
     let mut out = HashSet::new();
     let Some(dir) = nb_dir_of(nb) else { return out };
     let Some(bytes) = crate::util::read_file_max(&dir.join("bg").join("pages.ini").to_string_lossy(), 1 << 20) else { return out };
@@ -185,7 +185,7 @@ impl Book {
         for i in 0..n {
             let pid = nb.page_ids[i as usize];
             b.doc.push(docs.contains(&pid));
-            b.answer.push(a.answer_pages.contains_key(&pid));
+            b.answer.push(a.answer_pages.contains_key(&pid) || a.digest_pages.contains_key(&pid)); // fork: Digest (the digest's own pages are not the reader's)
             let name = nav_name(&nav, pid);
             if !name.is_empty() {
                 b.names.push((i, name.to_string()));
@@ -261,6 +261,9 @@ fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
     let empty = empty_page_file_len();
     let mut out = HashSet::new();
     for &pid in &nb.page_ids {
+        if a.digest_pages.contains_key(&pid) {
+            continue; // fork: Digest (a recap or an outline with a note on it is not a new mark to explain)
+        }
         let Some((len, mtime)) = file_stat(Path::new(&store_page_file_path(nb, pid))) else { continue };
         if len <= empty {
             continue;
@@ -275,15 +278,15 @@ fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
 
 // ---- the source PDF ----
 
-struct ZoteroMeta {
-    title: String,
-    authors: String,
-    year: String,
-    pdf_local_path: String,
+pub(crate) struct ZoteroMeta { // fork: Digest — the digest key needs the same source record
+    pub(crate) title: String,
+    pub(crate) authors: String,
+    pub(crate) year: String,
+    pub(crate) pdf_local_path: String,
 }
 
 /// `zotero_source.json` of a notebook directory, read leniently: the fields Ask uses.
-fn read_zotero_meta(nb_dir: &Path) -> Option<ZoteroMeta> {
+pub(crate) fn read_zotero_meta(nb_dir: &Path) -> Option<ZoteroMeta> { // fork: Digest
     let path = nb_dir.join("zotero_source.json");
     let bytes = match bridge_read(path.to_str()?, 2 * 1024 * 1024) {
         Ok(Some(b)) => b,
@@ -295,20 +298,20 @@ fn read_zotero_meta(nb_dir: &Path) -> Option<ZoteroMeta> {
     Some(ZoteroMeta { title: s("title", 512), authors: s("authors", 256), year: s("year", 256), pdf_local_path: pdf })
 }
 
-fn nb_dir_of(nb: &NotebookInfo) -> Option<PathBuf> {
+pub(crate) fn nb_dir_of(nb: &NotebookInfo) -> Option<PathBuf> { // fork: Digest
     let mut d = String::new();
     (store_notebook_dir(nb.id.as_str(), &mut d, 600) == 0).then(|| PathBuf::from(d))
 }
 
 /// The Zotero path alone, as a plan reads it (a stat, no search).
-fn zotero_pdf(nb: &NotebookInfo) -> Option<PathBuf> {
+pub(crate) fn zotero_pdf(nb: &NotebookInfo) -> Option<PathBuf> { // fork: Digest
     let m = read_zotero_meta(&nb_dir_of(nb)?)?;
     let p = PathBuf::from(&m.pdf_local_path);
     (!m.pdf_local_path.is_empty() && p.is_file()).then_some(p)
 }
 
 /// The notebook's source `file=sha256:..` record (source.ini), if it has one.
-fn source_record(nb_dir: &Path) -> Option<crate::pdfimport::FileRecord> {
+pub(crate) fn source_record(nb_dir: &Path) -> Option<crate::pdfimport::FileRecord> { // fork: Digest
     let (mut f, md) = open_read_nofollow(nb_dir.join("source.ini").to_str()?).ok()?;
     if !md.is_file() || md.len() > SOURCE_INI_MAX as u64 {
         return None;
@@ -340,7 +343,7 @@ fn files_of_size(dir: &Path, size: u64, depth: u32, left: &mut u32, out: &mut Ve
 }
 
 /// SHA-256 of a file, hex, read in pieces. None on a read error.
-fn file_sha256_hex(path: &Path) -> Option<String> {
+pub(crate) fn file_sha256_hex(path: &Path) -> Option<String> { // fork: Digest
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = crate::sha256::Sha256::new();
     let mut buf = vec![0u8; 256 << 10];
@@ -503,13 +506,16 @@ fn followup_of(book: &Book, a: &NotebookAnswers, target: u32) -> FollowUp {
 pub struct AskOptions {
     pub section: Option<(i32, i32)>,
     pub whole_book: bool,
+    /// The notebook is a book (at least `digest_min_pages` document pages): the Digest level can be offered. // fork: Digest
+    pub digest: bool,
 }
 
-pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers) -> AskOptions {
+pub fn ask_options(nb: &NotebookInfo, at: i32, a: &NotebookAnswers, digest_min_pages: u32) -> AskOptions {
     let book = Book::load(nb, a);
     let at = at.clamp(0, (book.n() - 1).max(0));
     let whole_book = zotero_pdf(nb).is_some() || nb_dir_of(nb).and_then(|d| source_record(&d)).is_some();
-    AskOptions { section: book.section(at), whole_book }
+    let digest = crate::digest_plan::is_book(&book.doc, digest_min_pages); // fork: Digest
+    AskOptions { section: book.section(at), whole_book, digest }
 }
 
 /// In the child, before `build_parts`: for a whole-book plan, finds the source PDF by hash when the Zotero
@@ -592,6 +598,26 @@ fn render_grey(nb: &NotebookInfo, index: i32, a: &NotebookAnswers, dpi: f32) -> 
     Ok((paint_prompt_boxes(px, w, h, a, pid, dpi), w, h, fp))
 }
 
+/// The page's paper/background alone, 8-bit grey, with no strokes, prompt boxes or other overlays: the book
+/// digest sends the same picture of a page from every notebook on a PDF, whatever its owner wrote. // fork: Digest
+pub fn render_paper_grey(nb: &NotebookInfo, index: i32, dpi: f32) -> Result<(Vec<u8>, i32, i32), String> {
+    let mut p: Option<Box<Page>> = None;
+    if store_read_page(nb, index, &mut p) != 0 {
+        return Err(format!("page {} cannot be read", index + 1));
+    }
+    let Some(p) = p else { return Err(format!("page {} cannot be read", index + 1)) };
+    if p.w < 1 || p.h < 1 || p.w > 6000 || p.h > 6000 {
+        return Err(format!("page {} has an unusable size", index + 1));
+    }
+    let (w, h) = (p.w, p.h);
+    let mut c = Canvas::default();
+    if canvas_init(&mut c, w, h) != 0 {
+        return Err("no memory for a page".to_string());
+    }
+    page_render_layers(&mut c, &p, Rect { x: 0, y: 0, w, h }, dpi, PAGE_LAYER_PAPER);
+    Ok((c.px, w, h))
+}
+
 /// `px` (a w x h grey page) with the page's prompt boxes drawn on it, each new-style (not asked, and with no
 /// corner tag: it would hide handwriting) with a bold `PROMPT <id>` label about 2.5 mm high on a white fill
 /// just above its top-left corner, below the box when there is no room above, left of it when there is none
@@ -635,7 +661,7 @@ fn paint_prompt_boxes(px: Vec<u8>, w: i32, h: i32, a: &NotebookAnswers, page_id:
 }
 
 /// `src` (sw x sh) averaged down to dw x dh: each pixel the mean of the box of source pixels it covers.
-fn resize_gray(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
+pub(crate) fn resize_gray(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> { // fork: Digest
     let (sw, sh, dw, dh) = (sw as i64, sh as i64, dw as i64, dh as i64);
     let mut out = Vec::with_capacity((dw * dh) as usize);
     for y in 0..dh {

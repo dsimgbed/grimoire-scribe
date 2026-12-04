@@ -72,6 +72,8 @@ pub enum BgKind {
     SendGithub = 14, // fork: Send to GitHub (12 and 13 are upstream's, 2.3)
     /// id: the notebook, path: the AI dir; "Ask" (ai_job.rs) runs one Gemini query on its pages in the child. Ends 0 (answered) or 1.
     AiQuery = 15, // fork: Ask (12 to 14 are upstream's 2.3 and Send's)
+    /// id: the notebook, path: the AI dir; "Book digest" (digest_job.rs) builds missing chapter entries in the child. Ends 0 (done) or 1.
+    Digest = 16, // fork: Digest
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -447,7 +449,7 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 16] = [
+const K_KIND_NAMES: [&str; 17] = [ // fork: Digest (one more than upstream's 16)
     "export",
     "compaction",
     "template",
@@ -464,6 +466,7 @@ const K_KIND_NAMES: [&str; 16] = [
     "empty trash",
     "send", // fork: Send to GitHub
     "ask", // fork: Ask
+    "digest", // fork: Digest
 ];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
@@ -583,6 +586,7 @@ fn run_job(j: &Job) -> i32 {
         BgKind::EmptyTrash => crate::bgwork_empty::bg_empty_trash(j.dir.as_str()),
         BgKind::SendGithub => crate::send_job::send_job_run(j.id.as_str(), j.dir.as_str()), // fork: Send to GitHub
         BgKind::AiQuery => crate::ai_job::ai_job_run(j.id.as_str(), j.dir.as_str()), // fork: Ask
+        BgKind::Digest => crate::digest_job::digest_job_run(j.id.as_str(), j.dir.as_str()), // fork: Digest
     }
 }
 
@@ -671,6 +675,8 @@ fn rank(j: &Job) -> i32 {
         // A package's picture (2.3, issue #236): an icon or a Store picture of the screen in front, with Files'
         // previews and by their rule (first queued, first run).
         BgKind::PackagePictures => 4,
+        // (a digest the reader did not wait on: with the imports, behind exports and the mirror) // fork: Digest
+        BgKind::Digest => 3,
         // (an idle warm-up of the Pages view's previews: after anything asked for, with compaction)
         BgKind::PagePreviews => 5,
         _ => 5,

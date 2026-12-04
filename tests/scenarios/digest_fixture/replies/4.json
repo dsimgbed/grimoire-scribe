@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "You have read how Isabella and Ferdinand joined their crowns, how the long war ended with the fall of Granada in January 1492, and how that same year brought Columbus and the Alhambra Decree.\n\nThe argument so far: Spain was made by marriage and money, not by one decisive battle. Next, the book turns to the voyage west."
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 1200,
+  "candidatesTokenCount": 420,
+  "thoughtsTokenCount": 80
+ }
+}

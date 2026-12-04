@@ -2854,6 +2854,7 @@ fn poll_jobs(a: &mut App) -> i32 {
         return 0;
     }
     if done == BgKind::AiQuery as i32 { crate::ai_job::ai_job_finished(a, done_id.as_str()); return 0; } // fork: Ask
+    if done == BgKind::Digest as i32 { crate::digest_job::digest_job_finished(a, done_id.as_str()); return 0; } // fork: Digest
     if done == BgKind::GraphLayout as i32 {
         crate::editor::editor_map_done(a,done_id.as_str(), r > 0);
         return 0;
