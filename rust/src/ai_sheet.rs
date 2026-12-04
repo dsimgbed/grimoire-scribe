@@ -692,6 +692,10 @@ fn book_build_on(s: &AskSheet) -> bool {
 }
 
 fn book_build_label(s: &AskSheet) -> String {
+    if !book_build_on(s) {
+        // TRANSLATORS: the Ask sheet's Book row, grayed once every chapter is built (about 1500 px at 44 px); %d of %d is how many chapters are built of how many the book has.
+        return cformat!(tr("Build digest (%d of %d built)"), s.book.built as i32, s.book.total as i32);
+    }
     // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px): builds the digest, a short Gemini summary of every chapter not read yet, for the whole book; %d of %d is how many chapters are built of how many the book has, and %s what building the rest costs (like 2¢).
     cformat!(tr("Build digest (%d of %d built \u{b7} ~%s)"), s.book.built as i32, s.book.total as i32, est_money(s.book.build_est).as_str())
 }

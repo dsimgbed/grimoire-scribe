@@ -763,7 +763,7 @@ fn sheet_book_rows_only_on_books() {
     // every chapter built: the Build row is off
     plan(true, false);
     let mut s = open(&f, 3);
-    check!(probe(&s, "rows.build").starts_with("Build digest (2 of 2 built") && ask_sheet_set(&mut s, "book.build", "") == AskResult::None && s.open);
+    check!(probe(&s, "rows.build") == "Build digest (2 of 2 built)" && ask_sheet_set(&mut s, "book.build", "") == AskResult::None && s.open);
     // a proposal: Use these chapters and Discard appear
     plan(true, true);
     let mut s = open(&f, 3);
