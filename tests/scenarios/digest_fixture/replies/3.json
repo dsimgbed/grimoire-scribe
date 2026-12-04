@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"title\": \"Voyage and Expulsion\", \"summary\": \"In the same year Columbus sails west and the Jews of Spain are told to convert or leave.\", \"terms\": \"Alhambra Decree: the March 1492 edict of expulsion.\", \"argument\": \"1492 closes one Spain and opens an empire.\"}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 1200,
+  "candidatesTokenCount": 420,
+  "thoughtsTokenCount": 80
+ }
+}

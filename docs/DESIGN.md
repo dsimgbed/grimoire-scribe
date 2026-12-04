@@ -4101,6 +4101,37 @@ refreshes covered while it was down cleaned once after the lift. While an app is
 open the keys are its own, before the shortcuts; only `back` and `home` act, and leave it (`app.rs`,
 `APP_LEAVE_ACTIONS`). On the Kindle keys are read only while Settings > Shortcuts is on.
 
+## Book digest (fork: Ask Gemini, design in docs/superpowers/specs/2026-12-04-grimoire-book-digest-design.md)
+
+A notebook with at least `digest_min_pages` document pages (pages with an imported-PDF paper; 60 by default) is a
+book. Gemini reads it a chapter at a time and keeps a short digest of each chapter (title, summary, key terms, the
+chapter's argument), which Ask's "Nearby pages + book digest" level, "Where was I?" and "Chapter outline" use. The
+code is `digest.rs` (the files), `digest_plan.rs` (chapters, pure), `digest_job.rs` (the background job, the page-turn
+hook) and the Book rows of `ai_sheet.rs`; the editor's side is in `editor/ask.rs`.
+
+- **Chapters** come from, in this order: three or more links on a contents page, the reader's own page names (names
+  the PDF import wrote are ignored), the PDF's outline, an accepted "Find chapters with Gemini" proposal, else chunks of
+  `digest_chunk` pages. Chapters are ranges of PDF pages: the k-th document page is page k, whatever else sits between.
+- **Files**, under the Ask folder `<ai_dir>` (`ai/` in the data root): `digests/<key>.ini` holds the digest, one
+  `[first-last]` section a chapter, one file per PDF and shared by every notebook on it (`<key>` is the PDF's SHA-256,
+  else `nb-<id>`); `digests/plans/<nb>.ini` is the chapter plan the UI reads without hashing anything (`key`, `book`,
+  `doc_pages`, `chapter = first-last built title`); `reading/<nb>.ini` is the reading position (`last_read`, `page_id`),
+  written when a book is opened, at most every `POS_EVERY_S` seconds of page turns while it is open and when it is left. Jobs leave
+  `jobs/<nb>.digest.req` (kind, `upto`, `at`, `auto`; a file without `auto` is not automatic) and `.digest.result`.
+- **Triggers:** reading past a chapter builds the digest of the chapters before it in the background (`digest_auto`);
+  opening a book that was last read `recap_after_days` or more ago queues "Where was I?" (`auto`: it says nothing if it
+  fails or the month's cap is spent); the Ask sheet's Book rows ask for a recap, an outline, the whole digest or a smart
+  split by hand. Every call is added to `usage.tsv` and counts against `monthly_cap`.
+- **Pages it inserts:** a recap before the page it was asked from, an outline before the first page, a proposed-chapters
+  page before the page asked from. They are typeset like Ask's answers (template paper, named in the Index: "Where was
+  I? \u00b7 date", "Book outline", "Proposed chapters") and tagged in the `[digest]` section of `answers/<nb>.ini`
+  (`<page id> = recap|outline|split`), so they are never chapter edges, never Ask targets and never counted as
+  document pages. Making an outline or proposal again replaces the old one unless it has ink; recaps add up.
+- **Settings** (`<ai_dir>/settings.ini`): `digest_model` (`gemini-3.1-flash-lite`), `digest_auto` (`on`),
+  `digest_min_pages` (60), `digest_chunk` (20, 1 to 200), `recap_after_days` (3, 0 turns the automatic recap off).
+- **Probes** for scripts (tests/scenarios/zz_digest.qs): `editor.ask.book` (shown|hidden), `editor.ask.rows.build`,
+  `editor.ask.digest.pages|recap|outline|split` (counts of tagged pages), `editor.ask.page.name`.
+
 ## Shared building blocks (2.1, lane L0)
 
 The 2.1 plan builds a few pieces once, for every later lane to reuse (no second one grows beside them).

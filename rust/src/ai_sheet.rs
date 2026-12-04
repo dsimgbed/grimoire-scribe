@@ -741,7 +741,7 @@ fn book_tap(s: &mut AskSheet, id: i32) -> AskResult {
         }
     }
     s.open = false;
-    AskResult::Digest(DigestRequest { nb_id: s.nb.id.as_str().to_string(), kind, upto_pdf_page: upto })
+    AskResult::Digest(DigestRequest { nb_id: s.nb.id.as_str().to_string(), kind, upto_pdf_page: upto, auto: false })
 }
 
 // ---- the words ----

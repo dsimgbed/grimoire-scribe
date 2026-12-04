@@ -161,7 +161,7 @@ fn digest_submit(a: &mut App, req: &DigestRequest) {
             }) {
                 Ok(n) => {
                     // (the plan is made again from the names, in the background, so the sheet's counts follow)
-                    digest_queue(&env, &DigestRequest { nb_id, kind: DigestKind::Upto, upto_pdf_page: 0 });
+                    digest_queue(&env, &DigestRequest { nb_id, kind: DigestKind::Upto, upto_pdf_page: 0, auto: false });
                     if n > 0 {
                         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the proposed chapters were written as named sections (Index entries) of the book; %d is how many.
                         app_toast(a, &cformat!(ng_("%d chapter named", "%d chapters named", n as i64), n as i32), 4000);
@@ -556,6 +556,13 @@ pub(super) fn ask_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32
             let pid = s.open_pid();
             Some(with_answers(s.nb.id.as_str(), |st| prompts_on_page(&st.prompts, pid).len()).unwrap_or(0).to_string())
         }
+        // the book digest's pages of the open notebook: `digest.pages` (all), `digest.recap`, `digest.outline`, `digest.split`
+        // (by tag), and `page.name` (the open page's name, empty when it has none) // fork: Digest
+        k if k.starts_with("digest.") => {
+            let tag = &k["digest.".len()..];
+            with_answers(s.nb.id.as_str(), |st| st.digest_pages.iter().filter(|(_, t)| tag == "pages" || t.as_str() == tag).count()).map(|n| n.to_string())
+        }
+        "page.name" => Some(crate::nav::nav_name(&s.nav, s.open_pid()).to_string()),
         _ => None,
     });
     if let Some(v) = own {

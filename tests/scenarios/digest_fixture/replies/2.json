@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"title\": \"The War for Granada\", \"summary\": \"A ten year campaign ends the last Muslim kingdom of Iberia in January 1492. Artillery and siege engineers decide it.\", \"terms\": \"Nasrid: the dynasty of Granada. Capitulations: the surrender terms.\", \"argument\": \"Granada fell because Castile could pay for a long war.\"}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 1200,
+  "candidatesTokenCount": 420,
+  "thoughtsTokenCount": 80
+ }
+}

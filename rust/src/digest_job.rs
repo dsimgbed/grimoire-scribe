@@ -53,6 +53,9 @@ pub struct DigestRequest {
     pub kind: DigestKind,
     /// Inclusive 1-based PDF page a run builds through first (0: no chapter).
     pub upto_pdf_page: u32,
+    /// Queued by the app itself (the open check's recap), not by a tap on the sheet: a failure or the monthly cap
+    /// is then not toasted, the reader did not ask.
+    pub auto: bool,
 }
 
 /// The kinds of digest job.
@@ -193,6 +196,9 @@ pub fn digest_write_request(env: &AiEnv, r: &DigestRequest) -> i32 {
         return -1;
     }
     let mut lines = vec![kv("nb", r.nb_id.clone()), kv("kind", r.kind.as_str()), kv("upto", r.upto_pdf_page.to_string())];
+    if r.auto {
+        lines.push(kv("auto", "1"));
+    }
     if let Some(at) = r.kind.at_page_id() {
         lines.push(kv("at", at.to_string()));
     }
@@ -210,6 +216,7 @@ pub fn digest_read_request(env: &AiEnv, nb_id: &str) -> Option<DigestRequest> {
         nb_id: nb_id.to_string(),
         kind: DigestKind::from_str(kv_get(&kv, "kind")?, kv_get(&kv, "at").and_then(|v| v.parse().ok()).unwrap_or(0))?,
         upto_pdf_page,
+        auto: kv_get(&kv, "auto") == Some("1"),
     })
 }
 
@@ -1543,11 +1550,13 @@ pub fn digest_result_message(o: &DigestOutcome) -> String {
     }
 }
 
-/// The toast for the result of `nb_id`, read on the UI thread. A done or failed result is cleared with its
+/// The toast for the result of `nb_id`, read on the UI thread (empty for an automatic request's failure). A done or failed result is cleared with its
 /// request and work files (unless another digest job of the notebook is pending, which needs them); a queued one
 /// stays, with its request, for `digest_retry_queued`, and a Pages one with its pictures, for `digest_apply_pending`.
 pub fn digest_finished_message(env: &AiEnv, nb_id: &str) -> String {
     let outcome = digest_read_result(env, nb_id);
+    // (an automatic recap that failed, or found the monthly cap used up, says nothing: the reader did not ask)
+    let silent = matches!(outcome, Some(DigestOutcome::Failed(_))) && digest_read_request(env, nb_id).is_some_and(|r| r.auto);
     let msg = outcome.as_ref().map(digest_result_message).unwrap_or_else(|| {
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the digest job ended without saying how; grimoire.log (a file name) has the reason.
         tr("Digest failed: see grimoire.log").to_string()
@@ -1555,7 +1564,7 @@ pub fn digest_finished_message(env: &AiEnv, nb_id: &str) -> String {
     if !matches!(outcome, Some(DigestOutcome::Queued | DigestOutcome::Pages { .. })) {
         digest_clear_work(env, nb_id);
     }
-    msg
+    if silent { String::new() } else { msg }
 }
 
 /// `poll_jobs`' end of a digest job: one toast, then the result files are cleared unless it is queued. A job that
@@ -1590,7 +1599,7 @@ pub fn digest_job_finished(a: &mut App, nb_id: &str) {
     // A background run that only planned, or found nothing to build, says nothing: the reader did not ask.
     let quiet = matches!(digest_read_request(&env, nb_id), Some(r) if r.kind == DigestKind::Upto) && digest_read_result(&env, nb_id) == Some(DigestOutcome::Done { built: 0 });
     let msg = digest_finished_message(&env, nb_id);
-    if !quiet {
+    if !quiet && !msg.is_empty() {
         app_toast(a, &msg, 6000);
     }
 }
@@ -1705,7 +1714,7 @@ pub fn digest_note_page_at(nb: &NotebookInfo, index: i32, now: i64) {
     });
     if let Some(upto) = queue {
         let env = crate::ai_job::ai_env();
-        if !digest_queue(&env, &DigestRequest { nb_id: id.to_string(), kind: DigestKind::Upto, upto_pdf_page: upto }) {
+        if !digest_queue(&env, &DigestRequest { nb_id: id.to_string(), kind: DigestKind::Upto, upto_pdf_page: upto, auto: false }) {
             // (refused, say for a page made earlier that waits to go in: asked again at a later turn)
             NOTES.with(|n| {
                 if let Some(e) = n.borrow_mut().get_mut(id) {
@@ -1766,7 +1775,7 @@ fn digest_auto_recap(nb: &NotebookInfo, index: i32, env: &AiEnv, settings: &crat
     }
     let at_page_id = *usize::try_from(index).ok().and_then(|i| nb.page_ids.get(i))?;
     let upto = digest_ask_upto(nb, index, &env.ai_dir);
-    (upto > 0).then(|| DigestRequest { nb_id: nb.id.as_str().to_string(), kind: DigestKind::Recap { at_page_id }, upto_pdf_page: upto })
+    (upto > 0).then(|| DigestRequest { nb_id: nb.id.as_str().to_string(), kind: DigestKind::Recap { at_page_id }, upto_pdf_page: upto, auto: true })
 }
 
 /// A notebook has just been opened at page `index` (`ask_on_open`): the automatic recap is queued when the book was

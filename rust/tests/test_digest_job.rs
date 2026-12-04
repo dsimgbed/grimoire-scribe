@@ -172,7 +172,7 @@ fn log_field(line: &str, key: &str) -> String {
 }
 
 fn req(kind: DigestKind, upto: u32) -> DigestRequest {
-    DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto }
+    DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto, auto: false }
 }
 
 fn write_source_record(dir: &Path) {
@@ -400,7 +400,7 @@ fn drain() {
 /// A digest job of another notebook keeps the one child busy (an ended child counts as running until it is
 /// reaped), so the jobs the hook queues for "spain" wait in the queue, where they merge.
 fn block_slot(f: &Fx) {
-    check!(digest_queue(&f.env, &DigestRequest { nb_id: "blocker".into(), kind: DigestKind::Upto, upto_pdf_page: 1 }));
+    check!(digest_queue(&f.env, &DigestRequest { nb_id: "blocker".into(), kind: DigestKind::Upto, upto_pdf_page: 1, auto: false }));
     check!(bg_pending(BgKind::Digest, "blocker"));
 }
 

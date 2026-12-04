@@ -181,7 +181,7 @@ fn log_field(line: &str, key: &str) -> String {
 }
 
 fn req(kind: DigestKind, upto: u32) -> DigestRequest {
-    DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto }
+    DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto, auto: false }
 }
 
 /// Writes the request and runs the job as its child does; the result as the UI would read it.
@@ -227,7 +227,7 @@ fn drain() {
 
 /// A digest job of another notebook keeps the one child busy, so the jobs queued for "spain" wait in the queue.
 fn block_slot(f: &Fx) {
-    check!(digest_queue(&f.env, &DigestRequest { nb_id: "blocker".into(), kind: DigestKind::Upto, upto_pdf_page: 1 }));
+    check!(digest_queue(&f.env, &DigestRequest { nb_id: "blocker".into(), kind: DigestKind::Upto, upto_pdf_page: 1, auto: false }));
     check!(bg_pending(BgKind::Digest, "blocker"));
 }
 
@@ -392,7 +392,7 @@ fn auto_recap_after_3_days_only() {
     // 4 days ago, on a page of the second chapter: the recap is queued, building the chapters before it first
     reading_save(&f.env.ai_dir, "spain", &ReadingPos { last_read: NOW - 4 * DAY, page_id: 3 }).unwrap();
     let want = digest_open_check(&nb, 3, &f.env, NOW);
-    check!(want == Some(req(DigestKind::Recap { at_page_id: 4 }, 2)));
+    check!(want == Some(DigestRequest { auto: true, ..req(DigestKind::Recap { at_page_id: 4 }, 2) }));
     check!(bg_pending(BgKind::Digest, "spain") && queued_request(&f) == want);
     check!(reading_load(&f.env.ai_dir, "spain").map(|r| (r.last_read, r.page_id)) == Some((NOW, 4)));
     release(&f);
@@ -714,6 +714,37 @@ fn gemini_failures_leave_no_page() {
     check!(!f.jobs().join("spain.digest").exists() || std::fs::read_dir(f.jobs().join("spain.digest")).map(|d| d.count()).unwrap_or(0) == 0);
 }
 
+/// An automatic recap (queued by the open check) says nothing when it fails or the monthly cap stops it; a recap the
+/// reader tapped says so, and a request file written before the flag existed reads as not automatic.
+fn auto_recap_cap_is_silent() {
+    let f = fx("auto-silent", &[]);
+    let mut r = req(DigestKind::Recap { at_page_id: 4 }, 0);
+    r.auto = true;
+    check!(digest_write_request(&f.env, &r) == 0);
+    check!(digest_read_request(&f.env, "spain") == Some(r.clone()));
+    check!(digest_write_result(&f.env, "spain", &DigestOutcome::Failed("cap".into())) == 0);
+    check!(digest_finished_message(&f.env, "spain").is_empty());
+    check!(!f.jobs().join("spain.digest.req").exists() && !f.jobs().join("spain.digest.result").exists());
+    // any other failure of an automatic run is silent too
+    check!(digest_write_request(&f.env, &r) == 0);
+    check!(digest_write_result(&f.env, "spain", &DigestOutcome::Failed("gemini: HTTP 500".into())) == 0);
+    check!(digest_finished_message(&f.env, "spain").is_empty());
+    // the same cap on a tapped recap is toasted
+    r.auto = false;
+    check!(digest_write_request(&f.env, &r) == 0);
+    check!(digest_write_result(&f.env, "spain", &DigestOutcome::Failed("cap".into())) == 0);
+    check!(digest_finished_message(&f.env, "spain") == "Digest: monthly limit reached");
+    // a request file without the key is not automatic
+    std::fs::write(f.jobs().join("spain.digest.req"), "nb = spain\nkind = recap\nupto = 0\nat = 4\n").unwrap();
+    check!(digest_read_request(&f.env, "spain").is_some_and(|q| !q.auto));
+    // an automatic recap that worked is toasted
+    r.auto = true;
+    check!(digest_write_request(&f.env, &r) == 0);
+    check!(digest_write_result(&f.env, "spain", &DigestOutcome::Done { built: 1 }) == 0);
+    check!(digest_finished_message(&f.env, "spain") == "Digest: 1 chapter added");
+    check!(digest_result_message(&DigestOutcome::Failed("cap".into())) == "Digest: monthly limit reached");
+}
+
 #[test]
 fn test_digest_pages() {
     run!(outline_page_is_template_role_and_named);
@@ -734,5 +765,6 @@ fn test_digest_pages() {
     run!(waiting_pages_survive_a_later_job);
     run!(pashto_title_typesets);
     run!(gemini_failures_leave_no_page);
+    run!(auto_recap_cap_is_silent);
     done();
 }

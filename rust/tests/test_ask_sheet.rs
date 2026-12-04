@@ -749,7 +749,7 @@ fn sheet_book_rows_only_on_books() {
     check!(probe(&s, "rows.build") == "Build digest (1 of 2 built \u{b7} ~1\u{a2})");
     // each tap names its request: the page asked from, and the chapters to build first (before this one's)
     let at = f.nb.page_ids[3];
-    let want = |kind: DigestKind, upto: u32| AskResult::Digest(DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto });
+    let want = |kind: DigestKind, upto: u32| AskResult::Digest(DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto, auto: false });
     check!(ask_sheet_set(&mut s, "book.outline", "") == want(DigestKind::Outline, 0) && probe(&s, "state") == "closed");
     let mut s = open(&f, 3);
     check!(ask_sheet_set(&mut s, "book.recap", "") == want(DigestKind::Recap { at_page_id: at }, 2) && probe(&s, "state") == "closed");
