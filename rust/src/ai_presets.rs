@@ -28,6 +28,14 @@ const DEFAULT_MONTHLY_CAP: f64 = 8.0;
 const DEFAULT_SEARCH_PER_K: f64 = 14.0;
 const DEFAULT_FREE_SEARCHES: u32 = 5000;
 const DEFAULT_THINKING: &str = "low";
+// fork: Digest — book settings, defaults from spec §6.
+const DEFAULT_DIGEST_MODEL: &str = "gemini-3.1-flash-lite";
+const DEFAULT_DIGEST_AUTO: bool = true;
+const DEFAULT_DIGEST_MIN_PAGES: u32 = 60;
+const DEFAULT_DIGEST_CHUNK: u32 = 20;
+const DIGEST_CHUNK_MAX: u32 = 200;
+const DEFAULT_RECAP_AFTER_DAYS: u32 = 3;
+const RECAP_AFTER_DAYS_MAX: u32 = 365;
 /// The values `thinking` may take (the API's `thinkingLevel`s).
 const THINKING_LEVELS: [&str; 4] = ["minimal", "low", "medium", "high"];
 
@@ -92,6 +100,17 @@ pub struct AiSettings {
     pub nearby_radius: u32,
     /// The default `thinkingLevel`: minimal, low, medium or high.
     pub thinking: String,
+    // fork: Digest — the book digest's own settings.
+    /// The model used for a chapter digest, recap or split call.
+    pub digest_model: String,
+    /// Whether reading past a chapter queues its digest in the background.
+    pub digest_auto: bool,
+    /// A notebook needs this many document pages to count as a book.
+    pub digest_min_pages: u32,
+    /// Pages per chapter when nothing marks chapter starts (1 to 200).
+    pub digest_chunk: u32,
+    /// Days since `last_read` before an automatic recap; 0 turns it off (0 to 365).
+    pub recap_after_days: u32,
 }
 
 impl Default for AiSettings {
@@ -101,7 +120,29 @@ impl Default for AiSettings {
             DEFAULT_MODEL.to_string(),
             Prices { input_per_m: 0.75, output_per_m: 3.75, search_per_k: DEFAULT_SEARCH_PER_K, free_searches: DEFAULT_FREE_SEARCHES },
         );
-        AiSettings { model: DEFAULT_MODEL.to_string(), monthly_cap: DEFAULT_MONTHLY_CAP, prices, nearby_radius: 1, thinking: DEFAULT_THINKING.to_string() }
+        // fork: Digest — built-in prices, so Flash-Lite estimates are right without editing the file;
+        // a [price <model>] section in settings.ini overrides just that model.
+        prices.insert(
+            "gemini-3.5-flash-lite".to_string(),
+            Prices { input_per_m: 0.30, output_per_m: 2.50, search_per_k: DEFAULT_SEARCH_PER_K, free_searches: DEFAULT_FREE_SEARCHES },
+        );
+        prices.insert(
+            DEFAULT_DIGEST_MODEL.to_string(),
+            Prices { input_per_m: 0.25, output_per_m: 1.50, search_per_k: DEFAULT_SEARCH_PER_K, free_searches: DEFAULT_FREE_SEARCHES },
+        );
+        AiSettings {
+            model: DEFAULT_MODEL.to_string(),
+            monthly_cap: DEFAULT_MONTHLY_CAP,
+            prices,
+            nearby_radius: 1,
+            thinking: DEFAULT_THINKING.to_string(),
+            // fork: Digest
+            digest_model: DEFAULT_DIGEST_MODEL.to_string(),
+            digest_auto: DEFAULT_DIGEST_AUTO,
+            digest_min_pages: DEFAULT_DIGEST_MIN_PAGES,
+            digest_chunk: DEFAULT_DIGEST_CHUNK,
+            recap_after_days: DEFAULT_RECAP_AFTER_DAYS,
+        }
     }
 }
 
@@ -388,6 +429,27 @@ pub fn parse_settings(text: &str) -> (AiSettings, Vec<String>) {
                 },
                 "thinking" if THINKING_LEVELS.contains(&v) => s.thinking = v.to_string(),
                 "thinking" => warns.push(format!("settings: bad thinking '{v}' (minimal, low, medium or high), using {DEFAULT_THINKING}")),
+                // fork: Digest — bad values keep the default and say which key was bad.
+                "digest_model" if !v.is_empty() => s.digest_model = v.to_string(),
+                "digest_model" => warns.push(format!("settings: bad digest_model '{v}'")),
+                "digest_auto" => match parse_bool(v) {
+                    Some(x) => s.digest_auto = x,
+                    None => warns.push(format!("settings: bad digest_auto '{v}'")),
+                },
+                "digest_min_pages" => match v.parse::<u32>() {
+                    Ok(n) => s.digest_min_pages = n,
+                    Err(_) => warns.push(format!("settings: bad digest_min_pages '{v}'")),
+                },
+                "digest_chunk" => match v.parse::<u32>() {
+                    Ok(n) if (1..=DIGEST_CHUNK_MAX).contains(&n) => s.digest_chunk = n,
+                    Ok(_) => warns.push(format!("settings: digest_chunk '{v}' out of range (1..{DIGEST_CHUNK_MAX}), using {DEFAULT_DIGEST_CHUNK}")),
+                    Err(_) => warns.push(format!("settings: bad digest_chunk '{v}'")),
+                },
+                "recap_after_days" => match v.parse::<u32>() {
+                    Ok(n) if n <= RECAP_AFTER_DAYS_MAX => s.recap_after_days = n,
+                    Ok(_) => warns.push(format!("settings: recap_after_days '{v}' out of range (0..{RECAP_AFTER_DAYS_MAX}), using {DEFAULT_RECAP_AFTER_DAYS}")),
+                    Err(_) => warns.push(format!("settings: bad recap_after_days '{v}'")),
+                },
                 _ => warns.push(format!("settings: unknown key '{k}'")),
             },
             Sec::Price(m) => {
@@ -804,10 +866,22 @@ monthly_cap = 8.00
 nearby_radius = 1
 ; thinking: how hard the model thinks before it answers: minimal, low, medium or high (more is slower and dearer).
 thinking = low
+; Book digest settings.
+; digest_model: the model used for each chapter digest, recap and split.
+digest_model = gemini-3.1-flash-lite
+; digest_auto: on builds the digest of a chapter as you read past it.
+digest_auto = on
+; digest_min_pages: a notebook needs this many document pages to count as a book.
+digest_min_pages = 60
+; digest_chunk: pages per chapter when nothing marks chapter starts (1 to 200).
+digest_chunk = 20
+; recap_after_days: 0 turns off the automatic \"Where was I?\" recap (0 to 365).
+recap_after_days = 3
 
 ; Prices per model: input_per_m and output_per_m are dollars per million tokens (thinking counts as output);
 ; search_per_k is dollars per thousand web searches after the free_searches of each month.
 ; gemini-3.8-flash doubles on 2027-01-01 (1.50 and 7.50): change them then.
+; The Flash-Lite models have built-in prices; add [price <model>] to change one.
 [price gemini-3.8-flash]
 input_per_m = 0.75
 output_per_m = 3.75
