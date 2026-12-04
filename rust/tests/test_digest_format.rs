@@ -177,6 +177,37 @@ fn reading_round_trip() {
     check!(reading_save(&ai, "../evil", &r).is_err());
 }
 
+fn digest_split_status_round_trip() {
+    let ai = tmp_dir("split-status");
+    let mut d = Digest::new("k");
+    d.pages = 9;
+    // no proposal: no status line, and a plain digest is "not accepted"
+    check!(!digest_to_text(&d).contains("split_status"));
+    check!(!digest_parse(&digest_to_text(&d)).split_accepted);
+    // a proposal is written as `proposed`, an accepted one as `accepted`, both beside the [split] map
+    d.split = vec![(1, "Intro".to_string()), (30, "Part Two".to_string())];
+    let text = digest_to_text(&d);
+    check!(text.contains("\nsplit_status = proposed\n") && text.contains("[split]\n1 = Intro\n30 = Part Two\n"));
+    let back = digest_parse(&text);
+    check!(!back.split_accepted && back.split == d.split);
+    d.split_accepted = true;
+    check!(digest_to_text(&d).contains("\nsplit_status = accepted\n"));
+    check!(digest_save(&ai, &d).is_ok());
+    let loaded = digest_load(&ai, "k");
+    check!(loaded.split_accepted && loaded.split.len() == 2);
+    // the status is no unknown line: it is written once, and a second round changes nothing
+    let once = digest_to_text(&loaded);
+    check!(once.matches("split_status").count() == 1 && digest_to_text(&digest_parse(&once)) == once);
+    // a file from before the status existed (a [split] and no status) reads as a proposal
+    let old = digest_parse("version = 1\npdf = x\npages = 3\n\n[split]\n2 = Two\n");
+    check!(!old.split_accepted && old.split.len() == 1);
+    // cleared again: no split, not accepted
+    let mut cleared = loaded;
+    cleared.split.clear();
+    cleared.split_accepted = false;
+    check!(!digest_to_text(&cleared).contains("split"));
+}
+
 #[test]
 fn test_digest_format() {
     run!(digest_round_trip);
@@ -186,5 +217,6 @@ fn test_digest_format() {
     run!(digest_corrupt_file_loads_empty);
     run!(digest_save_refuses_over_256k);
     run!(reading_round_trip);
+    run!(digest_split_status_round_trip);
     done();
 }

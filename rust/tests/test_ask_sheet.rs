@@ -722,6 +722,104 @@ fn sheet_offers_digest_level_only_on_books() {
     check!(probe(&s, "query") == "dig" && probe(&s, "context") == "nearby");
 }
 
+fn sheet_book_rows_only_on_books() {
+    use grimoire::digest_job::{DigestKind, DigestRequest};
+    // three document pages: no book at the default 60, so no Book rows, and their controls do nothing
+    let f = fx("book-short", true, true);
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book") == "hidden" && probe(&s, "rows.build") == "(none)");
+    for k in ["book.recap", "book.outline", "book.build", "book.split", "book.use", "book.discard"] {
+        check!(ask_sheet_set(&mut s, k, "") == AskResult::None && s.open);
+    }
+    // a book: the rows say what is built and what the rest costs
+    let f = fx("book-rows", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book") == "shown" && probe(&s, "book.proposal") == "no");
+    // (no plan file yet: nothing built, the chunks a plan would make: one at the default 20 pages)
+    check!(probe(&s, "rows.build") == "Build digest (0 of 1 built \u{b7} ~1\u{a2})");
+    check!(probe(&s, "rows.split") == "Find chapters with Gemini (~1\u{a2})");
+    std::fs::create_dir_all(f.env.ai_dir.join("digests/plans")).unwrap();
+    let plan = |built: bool, split: bool| {
+        let flag = if built { 1 } else { 0 };
+        std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), format!("key = nb-spain\nbook = 1\ndoc_pages = 3\n{}chapter = 1-2 1 A\nchapter = 3-3 {flag} B\n", if split { "split = proposed\n" } else { "" })).unwrap();
+    };
+    plan(false, false);
+    let mut s = open(&f, 3);
+    check!(probe(&s, "rows.build") == "Build digest (1 of 2 built \u{b7} ~1\u{a2})");
+    // each tap names its request: the page asked from, and the chapters to build first (before this one's)
+    let at = f.nb.page_ids[3];
+    let want = |kind: DigestKind, upto: u32| AskResult::Digest(DigestRequest { nb_id: "spain".into(), kind, upto_pdf_page: upto });
+    check!(ask_sheet_set(&mut s, "book.outline", "") == want(DigestKind::Outline, 0) && probe(&s, "state") == "closed");
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.recap", "") == want(DigestKind::Recap { at_page_id: at }, 2) && probe(&s, "state") == "closed");
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.build", "") == want(DigestKind::All, u32::MAX));
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.split", "") == want(DigestKind::Split { at_page_id: at }, 0));
+    // with no proposal there is nothing to use or discard
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.use", "") == AskResult::None && ask_sheet_set(&mut s, "book.discard", "") == AskResult::None && s.open);
+    // every chapter built: the Build row is off
+    plan(true, false);
+    let mut s = open(&f, 3);
+    check!(probe(&s, "rows.build").starts_with("Build digest (2 of 2 built") && ask_sheet_set(&mut s, "book.build", "") == AskResult::None && s.open);
+    // a proposal: Use these chapters and Discard appear
+    plan(true, true);
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.proposal") == "yes");
+    check!(ask_sheet_set(&mut s, "book.use", "") == want(DigestKind::AcceptSplit, 0));
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.discard", "") == want(DigestKind::DiscardSplit, 0));
+    // the Book rows are the main view's alone
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "type", "") == AskResult::Changed && probe(&s, "view") == "type" && probe(&s, "book") == "hidden");
+    check!(ask_sheet_set(&mut s, "book.recap", "") == AskResult::None && s.open);
+    // the month's budget: a tap that would cost more than what is left says so and the sheet stays
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n[price gemini-3.1-flash-lite]\ninput_per_m = 5000\noutput_per_m = 5000\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(ask_sheet_set(&mut s, "book.recap", "") == AskResult::Toast("Digest: monthly limit reached".into()) && s.open);
+    check!(ask_sheet_set(&mut s, "book.split", "") == AskResult::Toast("Digest: monthly limit reached".into()));
+    // (the outline, using and discarding cost nothing)
+    check!(ask_sheet_set(&mut s, "book.outline", "") == want(DigestKind::Outline, 0));
+    // layout: on a 1860 x 2480 screen the card, with the proposal's row too, fits, each control a finger's size
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    plan(false, true);
+    let mut s = open(&f, 3);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    let mut ys = Vec::new();
+    for n in ["query", "type", "book.recap", "book.outline", "book.build", "book.split", "book.use", "book.discard", "cancel", "ask"] {
+        match ask_sheet_control_point(&s, n) {
+            Some((x, y)) => ys.push((n, x as i32, y as i32)),
+            None => check!(false),
+        }
+    }
+    let card = ask_sheet_draw(&mut s, &mut a, Rect::new(0, 0, 1860, 2480));
+    check!(card.y >= 0 && card.y + card.h <= 2480);
+    let y = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.2);
+    let x = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.1);
+    let mm8 = mm_to_px(8.0, 300.0) as i32;
+    check!(y("book.recap") > y("type") && y("book.build") - y("book.recap") >= mm8 && y("book.split") - y("book.build") >= mm8 && y("book.use") - y("book.split") >= mm8);
+    check!(y("book.recap") == y("book.outline") && x("book.outline") - x("book.recap") >= mm8 * 4);
+    check!(y("cancel") - y("book.use") >= mm8 && y("book.use") == y("book.discard"));
+    // a real tap on a Book row, as a finger lands on it
+    check!(tap_ctl(&mut a, &mut s, "book.outline") == want(DigestKind::Outline, 0) && probe(&s, "state") == "closed");
+    // no proposal: the layout has no Use / Discard
+    plan(true, false);
+    let mut s = open(&f, 3);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(ask_sheet_control_point(&s, "book.use").is_none() && ask_sheet_control_point(&s, "book.recap").is_some());
+    ask_sheet_draw(&mut s, &mut a, Rect::new(0, 0, 1860, 2480));
+    // with every chapter built the Build row has no hit, as a disabled Ask has none
+    check!(ask_sheet_control_point(&s, "book.build").is_none());
+}
+
 #[test]
 fn test_ask_sheet() {
     // The simulator build (--features sim) presents a tap's press feedback into the display's own buffer, which
@@ -732,6 +830,7 @@ fn test_ask_sheet() {
     run!(defaults_and_resets);
     run!(rows_skip_what_cannot_work);
     run!(sheet_offers_digest_level_only_on_books);
+    run!(sheet_book_rows_only_on_books);
     run!(ask_is_off_when_it_cannot_run);
     run!(the_cost_line_and_the_request);
     run!(box_row_starts_box_mode);

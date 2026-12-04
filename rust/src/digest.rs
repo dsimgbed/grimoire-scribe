@@ -54,6 +54,8 @@ pub struct Digest {
     pub entries: Vec<DigestEntry>,
     /// A smart-split proposal or accepted result: PDF start page and title.
     pub split: Vec<(u32, String)>,
+    /// True once the reader took the proposal (`split_status = accepted`); until then the planner ignores `split`.
+    pub split_accepted: bool,
     /// Unknown lines, kept verbatim for the next write.
     extra: Vec<String>,
 }
@@ -247,6 +249,7 @@ pub fn digest_parse(text: &str) -> Digest {
                     }
                 }
                 "version" => {}
+                "split_status" => d.split_accepted = v == "accepted",
                 _ => d.extra.push(extra_line("", raw)),
             },
             Sec::Chapter(e) => match k {
@@ -281,6 +284,9 @@ pub fn digest_to_text(d: &Digest) -> String {
     out.push_str("version = 1\n");
     out.push_str(&format!("pdf = {}\n", escape_value(&d.pdf)));
     out.push_str(&format!("pages = {}\n", d.pages));
+    if !d.split.is_empty() || d.split_accepted {
+        out.push_str(&format!("split_status = {}\n", if d.split_accepted { "accepted" } else { "proposed" }));
+    }
     for line in &d.extra {
         if let Some(("", raw)) = split_extra(line) {
             out.push_str(raw);
@@ -360,6 +366,7 @@ pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
     d.pages = parsed.pages;
     d.entries = parsed.entries;
     d.split = parsed.split;
+    d.split_accepted = parsed.split_accepted;
     d.extra = parsed.extra;
     d
 }

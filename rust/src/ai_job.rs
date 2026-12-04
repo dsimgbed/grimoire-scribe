@@ -583,16 +583,23 @@ fn resolve_page_name(name: &str, nb: &NotebookInfo, after: u32) -> String {
 /// picture files across the whole run.
 fn make_inserts(work: &Path, blocks: &[Block], size: (i32, i32), dpi: f32, k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, Stop> {
     let pages = typeset_pages(blocks, size.0, size.1, dpi);
+    pictures_to_inserts(work, &pages, size, k, after, name, items).map_err(|e| fail("setup", e))
+}
+
+/// The typeset pages `pages` (grey, `size` px) as PNG files `answer-<k>.png` in `work`, listed as inserts after
+/// `after`: the first named `name`, the later ones `name (2)`, `name (3)`; `items` go with the first. The text
+/// of the error is for the caller's own failure. (The book digest's pages are made the same way.)
+pub(crate) fn pictures_to_inserts(work: &Path, pages: &[Vec<u8>], size: (i32, i32), k: &mut u32, after: u32, name: &str, items: Vec<MarkItem>) -> Result<Vec<PendingInsert>, String> {
     let mut out = Vec::new();
     let mut items = Some(items);
     for (i, px) in pages.iter().enumerate() {
         let png = encode_png_gray(px, size.0, size.1);
         if png.is_empty() {
-            return Err(fail("setup", "cannot encode an answer picture"));
+            return Err("cannot encode an answer picture".to_string());
         }
         *k += 1;
         let path = work.join(format!("answer-{k}.png"));
-        std::fs::write(&path, &png).map_err(|e| fail("setup", format!("cannot write an answer picture: {e}")))?;
+        std::fs::write(&path, &png).map_err(|e| format!("cannot write an answer picture: {e}"))?;
         let name = if i == 0 { name.to_string() } else { format!("{name} ({})", i + 1) };
         out.push(PendingInsert { after_page_id: after, png: path, name, bg_key: png_bg_key(&png), items: items.take().unwrap_or_default() });
     }
@@ -1298,66 +1305,8 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     let Some(AskOutcome::Done { inserts, pages }) = ai_take_result(env, &nb_id) else { return Ok(0) };
     // (the result file stays until ai_clear_work, so the prompt lines can be read at any point before it)
     let prompts = ai_result_prompts(env, &nb_id);
-    let mut bgdir = String::new();
-    if bgimage_dir(&nb_id, &mut bgdir, 700) != 0 {
-        return Err("no such notebook".to_string());
-    }
     let mut state = answers_load(&env.ai_dir, &nb_id);
-    let mut papers: Vec<PaperKind> = (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect();
-    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
-    let mut nav = Nav::default();
-    nav_init(&mut nav);
-    if nav_load(&nb_id, &mut nav) != 0 {
-        qlog!("ask: page names could not be read; the answer pages stay unnamed");
-    }
-    let (mut added, mut failure) = (0u32, None);
-    let mut prev: Option<(u32, usize)> = None;
-    if state.legacy_continuations {
-        // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
-        state.continuations = guess_continuations(&state, &nb.page_ids);
-        state.legacy_continuations = false;
-    }
-    for ins in &inserts {
-        // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
-        // run are in it, so a follow-up never lands between them)
-        let anchor = followup_anchor(&state, &nb.page_ids, ins.after_page_id);
-        // (an insert that goes on after the one before it is a long answer's next page)
-        let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
-        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
-            Ok(Applied::Skipped) => {}
-            Ok(Applied::Page { at, added: new, paper }) => {
-                let pid = nb.page_ids[at];
-                added += new as u32;
-                prev = Some((ins.after_page_id, at));
-                if nav_name(&nav, pid).is_empty() {
-                    // (the number is the answered page's now, with the answers before this one already in)
-                    let _ = nav_set_name(&mut nav, pid, &resolve_page_name(&ins.name, nb, ins.after_page_id));
-                }
-                state.pictures.insert(paper_image_id(paper));
-                state.answer_pages.insert(pid, ins.after_page_id);
-                if chained {
-                    state.continuations.insert(pid);
-                }
-                for it in &ins.items {
-                    state.items.retain(|o| o.n != it.n);
-                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
-                    state.next_n = state.next_n.max(it.n.saturating_add(1));
-                }
-            }
-            Err(e) => {
-                failure = Some(e);
-                break;
-            }
-        }
-    }
-    let _ = nav_save(&nb_id, &mut nav, nb);
-    // the notebook is left on the page it was left on, wherever the new pages went before it
-    if let Some(i) = open_id.and_then(|id| nb.page_ids.iter().position(|&p| p == id)) {
-        if i as i32 != nb.last_page {
-            nb.last_page = i as i32;
-            let _ = store_save_info(nb);
-        }
-    }
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, &inserts, None)?;
     if let Some(e) = failure {
         // (what was done is kept, the pages the run covered are not recorded: the result is still to apply)
         let _ = answers_save(&env.ai_dir, &nb_id, &state);
@@ -1385,6 +1334,156 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     }
     ai_clear_work(env, &nb_id);
     Ok(added)
+}
+
+/// Puts `inserts` (typeset pictures) into `nb` as template-role picture pages, the way `ai_apply_pending` puts
+/// an Ask's answers in, but for pages that are no answers (the book digest's recap, outline and proposed
+/// chapters). `tag` is `recap`, `outline` or `split`: the pages are recorded under it in `answers/<nb>.ini`
+/// (`digest_pages`, and `pictures`), not as answer pages, and before they go in the pages that carry the same tag
+/// and have not been written on are deleted (an old recap is replaced). A tagged page that has strokes, or a
+/// link from or to it, or is the open page, is the reader's: it stays and loses its tag. An insert that was to go
+/// after a page deleted this way goes after the page before that one. Returns how many pages it added; the
+/// picture files and the result they came from are the caller's to clear. `tag` None is no digest page (Ask's own).
+pub fn ai_apply_inserts(nb: &mut NotebookInfo, env: &AiEnv, inserts: &[PendingInsert], tag: Option<&str>) -> Result<u32, String> {
+    let nb_id = nb.id.as_str().to_string();
+    let mut state = answers_load(&env.ai_dir, &nb_id);
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, inserts, tag)?;
+    let saved = answers_save(&env.ai_dir, &nb_id, &state) == 0;
+    match failure {
+        Some(e) => Err(e),
+        None if saved => Ok(added),
+        None => Err("cannot save the answer state".to_string()),
+    }
+}
+
+/// The tagged pages (`tag`) of the notebook that are no longer the digest's: pages with ink, links or the open
+/// page keep, and lose the tag in `state`; the rest are deleted (the page file goes to the trash). Returns the
+/// ids of the pages deleted and of the pages kept.
+fn retire_digest_pages(nb: &mut NotebookInfo, state: &mut NotebookAnswers, nav: &Nav, tag: &str, open_id: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+    let empty = empty_page_file_len();
+    let mut tagged: Vec<u32> = state.digest_pages.iter().filter(|(_, t)| t.as_str() == tag).map(|(p, _)| *p).collect();
+    tagged.sort_unstable();
+    let (mut deleted, mut kept) = (Vec::new(), Vec::new());
+    for pid in tagged {
+        state.digest_pages.remove(&pid);
+        let Some(at) = nb.page_ids.iter().position(|&p| p == pid) else { continue };
+        if !digest_page_replaceable(nb, nav, pid, empty) || open_id == Some(pid) || nb.page_ids.len() <= 1 || store_delete_page(nb, at as i32) != 0 {
+            kept.push(pid);
+        } else {
+            deleted.push(pid);
+        }
+    }
+    (deleted, kept)
+}
+
+/// Whether the digest page `pid` of `nb` may be replaced by a new one: it has no strokes (its file is no bigger
+/// than an empty page's, `empty` = `empty_page_file_len()`; a stat only, a size that cannot be read counts as
+/// written on) and no link goes from or to it (`nav`: links.ini).
+pub(crate) fn digest_page_replaceable(nb: &NotebookInfo, nav: &Nav, pid: u32, empty: u64) -> bool {
+    let inked = file_stat(Path::new(&store_page_file_path(nb, pid))).is_none_or(|(len, _)| len > empty);
+    let linked = nav.links.iter().any(|l| l.pid == pid || crate::nav::target_page(l.target.as_bytes()) == pid);
+    !inked && !linked
+}
+
+/// `after` as it is once the pages in `deleted` are gone from `old_ids`: the nearest page before it that is not.
+pub(crate) fn after_deleted(after: u32, deleted: &[u32], old_ids: &[u32]) -> u32 {
+    let mut after = after;
+    while deleted.contains(&after) {
+        after = match old_ids.iter().position(|&p| p == after) {
+            Some(i) if i > 0 => old_ids[i - 1],
+            _ => 0,
+        };
+    }
+    after
+}
+
+/// The pages of `inserts` put into `nb`, named, and recorded in `state` (the caller saves it): how many were
+/// added, and the error that stopped the run, if one did (what was done is kept). Err only for a notebook that is
+/// not there. See `ai_apply_pending` and `ai_apply_inserts`.
+fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers, inserts: &[PendingInsert], tag: Option<&str>) -> Result<(u32, Option<String>), String> {
+    let mut bgdir = String::new();
+    if bgimage_dir(nb_id, &mut bgdir, 700) != 0 {
+        return Err("no such notebook".to_string());
+    }
+    let open_id = nb.page_ids.get(nb.last_page.max(0) as usize).copied();
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    if nav_load(nb_id, &mut nav) != 0 {
+        qlog!("ask: page names could not be read; the answer pages stay unnamed");
+    }
+    // A new recap, outline or list of chapters replaces the one before it, if the reader did not write on that.
+    let mut kept: Vec<u32> = Vec::new();
+    let mut remapped: Vec<PendingInsert> = Vec::new();
+    if let Some(t) = tag {
+        let old_ids = nb.page_ids.clone();
+        let (deleted, k) = retire_digest_pages(nb, state, &nav, t, open_id);
+        kept = k;
+        if !deleted.is_empty() {
+            remapped = inserts.iter().map(|i| PendingInsert { after_page_id: after_deleted(i.after_page_id, &deleted, &old_ids), ..i.clone() }).collect();
+        }
+    }
+    let inserts = if remapped.is_empty() { inserts } else { &remapped[..] };
+    let mut papers: Vec<PaperKind> = (0..nb.npages()).map(|i| store_page_paper(nb, i)).collect();
+    // (a page of the reader's that stays is not the page of a new picture, even with the same one)
+    for pid in &kept {
+        if let Some(i) = nb.page_ids.iter().position(|p| p == pid) {
+            papers[i] = PAPER_BLANK;
+        }
+    }
+    let (mut added, mut failure) = (0u32, None);
+    let mut prev: Option<(u32, usize)> = None;
+    if state.legacy_continuations {
+        // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
+        state.continuations = guess_continuations(state, &nb.page_ids);
+        state.legacy_continuations = false;
+    }
+    for ins in inserts {
+        // (found from the state as it is when this insert is applied: the pages of an earlier insert of this
+        // run are in it, so a follow-up never lands between them)
+        let anchor = followup_anchor(state, &nb.page_ids, ins.after_page_id);
+        // (an insert that goes on after the one before it is a long answer's next page)
+        let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
+        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
+            Ok(Applied::Skipped) => {}
+            Ok(Applied::Page { at, added: new, paper }) => {
+                let pid = nb.page_ids[at];
+                added += new as u32;
+                prev = Some((ins.after_page_id, at));
+                if nav_name(&nav, pid).is_empty() {
+                    // (the number is the answered page's now, with the answers before this one already in)
+                    let _ = nav_set_name(&mut nav, pid, &resolve_page_name(&ins.name, nb, ins.after_page_id));
+                }
+                state.pictures.insert(paper_image_id(paper));
+                if let Some(t) = tag {
+                    // (a digest page answers no page: it is no follow-up's anchor and has no badge to come from)
+                    state.digest_pages.insert(pid, t.to_string());
+                    continue;
+                }
+                state.answer_pages.insert(pid, ins.after_page_id);
+                if chained {
+                    state.continuations.insert(pid);
+                }
+                for it in &ins.items {
+                    state.items.retain(|o| o.n != it.n);
+                    state.items.push(MarkItem { n: it.n, page_id: it.page_id, box_k: it.box_k, answer_page_id: pid, quote: it.quote.clone() });
+                    state.next_n = state.next_n.max(it.n.saturating_add(1));
+                }
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = nav_save(nb_id, &mut nav, nb);
+    // the notebook is left on the page it was left on, wherever the new pages went before it
+    if let Some(i) = open_id.and_then(|id| nb.page_ids.iter().position(|&p| p == id)) {
+        if i as i32 != nb.last_page {
+            nb.last_page = i as i32;
+            let _ = store_save_info(nb);
+        }
+    }
+    Ok((added, failure))
 }
 
 // ---- what the user is told ----

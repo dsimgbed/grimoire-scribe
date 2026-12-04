@@ -15,6 +15,7 @@
 use crate::ai_answers::{answers_load, NotebookAnswers};
 use crate::ai_context::{ask_options, plan_ask, AskOptions, AskPlan};
 use crate::ai_job::{ai_env, cap_allows, month_spend, AiEnv, AskRequest};
+use crate::digest_job::{digest_ask_upto, digest_estimate, digest_recap_estimate, digest_result_message, digest_split_estimate, plan_file_load, DigestKind, DigestOutcome, DigestRequest};
 use crate::ai_presets::{ai_load_or_init, clean_instruction, my_preset_delete, my_preset_save, my_presets_load, preset_is_own, preset_name_from, typed_preset, AiSettings, ContextLevel, OutputKind, PagesSel, Preset, HANDWRITTEN_ID, TYPED_ID};
 use crate::ai_prompts::{prompts_live, prompts_remove, prompts_save, NotebookPrompts, PromptBox};
 use crate::prelude::*;
@@ -34,11 +35,18 @@ const AS_MENU_DELETE: i32 = 11;
 const AS_CONFIRM: i32 = 12;
 const AS_TYPE: i32 = 13;
 const AS_TYPE_SAVE: i32 = 14;
+// The Book rows (books only): where was I, the outline, build the digest, find chapters, use or discard a proposal. // fork: Digest
+const AS_BOOK_RECAP: i32 = 15;
+const AS_BOOK_OUTLINE: i32 = 16;
+const AS_BOOK_BUILD: i32 = 17;
+const AS_BOOK_SPLIT: i32 = 18;
+const AS_BOOK_USE: i32 = 19;
+const AS_BOOK_DISCARD: i32 = 20;
 
 /// The sheet's controls by the names scripts and tests tap (`tap panel ask.query`). Each belongs to one view:
-/// the first seven and `box`, `type`, `delete` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
+/// the first seven and `box`, `type`, `delete`, `book.*` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
 /// the delete confirmation, `type.save` to the Type a prompt view.
-const AS_NAMES: [(i32, &str); 14] = [
+const AS_NAMES: [(i32, &str); 20] = [
     (AS_QUERY, "query"),
     (AS_PAGES, "pages"),
     (AS_CONTEXT, "context"),
@@ -53,6 +61,12 @@ const AS_NAMES: [(i32, &str); 14] = [
     (AS_CONFIRM, "confirm"),
     (AS_TYPE, "type"),
     (AS_TYPE_SAVE, "type.save"),
+    (AS_BOOK_RECAP, "book.recap"),
+    (AS_BOOK_OUTLINE, "book.outline"),
+    (AS_BOOK_BUILD, "book.build"),
+    (AS_BOOK_SPLIT, "book.split"),
+    (AS_BOOK_USE, "book.use"),
+    (AS_BOOK_DISCARD, "book.discard"),
 ];
 
 /// Which card the sheet shows.
@@ -84,6 +98,8 @@ pub enum AskResult {
     CloseWith(String),
     /// the sheet stays: show this toast (why something could not be done)
     Toast(String),
+    /// the sheet closed: queue (or, for Use these chapters and Discard, do) this book digest request // fork: Digest
+    Digest(DigestRequest),
 }
 
 /// Why Ask is not on offer, if it is not.
@@ -94,6 +110,22 @@ enum Gate {
     /// Handwritten, and none of its pages has a prompt box not yet asked
     NoPromptBox,
     OverCap,
+}
+
+/// What the Book rows show, read once when the sheet opens (the plan file and the settings: two small files). // fork: Digest
+#[derive(Debug, Clone, Default)]
+struct BookInfo {
+    /// chapters built, chapters in all (from the plan file; before one exists, 0 of the chunks a plan would make)
+    built: u32,
+    total: u32,
+    /// what building the rest of the book costs, as estimated, and what a recap and a smart split cost
+    build_est: f64,
+    recap_est: f64,
+    split_est: f64,
+    /// the PDF page a recap builds the chapters through first (before the chapter this page is in)
+    recap_upto: u32,
+    /// a smart-split proposal waits for Use these chapters / Discard
+    proposal: bool,
 }
 
 pub struct AskSheet {
@@ -112,6 +144,7 @@ pub struct AskSheet {
     settings: AiSettings,
     answers: NotebookAnswers,
     opts: AskOptions,
+    book: BookInfo,
     preset_ix: usize,
     pages: PagesSel,
     context: ContextLevel,
@@ -160,6 +193,7 @@ impl Default for AskSheet {
             settings: AiSettings::default(),
             answers: NotebookAnswers::default(),
             opts: AskOptions { section: None, whole_book: false, digest: false },
+            book: BookInfo::default(),
             preset_ix: 0,
             pages: PagesSel::ThisPage,
             context: ContextLevel::Nearby,
@@ -408,6 +442,7 @@ fn act_main(s: &mut AskSheet, id: i32) -> AskResult {
             s.view = AskView::ConfirmDelete;
             return AskResult::Changed;
         }
+        AS_BOOK_RECAP..=AS_BOOK_DISCARD if book_shown(s) => return book_tap(s, id), // fork: Digest
         AS_CANCEL => {
             s.open = false;
             return AskResult::Close;
@@ -608,6 +643,107 @@ fn kb_result(s: &mut AskSheet, r: KbResult, box_id: u32) -> AskResult {
     }
 }
 
+
+// ---- the Book rows (a book only: AskOptions.digest) ---- // fork: Digest
+
+/// What the Book rows show for the notebook: the chapter counts and the three estimates, from the plan file (the
+/// child wrote it) and the settings.
+fn book_info(s: &AskSheet) -> BookInfo {
+    if !s.opts.digest {
+        return BookInfo::default();
+    }
+    let plan = plan_file_load(&s.ai_dir, s.nb.id.as_str());
+    let (built, total) = match &plan {
+        Some(p) if p.book => (p.chapters.iter().filter(|c| c.2).count() as u32, p.chapters.len() as u32),
+        _ => (0, digest_estimate(&s.nb, u32::MAX, &s.settings, &s.ai_dir).0),
+    };
+    let doc_pages = plan.as_ref().filter(|p| p.book).map_or_else(|| crate::ai_context::document_pages(&s.nb).len() as u32, |p| p.doc_pages);
+    let recap_upto = digest_ask_upto(&s.nb, s.at, &s.ai_dir);
+    BookInfo {
+        built,
+        total,
+        build_est: digest_estimate(&s.nb, u32::MAX, &s.settings, &s.ai_dir).1,
+        recap_est: digest_recap_estimate(&s.settings) + digest_estimate(&s.nb, recap_upto, &s.settings, &s.ai_dir).1,
+        split_est: digest_split_estimate(doc_pages, &s.settings),
+        recap_upto,
+        proposal: plan.is_some_and(|p| p.split_proposed),
+    }
+}
+
+/// Whether the main view has the Book rows: the notebook is a book.
+fn book_shown(s: &AskSheet) -> bool {
+    s.view == AskView::Main && s.opts.digest
+}
+
+/// How many lines the Book rows take (each a row, or two buttons side by side): 0 when they are not shown.
+fn book_lines(s: &AskSheet) -> i32 {
+    if !book_shown(s) {
+        0
+    } else if s.book.proposal {
+        4
+    } else {
+        3
+    }
+}
+
+/// There are chapters left to build.
+fn book_build_on(s: &AskSheet) -> bool {
+    s.book.built < s.book.total
+}
+
+fn book_build_label(s: &AskSheet) -> String {
+    // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px): builds the digest, a short Gemini summary of every chapter not read yet, for the whole book; %d of %d is how many chapters are built of how many the book has, and %s what building the rest costs (like 2¢).
+    cformat!(tr("Build digest (%d of %d built \u{b7} ~%s)"), s.book.built as i32, s.book.total as i32, est_money(s.book.build_est).as_str())
+}
+
+fn book_split_label(s: &AskSheet) -> String {
+    // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px): Gemini looks at every page of the book and proposes where its chapters start; %s is what that costs (like 2¢).
+    cformat!(tr("Find chapters with Gemini (~%s)"), est_money(s.book.split_est).as_str())
+}
+
+fn book_recap_label() -> &'static str {
+    // TRANSLATORS: the Ask sheet's Book row (about 700 px at 44 px, half a line): Gemini writes a short recap of the book so far on a page before this one.
+    tr("Where was I?")
+}
+
+fn book_outline_label() -> &'static str {
+    // TRANSLATORS: the Ask sheet's Book row (about 700 px at 44 px, half a line): makes a page at the start of the book that lists its chapters with their page numbers.
+    tr("Chapter outline")
+}
+
+fn book_use_label() -> &'static str {
+    // TRANSLATORS: the Ask sheet's Book row (about 700 px at 44 px, half a line): takes the chapters Gemini proposed and writes them as named sections (the Index) of the book.
+    tr("Use these chapters")
+}
+
+fn book_discard_label() -> &'static str {
+    // TRANSLATORS: the Ask sheet's Book row (about 700 px at 44 px, half a line): throws away the chapters Gemini proposed.
+    tr("Discard")
+}
+
+/// A tap on a Book row: the request for the editor to queue, or a toast when this month's budget would not pay
+/// for it (the sheet stays then). Outline, Use these chapters and Discard cost nothing.
+fn book_tap(s: &mut AskSheet, id: i32) -> AskResult {
+    let at_page_id = s.at_page_id;
+    let (kind, upto, est) = match id {
+        AS_BOOK_RECAP => (DigestKind::Recap { at_page_id }, s.book.recap_upto, s.book.recap_est),
+        AS_BOOK_OUTLINE => (DigestKind::Outline, 0, 0.0),
+        AS_BOOK_BUILD if book_build_on(s) => (DigestKind::All, u32::MAX, s.book.build_est),
+        AS_BOOK_SPLIT => (DigestKind::Split { at_page_id }, 0, s.book.split_est),
+        AS_BOOK_USE if s.book.proposal => (DigestKind::AcceptSplit, 0, 0.0),
+        AS_BOOK_DISCARD if s.book.proposal => (DigestKind::DiscardSplit, 0, 0.0),
+        _ => return AskResult::None,
+    };
+    if est > 0.0 {
+        let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
+        if !cap_allows(&env, &s.settings, est, s.now) {
+            return AskResult::Toast(digest_result_message(&DigestOutcome::Failed("cap".to_string())));
+        }
+    }
+    s.open = false;
+    AskResult::Digest(DigestRequest { nb_id: s.nb.id.as_str().to_string(), kind, upto_pdf_page: upto })
+}
+
 // ---- the words ----
 
 fn money(x: f64) -> String {
@@ -797,6 +933,7 @@ pub fn ask_sheet_setup_box(s: &mut AskSheet, env: &AiEnv, nb: &NotebookInfo, at:
     }
     reset_to_preset(s);
     replan(s);
+    s.book = book_info(s);
 }
 
 pub fn ask_sheet_close(s: &mut AskSheet) {
@@ -836,6 +973,7 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
     let (rh, gap) = (row_h(s), ui_px(20.0));
     let line_h = ui_px(110.0);
     let (nrows, buttons) = view_parts(s.view);
+    let nrows = nrows + book_lines(s); // fork: Digest
     let body = nrows * (rh + gap) + line_h + gap + if buttons { rh } else { 0 } + gap;
     let frame = ui_sheet_inner(Rect::new(0, 0, 1000, 10000), true);
     let mut card = crate::library::sheet_rect(aw, ah, body + 10000 - frame.h);
@@ -869,6 +1007,30 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
             hits_add(&mut s.hits, delete_rect(r, gap), AS_DELETE, 0);
         }
         y += rh + gap;
+    }
+    // The Book rows under the main ones (a book only): two buttons on a line, or one row.
+    if book_shown(s) {
+        let half = (inner.w - gap) / 2;
+        let line = |s: &mut AskSheet, y: &mut i32, ids: &[(i32, bool)]| {
+            let two = ids.len() == 2;
+            for (k, &(id, on)) in ids.iter().enumerate() {
+                let w = if two { half } else { inner.w };
+                let x = if k == 0 { inner.x } else { inner.x + inner.w - w };
+                let r = Rect::new(x, *y, w, rh);
+                s.row_rs.push((id, r));
+                if on {
+                    hits_add(&mut s.hits, r, id, 0);
+                }
+            }
+            *y += rh + gap;
+        };
+        line(s, &mut y, &[(AS_BOOK_RECAP, true), (AS_BOOK_OUTLINE, true)]);
+        let build_on = book_build_on(s);
+        line(s, &mut y, &[(AS_BOOK_BUILD, build_on)]);
+        line(s, &mut y, &[(AS_BOOK_SPLIT, true)]);
+        if s.book.proposal {
+            line(s, &mut y, &[(AS_BOOK_USE, true), (AS_BOOK_DISCARD, true)]);
+        }
     }
     s.line_r = Rect::new(inner.x, y, inner.w, line_h);
     y += line_h + gap;
@@ -933,14 +1095,26 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
         AskView::Main => {
             // TRANSLATORS: the Ask sheet's fifth row (about 1500 px at 44 px): tapping it closes the sheet and lets the reader draw a dashed box on the page; Gemini is later asked about what is written in it.
             let draw_box = tr("Draw a prompt box").to_string();
-            vec![
+            let mut rows = vec![
                 (AS_QUERY, IconKind::Next, query_row(s), ButtonStyle::Plain),
                 (AS_PAGES, IconKind::Next, pages_row(s), ButtonStyle::Plain),
                 (AS_CONTEXT, IconKind::Next, context_row(s), ButtonStyle::Plain),
                 (AS_WEB, IconKind::Search, web_row(s), ButtonStyle::Plain),
                 (AS_BOX, IconKind::Plus, draw_box, ButtonStyle::Plain),
                 (AS_TYPE, IconKind::Rename, type_label().to_string(), ButtonStyle::Plain),
-            ]
+            ];
+            if book_shown(s) {
+                // fork: Digest
+                rows.push((AS_BOOK_RECAP, IconKind::Prev, book_recap_label().to_string(), ButtonStyle::Plain));
+                rows.push((AS_BOOK_OUTLINE, IconKind::Notebook, book_outline_label().to_string(), ButtonStyle::Plain));
+                rows.push((AS_BOOK_BUILD, IconKind::Down, book_build_label(s), if book_build_on(s) { ButtonStyle::Plain } else { ButtonStyle::Disabled }));
+                rows.push((AS_BOOK_SPLIT, IconKind::Search, book_split_label(s), ButtonStyle::Plain));
+                if s.book.proposal {
+                    rows.push((AS_BOOK_USE, IconKind::Check, book_use_label().to_string(), ButtonStyle::Plain));
+                    rows.push((AS_BOOK_DISCARD, IconKind::Close, book_discard_label().to_string(), ButtonStyle::Plain));
+                }
+            }
+            rows
         }
         AskView::Type => {
             // TRANSLATORS: the Type a prompt card's toggle row (about 1500 px at 44 px): when On, the words typed are also kept as a preset of the reader's own, a named question to ask again from the Query row.
@@ -1151,6 +1325,7 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
         ("box", _) => return act(s, AS_BOX),
         ("type", _) => return act(s, AS_TYPE),
         ("delete", _) => return act(s, AS_DELETE),
+        (k, _) if k.starts_with("book.") => return AS_NAMES.iter().find(|(_, n)| *n == k).map_or(AskResult::None, |(i, _)| act(s, *i)), // fork: Digest
         ("cancel", _) | ("close", _) => return act(s, AS_CANCEL),
         ("query", id) => choose_query(s, id),
         ("pages", v) => match PAGES_ORDER.iter().find(|&&p| pages_name(p) == v) {
@@ -1244,6 +1419,11 @@ pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
         "line" => Some(cost_line(s)),
         "rows.pages" => Some(pages_row(s)),
         "rows.context" => Some(context_row(s)),
+        // the Book rows (books only): `book` (shown|hidden), `rows.build`, `rows.split`, `book.proposal` (yes|no) // fork: Digest
+        "book" => Some(if book_shown(s) { "shown" } else { "hidden" }.to_string()),
+        "rows.build" if book_shown(s) => Some(book_build_label(s)),
+        "rows.split" if book_shown(s) => Some(book_split_label(s)),
+        "book.proposal" if book_shown(s) => Some(if s.book.proposal { "yes" } else { "no" }.to_string()),
         _ => None,
     }
 }

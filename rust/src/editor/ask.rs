@@ -7,6 +7,7 @@
 use super::*;
 use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retry_queued, AskRequest};
+use crate::digest_job::{digest_accept_split, digest_added_message, digest_apply_pending, digest_discard_split, digest_leave, digest_open_check, digest_queue, digest_take_landed, DigestKind, DigestRequest};
 use crate::ai_prompts::{prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
 use crate::ai_sheet::*;
 use std::cell::{Cell, RefCell};
@@ -131,6 +132,96 @@ pub(super) fn ask_result(a: &mut App, r: AskResult, d: Rect) {
             compose_all(a, RefreshMode::Ui);
             app_toast(a, &msg, 4000);
         }
+        AskResult::Digest(req) => {
+            ask_close(a);
+            digest_submit(a, &req);
+        }
+    }
+}
+
+/// The toast for pages that went into the open notebook: the digest's own words when the pages were a recap, an
+/// outline or proposed chapters, else the number of answer pages. // fork: Digest
+fn added_message(n: u32) -> String {
+    match digest_take_landed() {
+        Some(tag) => digest_added_message(&tag),
+        None => ai_added_message(n),
+    }
+}
+
+/// A Book row was tapped (the sheet is closed): Use these chapters and Discard are done now (small files), the
+/// other kinds are queued as a background job, after an earlier page that still waits to go in. // fork: Digest
+fn digest_submit(a: &mut App, req: &DigestRequest) {
+    let env = ai_env();
+    match req.kind {
+        DigestKind::AcceptSplit => {
+            let nb_id = req.nb_id.clone();
+            match apply_open(a, |nb, env| match digest_accept_split(nb, env) {
+                Ok(n) => (n, None),
+                Err(e) => (0, Some(e)),
+            }) {
+                Ok(n) => {
+                    // (the plan is made again from the names, in the background, so the sheet's counts follow)
+                    digest_queue(&env, &DigestRequest { nb_id, kind: DigestKind::Upto, upto_pdf_page: 0 });
+                    if n > 0 {
+                        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the proposed chapters were written as named sections (Index entries) of the book; %d is how many.
+                        app_toast(a, &cformat!(ng_("%d chapter named", "%d chapters named", n as i64), n as i32), 4000);
+                    } else {
+                        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the reader took the proposed chapters, but every page they start on already had a name, so no name was written.
+                        app_toast(a, tr("Chapters taken; every page already had a name"), 4000);
+                    }
+                }
+                Err(e) => {
+                    qlog!("digest: could not use the proposed chapters: %s", e.as_str());
+                    // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the proposed chapters could not be written as names (the storage may be full, or the page names could not be read).
+                    app_toast(a, tr("Couldn't use the proposed chapters"), 4000);
+                }
+            }
+        }
+        DigestKind::DiscardSplit => {
+            let done = digest_discard_split(&ed_ref(a).nb, &env);
+            if let Err(e) = &done {
+                qlog!("digest: could not discard the proposal: %s", e.as_str());
+            }
+            if done.is_ok() {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the chapters Gemini proposed were thrown away.
+                app_toast(a, tr("Proposed chapters discarded"), 3000);
+            } else {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the proposed chapters could not be discarded (the storage may be full).
+                app_toast(a, tr("Couldn't discard the proposed chapters"), 4000);
+            }
+        }
+        kind => {
+            if let Some(Ok(n)) = ask_apply_when_idle(a) {
+                if n > 0 {
+                    app_toast(a, &added_message(n), 3000);
+                }
+            }
+            if !digest_queue(&env, req) {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a Book row was tapped while the digest is still busy with an earlier one for this notebook.
+                app_toast(a, tr("Digest is busy, try again in a moment"), 4000);
+                return;
+            }
+            let msg = match kind {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Gemini builds the digest of the book's chapters in the background; the pen keeps working.
+                DigestKind::All | DigestKind::Upto => tr("Building the digest\u{2026}"),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Gemini writes the "Where was I?" recap in the background; the pen keeps working.
+                DigestKind::Recap { .. } => tr("Writing the recap\u{2026}"),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while the chapter outline page is made in the background; the pen keeps working.
+                DigestKind::Outline => tr("Writing the outline\u{2026}"),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Gemini reads every page of the book to find where its chapters start; the pen keeps working.
+                _ => tr("Finding chapters\u{2026}"),
+            };
+            app_toast(a, msg, 120000);
+        }
+    }
+}
+
+/// The notebook is being closed: its reading position is written (the time and the page), the book digest's
+/// "Where was I?" reads it at the next open. // fork: Digest
+pub(super) fn digest_on_close(a: &mut App) {
+    let s = ed_ref(a);
+    if s.open {
+        digest_leave(&s.nb, s.index, wall_time());
     }
 }
 
@@ -172,7 +263,7 @@ pub(super) fn ask_idle(a: &mut App) {
     }
     ASK_DEFERRED.store(false, Ordering::Relaxed);
     match ask_apply_open(a) {
-        Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
+        Ok(n) if n > 0 => app_toast(a, &added_message(n), 4000),
         Ok(_) => {}
         Err(e) => {
             qlog!("ask: could not add the answers: %s", e.as_str());
@@ -188,7 +279,7 @@ fn ask_submit(a: &mut App, req: &AskRequest) {
     let env = ai_env();
     if let Some(Ok(n)) = ask_apply_when_idle(a) {
         if n > 0 {
-            app_toast(a, &ai_added_message(n), 3000);
+            app_toast(a, &added_message(n), 3000);
         }
     }
     if !ai_queue(&env, req) {
@@ -207,8 +298,27 @@ fn ask_submit(a: &mut App, req: &AskRequest) {
 
 /// Puts the finished answer of the open notebook into it, if there is one: the answer pages go in, and the
 /// editor's page list and page names are read from disk again (ai_apply_pending writes them behind the editor's
-/// back), the open page kept by its id. Ok(pages added); Ok(0) with nothing to put in, or no notebook open.
+/// back), the open page kept by its id. Ok(pages added); Ok(0) with nothing to put in, or no notebook open. A
+/// recap, outline or list of proposed chapters of the book digest waiting for this notebook goes in with it
+/// (`digest_apply_pending`).
 pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
+    apply_open(a, |nb, env| {
+        let ask = ai_apply_pending(nb, env);
+        let digest = digest_apply_pending(nb, env); // fork: Digest
+        match (ask, digest) {
+            (Ok(n), Ok(m)) => (n + m, None),
+            (Ok(n), Err(e)) => (n, Some(e)),
+            (Err(e), Ok(m)) => (m, Some(e)),
+            (Err(e), Err(_)) => (0, Some(e)),
+        }
+    })
+}
+
+/// What `ask_apply_open` and the digest's Use these chapters share: the open page and its links are written
+/// first, `change` alters the notebook behind the editor's back (pages added or deleted, names written), and then
+/// the editor's page list, names and history are read from disk again, the open page kept by its id. `change`
+/// says how many pages (or names) it added and the error that stopped it, if one did.
+fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job::AiEnv) -> (u32, Option<String>)) -> Result<u32, String> {
     if !ed_ref(a).open {
         return Ok(0);
     }
@@ -223,8 +333,17 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
     s.nb.last_page = s.index;
     let nb_id = s.nb.id.as_str().to_string();
     let boxes_before = with_answers(&nb_id, |st| st.prompts.clone());
-    let added = ai_apply_pending(&mut s.nb, &env)?;
+    let (added, failure) = change(&mut s.nb, &env);
     let s = ed(a);
+    // (a page the change deleted, an old recap: its history and page in memory go too, as the Pages view's delete does)
+    let gone: Vec<u32> = s.hist.iter().map(|e| e.page_id).filter(|p| !s.nb.page_ids.contains(p)).collect();
+    for pid in &gone {
+        forget_page(s, *pid);
+    }
+    if !gone.is_empty() {
+        s.thumb_dirty = true;
+        s.changed = true;
+    }
     if added > 0 {
         s.index = s.nb.page_ids.iter().position(|&p| p == open).map_or(s.index.min(s.nb.npages() - 1), |i| i as i32);
         s.nb.last_page = s.index;
@@ -240,7 +359,10 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
     if (added > 0 || boxes_changed) && a.scr == ScreenId::Editor && !a.asleep {
         compose_all(a, RefreshMode::Ui);
     }
-    Ok(added)
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(added),
+    }
 }
 
 /// A notebook has just opened: the panel button follows the key, answers waiting from earlier are put in, and
@@ -259,9 +381,11 @@ pub(super) fn ask_on_open(a: &mut App) {
     answers_reload(ed_ref(a).nb.id.as_str());
     ai_retry_queued(&env);
     crate::digest_job::digest_retry_queued(&env); // fork: Digest
+    // (the automatic recap is decided from the position the last close left, which this open then replaces)
+    digest_open_check(&ed_ref(a).nb, ed_ref(a).index, &env, wall_time()); // fork: Digest
     crate::digest_job::digest_note_open(&ed_ref(a).nb, ed_ref(a).index); // fork: Digest (opened at page N: plan or queue)
     match ask_apply_open(a) {
-        Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
+        Ok(n) if n > 0 => app_toast(a, &added_message(n), 4000),
         Ok(_) => {}
         Err(e) => qlog!("ask: could not add the waiting answers: %s", e.as_str()),
     }

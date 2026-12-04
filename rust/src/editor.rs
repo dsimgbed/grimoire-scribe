@@ -6805,6 +6805,7 @@ fn close_notebook(a: &mut App) {
         zotero_save(a);
     }
     record_last_essay(a);
+    ask::digest_on_close(a); // fork: Digest
     backlinks_flush();
     libindex_flush();
     write_thumb_if_needed(a);

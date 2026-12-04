@@ -185,7 +185,7 @@ impl Book {
         for i in 0..n {
             let pid = nb.page_ids[i as usize];
             b.doc.push(docs.contains(&pid));
-            b.answer.push(a.answer_pages.contains_key(&pid));
+            b.answer.push(a.answer_pages.contains_key(&pid) || a.digest_pages.contains_key(&pid)); // fork: Digest (the digest's own pages are not the reader's)
             let name = nav_name(&nav, pid);
             if !name.is_empty() {
                 b.names.push((i, name.to_string()));
@@ -261,6 +261,9 @@ fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
     let empty = empty_page_file_len();
     let mut out = HashSet::new();
     for &pid in &nb.page_ids {
+        if a.digest_pages.contains_key(&pid) {
+            continue; // fork: Digest (a recap or an outline with a note on it is not a new mark to explain)
+        }
         let Some((len, mtime)) = file_stat(Path::new(&store_page_file_path(nb, pid))) else { continue };
         if len <= empty {
             continue;

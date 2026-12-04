@@ -560,7 +560,7 @@ fn plan_file_written_by_job() {
     check!(digest_build_upto(&f.env, &f.nb, 3, NOW) == Ok(0));
     check!(plan_file_load(&f.env.ai_dir, "spain").unwrap().chapters.iter().all(|c| c.2));
     // the file's own round trip: titles are one line and cut, a damaged file is none
-    let big = ChapterPlanFile { key: "k".into(), book: true, doc_pages: 9, chapters: vec![(1, 4, false, "Two\nlines\there".into()), (5, 9, true, "x".repeat(300))] };
+    let big = ChapterPlanFile { key: "k".into(), book: true, doc_pages: 9, chapters: vec![(1, 4, false, "Two\nlines\there".into()), (5, 9, true, "x".repeat(300))], ..Default::default() };
     check!(plan_file_save(&f.env.ai_dir, "spain", &big).is_ok());
     let back = plan_file_load(&f.env.ai_dir, "spain").unwrap();
     check!(back.chapters[0] == (1, 4, false, "Two lines here".to_string()) && back.chapters[1].3.chars().count() == 120);
@@ -724,10 +724,10 @@ fn estimate_includes_missing_chapters() {
     check_near!(c, one(3.0, 2.0), 1e-12);
     check!(digest_estimate(&f.nb, 1, &s, &f.env.ai_dir).0 == 1);
     // the page an Ask builds through: before the chapter holding the page, from the plan file
-    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: true, doc_pages: 3, chapters: vec![(1, 2, false, "A".into()), (3, 3, false, "B".into())] }).is_ok());
+    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: true, doc_pages: 3, chapters: vec![(1, 2, false, "A".into()), (3, 3, false, "B".into())], ..Default::default() }).is_ok());
     check!(digest_ask_upto(&f.nb, 3, &f.env.ai_dir) == 2 && digest_ask_upto(&f.nb, 2, &f.env.ai_dir) == 0 && digest_ask_upto(&f.nb, 0, &f.env.ai_dir) == 0);
     // no book: nothing
-    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: false, doc_pages: 3, chapters: Vec::new() }).is_ok());
+    check!(plan_file_save(&f.env.ai_dir, "spain", &ChapterPlanFile { key: "nb-spain".into(), book: false, doc_pages: 3, chapters: Vec::new(), ..Default::default() }).is_ok());
     check!(digest_estimate(&f.nb, 3, &s, &f.env.ai_dir) == (0, 0.0));
 }
 
