@@ -56,6 +56,7 @@ pub mod pair;
 pub mod pdfimport; // PDFs imported without KOReader: scan, slices, commit (2.1.0-beta.2)
 pub mod pdfwork; // the PDF worker and its record protocol (2.1)
 pub mod epubzip; // EPUB import: a minimal capped ZIP reader for the worker // fork: EPUB import
+pub mod epubparse; // EPUB import: OPF, spine, TOC and XHTML to blocks // fork: EPUB import
 pub mod picwork; // pictures decoded in the sandboxed worker, and the writer's side of it (2.1.0-beta.2)
 pub mod pensync;
 pub mod penbutton;

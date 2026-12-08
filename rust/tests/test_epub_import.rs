@@ -127,3 +127,133 @@ fn zip_refuses_bad_paths_counts_and_corruption() {
     let z = zip_raw(&[("t", b"abc", false, None)]);
     assert!(Zip::open(&z[..z.len() - 30], CAPS).is_err());
 }
+
+// ---- epubparse ----
+
+use grimoire::epubparse::{self, parse_book, Align, EpubErr, Href, Kind};
+
+const CONTAINER: &str = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+
+fn opf(extra_items: &str, spine: &str, spine_attr: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>A Tiny Book</dc:title></metadata><manifest>{extra_items}</manifest><spine{spine_attr}>{spine}</spine></package>"#
+    )
+}
+
+pub fn tiny_epub3() -> Vec<u8> {
+    let ch1 = r#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title><link rel="stylesheet" href="../css/s.css"/><style>.c { text-align: center } .gone{display:none}</style></head><body><h1 id="top">Chapter&#160;One</h1><p>Hello <b>bold</b> and <i>italic</i> &amp; <span class="em">styled</span> text.</p><p class="c">Centered<br/>two lines</p><div class="gone">secret</div><ul><li>first</li><li><p>second</p></li></ul><ol start="3"><li>three</li></ol><blockquote><p>quoted</p></blockquote><pre>code  line
+next</pre><hr/><p>See <a href="ch2.xhtml#n1">note</a> or <a href="https://example.org/x">the web</a>.</p><img src="../img/p.png" alt="pic"/><table><tr><td>a</td><td>b</td></tr></table></body></html>"#;
+    let ch2 = r#"<html><body><h2>Two</h2><p id="n1">Note text.</p><!-- comment --><p><![CDATA[raw <x>]]></p></body></html>"#;
+    let nav = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="landmarks"><ol><li><a href="text/ch1.xhtml">Land</a></li></ol></nav><nav epub:type="toc"><ol><li><a href="text/ch1.xhtml#top">Chapter One</a><ol><li><a href="text/ch2.xhtml">Two</a></li></ol></li></ol></nav></body></html>"#;
+    let items = r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/><item id="css" href="css/s.css" media-type="text/css"/><item id="p" href="img/p.png" media-type="image/png"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/><itemref idref="c2"/>"#, "");
+    zip(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", CONTAINER),
+        ("OEBPS/content.opf", &o),
+        ("OEBPS/nav.xhtml", nav),
+        ("OEBPS/text/ch1.xhtml", ch1),
+        ("OEBPS/text/ch2.xhtml", ch2),
+        ("OEBPS/css/s.css", "/* c */ .em { font-style: italic; font-weight: 700 } @media print { p { display: none } } div p > a { display:none }"),
+        ("OEBPS/img/p.png", "notreallyapng"),
+    ])
+}
+
+#[test]
+fn parse_epub3_structure_toc_and_blocks() {
+    let z = tiny_epub3();
+    let mut zr = Zip::open(&z, CAPS).unwrap();
+    let b = parse_book(&mut zr).unwrap();
+    assert_eq!(b.title, "A Tiny Book");
+    assert_eq!(b.chapters.len(), 2);
+    assert_eq!(b.chapters[0].path, "OEBPS/text/ch1.xhtml");
+    assert_eq!(b.toc.len(), 2, "{:?}", b.toc);
+    assert_eq!((b.toc[0].label.as_str(), b.toc[0].frag.as_deref(), b.toc[0].depth), ("Chapter One", Some("top"), 0));
+    assert_eq!((b.toc[1].path.as_str(), b.toc[1].depth), ("OEBPS/text/ch2.xhtml", 1));
+    let bl = &b.chapters[0].blocks;
+    let kinds: Vec<&Kind> = bl.iter().map(|b| &b.kind).collect();
+    assert_eq!(bl[0].kind, Kind::Heading(1));
+    assert_eq!(bl[0].text(), "Chapter\u{a0}One");
+    assert_eq!(bl[0].ids, vec!["top".to_string()]);
+    assert_eq!(bl[1].text(), "Hello bold and italic & styled text.");
+    assert!(bl[1].spans.iter().any(|s| s.bold && s.text == "bold"));
+    assert!(bl[1].spans.iter().any(|s| s.italic && !s.bold && s.text == "italic"));
+    assert!(bl[1].spans.iter().any(|s| s.italic && s.bold && s.text == "styled"), "{:?}", bl[1].spans);
+    assert_eq!(bl[2].align, Align::Center);
+    assert_eq!(bl[2].text(), "Centered\ntwo lines");
+    assert!(!bl.iter().any(|b| b.text().contains("secret")));
+    assert_eq!(bl[3].kind, Kind::Item("•".into()));
+    assert_eq!(bl[3].text(), "first");
+    assert_eq!((&bl[4].kind, bl[4].text().as_str()), (&Kind::Item("•".into()), "second"));
+    assert_eq!((&bl[5].kind, bl[5].text().as_str()), (&Kind::Item("3.".into()), "three"));
+    assert!(bl[6].quote && bl[6].text() == "quoted");
+    assert_eq!((&bl[7].kind, bl[7].text().as_str()), (&Kind::Pre, "code  line\nnext"));
+    assert_eq!(bl[8].kind, Kind::Rule);
+    let link = bl[9].spans.iter().find(|s| s.text == "note").unwrap();
+    assert_eq!(link.link, Some(Href::Book("OEBPS/text/ch2.xhtml".into(), Some("n1".into()))));
+    let web = bl[9].spans.iter().find(|s| s.text == "the web").unwrap();
+    assert_eq!(web.link, Some(Href::Web("https://example.org/x".into())));
+    assert_eq!(bl[10].kind, Kind::Image("OEBPS/img/p.png".into(), "pic".into()));
+    assert_eq!((&bl[11].kind, bl[11].text().as_str()), (&Kind::Row, "a | b"));
+    assert_eq!(kinds.len(), 12, "{kinds:?}");
+    assert!(b.images.contains_key("OEBPS/img/p.png"));
+    let c2 = &b.chapters[1].blocks;
+    assert_eq!(c2[1].ids, vec!["n1".to_string()]);
+    assert_eq!(c2[2].text(), "raw <x>");
+}
+
+#[test]
+fn parse_epub2_ncx_toc() {
+    let ncx = r#"<ncx><navMap><navPoint id="a"><navLabel><text>Part I</text></navLabel><content src="c1.html"/><navPoint id="b"><navLabel><text>Sub</text></navLabel><content src="c1.html#s"/></navPoint></navPoint></navMap></ncx>"#;
+    let items = r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="c1.html" media-type="application/xhtml+xml"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/>"#, r#" toc="ncx""#);
+    let z = zip(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", CONTAINER),
+        ("OEBPS/content.opf", &o),
+        ("OEBPS/toc.ncx", ncx),
+        ("OEBPS/c1.html", "<html><body><p>x</p><h3 id='s'>S</h3></body></html>"),
+    ]);
+    let b = parse_book(&mut Zip::open(&z, CAPS).unwrap()).unwrap();
+    assert_eq!(b.toc.len(), 2);
+    assert_eq!((b.toc[0].label.as_str(), b.toc[0].depth, b.toc[0].path.as_str()), ("Part I", 0, "OEBPS/c1.html"));
+    assert_eq!((b.toc[1].label.as_str(), b.toc[1].depth, b.toc[1].frag.as_deref()), ("Sub", 1, Some("s")));
+    assert_eq!(b.chapters[0].blocks[1].ids, vec!["s".to_string()]);
+}
+
+#[test]
+fn parse_refuses_drm_and_non_epubs_but_not_font_obfuscation() {
+    let enc = |alg: &str| format!(r#"<encryption><EncryptedData><EncryptionMethod Algorithm="{alg}"/></EncryptedData></encryption>"#);
+    assert!(epubparse::drm_in(&enc("http://www.w3.org/2001/04/xmlenc#aes128-cbc")));
+    assert!(!epubparse::drm_in(&enc("http://www.idpf.org/2008/embedding")));
+    let mut files: Vec<(String, String)> = vec![];
+    let z0 = tiny_epub3();
+    let mut r = Zip::open(&z0, CAPS).unwrap();
+    for e in r.entries().to_vec() {
+        files.push((e.name.clone(), r.read_text(&e.name).unwrap()));
+    }
+    let drm = enc("http://www.w3.org/2001/04/xmlenc#aes128-cbc");
+    let mut with: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    with.push(("META-INF/encryption.xml", &drm));
+    assert_eq!(parse_book(&mut Zip::open(&zip(&with), CAPS).unwrap()).unwrap_err(), EpubErr::Drm);
+    let fonts = enc("http://www.idpf.org/2008/embedding");
+    with.pop();
+    with.push(("META-INF/encryption.xml", &fonts));
+    assert!(parse_book(&mut Zip::open(&zip(&with), CAPS).unwrap()).is_ok());
+    let not = zip(&[("mimetype", "application/epub+zip"), ("hello.txt", "x")]);
+    assert_eq!(parse_book(&mut Zip::open(&not, CAPS).unwrap()).unwrap_err(), EpubErr::NotEpub);
+}
+
+#[test]
+fn parse_survives_deep_nesting_and_junk() {
+    let deep = format!("<html><body>{}deep{}</body></html>", "<div><span>".repeat(5000), "</span></div>".repeat(5000));
+    let toks = epubparse::tokenize(&deep);
+    let blocks = epubparse::blocks_of("c.xhtml", &toks, &mut epubparse::Css::default());
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].text(), "deep");
+    for junk in ["<", "<<<>>>", "<a href='x", "&#xffffffff; &bogus; <p", "<p>unclosed <b>bold"] {
+        let _ = epubparse::blocks_of("c.xhtml", &epubparse::tokenize(junk), &mut epubparse::Css::default());
+    }
+    assert_eq!(epubparse::resolve("OEBPS/t/c.xhtml", "../i/a%20b.png").as_deref(), Some("OEBPS/i/a b.png"));
+    assert_eq!(epubparse::resolve("c.xhtml", "../../x"), None);
+}
