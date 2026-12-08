@@ -114,6 +114,9 @@ skrifa = "=0.46.2"
 # core_maths, unicode-bidi-mirroring, unicode-ccc, unicode-properties and unicode-script, all MIT or
 # Apache-2.0; no crate appears in a second version, so deny.toml needs no new skip.
 rustybuzz = { version = "=0.20.1", default-features = false, features = ["std"] }
+# EPUB import (fork): the worker inflates the book's ZIP entries (epubzip.rs) with the flate2 hayro-syntax and png
+# already bring, at the very version and backend they bring (zlib-rs), so the build gains no crate.
+flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }
 
 [build-dependencies]
 cc = "1"
