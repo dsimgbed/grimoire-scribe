@@ -114,6 +114,7 @@ pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fo
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
 pub mod ai_prompts; // Ask: prompt boxes (overlays) store and painting // fork: Ask
 pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto Naskh Arabic) // fork: Ask
+pub mod vocab_deck; // Vocabulary cards: the deck file and its spaced-repetition schedule // fork: Vocab
 pub mod digest; // Book digest: the per-PDF digest file, its store and the reading position // fork: Digest
 pub mod digest_plan; // Book digest: chapter boundaries (links, names, PDF outline, smart split, chunks; pure) // fork: Digest
 pub mod digest_job; // Book digest: background job, PDF outline walk and digest queue // fork: Digest
