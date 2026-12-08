@@ -2271,6 +2271,10 @@ fn pdf_import_said(a: &mut App, id: &str, fin: crate::pdfimport::Finished, alway
                 // TRANSLATORS: a toast: the PDF is protected by a password, which Grimoire cannot ask for.
                 csnprintf!(&mut msg, 256, "%s", tr("PDF needs a password."));
             }
+            FailWhy::Drm => {
+                // TRANSLATORS: a toast: the EPUB book is protected by DRM (copy protection), which Grimoire cannot read.
+                csnprintf!(&mut msg, 256, "%s", tr("This EPUB is DRM-protected; Grimoire can't read it."));
+            }
             FailWhy::TooLong(n) => {
                 // TRANSLATORS: a toast: the PDF has more pages than a notebook holds; %d is that number (2000).
                 csnprintf!(&mut msg, 256, tr("PDF too long: notebooks hold %d pages."), n as i32);

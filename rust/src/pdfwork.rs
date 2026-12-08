@@ -1511,12 +1511,17 @@ impl Session {
     /// `start`, for a session held to a time of its own: no read of it (the handshake's, the probe's, a page's)
     /// waits past `until` (mono_ms), whatever its watchdog would allow.
     pub fn start_until(source_fd: i32, file_len: u64, limits: &Limits, until: u64) -> Result<Session, StartErr> {
+        Session::start_kind(WorkKind::Pdf, source_fd, file_len, limits, until)
+    }
+
+    /// `start_until` for a worker of another kind that speaks this protocol (an EPUB's: epubwork.rs). // fork: EPUB import
+    pub fn start_kind(kind: WorkKind, source_fd: i32, file_len: u64, limits: &Limits, until: u64) -> Result<Session, StartErr> {
         let limits = Limits { file_len, ..limits.clone() };
         // A worker that ended by itself (`E password`) has closed its pipe: the writer's next line must fail, not
         // end the writer with SIGPIPE before it reads why (the worker inherits this, and exits on a failed write).
         // SAFETY: setting a signal's disposition to ignore.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-        let mut w = match Worker::spawn(WorkKind::Pdf, Some(source_fd), &limits) {
+        let mut w = match Worker::spawn(kind, Some(source_fd), &limits) {
             Ok(w) => w,
             Err(SpawnErr::Sandbox(step)) => return Err(StartErr::Sandbox(step.to_string())),
             Err(SpawnErr::Start) => return Err(StartErr::Worker("start")),
@@ -1635,6 +1640,50 @@ impl Session {
                 _ => {
                     self.w.kill_and_reap();
                     return Err("an unexpected record");
+                }
+            }
+        }
+    }
+
+    /// An EPUB worker's page size, sent before PROBE (no reply). // fork: EPUB import
+    pub fn size(&mut self, w: i32, h: i32) -> bool {
+        self.w.send(&format!("SIZE {w} {h}\n"))
+    }
+
+    /// An EPUB worker's text layer (TEXT, asked after PROBE): (page, text) for each page with text, at most
+    /// `max` bytes of text in all. A worker that dies, stalls or lies costs the notebook its text only. // fork: EPUB import
+    pub fn text(&mut self, max: usize) -> Result<Vec<(u32, String)>, &'static str> {
+        if !self.w.send("TEXT\n") {
+            return Err("the worker could not be asked");
+        }
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        loop {
+            let deadline = (mono_ms() + page_watchdog_ms()).min(self.until);
+            let Ok(line) = self.w.read_line(1 << 20, deadline) else {
+                self.w.kill_and_reap();
+                return Err("the worker died or stalled reading the text");
+            };
+            if line == b"K" {
+                return Ok(out);
+            }
+            let rec = std::str::from_utf8(&line).ok().and_then(|l| l.strip_prefix("X ")).and_then(|r| r.split_once(' '));
+            let parsed = rec.and_then(|(p, h)| {
+                let p = number(p).filter(|&p| p >= 1 && p <= self.pages)?;
+                if h.len() % 2 != 0 {
+                    return None;
+                }
+                let b: Option<Vec<u8>> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect();
+                Some((p, String::from_utf8_lossy(&b?).into_owned()))
+            });
+            match parsed {
+                Some((p, t)) if total + t.len() <= max && out.last().is_none_or(|(q, _)| *q < p) => {
+                    total += t.len();
+                    out.push((p, t));
+                }
+                _ => {
+                    self.w.kill_and_reap();
+                    return Err("an unexpected text record");
                 }
             }
         }

@@ -371,3 +371,110 @@ fn work_records_match_the_pdf_protocol() {
     // a DRM'd or broken book does not open
     assert!(open_book(b"junk").is_err());
 }
+
+// ---- the import, end to end (a real worker: a fresh exec of the headless runner, as in test_pdfimport.rs) ----
+
+#[cfg(feature = "sim")]
+mod e2e {
+    use super::*;
+    use grimoire::pdfimport::*;
+    use grimoire::prelude::*;
+
+    fn setup(name: &str) -> String {
+        for h in ["GRIMOIRE_PDF_SLICE_PAGES", "GRIMOIRE_WORK_FAIL_STEP", "GRIMOIRE_SANDBOX", "GRIMOIRE_IMPORT_STABLE"] {
+            std::env::remove_var(h);
+        }
+        let base = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let storage = base.join(format!("grimoire-epubimport-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&storage);
+        let root = storage.join("grimoire");
+        std::fs::create_dir_all(root.join("import")).unwrap();
+        std::env::set_var("GRIMOIRE_STORAGE", &storage);
+        std::env::set_var("GRIMOIRE_WORK_EXE", env!("CARGO_BIN_EXE_grimoire-headless"));
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        store_set_device(300.0, 600, 800);
+        ui_reset();
+        root.to_str().unwrap().to_string()
+    }
+
+    fn import_all(src: &str) -> (String, Vec<SliceEnd>) {
+        let mut id = String::new();
+        store_make_id(&mut id);
+        let mut ends = Vec::new();
+        for _ in 0..400 {
+            let e = run_slice(&id, src);
+            let more = e == SliceEnd::More;
+            ends.push(e);
+            if !more {
+                break;
+            }
+        }
+        (id, ends)
+    }
+
+    fn notebooks() -> Vec<NotebookInfo> {
+        let mut v = Vec::new();
+        store_list(&mut v);
+        v
+    }
+
+    #[test]
+    fn an_epub_in_import_becomes_a_notebook_once() {
+        let root = setup("book");
+        let bytes = long_book();
+        std::fs::write(format!("{root}/import/Tiny Book.EPUB"), &bytes).unwrap();
+        // the scan takes it, whatever the case of its extension
+        let found = list_pdfs();
+        assert!(found.files.iter().any(|f| f.0 == "Tiny Book.EPUB"), "{:?}", found.files);
+        let (id, ends) = import_all("grimoire/import/Tiny Book.EPUB");
+        let &SliceEnd::Done { pages, blank: 0 } = ends.last().unwrap() else { panic!("{ends:?}") };
+        assert!(pages >= 4, "{pages}");
+        let nbs = notebooks();
+        assert_eq!(nbs.len(), 1);
+        assert_eq!(nbs[0].name.as_str(), "Tiny Book");
+        assert_eq!(nbs[0].npages() as u32, pages);
+        let dir = format!("{root}/notebooks/{id}");
+        let nav = std::fs::read_to_string(format!("{dir}/nav.ini")).unwrap();
+        assert!(nav.contains("First") && nav.contains("Second"), "{nav}");
+        let doclinks = std::fs::read_to_string(format!("{dir}/doclinks.ini")).unwrap();
+        assert!(!doclinks.trim().is_empty());
+        let web = std::fs::read_to_string(format!("{dir}/weblinks.ini")).unwrap();
+        assert!(web.contains("http://example.com/"), "{web}");
+        let text = std::fs::read_to_string(format!("{dir}/epubtext.ini")).unwrap();
+        assert!(text.starts_with("1=First") && text.contains("The end."), "{}", &text[..80.min(text.len())]);
+        assert!(grimoire::epubtext::whole_text(&dir).unwrap().contains("[Page 1]\nFirst"));
+        // a page's picture is drawn: some ink on page 1
+        let bgs: Vec<_> = std::fs::read_dir(format!("{dir}/bg")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).collect();
+        assert!(bgs.len() as u32 >= pages);
+        let done: Vec<String> = std::fs::read_dir(format!("{root}/import/done")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(done.len() == 1 && done[0].starts_with("Tiny Book-") && done[0].ends_with(".epub"), "{done:?}");
+        // the same book again, under another name: deduped
+        std::fs::write(format!("{root}/import/Again.epub"), &bytes).unwrap();
+        let (_, ends) = import_all("grimoire/import/Again.epub");
+        assert_eq!(ends.last().unwrap(), &SliceEnd::Already, "{ends:?}");
+        assert_eq!(notebooks().len(), 1);
+    }
+
+    #[test]
+    fn a_drm_epub_is_refused_with_its_own_reason_and_stays() {
+        let root = setup("drm");
+        let drm = r#"<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>"#;
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let z0 = long_book();
+        let mut r = Zip::open(&z0, CAPS).unwrap();
+        for e in r.entries().to_vec() {
+            files.push((e.name.clone(), r.read(&e.name).unwrap()));
+        }
+        files.push(("META-INF/encryption.xml".into(), drm.as_bytes().to_vec()));
+        let v: Vec<(&str, &[u8], bool, Option<u32>)> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice(), n != "mimetype", None)).collect();
+        std::fs::write(format!("{root}/import/Locked.epub"), zip_raw(&v)).unwrap();
+        let (_, ends) = import_all("grimoire/import/Locked.epub");
+        assert!(matches!(ends.last().unwrap(), SliceEnd::Failed(11, 0)), "{ends:?}"); // R_DRM
+        assert!(notebooks().is_empty());
+        assert!(std::path::Path::new(&format!("{root}/import/Locked.epub")).exists(), "the book stays where it was");
+        // junk named .epub fails whole too
+        std::fs::write(format!("{root}/import/Junk.epub"), b"PK\x03\x04 not really").unwrap();
+        let (_, ends) = import_all("grimoire/import/Junk.epub");
+        assert!(matches!(ends.last().unwrap(), SliceEnd::Failed(..)), "{ends:?}");
+    }
+}

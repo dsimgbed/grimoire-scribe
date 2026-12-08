@@ -6,11 +6,12 @@
 //! - `PROBE` → `P <pages>` `K`
 //! - `LINKS w h` → `L src dst x y w h index` (internal links and TOC targets), `W src x y w h index address`
 //!   (web links), `O page hex(name)` (the TOC's first name on a page), `K`
-//! - `R p w h bands` → `G p 0 w h 1` and w*h gray bytes, `D p`
+//! - `R p w h bands` → per band of ceil(h / bands) rows `G p y0 w rows 1` and its gray bytes, then `D p`
 //! - `TEXT` → `X page hex(text)` for every page with text, `K` (the Ask text layer, epubtext.ini)
 //! - `Q` → exit
 //!
-//! Any failure to read the book is `E invalid` (a DRM'd book is `E drm`); the writer says "Couldn't import".
+//! Any failure to read the book is `E invalid`; a DRM'd book is `E password` (the protocol's "cannot be read
+//! without a key"), which the importer tells the owner as "EPUB is DRM-protected".
 
 use crate::epublayout::{layout, render_page, Laid, Target};
 use crate::epubparse::{parse_book, Book, EpubErr};
@@ -152,7 +153,7 @@ pub fn worker_run(l: &Limits) -> i32 {
     let book = match open_book(&bytes) {
         Ok(b) => b,
         Err(EpubErr::Drm) => {
-            say("E drm\n");
+            say("E password\n");
             return 1;
         }
         Err(_) => {
@@ -222,8 +223,11 @@ pub fn worker_run(l: &Limits) -> i32 {
                     say("E render\n");
                     return 1;
                 };
-                say(&format!("G {p} 0 {a} {b} 1\n"));
-                write_all(FD_OUT, &px);
+                let band = b.div_ceil(bands) as usize;
+                for (i, rows) in px.chunks(band * a as usize).enumerate() {
+                    say(&format!("G {p} {} {a} {} 1\n", i * band, rows.len() / a as usize));
+                    write_all(FD_OUT, rows);
+                }
                 say(&format!("D {p}\n"));
             }
             ["Q"] => return 0,
