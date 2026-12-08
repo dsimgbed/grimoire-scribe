@@ -9,6 +9,8 @@
 pub const EPUBTEXT_FILE: &str = "epubtext.ini";
 /// The most text a notebook keeps (a long novel is 1 to 2 MB).
 pub const EPUBTEXT_MAX: usize = 8 << 20;
+/// The most of it one Ask request carries (about 300k tokens: a long novel, at roughly the cost of a PDF book).
+pub const EPUB_ASK_TEXT_MAX: usize = 1200 << 10;
 
 /// The file's text for (page, text) pairs.
 pub fn epubtext_ini(pages: &[(u32, String)]) -> String {

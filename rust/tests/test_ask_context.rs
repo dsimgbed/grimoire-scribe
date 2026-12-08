@@ -427,6 +427,33 @@ fn resolve_finds_hash_for_whole_book() {
     check!(matches!(&parts[0], Part::Text(t) if t.contains("whole source book")));
 }
 
+// fork: EPUB import: an imported EPUB's text layer is the whole book; its file record is never sent as a PDF
+fn epub_text_layer_is_the_whole_book() {
+    let (nb, root) = open_fixture("epubtext");
+    let dir = root.join("notebooks").join("spain");
+    set_pdf_path(&dir, "/nonexistent/book.pdf");
+    let docs = root.join("docs");
+    // the record names a file that is there (the EPUB in import/done): still no PDF
+    write_sized(&docs.join("Spain.epub"), 3000, 9);
+    let data = std::fs::read(docs.join("Spain.epub")).unwrap();
+    std::fs::write(dir.join("source.ini"), record_line(&data)).unwrap();
+    let pages = vec![(1, "Chapter One\nIt was a dark night.".to_string()), (2, "Back\\slash".to_string())];
+    std::fs::write(dir.join(grimoire::epubtext::EPUBTEXT_FILE), grimoire::epubtext::epubtext_ini(&pages)).unwrap();
+    check!(grimoire::epubtext::epubtext_parse(&grimoire::epubtext::epubtext_ini(&pages)) == pages);
+    check!(find_source_pdf(&dir, &root, &docs).is_none());
+    let a = NotebookAnswers::default();
+    let mut plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &AiSettings::default(), &a);
+    resolve_source_pdf(&nb, &mut plan, &docs);
+    check!(plan.whole_book.is_none() && plan.source_pdf.is_none());
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("work")).unwrap();
+    check!(!parts.iter().any(|p| matches!(p, Part::Pdf(_))));
+    check!(matches!(&parts[0], Part::Text(t) if t.contains("from the imported EPUB") && t.contains("[Page 1]\nChapter One\nIt was a dark night.") && t.contains("Back\\slash")));
+    // a narrower context sends no book text
+    let near = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let parts = build_parts(&nb, &near, &preset(None), &a, &root.join("work2")).unwrap();
+    check!(matches!(&parts[0], Part::Text(t) if !t.contains("imported EPUB")));
+}
+
 fn source_pdf_search_is_lazy_and_remembered() {
     let (nb, root) = open_fixture("lazy");
     let dir = root.join("notebooks").join("spain");
@@ -762,6 +789,7 @@ fn test_ask_context() {
     run!(find_pdf_by_hash);
     run!(resolve_finds_hash_for_whole_book);
     run!(source_pdf_search_is_lazy_and_remembered);
+    run!(epub_text_layer_is_the_whole_book);
     run!(parts_grey_answered);
     run!(context_text_names_targets_and_lists_answered);
     run!(context_pages_are_greyed_too);

@@ -367,6 +367,10 @@ pub fn find_source_pdf(nb_dir: &Path, store_root: &Path, docs_dir: &Path) -> Opt
 /// `find_source_pdf`, remembering the path the hash search found in `cache_file` (one line): a remembered
 /// path is used again, with no search, while that file is still there with the recorded size.
 pub fn find_source_pdf_cached(nb_dir: &Path, store_root: &Path, docs_dir: &Path, cache_file: Option<&Path>) -> Option<PathBuf> {
+    // an imported EPUB's record names the EPUB, never to be sent as a PDF: its text layer goes instead (build_parts) // fork: EPUB import
+    if nb_dir.join(crate::epubtext::EPUBTEXT_FILE).is_file() {
+        return None;
+    }
     if let Some(m) = read_zotero_meta(nb_dir) {
         let p = PathBuf::from(&m.pdf_local_path);
         if !m.pdf_local_path.is_empty() && p.is_file() {
@@ -913,6 +917,11 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
     } else if pdf_for_context.is_some() {
         text.push_str("The attached PDF is the source book, for context. Its page numbers are the book's own, not the notebook's.\n");
     }
+    // an imported EPUB has no PDF: its text layer is the whole book (capped: EPUB_ASK_TEXT_MAX) // fork: EPUB import
+    let book_text = if plan.want_whole_book && book_pdf.is_none() { nb_dir_of(nb).and_then(|d| crate::epubtext::whole_text(&d.to_string_lossy())) } else { None };
+    if book_text.is_some() {
+        text.push_str("The whole source book's text follows at the end, from the imported EPUB; [Page N] marks the notebook's page N.\n");
+    }
     for (k, i) in imgs.iter().enumerate() {
         text.push_str(&format!("Image {} is {}{}.\n", k + 1, i.r.label, if i.target { "" } else { " (context)" }));
     }
@@ -984,6 +993,17 @@ pub fn build_parts_report_with(nb: &NotebookInfo, plan: &AskPlan, p: &Preset, a:
                 text.push_str(&line);
             }
         }
+    }
+    if let Some(mut t) = book_text {
+        if t.len() > crate::epubtext::EPUB_ASK_TEXT_MAX {
+            let mut cut = crate::epubtext::EPUB_ASK_TEXT_MAX;
+            while !t.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            t.truncate(cut);
+        }
+        text.push_str("\n--- The source book ---\n");
+        text.push_str(&t);
     }
     let mut parts = vec![Part::Text(text)];
     if let Some(pdf) = book_pdf {
