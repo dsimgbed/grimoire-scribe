@@ -1,0 +1,724 @@
+//! fork: Two-way GitHub (docs/superpowers/specs/2026-12-08-two-way-github-design.md): PDFs put under a
+//! Send destination's `fetch = to-kindle/` folder come into the Library. A background job (BgKind::GithubFetch)
+//! lists the branch's tree, downloads each new PDF into `import/<Folder>/` (a hidden temp name the import scan
+//! ignores, then a rename), remembers its blob in `send/fetched.tsv` and moves the fetched files to
+//! `<fetch>done/` in one commit. The import scan does the rest (its source.ini dedupe skips duplicates).
+//! Networking is net_curl's runner: the token reaches curl only through its `-K` file, never argv or a log.
+
+use crate::net_curl::{curl_run, CurlCall, NetError};
+use crate::prelude::*;
+use crate::send_config::{send_load_destinations, send_read_destinations, Destination};
+use crate::send_github::{gh_scrub, send_read_token, SendError, GH_API, SEND_MAX_PDF_BYTES};
+use crate::zotero_bridge::{json_quote, jstr, jtok, parse_json};
+use std::cell::Cell;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub const FETCHED_FILE: &str = "fetched.tsv";
+pub const FETCH_STATE_FILE: &str = "fetch.ini";
+/// The automatic check runs at most this often (seconds).
+pub const FETCH_INTERVAL_S: i64 = 15 * 60;
+
+const ATTEMPTS: usize = 3;
+const RESP_CAP: u64 = 1 << 20;
+/// A recursive tree listing: GitHub cuts its own at about 7 MB.
+const TREE_CAP: u64 = 16 << 20;
+const FETCHED_MAX: usize = 4 << 20;
+const FOLDER_CAP: usize = 64;
+const NAME_CAP: usize = 128;
+const WORK_DIR: &str = "fetch-tmp";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeBlob {
+    pub path: String,
+    pub sha: String,
+    pub size: u64,
+    pub mode: String,
+}
+
+/// A blob to fetch, and where it goes: `folder` under import/ ("" for the Library root) and its file name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchPick {
+    pub blob: TreeBlob,
+    pub folder: String,
+    pub name: String,
+}
+
+pub struct FetchEnv {
+    pub send_dir: PathBuf,
+    pub curl: String,
+    /// Grimoire's import/ folder (`<store_root()>/import`).
+    pub import_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchResult {
+    pub error: Option<SendError>,
+    /// PDFs written into import/ by this run
+    pub fetched: usize,
+    /// a move commit went in (and none failed)
+    pub moved: bool,
+    /// the last destination's `owner/name` (the Forbidden toast names it)
+    pub repo: String,
+}
+
+// ---- pure parts ----
+
+fn num_u64(text: &[u8], t: &JsonTok) -> Option<u64> {
+    if t.type_ != JsonType::Number {
+        return None;
+    }
+    std::str::from_utf8(&text[t.start as usize..t.end as usize]).ok()?.parse().ok()
+}
+
+/// The blobs of a `git/trees/{sha}?recursive=1` answer and its `truncated` flag. None: not such an answer.
+pub fn fetch_parse_tree(body: &[u8]) -> Option<(Vec<TreeBlob>, bool)> {
+    let (toks, n) = parse_json(body)?;
+    let toks = &toks[..n.max(0) as usize];
+    let (arr, at) = jtok(body, toks, 0, "tree")?;
+    if at.type_ != JsonType::Array {
+        return None;
+    }
+    let truncated = jtok(body, toks, 0, "truncated").is_some_and(|(_, t)| t.type_ == JsonType::True);
+    let mut out = Vec::new();
+    let mut it = arr + 1;
+    for _ in 0..at.size {
+        if it < 0 || it as usize >= toks.len() {
+            break;
+        }
+        let item = it;
+        it = toks[it as usize].next;
+        if toks[item as usize].type_ != JsonType::Object {
+            continue;
+        }
+        if jstr(body, toks, item, "type", 16).as_deref() != Some("blob") {
+            continue;
+        }
+        let (Some(path), Some(sha)) = (jstr(body, toks, item, "path", 4096), jstr(body, toks, item, "sha", 128)) else { continue };
+        let mode = jstr(body, toks, item, "mode", 16).unwrap_or_else(|| "100644".into());
+        let size = jtok(body, toks, item, "size").and_then(|(_, t)| num_u64(body, t)).unwrap_or(u64::MAX);
+        out.push(TreeBlob { path, sha, size, mode });
+    }
+    Some((out, truncated))
+}
+
+fn is_pdf(name: &str) -> bool {
+    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".pdf")
+}
+
+fn safe(s: &str, cap: usize) -> String {
+    let mut o = String::new();
+    export_safe_name(s, &mut o, cap);
+    o
+}
+
+/// Where a file at `rel` (its path under the fetch folder) goes: the Library folder of its first folder
+/// (deeper ones flatten to it; "" for a file directly in the fetch folder) and a safe file name.
+pub fn fetch_map(rel: &str) -> (String, String) {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let last = segs.last().copied().unwrap_or("");
+    let mut folder = if segs.len() > 1 { safe(segs[0], FOLDER_CAP) } else { String::new() };
+    // (import/done is the import scan's own: never a Library folder)
+    if folder.eq_ignore_ascii_case("done") {
+        folder.push('_');
+    }
+    let (stem, ext) = if is_pdf(last) { last.split_at(last.len() - 4) } else { (last, ".pdf") };
+    let name = format!("{}{ext}", safe(stem, NAME_CAP - 4));
+    (folder, name)
+}
+
+/// The path a fetched file moves to: `<prefix>done/<its path under prefix>`.
+pub fn fetch_done_path(prefix: &str, path: &str) -> String {
+    format!("{prefix}done/{}", path.strip_prefix(prefix).unwrap_or(path))
+}
+
+/// The PDFs to fetch under `prefix` (not under its done/, at most 50 MB, blobs not in `fetched`), and the
+/// ones fetched before that still sit there (their move to done/ is due again).
+pub fn fetch_pick(blobs: &[TreeBlob], prefix: &str, fetched: &[String]) -> (Vec<FetchPick>, Vec<TreeBlob>) {
+    let (mut picks, mut left) = (Vec::new(), Vec::new());
+    for b in blobs {
+        let Some(rel) = b.path.strip_prefix(prefix) else { continue };
+        let first = rel.split('/').next().unwrap_or("");
+        if rel.contains('/') && first.eq_ignore_ascii_case("done") {
+            continue;
+        }
+        if !is_pdf(rel.rsplit('/').next().unwrap_or("")) {
+            continue;
+        }
+        if fetched.contains(&b.sha) {
+            left.push(b.clone());
+            continue;
+        }
+        if b.size > SEND_MAX_PDF_BYTES {
+            qlog!("fetch: %s is too large, skipped", b.path.as_str());
+            continue;
+        }
+        let (folder, name) = fetch_map(rel);
+        picks.push(FetchPick { blob: b.clone(), folder, name });
+    }
+    (picks, left)
+}
+
+/// The `POST git/trees` body that moves `moves` (paths under `prefix`) to `<prefix>done/`.
+pub fn fetch_move_tree_json(base_tree: &str, prefix: &str, moves: &[TreeBlob]) -> String {
+    let mut entries = Vec::new();
+    for m in moves {
+        let mode = json_quote(&m.mode);
+        entries.push(format!("{{\"path\":{},\"mode\":{mode},\"type\":\"blob\",\"sha\":null}}", json_quote(&m.path)));
+        entries.push(format!("{{\"path\":{},\"mode\":{mode},\"type\":\"blob\",\"sha\":{}}}", json_quote(&fetch_done_path(prefix, &m.path)), json_quote(&m.sha)));
+    }
+    format!("{{\"base_tree\":{},\"tree\":[{}]}}", json_quote(base_tree), entries.join(","))
+}
+
+/// Whether the automatic check is due: the Library in front, Wi-Fi connected, no fetch queued or running,
+/// and 15 minutes since the last (a clock that went back counts as due).
+pub fn fetch_due(now: i64, last: Option<i64>, library: bool, wifi: bool, busy: bool) -> bool {
+    library && wifi && !busy && last.is_none_or(|l| now < l || now - l >= FETCH_INTERVAL_S)
+}
+
+// ---- fetched.tsv ----
+
+/// The blob shas listed in `<send_dir>/fetched.tsv` (`repo \t path \t sha` lines; others ignored).
+pub fn fetched_load(send_dir: &Path) -> Vec<String> {
+    let Some(b) = read_file_max(&send_dir.join(FETCHED_FILE).to_string_lossy(), FETCHED_MAX) else { return Vec::new() };
+    String::from_utf8_lossy(&b)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f.len() == 3 && !f[2].is_empty()).then(|| f[2].to_string())
+        })
+        .collect()
+}
+
+/// Appends one line to fetched.tsv. 0 on success; a field with a tab or a line break is refused.
+pub fn fetched_append(send_dir: &Path, repo: &str, path: &str, sha: &str) -> i32 {
+    use std::io::Write;
+    if [repo, path, sha].iter().any(|f| f.is_empty() || f.contains(['\t', '\n', '\r'])) {
+        return -1;
+    }
+    if mkdir_p(&send_dir.to_string_lossy()) != 0 {
+        return -1;
+    }
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(send_dir.join(FETCHED_FILE));
+    match f.and_then(|mut f| f.write_all(format!("{repo}\t{path}\t{sha}\n").as_bytes()).and_then(|_| f.sync_all())) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+// ---- the job (forked child) ----
+
+fn token_ok(t: &str) -> bool {
+    !t.is_empty() && !t.chars().any(|c| c == '"' || c == '\\' || c.is_whitespace() || c.is_control())
+}
+
+fn branch_ok(b: &str) -> bool {
+    !b.is_empty() && !b.starts_with('/') && !b.contains("..") && !b.chars().any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+}
+
+fn sha_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// A path for a URL: each segment percent-encoded where it is not a plain character.
+fn url_path(p: &str) -> String {
+    let mut o = String::new();
+    for &c in p.as_bytes() {
+        if c.is_ascii_alphanumeric() || b"-._~/".contains(&c) {
+            o.push(c as char);
+        } else {
+            o.push_str(&format!("%{c:02X}"));
+        }
+    }
+    o
+}
+
+struct Net<'a> {
+    curl: &'a str,
+    token: &'a str,
+    auth: String,
+    work: &'a Path,
+    n: usize,
+    files: Vec<PathBuf>,
+}
+
+impl Drop for Net<'_> {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+impl Net<'_> {
+    fn scrub(&self, s: &str) -> String {
+        gh_scrub(s, self.token)
+    }
+
+    fn map(&self, e: NetError, lookup: bool) -> SendError {
+        match e {
+            NetError::NoNetwork | NetError::Timeout => SendError::Offline,
+            NetError::Http(401, _) => SendError::TokenRejected,
+            NetError::Http(403, _) => SendError::Forbidden,
+            NetError::Http(404, _) if lookup => SendError::NotFound,
+            NetError::Http(s, body) => {
+                let b = body.as_bytes();
+                let msg = parse_json(b).and_then(|(t, _)| jstr(b, &t, 0, "message", 512)).unwrap_or_default();
+                let line = msg.lines().next().unwrap_or("").to_string();
+                SendError::Other(self.scrub(&if line.is_empty() { format!("HTTP {s}") } else { line }))
+            }
+            NetError::Setup(m) => SendError::Other(self.scrub(&m)),
+        }
+    }
+
+    /// One call; the reply's body (at most `cap` bytes) or the mapped error. Raw (422 kept apart) for the ref update.
+    fn call_raw(&mut self, method: &str, path: &str, body: Option<&str>, cap: u64) -> Result<Vec<u8>, NetError> {
+        self.n += 1;
+        let resp = self.work.join(format!("resp-{}.json", self.n));
+        self.files.push(resp.clone());
+        let req = match body {
+            Some(text) => {
+                let p = self.work.join(format!("req-{}.json", self.n));
+                self.files.push(p.clone());
+                std::fs::write(&p, text).map_err(|e| NetError::Setup(format!("cannot write request: {e}")))?;
+                Some(p)
+            }
+            None => None,
+        };
+        let url = format!("{GH_API}{path}");
+        let call = CurlCall {
+            curl: self.curl,
+            url: &url,
+            method,
+            secret_header: Some(("Authorization", &self.auth)),
+            headers: vec!["Accept: application/vnd.github+json".into(), "X-GitHub-Api-Version: 2022-11-28".into()],
+            body_file: req.as_deref(),
+            out_file: &resp,
+            header_out_file: None,
+            work_dir: self.work,
+            timeout_s: 120,
+        };
+        let r = curl_run(&call);
+        qlog!("fetch: %s %s -> %s", method, path, if r.is_ok() { "ok" } else { "failed" });
+        r?;
+        let mut text = Vec::new();
+        if let Ok(f) = std::fs::File::open(&resp) {
+            let _ = f.take(cap).read_to_end(&mut text);
+        }
+        Ok(text)
+    }
+
+    fn call(&mut self, method: &str, path: &str, body: Option<&str>, lookup: bool) -> Result<Vec<u8>, SendError> {
+        self.call_raw(method, path, body, RESP_CAP).map_err(|e| self.map(e, lookup))
+    }
+
+    fn sha_in(&self, body: &[u8], outer: Option<&str>) -> Result<String, SendError> {
+        let bad = || SendError::Other("unexpected GitHub answer".into());
+        let (t, _) = parse_json(body).ok_or_else(bad)?;
+        let obj = match outer {
+            Some(k) => jtok(body, &t, 0, k).ok_or_else(bad)?.0,
+            None => 0,
+        };
+        jstr(body, &t, obj, "sha", 128).filter(|s| sha_ok(s)).ok_or_else(bad)
+    }
+
+    /// The branch's head commit and its tree.
+    fn head(&mut self, repo: &str, branch: &str) -> Result<(String, String), SendError> {
+        let r = self.call("GET", &format!("/repos/{repo}/git/ref/heads/{}", url_path(branch)), None, true)?;
+        let commit = self.sha_in(&r, Some("object"))?;
+        let r = self.call("GET", &format!("/repos/{repo}/git/commits/{commit}"), None, true)?;
+        let tree = self.sha_in(&r, Some("tree"))?;
+        Ok((commit, tree))
+    }
+
+    /// Downloads blob `p` into `dir`: a hidden temp file, then a rename to a name not taken. The final path.
+    fn download(&mut self, repo: &str, p: &FetchPick, dir: &Path) -> Result<PathBuf, SendError> {
+        if !sha_ok(&p.blob.sha) {
+            return Err(SendError::Other("bad blob sha".into()));
+        }
+        if mkdir_p(&dir.to_string_lossy()) != 0 {
+            return Err(SendError::Other("cannot make the import folder".into()));
+        }
+        // (a dot name: the import scan never lists it, so a half-written file is never taken)
+        let tmp = dir.join(format!(".ghfetch-{}.part", p.blob.sha));
+        let url = format!("{GH_API}/repos/{repo}/git/blobs/{}", p.blob.sha);
+        let call = CurlCall {
+            curl: self.curl,
+            url: &url,
+            method: "GET",
+            secret_header: Some(("Authorization", &self.auth)),
+            headers: vec!["Accept: application/vnd.github.raw".into(), "X-GitHub-Api-Version: 2022-11-28".into()],
+            body_file: None,
+            out_file: &tmp,
+            header_out_file: None,
+            work_dir: self.work,
+            timeout_s: (120 + p.blob.size / 50_000).min(1800) as u32,
+        };
+        let r = curl_run(&call);
+        qlog!("fetch: GET blob %s -> %s", p.blob.sha.as_str(), if r.is_ok() { "ok" } else { "failed" });
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(self.map(e, false));
+        }
+        let got = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if got != p.blob.size {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SendError::Other(format!("download of {} incomplete", p.name)));
+        }
+        let fin = unique_name(dir, &p.name);
+        if std::fs::rename(&tmp, &fin).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SendError::Other("cannot save the PDF".into()));
+        }
+        Ok(fin)
+    }
+
+    /// One commit moving `moves` to done/, retried on a ref that moved meanwhile.
+    fn move_commit(&mut self, d: &Destination, mut head: (String, String), moves: &[TreeBlob]) -> Result<(), SendError> {
+        let repo = &d.repo;
+        let n = moves.len();
+        let msg = format!("kindle: fetched {n} file{} \u{2192} {}done/", if n == 1 { "" } else { "s" }, d.fetch);
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                head = self.head(repo, &d.branch)?;
+            }
+            let (parent, base) = &head;
+            let r = self.call("POST", &format!("/repos/{repo}/git/trees"), Some(&fetch_move_tree_json(base, &d.fetch, moves)), false)?;
+            let tree = self.sha_in(&r, None)?;
+            let body = format!("{{\"message\":{},\"tree\":{},\"parents\":[{}]}}", json_quote(&msg), json_quote(&tree), json_quote(parent));
+            let r = self.call("POST", &format!("/repos/{repo}/git/commits"), Some(&body), false)?;
+            let commit = self.sha_in(&r, None)?;
+            let body = format!("{{\"sha\":{},\"force\":false}}", json_quote(&commit));
+            match self.call_raw("PATCH", &format!("/repos/{repo}/git/refs/heads/{}", url_path(&d.branch)), Some(&body), RESP_CAP) {
+                Ok(_) => return Ok(()),
+                Err(NetError::Http(422, _)) => continue,
+                Err(e) => return Err(self.map(e, false)),
+            }
+        }
+        Err(SendError::Conflict)
+    }
+}
+
+/// `dir/name`, or `dir/<stem> 2.pdf`, `… 3.pdf`, … when taken.
+fn unique_name(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = name.split_at(name.len().saturating_sub(4));
+    for i in 2..10_000 {
+        let p = dir.join(format!("{stem} {i}{ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem} {}{ext}", wall_time()))
+}
+
+// One destination: list, download the new PDFs, move them (and earlier leftovers) to done/.
+fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult) -> Result<(), SendError> {
+    if !branch_ok(&d.branch) {
+        return Err(SendError::Setup("bad branch name".into()));
+    }
+    let head = net.head(&d.repo, &d.branch)?;
+    let body = net.call_raw("GET", &format!("/repos/{}/git/trees/{}?recursive=1", d.repo, head.1), None, TREE_CAP).map_err(|e| net.map(e, true))?;
+    let Some((blobs, truncated)) = fetch_parse_tree(&body) else {
+        return Err(SendError::Other("unexpected GitHub answer".into()));
+    };
+    if truncated {
+        qlog!("fetch: %s's tree is truncated; some files may be missed", d.repo.as_str());
+    }
+    let (picks, mut moves) = fetch_pick(&blobs, &d.fetch, fetched);
+    let mut err = None;
+    let mut got = 0;
+    for p in &picks {
+        let dir = if p.folder.is_empty() { env.import_dir.clone() } else { env.import_dir.join(&p.folder) };
+        match net.download(&d.repo, p, &dir) {
+            Ok(fin) => {
+                qlog!("fetch: %s -> %s", p.blob.path.as_str(), fin.to_string_lossy().as_ref());
+                if fetched_append(&env.send_dir, &d.repo, &p.blob.path, &p.blob.sha) != 0 {
+                    qlog!("fetch: could not remember %s in fetched.tsv", p.blob.path.as_str());
+                }
+                fetched.push(p.blob.sha.clone());
+                moves.push(p.blob.clone());
+                got += 1;
+            }
+            Err(e) => {
+                qlog!("fetch: %s not fetched", p.blob.path.as_str());
+                let offline = e == SendError::Offline;
+                err.get_or_insert(e);
+                if offline {
+                    break;
+                }
+            }
+        }
+    }
+    res.fetched += got;
+    if !moves.is_empty() {
+        match net.move_commit(d, head, &moves) {
+            Ok(()) => res.moved = true,
+            Err(e) => {
+                qlog!("fetch: could not move %d file(s) to done/ in %s", moves.len() as i32, d.repo.as_str());
+                res.moved = false;
+                if got == 0 {
+                    err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    err.map_or(Ok(()), Err)
+}
+
+fn run_steps(env: &FetchEnv, res: &mut FetchResult, token: &mut String) -> Result<(), SendError> {
+    if env.curl.is_empty() {
+        return Err(SendError::Setup("GRIMOIRE_SEND_CURL not set".into()));
+    }
+    let dests: Vec<Destination> = send_load_destinations(&env.send_dir).into_iter().filter(|d| !d.fetch.is_empty()).collect();
+    if dests.is_empty() {
+        return Err(SendError::Setup("no destination has a fetch folder".into()));
+    }
+    *token = send_read_token(&env.send_dir)?;
+    if !token_ok(token) {
+        return Err(SendError::Setup("bad GitHub token".into()));
+    }
+    let work = env.send_dir.join(WORK_DIR);
+    if mkdir_p(&work.to_string_lossy()) != 0 {
+        return Err(SendError::Setup("cannot make the work folder".into()));
+    }
+    let mut net = Net { curl: &env.curl, token, auth: format!("Bearer {token}"), work: &work, n: 0, files: Vec::new() };
+    let mut fetched = fetched_load(&env.send_dir);
+    let mut first = None;
+    for d in &dests {
+        res.repo = d.repo.clone();
+        if let Err(e) = fetch_dest(env, d, &mut net, &mut fetched, res) {
+            first.get_or_insert(e);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+fn mode_ok(mode: &str) -> bool {
+    mode == "auto" || mode == "manual"
+}
+
+fn result_file(env: &FetchEnv, mode: &str) -> PathBuf {
+    env.send_dir.join("jobs").join(format!("fetch-{mode}.result"))
+}
+
+fn status_of(e: &Option<SendError>) -> &'static str {
+    match e {
+        None => "ok",
+        Some(SendError::Offline) => "offline",
+        Some(SendError::TokenRejected) => "token",
+        Some(SendError::Forbidden) => "forbidden",
+        Some(SendError::NotFound) => "notfound",
+        Some(SendError::Conflict) => "conflict",
+        Some(SendError::Setup(_)) => "setup",
+        Some(_) => "other",
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
+}
+
+/// Runs the fetch (in the child, or a test's process) and writes `jobs/fetch-<mode>.result`.
+pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
+    let mut res = FetchResult { error: None, fetched: 0, moved: false, repo: String::new() };
+    let mut token = String::new();
+    res.error = run_steps(env, &mut res, &mut token).err();
+    let scrub = |s: &str| if token.is_empty() { one_line(s) } else { one_line(&gh_scrub(s, &token)) };
+    if let Some(SendError::Setup(m) | SendError::Other(m)) = &mut res.error {
+        *m = scrub(m);
+    }
+    let detail = match &res.error {
+        Some(SendError::Setup(m) | SendError::Other(m)) => m.clone(),
+        _ => String::new(),
+    };
+    let status = status_of(&res.error);
+    qlog!("fetch: %d fetched, %s", res.fetched as i32, status);
+    if mode_ok(mode) {
+        let text = format!(
+            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\ndetail = {}\n",
+            res.fetched,
+            if res.moved { "yes" } else { "no" },
+            one_line(&res.repo),
+            detail
+        );
+        let p = result_file(env, mode);
+        let ok = p.parent().is_some_and(|d| mkdir_p(&d.to_string_lossy()) == 0) && write_file_atomic(&p.to_string_lossy(), text.as_bytes()) == 0;
+        if !ok {
+            qlog!("fetch: cannot write the result");
+        }
+    }
+    res
+}
+
+/// The finished fetch's result (`mode`: "auto" or "manual"), read and deleted.
+pub fn fetch_take_result(env: &FetchEnv, mode: &str) -> Option<FetchResult> {
+    if !mode_ok(mode) {
+        return None;
+    }
+    let p = result_file(env, mode);
+    let bytes = read_file_max(&p.to_string_lossy(), 1 << 16);
+    let _ = std::fs::remove_file(&p);
+    let text = String::from_utf8_lossy(&bytes?).into_owned();
+    let kv: Vec<(String, String)> = text.lines().filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
+    let get = |k: &str| kv.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let detail = get("detail");
+    let error = match get("status").as_str() {
+        "ok" => None,
+        "offline" => Some(SendError::Offline),
+        "token" => Some(SendError::TokenRejected),
+        "forbidden" => Some(SendError::Forbidden),
+        "notfound" => Some(SendError::NotFound),
+        "conflict" => Some(SendError::Conflict),
+        "setup" => Some(SendError::Setup(detail)),
+        _ => Some(SendError::Other(detail)),
+    };
+    Some(FetchResult { error, fetched: get("fetched").parse().unwrap_or(0), moved: get("moved") == "yes", repo: get("repo") })
+}
+
+/// The toast for a finished fetch, if any: an automatic one speaks only when it brought something.
+pub fn fetch_result_message(r: &FetchResult, manual: bool) -> Option<String> {
+    if r.fetched > 0 {
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): PDFs were downloaded from the GitHub repo into the Library; %d is how many.
+        return Some(cformat!(ng_("Fetched %d PDF from GitHub", "Fetched %d PDFs from GitHub", r.fetched as i64), r.fetched as i32));
+    }
+    if !manual {
+        return None;
+    }
+    let mut msg = String::new();
+    match &r.error {
+        // TRANSLATORS: a toast: Fetch from GitHub found no new PDFs in the repo.
+        None => csnprintf!(&mut msg, 256, tr("Nothing new on GitHub")),
+        // TRANSLATORS: a toast: fetching PDFs from GitHub failed because the Kindle is offline.
+        Some(SendError::Offline) => csnprintf!(&mut msg, 256, tr("Fetch failed: no Wi-Fi or GitHub unreachable")),
+        // TRANSLATORS: a toast: GitHub refused the access token in send/github_token.
+        Some(SendError::TokenRejected) => csnprintf!(&mut msg, 256, tr("Fetch failed: GitHub rejected the token (expired?)")),
+        // TRANSLATORS: a toast: the token has no access to the repo; %s is the GitHub repo (owner/name).
+        Some(SendError::Forbidden) => csnprintf!(&mut msg, 256, tr("Fetch failed: the token can't read %s"), r.repo.as_str()),
+        // TRANSLATORS: a toast: the GitHub repo or branch in send/destinations.ini does not exist.
+        Some(SendError::NotFound) => csnprintf!(&mut msg, 256, tr("Fetch failed: repo or branch not found")),
+        // TRANSLATORS: a toast: someone else changed the GitHub repo while fetched files were being moved to done/.
+        Some(SendError::Conflict) => csnprintf!(&mut msg, 256, tr("Fetch failed: the repo changed, try again")),
+        // TRANSLATORS: a toast: fetching from GitHub failed; %s is a short English reason (from the setup or GitHub).
+        Some(SendError::Setup(m) | SendError::Other(m)) => csnprintf!(&mut msg, 256, tr("Fetch failed: %s"), m.as_str()),
+        // TRANSLATORS: a toast: fetching from GitHub ended without saying how; grimoire.log (a file name) has the reason.
+        Some(_) => csnprintf!(&mut msg, 256, tr("Fetch failed: see grimoire.log")),
+    };
+    Some(msg)
+}
+
+/// Whether some destination in `<send_dir>/destinations.ini` has a `fetch` folder (the menu row shows then).
+pub fn fetch_offered(send_dir: &Path) -> bool {
+    send_read_destinations(send_dir).0.iter().any(|d| !d.fetch.is_empty())
+}
+
+/// The send dir and curl (send_env) and `<store_root()>/import`.
+pub fn fetch_env() -> FetchEnv {
+    let s = crate::send_job::send_env();
+    FetchEnv { send_dir: s.send_dir, curl: s.curl, import_dir: PathBuf::from(store_root()).join("import") }
+}
+
+/// Queues the fetch job (id "manual" or "auto", path the send dir); a result left from an earlier one goes.
+pub fn fetch_queue(env: &FetchEnv, manual: bool) -> bool {
+    let mode = if manual { "manual" } else { "auto" };
+    if !bg_pending(BgKind::GithubFetch, mode) {
+        let _ = std::fs::remove_file(result_file(env, mode));
+    }
+    let dir = env.send_dir.to_string_lossy().into_owned();
+    bg_queue(BgKind::GithubFetch, Some(mode), Some(&dir), 0.0, true);
+    true
+}
+
+/// The bgjob entry (run_job, in the forked child): 0 fetched without error, 1 not.
+pub fn fetch_job_run(mode: &str, send_dir: &str) -> i32 {
+    let s = crate::send_job::send_env();
+    let env = FetchEnv { send_dir: PathBuf::from(send_dir), curl: s.curl, import_dir: PathBuf::from(store_root()).join("import") };
+    if fetch_run(&env, mode).error.is_none() {
+        0
+    } else {
+        1
+    }
+}
+
+// ---- the UI side ----
+
+thread_local! {
+    /// The last automatic check (unix seconds): None not read yet from send/fetch.ini, Some(None) never.
+    static LAST_CHECK: Cell<Option<Option<i64>>> = const { Cell::new(None) };
+}
+
+fn last_check(send_dir: &Path) -> Option<i64> {
+    if let Some(v) = LAST_CHECK.with(|c| c.get()) {
+        return v;
+    }
+    let v = read_file_max(&send_dir.join(FETCH_STATE_FILE).to_string_lossy(), 4096).and_then(|b| {
+        String::from_utf8_lossy(&b).lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "last_check").and_then(|(_, v)| v.trim().parse().ok()))
+    });
+    LAST_CHECK.with(|c| c.set(Some(v)));
+    v
+}
+
+fn set_last_check(send_dir: &Path, now: i64) {
+    LAST_CHECK.with(|c| c.set(Some(Some(now))));
+    if send_dir.is_dir() {
+        let _ = write_file_atomic(&send_dir.join(FETCH_STATE_FILE).to_string_lossy(), format!("last_check = {now}\n").as_bytes());
+    }
+}
+
+thread_local! {
+    static SEND_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The main loop's tick: queues the automatic fetch when it is due (fetch_due).
+pub fn github_fetch_tick(a: &mut App) {
+    let library = a.scr == ScreenId::Library && !a.asleep;
+    if !library {
+        return;
+    }
+    let wifi = wifi_status().and_then(|s| s.connected) == Some(true);
+    if !wifi {
+        return;
+    }
+    let send_dir = SEND_DIR.with(|s| s.borrow_mut().get_or_insert_with(|| crate::send_job::send_env().send_dir).clone());
+    let now = wall_time();
+    if !fetch_due(now, last_check(&send_dir), library, wifi, bg_kind_count(BgKind::GithubFetch) > 0) {
+        return;
+    }
+    // (stamped before the config is read: destinations.ini is looked at once every 15 minutes at most)
+    set_last_check(&send_dir, now);
+    let env = fetch_env();
+    if env.curl.is_empty() || !fetch_offered(&env.send_dir) {
+        return;
+    }
+    qlog!("fetch: automatic check");
+    fetch_queue(&env, false);
+}
+
+/// The Library's "Fetch from GitHub" row: the fetch now, and a static notice until its toast.
+pub fn fetch_manual(a: &mut App) {
+    let env = fetch_env();
+    set_last_check(&env.send_dir, wall_time());
+    fetch_queue(&env, true);
+    // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Grimoire looks for new PDFs in the GitHub repo.
+    app_toast(a, tr("Checking GitHub..."), 4000);
+}
+
+/// poll_jobs's end of a fetch: a toast, and the import scan looks at once when PDFs came.
+pub fn fetch_job_finished(a: &mut App, mode: &str) {
+    let manual = mode == "manual";
+    let r = fetch_take_result(&fetch_env(), mode);
+    if r.as_ref().is_some_and(|r| r.fetched > 0) {
+        crate::pdfimport::rescan_soon();
+    }
+    let msg = match &r {
+        Some(r) => fetch_result_message(r, manual),
+        None if manual => Some(tr("Fetch failed: see grimoire.log").to_string()),
+        None => None,
+    };
+    if let Some(m) = msg {
+        app_toast(a, &m, 6000);
+    }
+}

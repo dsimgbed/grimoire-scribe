@@ -7653,12 +7653,14 @@ fn draw_popup_menu(a: &mut App, title: &str, anchor: Rect, rows: &[MenuRow]) -> 
 /// The + button's popup: the three things a new notebook, a new folder and Share start.
 fn draw_add(a: &mut App) {
     let (aw, ah) = (a.w, a.h);
-    let rows = [
+    let mut rows = vec![
         menu_row(IconKind::Plus, tr("New notebook"), H_ADD_ACTION, 0, ButtonStyle::Plain),
         menu_row(IconKind::FolderPlus, tr("New folder"), H_ADD_ACTION, 1, ButtonStyle::Plain),
         menu_row(IconKind::Share, tr("Import over Wi-Fi"), H_ADD_ACTION, 2, ButtonStyle::Plain),
         menu_row(IconKind::Close, tr("Cancel"), H_CANCEL, 0, ButtonStyle::Plain),
     ];
+    // TRANSLATORS: the + menu (1470 px at 44 px in bold): downloads new PDFs from the GitHub repo into the Library. // fork: Two-way GitHub
+    if crate::github_fetch::fetch_offered(&crate::send_job::send_env().send_dir) { rows.insert(3, menu_row(IconKind::Download, tr("Fetch from GitHub"), H_ADD_ACTION, 3, ButtonStyle::Plain)); } // fork: Two-way GitHub
     draw_popup_menu(a, tr("Create"), fab_rect(aw, ah), &rows);
 }
 
@@ -9328,6 +9330,7 @@ fn act(a: &mut App, h: &Hit) {
                 0 => act(a, &Hit { id: H_NEW, ..Default::default() }),
                 1 => act(a, &Hit { id: H_NEWFOLDER, ..Default::default() }),
                 2 => share_open(a),
+                3 => crate::github_fetch::fetch_manual(a), // fork: Two-way GitHub
                 _ => {}
             }
         }
@@ -12623,7 +12626,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             if hit.id == H_UPD_PKG { name.push_str(&hit.arg.to_string()); }
             if hit.id == H_FILTER { name.push_str(["all", "notebooks", "folders"].get(hit.arg as usize).copied().unwrap_or("")); }
             if hit.id == H_SORT_PICK { name.push_str(["name-az", "name-za", "newest", "oldest"].get(hit.arg as usize).copied().unwrap_or("")); }
-            if hit.id == H_ADD_ACTION { name.push_str(["new-notebook", "new-folder", "share"].get(hit.arg as usize).copied().unwrap_or("")); }
+            if hit.id == H_ADD_ACTION { name.push_str(["new-notebook", "new-folder", "share", "github-fetch"].get(hit.arg as usize).copied().unwrap_or("")); }
             if hit.id == H_APP {
                 if hit.arg >= H_APP_PKG_BASE {
                     if let Some(it) = crate::apppkg::app_package_list().get((hit.arg - H_APP_PKG_BASE) as usize) {

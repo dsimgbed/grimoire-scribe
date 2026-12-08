@@ -74,6 +74,8 @@ pub enum BgKind {
     AiQuery = 15, // fork: Ask (12 to 14 are upstream's 2.3 and Send's)
     /// id: the notebook, path: the AI dir; "Book digest" (digest_job.rs) builds missing chapter entries in the child. Ends 0 (done) or 1.
     Digest = 16, // fork: Digest
+    /// id: "auto" or "manual", path: the send dir; "Two-way GitHub" (github_fetch.rs) fetches new PDFs into import/. Ends 0 or 1.
+    GithubFetch = 17, // fork: Two-way GitHub
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -449,7 +451,7 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 17] = [ // fork: Digest (one more than upstream's 16)
+const K_KIND_NAMES: [&str; 18] = [ // fork: Digest, Two-way GitHub (two more than upstream's 16)
     "export",
     "compaction",
     "template",
@@ -467,6 +469,7 @@ const K_KIND_NAMES: [&str; 17] = [ // fork: Digest (one more than upstream's 16)
     "send", // fork: Send to GitHub
     "ask", // fork: Ask
     "digest", // fork: Digest
+    "github fetch", // fork: Two-way GitHub
 ];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
@@ -587,6 +590,7 @@ fn run_job(j: &Job) -> i32 {
         BgKind::SendGithub => crate::send_job::send_job_run(j.id.as_str(), j.dir.as_str()), // fork: Send to GitHub
         BgKind::AiQuery => crate::ai_job::ai_job_run(j.id.as_str(), j.dir.as_str()), // fork: Ask
         BgKind::Digest => crate::digest_job::digest_job_run(j.id.as_str(), j.dir.as_str()), // fork: Digest
+        BgKind::GithubFetch => crate::github_fetch::fetch_job_run(j.id.as_str(), j.dir.as_str()), // fork: Two-way GitHub
     }
 }
 
