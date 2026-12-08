@@ -1,0 +1,108 @@
+//! Vocabulary cards: the review screen's session (vocab_review.rs): due cards, Reveal, Knew it / Missed, the
+//! repeat of a missed card, the end line, and the drawn controls' sizes.
+
+mod testlib;
+use grimoire::prelude::*;
+use grimoire::vocab_deck::*;
+use grimoire::vocab_review::*;
+use std::path::PathBuf;
+use testlib::*;
+
+fn card(word: &str) -> NewCard {
+    NewCard { word: word.into(), lemma: word.into(), pos: "noun".into(), sense: "a sense".into(), example: "An example.".into(), translation: String::new(), lang: "en".into(), nb_id: "nb1".into(), page_id: 4 }
+}
+
+fn deck_dir(tag: &str, words: &[&str], due: i64) -> PathBuf {
+    let d = PathBuf::from(tl_tmp()).join(format!("vocab-review-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut deck = Deck::default();
+    for w in words {
+        deck_add(&mut deck, card(w), due);
+    }
+    deck_save(&d, &deck).unwrap();
+    d
+}
+
+fn session_grades_and_repeats() {
+    let dir = deck_dir("session", &["a", "b", "c"], 100);
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir.clone(), 100);
+    check!(r.open && r.queue.len() == 3 && review_current(&r).map(|c| c.word.as_str()) == Some("a"));
+    check!(review_probe(&r, "revealed").as_deref() == Some("no"));
+    check!(review_act(&mut r, 2) == VrResult::Changed && r.revealed);
+    // Knew it: a is due tomorrow, saved at once
+    review_answer(&mut r, true);
+    check!(!r.revealed && r.reviewed == 1 && deck_load(&dir).cards[0].due_day == 101);
+    // Missed: b comes back at the end, graded once only
+    review_answer(&mut r, false);
+    check!(r.queue.iter().map(|id| r.deck.cards.iter().find(|c| c.id == *id).unwrap().word.clone()).collect::<Vec<_>>() == vec!["c", "b"]);
+    check!(deck_load(&dir).cards[1].lapses == 1 && deck_load(&dir).cards[1].due_day == 101);
+    review_answer(&mut r, true); // c
+    review_answer(&mut r, false); // b again: not graded again, back in the queue
+    check!(deck_load(&dir).cards[1].lapses == 1 && r.reviewed == 3 && r.queue.len() == 1);
+    review_answer(&mut r, true); // b, finally known: still due tomorrow
+    check!(review_done(&r) && deck_load(&dir).cards[1].due_day == 101 && deck_load(&dir).cards[1].reps == 1);
+    check!(review_summary(&r) == "Done · 3 reviewed, 1 to repeat");
+    check!(review_act(&mut r, 1) == VrResult::Close && !r.open);
+}
+
+fn session_takes_thirty_at_most() {
+    let words: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+    let refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
+    let dir = deck_dir("many", &refs, 10);
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir.clone(), 9);
+    check!(review_done(&r));
+    review_start(&mut r, dir.clone(), 10);
+    check!(r.queue.len() == SESSION_MAX);
+    check!(vocab_due_now(&dir, 10) == 40);
+    check!(vocab_launcher_label(0) == "Vocab" && vocab_launcher_label(7) == "Vocab · 7");
+}
+
+fn source_opens_the_page() {
+    let dir = deck_dir("source", &["a"], 1);
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir, 1);
+    check!(review_act(&mut r, 5) == VrResult::OpenSource("nb1".into(), 4));
+    check!(!r.open);
+}
+
+fn controls_are_finger_sized() {
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let dir = deck_dir("draw", &["کتاب", "b"], 1);
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir, 1);
+    let min = mm_to_px(9.0, 300.0) as i32;
+    for revealed in [false, true] {
+        r.revealed = revealed;
+        check!(review_draw(&mut r, &mut a) == Rect::new(0, 0, 1860, 2480));
+        let rects = review_hit_rects(&r);
+        check!(rects.len() == if revealed { 4 } else { 2 });
+        for (i, x) in rects.iter().enumerate() {
+            check!(x.w >= min && x.h >= min && x.x >= 0 && x.y >= 0 && x.x + x.w <= 1860 && x.y + x.h <= 2480);
+            for y in &rects[i + 1..] {
+                check!(rect_is_empty(rect_intersect(*x, *y)));
+            }
+        }
+        // named for the headless runner
+        check!(review_control_point(&r, if revealed { "knew" } else { "reveal" }).is_some());
+    }
+    // the end screen: the summary and one Close
+    r.queue.clear();
+    review_draw(&mut r, &mut a);
+    check!(review_hit_rects(&r).len() == 2);
+}
+
+#[test]
+fn test_vocab_review() {
+    run!(session_grades_and_repeats);
+    run!(session_takes_thirty_at_most);
+    run!(source_opens_the_page);
+    run!(controls_are_finger_sized);
+    done();
+}
