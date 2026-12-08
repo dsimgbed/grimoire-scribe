@@ -9,8 +9,8 @@
 use crate::ai_answers::{hex_decode, hex_encode};
 use std::path::{Path, PathBuf};
 
-pub const DECK_FILE: &str = "deck.ini";
-pub const INBOX_DIR: &str = "inbox";
+pub const VOCAB_DECK_FILE: &str = "deck.ini";
+pub const VOCAB_INBOX_DIR: &str = "inbox";
 const DECK_MAX: usize = 8 << 20;
 const INBOX_MAX: usize = 1 << 20;
 const FIELDS: usize = 16;
@@ -146,13 +146,13 @@ pub fn deck_text(d: &Deck) -> String {
 
 /// The deck in `dir` (empty when there is none or it cannot be read).
 pub fn deck_load(dir: &Path) -> Deck {
-    crate::util::read_file_max(&dir.join(DECK_FILE).to_string_lossy(), DECK_MAX).map(|b| deck_parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
+    crate::util::read_file_max(&dir.join(VOCAB_DECK_FILE).to_string_lossy(), DECK_MAX).map(|b| deck_parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
 }
 
 /// Writes `d` to `dir` atomically (the old deck stays whole if the write fails).
 pub fn deck_save(dir: &Path, d: &Deck) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("vocab: cannot make {}: {e}", dir.display()))?;
-    if crate::util::write_file_atomic(&dir.join(DECK_FILE).to_string_lossy(), deck_text(d).as_bytes()) != 0 {
+    if crate::util::write_file_atomic(&dir.join(VOCAB_DECK_FILE).to_string_lossy(), deck_text(d).as_bytes()) != 0 {
         return Err("vocab: cannot write the deck".into());
     }
     Ok(())
@@ -233,7 +233,7 @@ pub fn inbox_write(dir: &Path, nb_id: &str, now: i64, cards: &[NewCard]) -> Resu
     if !safe_id(nb_id) {
         return Err("vocab: bad notebook id".into());
     }
-    let inbox = dir.join(INBOX_DIR);
+    let inbox = dir.join(VOCAB_INBOX_DIR);
     std::fs::create_dir_all(&inbox).map_err(|e| format!("vocab: cannot make the inbox: {e}"))?;
     let d = Deck {
         cards: cards
@@ -266,7 +266,7 @@ pub fn inbox_write(dir: &Path, nb_id: &str, now: i64, cards: &[NewCard]) -> Resu
 /// many cards that added. The deck is saved before the inbox files go, so a failed save loses nothing.
 pub fn deck_load_merged(dir: &Path, today: i64) -> (Deck, usize) {
     let mut d = deck_load(dir);
-    let Ok(rd) = std::fs::read_dir(dir.join(INBOX_DIR)) else { return (d, 0) };
+    let Ok(rd) = std::fs::read_dir(dir.join(VOCAB_INBOX_DIR)) else { return (d, 0) };
     let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ini")).collect();
     if files.is_empty() {
         return (d, 0);
