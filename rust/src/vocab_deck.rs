@@ -263,26 +263,38 @@ pub fn inbox_write(dir: &Path, nb_id: &str, now: i64, cards: &[NewCard]) -> Resu
 }
 
 /// The deck in `dir` with every inbox file folded in as new cards due `today` (duplicates dropped), and how
-/// many cards that added. The deck is saved before the inbox files go, so a failed save loses nothing.
+/// many cards that added; a graded quiz's `.grades` file grades its cards (Knew it / Missed). The deck is saved before the inbox files go, so a failed save loses nothing.
 pub fn deck_load_merged(dir: &Path, today: i64) -> (Deck, usize) {
     let mut d = deck_load(dir);
     let Ok(rd) = std::fs::read_dir(dir.join(VOCAB_INBOX_DIR)) else { return (d, 0) };
-    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ini")).collect();
+    let is_inbox = |p: &PathBuf| p.extension().is_some_and(|x| x == "ini" || x == "grades");
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(is_inbox).collect();
     if files.is_empty() {
         return (d, 0);
     }
     files.sort();
-    let mut added = 0;
+    let (mut added, mut graded) = (0, 0);
     for f in &files {
         let Some(b) = crate::util::read_file_max(&f.to_string_lossy(), INBOX_MAX) else { continue };
-        for c in deck_parse(&String::from_utf8_lossy(&b)).cards {
+        let text = String::from_utf8_lossy(&b);
+        if f.extension().is_some_and(|x| x == "grades") {
+            // a graded quiz (vocab_quiz.rs): `grade=<card id>,<1 knew | 0 missed>` per line
+            for (id, knew) in text.lines().filter_map(|l| l.trim().strip_prefix("grade=")?.split_once(',')).filter_map(|(i, k)| Some((i.trim().parse::<u32>().ok()?, k.trim() == "1"))) {
+                if let Some(c) = d.cards.iter_mut().find(|c| c.id == id) {
+                    grade(c, knew, today);
+                    graded += 1;
+                }
+            }
+            continue;
+        }
+        for c in deck_parse(&text).cards {
             let n = NewCard { word: c.word, lemma: c.lemma, pos: c.pos, sense: c.sense, example: c.example, translation: c.translation, lang: c.lang, nb_id: c.nb_id, page_id: c.page_id };
             if deck_add(&mut d, n, today) {
                 added += 1;
             }
         }
     }
-    if added == 0 || deck_save(dir, &d).is_ok() {
+    if added + graded == 0 || deck_save(dir, &d).is_ok() {
         for f in &files {
             let _ = std::fs::remove_file(f);
         }

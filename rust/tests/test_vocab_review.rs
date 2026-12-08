@@ -82,7 +82,7 @@ fn controls_are_finger_sized() {
         r.revealed = revealed;
         check!(review_draw(&mut r, &mut a) == Rect::new(0, 0, 1860, 2480));
         let rects = review_hit_rects(&r);
-        check!(rects.len() == if revealed { 4 } else { 2 });
+        check!(rects.len() == if revealed { 5 } else { 3 });
         for (i, x) in rects.iter().enumerate() {
             check!(x.w >= min && x.h >= min && x.x >= 0 && x.y >= 0 && x.x + x.w <= 1860 && x.y + x.h <= 2480);
             for y in &rects[i + 1..] {
@@ -90,12 +90,39 @@ fn controls_are_finger_sized() {
             }
         }
         // named for the headless runner
-        check!(review_control_point(&r, if revealed { "knew" } else { "reveal" }).is_some());
+        check!(review_control_point(&r, if revealed { "knew" } else { "reveal" }).is_some() && review_control_point(&r, "quiz").is_some());
     }
     // the end screen: the summary and one Close
     r.queue.clear();
     review_draw(&mut r, &mut a);
-    check!(review_hit_rects(&r).len() == 2);
+    check!(review_hit_rects(&r).len() == 3);
+    check!(review_act(&mut r, 6) == VrResult::Quiz);
+}
+
+fn due_count_is_cached() {
+    let dir = deck_dir("cache", &["a", "b"], 5);
+    vocab_due_invalidate();
+    check!(vocab_due_cached(&dir, 5) == 2);
+    // a deck changed behind the cache's back within the same second (same mtime) is not read again...
+    let mtime = std::fs::metadata(dir.join(VOCAB_DECK_FILE)).unwrap().modified().unwrap();
+    let mut d = deck_load(&dir);
+    grade(&mut d.cards[0], true, 5);
+    deck_save(&dir, &d).unwrap();
+    std::fs::File::options().write(true).open(dir.join(VOCAB_DECK_FILE)).unwrap().set_modified(mtime).unwrap();
+    check!(vocab_due_cached(&dir, 5) == 2);
+    // ...until a review says so, or the mtime moves, or the day turns
+    vocab_due_invalidate();
+    check!(vocab_due_cached(&dir, 5) == 1);
+    check!(vocab_due_cached(&dir, 6) == 2);
+    let t = mtime + std::time::Duration::from_secs(5);
+    let mut d = deck_load(&dir);
+    grade(&mut d.cards[1], true, 6);
+    deck_save(&dir, &d).unwrap();
+    std::fs::File::options().write(true).open(dir.join(VOCAB_DECK_FILE)).unwrap().set_modified(t).unwrap();
+    check!(vocab_due_cached(&dir, 6) == 1);
+    // a new inbox file is seen (the inbox dir's mtime moves)
+    inbox_write(&dir, "nb1", 1, &[card("c")]).unwrap();
+    check!(vocab_due_cached(&dir, 6) == 2);
 }
 
 #[test]
@@ -104,5 +131,6 @@ fn test_vocab_review() {
     run!(session_takes_thirty_at_most);
     run!(source_opens_the_page);
     run!(controls_are_finger_sized);
+    run!(due_count_is_cached);
     done();
 }

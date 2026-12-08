@@ -518,7 +518,8 @@ fn act_confirm(s: &mut AskSheet, id: i32) -> AskResult {
                 return AskResult::Changed;
             };
             my_preset_delete(&s.ai_dir, &own);
-            let (presets, _, _) = ai_load_or_init(&s.ai_dir);
+            let (mut presets, _, _) = ai_load_or_init(&s.ai_dir);
+            crate::vocab_quiz::quiz_presets(&mut presets, s.nb.id.as_str()); // fork: Vocab
             if presets.iter().any(|q| q.id == own) {
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold): a preset could not be deleted because the file could not be written (the storage may be full).
                 return AskResult::Toast(tr("Could not delete the preset").to_string());
@@ -907,7 +908,8 @@ pub fn ask_sheet_setup(s: &mut AskSheet, env: &AiEnv, nb: &NotebookInfo, at: i32
 /// `ask_sheet_open_box` with its inputs given, and no layout. Where the page `at` has a prompt box not yet asked,
 /// the Handwritten query is the one chosen.
 pub fn ask_sheet_setup_box(s: &mut AskSheet, env: &AiEnv, nb: &NotebookInfo, at: i32, now: i64, dpi: f32, box_id: u32) {
-    let (presets, settings, warns) = ai_load_or_init(&env.ai_dir);
+    let (mut presets, settings, warns) = ai_load_or_init(&env.ai_dir);
+    crate::vocab_quiz::quiz_presets(&mut presets, nb.id.as_str()); // fork: Vocab — Grade quiz in a quiz notebook only
     for w in &warns {
         qlog!("ask: %s", w.as_str());
     }

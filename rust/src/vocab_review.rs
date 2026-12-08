@@ -20,7 +20,8 @@ const VR_REVEAL: i32 = 2;
 const VR_KNEW: i32 = 3;
 const VR_MISSED: i32 = 4;
 const VR_SOURCE: i32 = 5;
-const VR_NAMES: [(i32, &str); 5] = [(VR_CLOSE, "close"), (VR_REVEAL, "reveal"), (VR_KNEW, "knew"), (VR_MISSED, "missed"), (VR_SOURCE, "source")];
+const VR_QUIZ: i32 = 6;
+const VR_NAMES: [(i32, &str); 6] = [(VR_CLOSE, "close"), (VR_REVEAL, "reveal"), (VR_KNEW, "knew"), (VR_MISSED, "missed"), (VR_SOURCE, "source"), (VR_QUIZ, "quiz")];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VrResult {
@@ -30,6 +31,8 @@ pub enum VrResult {
     Close,
     /// open this notebook at this page (the card's source)
     OpenSource(String, u32),
+    /// make a quiz notebook of the due words (`vocab_quiz_make`)
+    Quiz,
 }
 
 #[derive(Debug, Default)]
@@ -68,11 +71,49 @@ pub fn vocab_launcher_label(due: usize) -> String {
     }
 }
 
+/// What the launcher's count was worked out from: the deck dir, deck.ini's and inbox/'s mtimes, the day.
+type DueKey = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, i64);
+
+thread_local! {
+    static DUE_CACHE: std::cell::RefCell<Option<(DueKey, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn due_key(dir: &std::path::Path, today: i64) -> DueKey {
+    let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (dir.to_path_buf(), mtime(dir.join(VOCAB_DECK_FILE)), mtime(dir.join(VOCAB_INBOX_DIR)), today)
+}
+
+/// The due count in `dir` on `today`, worked out again only when deck.ini or inbox/ changed (their mtimes),
+/// the day turned, or `vocab_due_invalidate` was called (after a review); else two stats and no read.
+pub fn vocab_due_cached(dir: &std::path::Path, today: i64) -> usize {
+    let key = due_key(dir, today);
+    if let Some(n) = DUE_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, n)| *n)) {
+        return n;
+    }
+    let n = vocab_due_now(dir, today);
+    // (the merge may have rewritten the deck and emptied the inbox: the key is taken after it)
+    DUE_CACHE.with(|c| *c.borrow_mut() = Some((due_key(dir, today), n)));
+    n
+}
+
+/// Forgets the cached due count (a review graded cards; a deck saved within the same second keeps its mtime).
+pub fn vocab_due_invalidate() {
+    DUE_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
 /// The Home row launcher's label, or None (no launcher) until the deck's folder exists, which the first
 /// Vocab query makes. (Shown only then, so upstream's home tests read the same.)
 pub fn vocab_launcher() -> Option<String> {
     let dir = vocab_dir();
-    dir.is_dir().then(|| vocab_launcher_label(vocab_due_now(&dir, local_day(wall_time()))))
+    dir.is_dir().then(|| vocab_launcher_label(vocab_due_cached(&dir, local_day(wall_time()))))
+}
+
+/// The Quiz page button's end: the new quiz notebook's id, or a toast's text.
+pub fn vocab_quiz_make() -> Result<String, String> {
+    let now = wall_time();
+    let r = crate::vocab_quiz::quiz_create(&vocab_dir(), local_day(now), &crate::vocab_quiz::quiz_date(now));
+    vocab_due_invalidate();
+    r
 }
 
 /// Opens the review over the store's deck, today.
@@ -110,6 +151,7 @@ pub fn review_answer(r: &mut VocabReview, knew: bool) {
         }
         r.reviewed += 1;
         r.save_failed = deck_save(&r.dir, &r.deck).is_err();
+        vocab_due_invalidate();
     }
     if !knew {
         if !repeat {
@@ -169,8 +211,14 @@ pub fn review_draw(r: &mut VocabReview, a: &mut App) -> Rect {
     canvas_fill(c, all, 255);
     ui_button_hollow(c, close, IconKind::Close, ButtonStyle::Plain);
     hits_add(&mut r.hits, close, VR_CLOSE, 0);
+    // (Quiz page: a written quiz of the due words, left of Close)
+    let qw = mm_to_px(40.0, dpi).round() as i32;
+    let quiz = Rect::new(close.x - gap - qw, close.y, qw, close.h);
+    // TRANSLATORS: the vocabulary review's button (about 470 px at 44 px): make a notebook page to write a quiz of the due words on.
+    ui_button(c, quiz, IconKind::Pencil, tr("Quiz page"), ButtonStyle::Plain);
+    hits_add(&mut r.hits, quiz, VR_QUIZ, 0);
     // TRANSLATORS: the vocabulary review screen's title (about 900 px at 56 px).
-    ui_text(c, FontFace::Title, ui_title_size(), ui_title_size() * 0.7, Rect::new(word.x, close.y, close.x - word.x - gap, close.h), tr("Vocabulary review"), 1, false, 0);
+    ui_text(c, FontFace::Title, ui_title_size(), ui_title_size() * 0.7, Rect::new(word.x, close.y, quiz.x - word.x - gap, close.h), tr("Vocabulary review"), 1, false, 0);
     let current = review_current(r).cloned();
     let Some(card) = current else {
         draw_word(c, word, &review_summary(r), ui_title_size() * 1.2, FontFace::Title);
@@ -239,6 +287,7 @@ pub fn review_act(r: &mut VocabReview, id: i32) -> VrResult {
             r.open = false;
             VrResult::Close
         }
+        VR_QUIZ => VrResult::Quiz,
         VR_REVEAL => {
             r.revealed = true;
             VrResult::Changed

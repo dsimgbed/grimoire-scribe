@@ -854,7 +854,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         qlog!("ask: %s", w.as_str());
     }
     let typed;
-    let preset = if req.preset_id == TYPED_ID {
+    let quiz_preset; // fork: Vocab — the Grade quiz query is built in and never in the list
+    let preset = if req.preset_id == crate::vocab_quiz::GRADE_QUIZ_ID {
+        quiz_preset = crate::vocab_quiz::grade_quiz_preset();
+        &quiz_preset
+    } else if req.preset_id == TYPED_ID {
         if clean_instruction(&req.instruction).is_empty() {
             return Err(fail("setup", "no typed prompt"));
         }
@@ -904,12 +908,19 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let model = model_for(preset, &settings).to_string();
     let marks = preset.output == OutputKind::Marks;
     let vocab = preset.id == crate::vocab_ask::VOCAB_ID; // fork: Vocab
+    // fork: Vocab — a Grade quiz run carries the quiz's answer key, and has no quiz without one
+    let vdir = crate::vocab_deck::vocab_dir();
+    let quiz = (preset.id == crate::vocab_quiz::GRADE_QUIZ_ID).then(|| crate::vocab_quiz::quiz_cards(&vdir, nb_id)).map(|c| c.ok_or_else(|| fail("setup", "not a quiz notebook"))).transpose()?;
+    let system = match &quiz {
+        Some(_) => format!("{}\n\n{}", preset.prompt, crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default()),
+        None => preset.prompt.clone(),
+    };
     let mut greq = GeminiRequest {
         model: model.clone(),
-        system: preset.prompt.clone(),
+        system,
         parts,
         web_search: req.web,
-        json_schema: marks.then(|| if preset.id == HANDWRITTEN_ID { PROMPT_MARKS_SCHEMA } else if vocab { crate::vocab_ask::VOCAB_SCHEMA } else { MARKS_SCHEMA }.to_string()),
+        json_schema: if quiz.is_some() { Some(crate::vocab_quiz::QUIZ_SCHEMA.to_string()) } else { marks.then(|| if preset.id == HANDWRITTEN_ID { PROMPT_MARKS_SCHEMA } else if vocab { crate::vocab_ask::VOCAB_SCHEMA } else { MARKS_SCHEMA }.to_string()) },
         thinking: Some(preset.thinking.clone().unwrap_or_else(|| settings.thinking.clone())),
         max_output_tokens: MAX_OUT_TOKENS,
     };
@@ -991,7 +1002,17 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             }
         }
     } else {
-        let mut blocks = parse_light_markdown(&strip_undrawable(&answer.text));
+        let mut blocks = match &quiz {
+            // fork: Vocab — the grades go to the deck's inbox (Knew it / Missed); the page is the feedback
+            Some(ids) => {
+                let grades = crate::vocab_quiz::parse_quiz(&answer.text).map_err(|m| fail("bad_answer", m))?;
+                if let Err(e) = crate::vocab_quiz::grades_inbox_write(&vdir, nb_id, now, &crate::vocab_quiz::quiz_grade_ids(ids, &grades)) {
+                    qlog!("ask: %s", e.as_str());
+                }
+                crate::vocab_quiz::quiz_feedback_blocks(&vdir, ids, &grades)
+            }
+            None => parse_light_markdown(&strip_undrawable(&answer.text)),
+        };
         if answer.text.trim().is_empty() || blocks.is_empty() {
             return Err(fail("bad_answer", "the answer page is empty"));
         }

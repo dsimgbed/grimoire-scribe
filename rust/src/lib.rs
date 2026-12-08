@@ -117,6 +117,7 @@ pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto 
 pub mod vocab_deck; // Vocabulary cards: the deck file and its spaced-repetition schedule // fork: Vocab
 pub mod vocab_ask; // Vocabulary cards: the Ask sheet's Vocab query (prompt, schema, reply parser) // fork: Vocab
 pub mod vocab_review; // Vocabulary cards: the daily review screen (a Library modal) // fork: Vocab
+pub mod vocab_quiz; // Vocabulary cards: the written quiz notebook and the Grade quiz query // fork: Vocab
 pub mod digest; // Book digest: the per-PDF digest file, its store and the reading position // fork: Digest
 pub mod digest_plan; // Book digest: chapter boundaries (links, names, PDF outline, smart split, chunks; pure) // fork: Digest
 pub mod digest_job; // Book digest: background job, PDF outline walk and digest queue // fork: Digest

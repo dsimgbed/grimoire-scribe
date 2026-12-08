@@ -11603,7 +11603,7 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
         let (mut d, mut vr) = (Rect::default(), std::mem::take(&mut lib(a).vocab));
         let r = review_pointer(&mut vr, a, ev, &mut d);
         lib(a).vocab = vr;
-        match r { VrResult::Close => close_modal(a), VrResult::Changed => redraw(a, RefreshMode::Ui), VrResult::OpenSource(id, pid) => { close_modal(a); crate::editor::editor_open_notebook_at(a, &id, pid, false); } VrResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
+        match r { VrResult::Close => close_modal(a), VrResult::Changed => redraw(a, RefreshMode::Ui), VrResult::OpenSource(id, pid) => { close_modal(a); crate::editor::editor_open_notebook_at(a, &id, pid, false); } VrResult::Quiz => match vocab_quiz_make() { Ok(id) => { close_modal(a); crate::editor::editor_open_notebook(a, &id); } Err(m) => { redraw(a, RefreshMode::Ui); app_toast(a, &m, 6000); } }, VrResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
         return;
     }
     if modal == Modal::Send { // fork: Send to GitHub
