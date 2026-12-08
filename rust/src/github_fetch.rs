@@ -58,6 +58,8 @@ pub struct FetchResult {
     pub fetched: usize,
     /// a move commit went in (and none failed)
     pub moved: bool,
+    /// the first PDF skipped for want of free space ("" none); it is neither recorded nor moved
+    pub no_space: String,
     /// the last destination's `owner/name` (the Forbidden toast names it)
     pub repo: String,
 }
@@ -233,6 +235,55 @@ fn url_path(p: &str) -> String {
     o
 }
 
+/// Kept free on the storage beyond a download's own size.
+pub const FETCH_FREE_MARGIN: u64 = 50 << 20;
+const TMP_PREFIX: &str = ".ghfetch-";
+const TMP_SUFFIX: &str = ".part";
+
+/// The bytes free for this user on the file system holding `dir` (statvfs's f_bavail), None when it cannot tell.
+/// Outside Kindle builds GRIMOIRE_FETCH_FREE_BYTES stands in for it (the tests' hook).
+fn free_bytes_at(dir: &Path) -> Option<u64> {
+    #[cfg(not(feature = "kindle"))]
+    if let Some(v) = std::env::var("GRIMOIRE_FETCH_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Some(v);
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: sv is written by statvfs before it is read; c is NUL-terminated.
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut sv) } == 0).then(|| sv.f_bavail as u64 * sv.f_frsize as u64)
+}
+
+/// Whether a blob of `size` bytes fits in `free` and leaves FETCH_FREE_MARGIN (unknown free space: it fits).
+pub fn fetch_space_ok(free: Option<u64>, size: u64) -> bool {
+    free.is_none_or(|f| f >= size.saturating_add(FETCH_FREE_MARGIN))
+}
+
+/// Removes the `.ghfetch-*.part` files an earlier run left in `import/` and its folders (one level, as the
+/// import scan looks) when it was killed mid-download. Nothing else is touched, links never followed.
+/// How many went.
+pub fn fetch_clean_stale(import_dir: &Path) -> usize {
+    fn sweep(dir: &Path, depth: u32, n: &mut usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if ft.is_dir() && depth == 0 {
+                sweep(&e.path(), 1, n);
+            } else if ft.is_file() && name.starts_with(TMP_PREFIX) && name.ends_with(TMP_SUFFIX) && std::fs::remove_file(e.path()).is_ok() {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    sweep(import_dir, 0, &mut n);
+    if n > 0 {
+        qlog!("fetch: removed %d unfinished download(s)", n as i32);
+    }
+    n
+}
+
 struct Net<'a> {
     curl: &'a str,
     token: &'a str,
@@ -340,7 +391,7 @@ impl Net<'_> {
             return Err(SendError::Other("cannot make the import folder".into()));
         }
         // (a dot name: the import scan never lists it, so a half-written file is never taken)
-        let tmp = dir.join(format!(".ghfetch-{}.part", p.blob.sha));
+        let tmp = dir.join(format!("{TMP_PREFIX}{}{TMP_SUFFIX}", p.blob.sha));
         let url = format!("{GH_API}/repos/{repo}/git/blobs/{}", p.blob.sha);
         let call = CurlCall {
             curl: self.curl,
@@ -433,6 +484,13 @@ fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<
     let mut got = 0;
     for p in &picks {
         let dir = if p.folder.is_empty() { env.import_dir.clone() } else { env.import_dir.join(&p.folder) };
+        if !fetch_space_ok(free_bytes_at(if dir.is_dir() { &dir } else { &env.import_dir }), p.blob.size) {
+            qlog!("fetch: not enough space for %s, skipped", p.blob.path.as_str());
+            if res.no_space.is_empty() {
+                res.no_space = p.name.clone();
+            }
+            continue;
+        }
         match net.download(&d.repo, p, &dir) {
             Ok(fin) => {
                 qlog!("fetch: %s -> %s", p.blob.path.as_str(), fin.to_string_lossy().as_ref());
@@ -470,6 +528,7 @@ fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<
 }
 
 fn run_steps(env: &FetchEnv, res: &mut FetchResult, token: &mut String) -> Result<(), SendError> {
+    fetch_clean_stale(&env.import_dir);
     if env.curl.is_empty() {
         return Err(SendError::Setup("GRIMOIRE_SEND_CURL not set".into()));
     }
@@ -524,7 +583,7 @@ fn one_line(s: &str) -> String {
 
 /// Runs the fetch (in the child, or a test's process) and writes `jobs/fetch-<mode>.result`.
 pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
-    let mut res = FetchResult { error: None, fetched: 0, moved: false, repo: String::new() };
+    let mut res = FetchResult { error: None, fetched: 0, moved: false, repo: String::new(), no_space: String::new() };
     let mut token = String::new();
     res.error = run_steps(env, &mut res, &mut token).err();
     let scrub = |s: &str| if token.is_empty() { one_line(s) } else { one_line(&gh_scrub(s, &token)) };
@@ -539,10 +598,11 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     qlog!("fetch: %d fetched, %s", res.fetched as i32, status);
     if mode_ok(mode) {
         let text = format!(
-            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\ndetail = {}\n",
+            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\ndetail = {}\n",
             res.fetched,
             if res.moved { "yes" } else { "no" },
             one_line(&res.repo),
+            one_line(&res.no_space),
             detail
         );
         let p = result_file(env, mode);
@@ -576,11 +636,22 @@ pub fn fetch_take_result(env: &FetchEnv, mode: &str) -> Option<FetchResult> {
         "setup" => Some(SendError::Setup(detail)),
         _ => Some(SendError::Other(detail)),
     };
-    Some(FetchResult { error, fetched: get("fetched").parse().unwrap_or(0), moved: get("moved") == "yes", repo: get("repo") })
+    Some(FetchResult { error, fetched: get("fetched").parse().unwrap_or(0), moved: get("moved") == "yes", repo: get("repo"), no_space: get("no_space") })
 }
 
 /// The toast for a finished fetch, if any: an automatic one speaks only when it brought something.
 pub fn fetch_result_message(r: &FetchResult, manual: bool) -> Option<String> {
+    if !r.no_space.is_empty() {
+        // (said by the automatic check too: nothing else would tell why the PDF never comes)
+        if r.fetched > 0 {
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, but the PDF named %s was skipped because the Kindle's storage is nearly full.
+            return Some(cformat!(ng_("Fetched %d PDF; not enough space for %s", "Fetched %d PDFs; not enough space for %s", r.fetched as i64), r.fetched as i32, r.no_space.as_str()));
+        }
+        let mut msg = String::new();
+        // TRANSLATORS: a toast: a PDF in the GitHub repo was not downloaded because the Kindle's storage is nearly full; %s is its file name.
+        csnprintf!(&mut msg, 256, tr("Not enough space for %s"), r.no_space.as_str());
+        return Some(msg);
+    }
     if r.fetched > 0 {
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): PDFs were downloaded from the GitHub repo into the Library; %d is how many.
         return Some(cformat!(ng_("Fetched %d PDF from GitHub", "Fetched %d PDFs from GitHub", r.fetched as i64), r.fetched as i32));

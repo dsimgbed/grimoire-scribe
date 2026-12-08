@@ -267,7 +267,7 @@ fn job_errors() {
     j.env.curl = String::new();
     check!(matches!(fetch_run(&j.env, "manual").error, Some(SendError::Setup(_))));
     check!(calls(&j).is_empty());
-    let r = FetchResult { error: Some(SendError::TokenRejected), fetched: 0, moved: false, repo: "x/ok".into() };
+    let r = FetchResult { error: Some(SendError::TokenRejected), fetched: 0, moved: false, repo: "x/ok".into(), no_space: String::new() };
     check!(fetch_result_message(&r, true).as_deref() == Some("Fetch failed: GitHub rejected the token (expired?)"));
 }
 
@@ -280,6 +280,53 @@ fn job_skips_missing_blob() {
     check!(!j.env.import_dir.join("a.pdf").exists());
     check!(names_in(&j.env.import_dir).iter().all(|n| !n.ends_with(".part")));
     check!(fetched_load(&j.env.send_dir) == vec!["bbb".to_string()]);
+}
+
+fn stale_parts_cleaned() {
+    let j = job("stale", "x/ok", true);
+    let im = &j.env.import_dir;
+    std::fs::create_dir_all(im.join("R/Deep")).unwrap();
+    let gone = [".ghfetch-old.part", "R/.ghfetch-x.part"];
+    let kept = ["ghfetch-a.part", ".ghfetch-a.pdf", ".ghfetch-a.part.pdf", "x.pdf", "R/notes.part", "R/Deep/.ghfetch-deep.part"];
+    for f in gone.iter().chain(kept.iter()) {
+        std::fs::write(im.join(f), b"x").unwrap();
+    }
+    let victim = im.join("victim.bin");
+    std::fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, im.join(".ghfetch-link.part")).unwrap();
+    std::fs::create_dir_all(im.join(".ghfetch-dir.part")).unwrap();
+    check!(fetch_clean_stale(im) == 2);
+    check!(gone.iter().all(|f| !im.join(f).exists()));
+    check!(kept.iter().all(|f| im.join(f).exists()));
+    check!(victim.exists() && im.join(".ghfetch-link.part").symlink_metadata().is_ok() && im.join(".ghfetch-dir.part").is_dir());
+    // and the job does it at its start
+    std::fs::write(im.join("R/.ghfetch-y.part"), b"x").unwrap();
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && r.fetched == 2 && !im.join("R/.ghfetch-y.part").exists());
+}
+
+fn space_check() {
+    check!(fetch_space_ok(None, 1 << 40));
+    check!(fetch_space_ok(Some(10 + FETCH_FREE_MARGIN), 10));
+    check!(!fetch_space_ok(Some(9 + FETCH_FREE_MARGIN), 10));
+    let j = job("space", "x/ok", true);
+    // room for a.pdf and its margin, one byte short for b.pdf (a byte longer)
+    std::env::set_var("GRIMOIRE_FETCH_FREE_BYTES", (PDF_A.len() as u64 + FETCH_FREE_MARGIN).to_string());
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && r.fetched == 1 && r.no_space == "b.pdf" && r.moved);
+    check!(j.env.import_dir.join("a.pdf").exists() && !j.env.import_dir.join("Readings/b.pdf").exists());
+    check!(fetched_load(&j.env.send_dir) == vec!["aaa".to_string()]);
+    let tree_post = calls(&j).into_iter().find(|l| l.contains("\"POST\"") && l.contains("/git/trees")).unwrap_or_default();
+    check!(tree_post.contains("to-kindle/done/a.pdf") && !tree_post.contains("done/Readings/b.pdf"));
+    check!(fetch_result_message(&r, false).as_deref() == Some("Fetched 1 PDF; not enough space for b.pdf"));
+    let t = fetch_take_result(&j.env, "auto");
+    check!(t.as_ref().map(|t| t.no_space.as_str() == "b.pdf" && t.fetched == 1) == Some(true));
+    std::env::set_var("GRIMOIRE_FETCH_FREE_BYTES", "1000");
+    let r = fetch_run(&j.env, "manual");
+    check!(r.fetched == 0 && r.no_space == "b.pdf");
+    check!(fetch_result_message(&r, false).as_deref() == Some("Not enough space for b.pdf"));
+    check!(fetch_result_message(&r, true).as_deref() == Some("Not enough space for b.pdf"));
+    std::env::remove_var("GRIMOIRE_FETCH_FREE_BYTES");
 }
 
 fn offered_only_with_fetch() {
@@ -332,6 +379,8 @@ fn test_github_fetch() {
     run!(job_retries_racy_ref);
     run!(job_errors);
     run!(job_skips_missing_blob);
+    run!(stale_parts_cleaned);
+    run!(space_check);
     run!(offered_only_with_fetch);
     run!(queue_runs_in_background);
     done();
