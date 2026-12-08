@@ -175,7 +175,7 @@ fn job_makes_pages_and_cards() {
     check!(dir.starts_with(base.join("root")));
     check!(std::fs::read_dir(dir.join(VOCAB_INBOX_DIR)).map(|r| r.count()).unwrap_or(0) == 1);
     check!(!dir.join(VOCAB_DECK_FILE).exists());
-    let (deck, added) = deck_load_merged(&dir, 20_000);
+    let (deck, added) = deck_load_merged(&dir, 20_000).unwrap();
     check!(added == 2 && deck.cards.len() == 2);
     check!(deck.cards[0].word == "کتابونه" && deck.cards[0].nb_id == "spain" && deck.cards[0].page_id == 2 && deck.cards[0].lang == "ps");
     check!(deck.cards[1].page_id == 3 && deck.cards[1].due_day == 20_000);

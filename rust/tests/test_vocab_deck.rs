@@ -43,7 +43,7 @@ fn round_trip() {
     check!(back.cards[0].ease_x100 == 250 && back.cards[0].reps == 0 && back.cards[0].lapses == 0);
 }
 
-fn damaged_lines_are_skipped() {
+fn damaged_lines_are_kept() {
     let mut d = Deck::default();
     deck_add(&mut d, new_card("one", "one", "en"), 10);
     deck_add(&mut d, new_card("two", "two", "en"), 10);
@@ -67,6 +67,90 @@ fn damaged_lines_are_skipped() {
     let back = deck_parse(&damaged);
     check!(back.cards.len() == 2);
     check!(back.cards[0].word == "one" && back.cards[1].word == "two");
+    // the damaged lines are written back as they were (the comment is the file's own)
+    check!(back.damaged.len() == 6);
+    let again = deck_text(&back);
+    for l in damaged.lines().filter(|l| !l.starts_with(';')) {
+        check!(again.lines().any(|x| x == l));
+    }
+    check!(deck_parse(&again) == back);
+    // a line from before last_graded (16 fields) still reads, as never graded
+    let old = lines[0].rsplit_once(',').map(|(a, _)| a.to_string()).unwrap();
+    let back = deck_parse(&old);
+    check!(back.cards.len() == 1 && back.damaged.is_empty() && back.cards[0].last_graded == 0);
+}
+
+fn ids_never_overflow() {
+    let mut d = Deck::default();
+    deck_add(&mut d, new_card("a", "a", "en"), 1);
+    d.cards[0].id = u32::MAX;
+    check!(!deck_add(&mut d, new_card("b", "b", "en"), 1));
+    check!(d.cards.len() == 1);
+}
+
+fn unreadable_deck_is_never_written() {
+    // a deck too big to read (or any read error) is an Err: nothing merged, nothing saved, the inbox kept
+    let dir = tmp("big");
+    let big = format!("card=1,61,61,,,,,,,1,1,1,0,250,0,0\n{}", ";".repeat(9 << 20));
+    std::fs::write(dir.join(VOCAB_DECK_FILE), &big).unwrap();
+    inbox_write(&dir, "nb1", 5, &[new_card("x", "x", "en")]).unwrap();
+    check!(deck_read(&dir).is_err());
+    check!(deck_load_merged(&dir, 1).is_err());
+    check!(deck_grade(&dir, 1, true, 1).is_err());
+    check!(std::fs::read_to_string(dir.join(VOCAB_DECK_FILE)).map(|t| t.len()) .unwrap_or(0) == big.len());
+    check!(vocab_inbox_count(&dir) == 1);
+    // no deck yet is an empty one
+    check!(deck_read(&tmp("none")) == Ok(Deck::default()));
+}
+
+fn unreadable_inbox_files_stay() {
+    let dir = tmp("badinbox");
+    inbox_write(&dir, "nb1", 5, &[new_card("x", "x", "en")]).unwrap();
+    // an inbox entry that cannot be read (here a directory) is neither applied nor removed
+    std::fs::create_dir_all(dir.join(VOCAB_INBOX_DIR).join("broken.ini")).unwrap();
+    let (d, added) = deck_load_merged(&dir, 1).unwrap();
+    check!(added == 1 && d.cards.len() == 1);
+    check!(dir.join(VOCAB_INBOX_DIR).join("broken.ini").exists() && vocab_inbox_count(&dir) == 1);
+}
+
+fn peek_writes_nothing() {
+    let dir = tmp("peek");
+    let mut d = Deck::default();
+    deck_add(&mut d, new_card("a", "a", "en"), 1);
+    deck_save(&dir, &d).unwrap();
+    let before = std::fs::read_to_string(dir.join(VOCAB_DECK_FILE)).unwrap();
+    inbox_write(&dir, "nb1", 5, &[new_card("b", "b", "en")]).unwrap();
+    let p = deck_peek(&dir, 1);
+    check!(p.cards.len() == 2 && due_count(&p, 1) == 2);
+    check!(std::fs::read_to_string(dir.join(VOCAB_DECK_FILE)).unwrap() == before && vocab_inbox_count(&dir) == 1);
+}
+
+fn quiz_grades_apply_once() {
+    let dir = tmp("grades");
+    let mut d = Deck::default();
+    for w in ["a", "b", "c"] {
+        deck_add(&mut d, new_card(w, w, "en"), 10);
+    }
+    // c was graded in the daily review on day 12, after the quiz was made on day 11
+    grade(&mut d.cards[2], true, 12);
+    deck_save(&dir, &d).unwrap();
+    check!(!quiz_is_graded(&dir, "quiz1"));
+    check!(grades_inbox_write(&dir, "quiz1", 11, &[(1, true), (2, false), (3, false)]).is_ok());
+    check!(quiz_is_graded(&dir, "quiz1"));
+    // a second run writes over the same file, never a second one
+    check!(grades_inbox_write(&dir, "quiz1", 11, &[(1, true), (2, false), (3, false)]).is_ok());
+    check!(vocab_inbox_count(&dir) == 1);
+    let saved = std::fs::read(dir.join(VOCAB_INBOX_DIR).join("quiz1.grades")).unwrap();
+    let (d, _) = deck_load_merged(&dir, 13).unwrap();
+    check!(d.graded == vec!["quiz1".to_string()] && quiz_is_graded(&dir, "quiz1"));
+    check!(d.cards[0].reps == 1 && d.cards[0].last_graded == 13);
+    check!(d.cards[1].lapses == 1);
+    // the card graded since the quiz was made keeps its review grade
+    check!(d.cards[2].reps == 1 && d.cards[2].lapses == 0 && d.cards[2].last_graded == 12);
+    // replayed (a crash before the file went, or a rerun): skipped, and the file goes
+    std::fs::write(dir.join(VOCAB_INBOX_DIR).join("quiz1.grades"), &saved).unwrap();
+    let (again, _) = deck_load_merged(&dir, 14).unwrap();
+    check!(again.cards == d.cards && again.graded == d.graded && vocab_inbox_count(&dir) == 0);
 }
 
 fn duplicates_keep_the_old_schedule() {
@@ -150,11 +234,11 @@ fn inbox_merges_once() {
     check!(inbox_write(&dir, "nb1", 1_797_336_000, &cards).is_ok());
     let inbox: Vec<_> = std::fs::read_dir(dir.join("inbox")).unwrap().collect();
     check!(inbox.len() == 1);
-    let (merged, added) = deck_load_merged(&dir, 50);
+    let (merged, added) = deck_load_merged(&dir, 50).unwrap();
     check!(added == 1 && merged.cards.len() == 2 && merged.cards[1].word == "new" && merged.cards[1].due_day == 50);
     check!(std::fs::read_dir(dir.join("inbox")).unwrap().count() == 0);
     check!(deck_load(&dir) == merged);
-    let (again, added) = deck_load_merged(&dir, 51);
+    let (again, added) = deck_load_merged(&dir, 51).unwrap();
     check!(added == 0 && again == merged);
     // a bad notebook id never names a path outside the inbox
     check!(inbox_write(&dir, "../x", 1, &cards).is_err());
@@ -170,7 +254,12 @@ fn local_day_counts_days() {
 #[test]
 fn test_vocab_deck() {
     run!(round_trip);
-    run!(damaged_lines_are_skipped);
+    run!(damaged_lines_are_kept);
+    run!(ids_never_overflow);
+    run!(unreadable_deck_is_never_written);
+    run!(unreadable_inbox_files_stay);
+    run!(peek_writes_nothing);
+    run!(quiz_grades_apply_once);
     run!(duplicates_keep_the_old_schedule);
     run!(schedule_sm2_lite);
     run!(due_cards_in_order);

@@ -38,12 +38,38 @@ fn session_grades_and_repeats() {
     check!(r.queue.iter().map(|id| r.deck.cards.iter().find(|c| c.id == *id).unwrap().word.clone()).collect::<Vec<_>>() == vec!["c", "b"]);
     check!(deck_load(&dir).cards[1].lapses == 1 && deck_load(&dir).cards[1].due_day == 101);
     review_answer(&mut r, true); // c
-    review_answer(&mut r, false); // b again: not graded again, back in the queue
-    check!(deck_load(&dir).cards[1].lapses == 1 && r.reviewed == 3 && r.queue.len() == 1);
-    review_answer(&mut r, true); // b, finally known: still due tomorrow
+    review_answer(&mut r, false); // b again: not graded again, and not queued a third time
+    check!(deck_load(&dir).cards[1].lapses == 1 && r.reviewed == 3 && r.queue.is_empty());
     check!(review_done(&r) && deck_load(&dir).cards[1].due_day == 101 && deck_load(&dir).cards[1].reps == 1);
     check!(review_summary(&r) == "Done · 3 reviewed, 1 to repeat");
     check!(review_act(&mut r, 1) == VrResult::Close && !r.open);
+}
+
+fn cards_found_during_a_review_stay() {
+    // a Vocab run finishes while the review is open: its cards must survive the session's next grade
+    let dir = deck_dir("during", &["a", "b"], 100);
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir.clone(), 100);
+    inbox_write(&dir, "nb2", 7, &[card("new")]).unwrap();
+    // the launcher (redrawn underneath) only counts: it merges and removes nothing
+    vocab_due_invalidate();
+    check!(vocab_due_cached(&dir, 100) == 3 && vocab_inbox_count(&dir) == 1);
+    review_answer(&mut r, true);
+    let d = deck_load(&dir);
+    check!(d.cards.len() == 3 && d.cards[2].word == "new" && d.cards[0].due_day == 101);
+    review_answer(&mut r, false);
+    let d = deck_load(&dir);
+    check!(d.cards.len() == 3 && d.cards[1].lapses == 1);
+}
+
+fn unreadable_deck_opens_empty() {
+    let dir = PathBuf::from(tl_tmp()).join(format!("vocab-review-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(VOCAB_DECK_FILE)).unwrap();
+    let mut r = VocabReview::default();
+    review_start(&mut r, dir.clone(), 1);
+    check!(r.open && review_done(&r) && r.save_failed);
+    check!(dir.join(VOCAB_DECK_FILE).is_dir());
 }
 
 fn session_takes_thirty_at_most() {
@@ -120,14 +146,22 @@ fn due_count_is_cached() {
     deck_save(&dir, &d).unwrap();
     std::fs::File::options().write(true).open(dir.join(VOCAB_DECK_FILE)).unwrap().set_modified(t).unwrap();
     check!(vocab_due_cached(&dir, 6) == 1);
-    // a new inbox file is seen (the inbox dir's mtime moves)
+    // a new inbox file is seen, even when the inbox dir's mtime does not move (vfat's 2 s grain)
+    std::fs::create_dir_all(dir.join(VOCAB_INBOX_DIR)).unwrap();
+    check!(vocab_due_cached(&dir, 6) == 1);
+    let im = std::fs::metadata(dir.join(VOCAB_INBOX_DIR)).unwrap().modified().unwrap();
     inbox_write(&dir, "nb1", 1, &[card("c")]).unwrap();
+    std::fs::File::open(dir.join(VOCAB_INBOX_DIR)).unwrap().set_modified(im).unwrap();
     check!(vocab_due_cached(&dir, 6) == 2);
+    // counting left the inbox where it was
+    check!(vocab_inbox_count(&dir) == 1);
 }
 
 #[test]
 fn test_vocab_review() {
     run!(session_grades_and_repeats);
+    run!(cards_found_during_a_review_stay);
+    run!(unreadable_deck_opens_empty);
     run!(session_takes_thirty_at_most);
     run!(source_opens_the_page);
     run!(controls_are_finger_sized);

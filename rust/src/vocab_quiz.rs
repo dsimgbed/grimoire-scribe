@@ -3,8 +3,9 @@
 //! `QUIZ_MAX` due words, numbered, with room to write, and `vocab/quiz/<nb_id>.ini` naming the cards in order.
 //! In that notebook (only) the Ask sheet offers the built-in Grade quiz query: Gemini reads the handwriting
 //! against the answer key and returns `items[{n, correct, note}]` (`QUIZ_SCHEMA`); the grades go to the deck's
-//! inbox (`inbox/<nb>-<t>.grades`, merged as Knew it / Missed by `deck_load_merged`) and the feedback is an
-//! answer page after the quiz page.
+//! inbox (`inbox/<nb>.grades`, merged once as Knew it / Missed by `deck_load_merged`, skipping a card graded
+//! since the quiz was made) and the feedback is an answer page after the quiz page. A graded quiz is not
+//! offered again.
 //! Design: docs/superpowers/specs/2026-12-08-vocabulary-cards-design.md, "Written quiz (optional)".
 
 use crate::ai_answers::{strip_undrawable, typeset_pages, Block};
@@ -72,27 +73,39 @@ fn quiz_path(dir: &Path, nb_id: &str) -> Option<PathBuf> {
 
 /// The card ids of quiz notebook `nb_id`, in their numbered order; None when it is not a quiz notebook.
 pub fn quiz_cards(dir: &Path, nb_id: &str) -> Option<Vec<u32>> {
+    quiz_read(dir, nb_id).map(|q| q.0)
+}
+
+/// The day quiz notebook `nb_id` was made (0 for a quiz file without one).
+pub fn quiz_day(dir: &Path, nb_id: &str) -> Option<i64> {
+    quiz_read(dir, nb_id).map(|q| q.1)
+}
+
+fn quiz_read(dir: &Path, nb_id: &str) -> Option<(Vec<u32>, i64)> {
     let b = crate::util::read_file_max(&quiz_path(dir, nb_id)?.to_string_lossy(), QUIZ_FILE_MAX)?;
     let text = String::from_utf8_lossy(&b);
     let line = text.lines().find_map(|l| l.trim().strip_prefix("cards="))?;
     let ids: Vec<u32> = line.split(',').filter_map(|t| t.trim().parse().ok()).filter(|&i| i > 0).collect();
-    (!ids.is_empty()).then_some(ids)
+    let day = text.lines().find_map(|l| l.trim().strip_prefix("day=")?.trim().parse().ok()).unwrap_or(0);
+    (!ids.is_empty()).then_some((ids, day))
 }
 
-pub fn quiz_save(dir: &Path, nb_id: &str, ids: &[u32]) -> Result<(), String> {
+pub fn quiz_save(dir: &Path, nb_id: &str, ids: &[u32], day: i64) -> Result<(), String> {
     let p = quiz_path(dir, nb_id).ok_or("vocab: bad notebook id")?;
     std::fs::create_dir_all(dir.join(QUIZ_DIR)).map_err(|e| format!("vocab: cannot make the quiz dir: {e}"))?;
-    let text = format!("; Grimoire vocabulary quiz: the cards, numbered from 1\ncards={}\n", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    let text = format!("; Grimoire vocabulary quiz: the cards, numbered from 1, and the day it was made\ncards={}\nday={day}\n", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
     if crate::util::write_file_atomic(&p.to_string_lossy(), text.as_bytes()) != 0 {
         return Err("vocab: cannot write the quiz".into());
     }
     Ok(())
 }
 
-/// The Ask sheet's query list for notebook `nb_id`: in a quiz notebook the Grade quiz query comes first.
+/// The Ask sheet's query list for notebook `nb_id`: in a quiz notebook not graded yet the Grade quiz query
+/// comes first.
 pub fn quiz_presets(presets: &mut Vec<Preset>, nb_id: &str) {
     presets.retain(|p| p.id != GRADE_QUIZ_ID);
-    if quiz_cards(&vocab_dir(), nb_id).is_some() {
+    let dir = vocab_dir();
+    if quiz_cards(&dir, nb_id).is_some() && !quiz_is_graded(&dir, nb_id) {
         presets.insert(0, grade_quiz_preset());
     }
 }
@@ -207,23 +220,6 @@ pub fn quiz_feedback_blocks(dir: &Path, ids: &[u32], grades: &[QuizGrade]) -> Ve
     b
 }
 
-/// The Grade quiz job's end: leaves the grades in `<dir>/inbox/<nb_id>-<now>.grades`.
-pub fn grades_inbox_write(dir: &Path, nb_id: &str, now: i64, grades: &[(u32, bool)]) -> Result<(), String> {
-    if !safe_id(nb_id) {
-        return Err("vocab: bad notebook id".into());
-    }
-    let inbox = dir.join(VOCAB_INBOX_DIR);
-    std::fs::create_dir_all(&inbox).map_err(|e| format!("vocab: cannot make the inbox: {e}"))?;
-    let mut s = String::new();
-    for (id, knew) in grades {
-        s.push_str(&format!("grade={id},{}\n", u8::from(*knew)));
-    }
-    if crate::util::write_file_atomic(&inbox.join(format!("{nb_id}-{now}.grades")).to_string_lossy(), s.as_bytes()) != 0 {
-        return Err("vocab: cannot write the grades".into());
-    }
-    Ok(())
-}
-
 /// Picture `png` as the template-role (0) paper of page `index` of `nb` (the picture in the notebook's bg/).
 fn put_picture(nb: &mut NotebookInfo, index: i32, png: &[u8]) -> Result<(), String> {
     let mut pic = BgPicture::default();
@@ -260,10 +256,29 @@ fn put_picture(nb: &mut NotebookInfo, index: i32, png: &[u8]) -> Result<(), Stri
     ok.then_some(()).ok_or_else(|| "vocab: cannot write the quiz page".to_string())
 }
 
+/// The quiz page for the first `n` of `words`, typeset at `w`×`h`, `dpi`: the pages it takes.
+fn quiz_pages(name: &str, words: &[&Card], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>> {
+    typeset_pages(&quiz_blocks(name, words), w, h, dpi)
+}
+
+/// How many of `words` fit on one quiz page (at least one), by the typesetter at the notebook's size.
+pub fn quiz_fit(name: &str, words: &[&Card], w: i32, h: i32, dpi: f32) -> usize {
+    let mut n = words.len();
+    while n > 1 && quiz_pages(name, &words[..n], w, h, dpi).len() > 1 {
+        n -= 1;
+    }
+    n
+}
+
 /// Makes the quiz notebook over the deck in `dir` for day `today` (`date`: YYYY-MM-DD, its name): the id of the
-/// new notebook. Err when no card is due (the text is a toast) or the store refuses.
+/// new notebook. Err when no card is due (the text is a toast) or the store refuses; a notebook half made is
+/// deleted again and no quiz file is written.
 pub fn quiz_create(dir: &Path, today: i64, date: &str) -> Result<String, String> {
-    let (deck, _) = deck_load_merged(dir, today);
+    let couldnt = || tr("Couldn't make the quiz notebook").to_string();
+    let (deck, _) = deck_load_merged(dir, today).map_err(|e| {
+        qlog!("%s", e.as_str());
+        couldnt()
+    })?;
     let due = due_cards(&deck, today, QUIZ_MAX);
     if due.is_empty() {
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): Quiz page was tapped but no vocabulary card is due today.
@@ -275,25 +290,26 @@ pub fn quiz_create(dir: &Path, today: i64, date: &str) -> Result<String, String>
     let _ = store_add_folder(QUIZ_FOLDER);
     let mut nb = NotebookInfo::default();
     if store_create(&name, QUIZ_FOLDER, PAPER_BLANK, &mut nb) != 0 {
-        return Err(tr("Couldn't make the quiz notebook").to_string());
+        return Err(couldnt());
     }
+    let id = nb.id.as_str().to_string();
     let (mut w, mut h) = (0, 0);
     store_notebook_page_size(&nb, &mut w, &mut h);
     let dpi = if store_dpi() > 0.0 { store_dpi() } else { 300.0 };
-    let pages = typeset_pages(&quiz_blocks(&name, &words), w, h, dpi);
-    for (k, gray) in pages.iter().enumerate() {
-        let paper = nb.paper;
-        if k > 0 && store_add_page(&mut nb, k as i32, paper) != 0 {
-            break;
-        }
-        let png = crate::ai_answers::encode_png_gray(gray, w, h);
-        if let Err(e) = put_picture(&mut nb, k as i32, &png) {
-            qlog!("%s", e.as_str());
-            return Err(tr("Couldn't make the quiz notebook").to_string());
-        }
+    // (one page only: Grade quiz reads the page it is asked from, so every word must be on it)
+    let n = quiz_fit(&name, &words, w, h, dpi);
+    let words = &words[..n];
+    let made = quiz_pages(&name, words, w, h, dpi)
+        .first()
+        .ok_or_else(|| "vocab: the quiz page is empty".to_string())
+        .and_then(|gray| put_picture(&mut nb, 0, &crate::ai_answers::encode_png_gray(gray, w, h)))
+        .and_then(|_| quiz_save(dir, &id, &words.iter().map(|c| c.id).collect::<Vec<_>>(), today));
+    if let Err(e) = made {
+        qlog!("%s", e.as_str());
+        let _ = std::fs::remove_file(dir.join(QUIZ_DIR).join(format!("{id}.ini")));
+        let _ = store_delete(&id);
+        return Err(couldnt());
     }
-    let id = nb.id.as_str().to_string();
-    quiz_save(dir, &id, &words.iter().map(|c| c.id).collect::<Vec<_>>())?;
     Ok(id)
 }
 

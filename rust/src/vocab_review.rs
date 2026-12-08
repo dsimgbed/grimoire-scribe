@@ -2,7 +2,7 @@
 //! Vocab launcher. Up to `SESSION_MAX` due cards: the word large (Arabic script shaped by ai_script.rs) and
 //! its example; Reveal shows the part of speech, sense, translation and where it was circled (a tap there
 //! opens that notebook page); then Knew it / Missed grade the card (vocab_deck::grade) and save the deck. A
-//! missed card comes back later in the same session without being graded again. Ends with
+//! missed card comes back once later in the same session without being graded again. Ends with
 //! "Done · N reviewed, M to repeat". Fully offline. Like the Send sheet, it draws itself, takes taps and
 //! returns a result (`VrResult`) that library.rs acts on.
 //! Design: docs/superpowers/specs/2026-12-08-vocabulary-cards-design.md, "Daily review screen".
@@ -55,9 +55,10 @@ pub struct VocabReview {
     pub has_pressed: bool,
 }
 
-/// The number of due cards in the deck at `dir` (merging any waiting Ask inbox first): the launcher's count.
+/// The number of due cards in the deck at `dir` with any waiting Ask inbox counted in: the launcher's count.
+/// Read only: it never merges, writes or removes anything (a review may be open over a deck in memory).
 pub fn vocab_due_now(dir: &std::path::Path, today: i64) -> usize {
-    due_count(&deck_load_merged(dir, today).0, today)
+    due_count(&deck_peek(dir, today), today)
 }
 
 /// The launcher's label: "Vocab" or "Vocab · 7".
@@ -71,8 +72,9 @@ pub fn vocab_launcher_label(due: usize) -> String {
     }
 }
 
-/// What the launcher's count was worked out from: the deck dir, deck.ini's and inbox/'s mtimes, the day.
-type DueKey = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, i64);
+/// What the launcher's count was worked out from: the deck dir, deck.ini's and inbox/'s mtimes, the number of
+/// inbox files (a vfat mtime has a 2 s grain), the day.
+type DueKey = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, usize, i64);
 
 thread_local! {
     static DUE_CACHE: std::cell::RefCell<Option<(DueKey, usize)>> = const { std::cell::RefCell::new(None) };
@@ -80,7 +82,7 @@ thread_local! {
 
 fn due_key(dir: &std::path::Path, today: i64) -> DueKey {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    (dir.to_path_buf(), mtime(dir.join(VOCAB_DECK_FILE)), mtime(dir.join(VOCAB_INBOX_DIR)), today)
+    (dir.to_path_buf(), mtime(dir.join(VOCAB_DECK_FILE)), mtime(dir.join(VOCAB_INBOX_DIR)), vocab_inbox_count(dir), today)
 }
 
 /// The due count in `dir` on `today`, worked out again only when deck.ini or inbox/ changed (their mtimes),
@@ -91,8 +93,7 @@ pub fn vocab_due_cached(dir: &std::path::Path, today: i64) -> usize {
         return n;
     }
     let n = vocab_due_now(dir, today);
-    // (the merge may have rewritten the deck and emptied the inbox: the key is taken after it)
-    DUE_CACHE.with(|c| *c.borrow_mut() = Some((due_key(dir, today), n)));
+    DUE_CACHE.with(|c| *c.borrow_mut() = Some((key, n)));
     n
 }
 
@@ -121,11 +122,19 @@ pub fn vocab_open(r: &mut VocabReview) {
     review_start(r, vocab_dir(), local_day(wall_time()));
 }
 
-/// Starts a session over the deck at `dir` on day `today`.
+/// Starts a session over the deck at `dir` on day `today` (the inbox merged in first). A deck that cannot be
+/// read gives an empty session that says so, and is never written.
 pub fn review_start(r: &mut VocabReview, dir: PathBuf, today: i64) {
-    let (deck, _) = deck_load_merged(&dir, today);
+    let (deck, failed) = match deck_load_merged(&dir, today) {
+        Ok((d, _)) => (d, false),
+        Err(e) => {
+            qlog!("%s", e.as_str());
+            (Deck::default(), true)
+        }
+    };
+    vocab_due_invalidate();
     let queue = due_cards(&deck, today, SESSION_MAX).into_iter().map(|i| deck.cards[i].id).collect();
-    *r = VocabReview { open: true, dir, today, deck, queue, ..VocabReview::default() };
+    *r = VocabReview { open: true, dir, today, deck, queue, save_failed: failed, ..VocabReview::default() };
 }
 
 /// The card on show, None when the session is done.
@@ -138,26 +147,34 @@ pub fn review_done(r: &VocabReview) -> bool {
     r.queue.is_empty()
 }
 
-/// Grades the card on show (the first time it is seen this session) and moves on; a missed card goes to the
-/// end of the queue. The deck is saved after each grade.
+/// Grades the card on show (the first time it is seen this session) and moves on; a card missed the first
+/// time goes to the end of the queue once. Each grade is read, applied and saved in the deck on disk.
 pub fn review_answer(r: &mut VocabReview, knew: bool) {
     let Some(id) = r.queue.first().copied() else { return };
     r.queue.remove(0);
     r.revealed = false;
     let repeat = r.missed.contains(&id);
     if !repeat {
-        if let Some(c) = r.deck.cards.iter_mut().find(|c| c.id == id) {
-            grade(c, knew, r.today);
+        // (the grade goes into the deck on disk by card id, never the session's copy over it: cards the inbox
+        // brought since the session started stay)
+        match deck_grade(&r.dir, id, knew, r.today) {
+            Ok(c) => {
+                if let Some(mine) = r.deck.cards.iter_mut().find(|m| m.id == id) {
+                    *mine = c;
+                }
+            }
+            Err(e) => {
+                qlog!("%s", e.as_str());
+                r.save_failed = true;
+            }
         }
         r.reviewed += 1;
-        r.save_failed = deck_save(&r.dir, &r.deck).is_err();
         vocab_due_invalidate();
-    }
-    if !knew {
-        if !repeat {
+        if !knew {
+            // a missed card comes back once in this session
             r.missed.push(id);
+            r.queue.push(id);
         }
-        r.queue.push(id);
     }
 }
 
@@ -267,7 +284,7 @@ pub fn review_draw(r: &mut VocabReview, a: &mut App) -> Rect {
     }
     if r.save_failed {
         // TRANSLATORS: a line on the vocabulary review (about 1500 px at 34 px) when the deck file could not be written.
-        ui_text(c, FontFace::Regular, ui_text_size() * 0.8, ui_text_size() * 0.6, Rect::new(source.x, source.y + source.h, source.w, source.h), tr("Couldn't save the deck"), 1, true, 0);
+        ui_text(c, FontFace::Regular, ui_text_size() * 0.8, ui_text_size() * 0.6, Rect::new(source.x, source.y + source.h, source.w, source.h), tr("Couldn't read or save the deck"), 1, true, 0);
     }
     all
 }

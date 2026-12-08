@@ -75,7 +75,6 @@ fn quiz_notebook_is_made() {
     let mut nb = NotebookInfo::default();
     check!(store_load_info(&id, &mut nb) == 0);
     check!(nb.name.as_str() == "Vocab quiz 2026-12-15" && nb.folder.as_str() == QUIZ_FOLDER);
-    check!(nb.npages() >= 1);
     // the quiz page is a template-role (0) picture: never a document page Zotero's ink sync counts
     let mut p: Option<Box<Page>> = None;
     check!(store_read_page(&nb, 0, &mut p) == 0);
@@ -86,12 +85,19 @@ fn quiz_notebook_is_made() {
     let mut file = String::new();
     bgimage_file(&bgdir, paper_image_id(paper), &mut file, 800);
     check!(std::path::Path::new(&file).exists());
-    // the first 15 due cards, in order
+    // one page only: the first due cards, in order, as many as fit (at most 15); the day it was made
     let ids = quiz_cards(&f.dir, &id).unwrap_or_default();
-    check!(ids == (1..=15).collect::<Vec<u32>>());
+    let deck = deck_load(&f.dir);
+    let words: Vec<&Card> = deck.cards.iter().take(QUIZ_MAX).collect();
+    let n = quiz_fit("Vocab quiz 2026-12-15", &words, W, H, DPI);
+    check!((1..=QUIZ_MAX).contains(&n) && ids == (1..=n as u32).collect::<Vec<u32>>());
+    check!(nb.npages() == 1 && quiz_day(&f.dir, &id) == Some(TODAY));
+    // (a small page holds fewer words than a Kindle page: the fit is measured, not assumed)
+    let tall: Vec<&Card> = deck.cards.iter().take(QUIZ_MAX).collect();
+    check!(quiz_fit("Vocab quiz 2026-12-15", &tall, 1860, 2480, 300.0) >= n);
     // the key the grading request carries
     let key = quiz_key(&f.dir, &id).unwrap_or_default();
-    check!(key.contains("1. word0: sense 0") && key.contains("15. word14: sense 14") && !key.contains("word15"));
+    check!(key.contains("1. word0: sense 0") && key.contains(&format!("{n}. word{}: ", n - 1)) && !key.contains(&format!("word{n}:")));
     // nothing due: no notebook, a toast's text
     let g = fx("none", 0, "");
     check!(quiz_create(&g.dir, TODAY, "2026-12-15").is_err());
@@ -148,8 +154,17 @@ fn graded_run_updates_the_deck() {
     check!(calls.contains("Answer key") && calls.contains("word1: sense 1") && calls.contains("correct"));
     // the grades wait in the inbox; merged, they are Knew it / Missed
     check!(std::fs::read_dir(f.dir.join(VOCAB_INBOX_DIR)).map(|r| r.count()).unwrap_or(0) == 1);
-    let (deck, added) = deck_load_merged(&f.dir, TODAY);
-    check!(added == 0);
+    check!(f.dir.join(VOCAB_INBOX_DIR).join(format!("{id}.grades")).exists());
+    // graded: the Ask sheet no longer offers it, and a second run is refused before any call
+    let mut p = vec![handwritten_preset()];
+    quiz_presets(&mut p, &id);
+    check!(p.len() == 1);
+    ai_clear_work(&f.env, &id);
+    check!(ai_write_request(&f.env, &req) == 0);
+    check!(matches!(ai_run(&f.env, &id, NOW), AskOutcome::Failed(m) if m.starts_with("quiz_graded")));
+    check!(ai_result_message(&AskOutcome::Failed("quiz_graded".into()), 0) == "This quiz is already graded");
+    let (deck, added) = deck_load_merged(&f.dir, TODAY).unwrap();
+    check!(added == 0 && deck.graded == vec![id.clone()]);
     check!(deck.cards[0].due_day == TODAY + 1 && deck.cards[0].reps == 1 && deck.cards[0].lapses == 0);
     check!(deck.cards[1].due_day == TODAY + 1 && deck.cards[1].lapses == 1);
     check!(deck.cards[2].interval == 1);

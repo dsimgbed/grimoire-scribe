@@ -911,6 +911,9 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     // fork: Vocab — a Grade quiz run carries the quiz's answer key, and has no quiz without one
     let vdir = crate::vocab_deck::vocab_dir();
     let quiz = (preset.id == crate::vocab_quiz::GRADE_QUIZ_ID).then(|| crate::vocab_quiz::quiz_cards(&vdir, nb_id)).map(|c| c.ok_or_else(|| fail("setup", "not a quiz notebook"))).transpose()?;
+    if quiz.is_some() && crate::vocab_deck::quiz_is_graded(&vdir, nb_id) {
+        return Err(fail("quiz_graded", ""));
+    }
     let system = match &quiz {
         Some(_) => format!("{}\n\n{}", preset.prompt, crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default()),
         None => preset.prompt.clone(),
@@ -1006,7 +1009,8 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             // fork: Vocab — the grades go to the deck's inbox (Knew it / Missed); the page is the feedback
             Some(ids) => {
                 let grades = crate::vocab_quiz::parse_quiz(&answer.text).map_err(|m| fail("bad_answer", m))?;
-                if let Err(e) = crate::vocab_quiz::grades_inbox_write(&vdir, nb_id, now, &crate::vocab_quiz::quiz_grade_ids(ids, &grades)) {
+                let day = crate::vocab_quiz::quiz_day(&vdir, nb_id).unwrap_or(0);
+                if let Err(e) = crate::vocab_deck::grades_inbox_write(&vdir, nb_id, day, &crate::vocab_quiz::quiz_grade_ids(ids, &grades)) {
                     qlog!("ask: %s", e.as_str());
                 }
                 crate::vocab_quiz::quiz_feedback_blocks(&vdir, ids, &grades)
@@ -1620,6 +1624,8 @@ pub fn ai_result_message(o: &AskOutcome, sent: u32) -> String {
                 "no_pages" => tr("Ask failed: no pages to ask about").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the Handwritten prompt query found no prompt box on the pages to follow (the box was deleted, or was already answered).
                 "no_prompt" => tr("Ask: no prompt box to follow").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): Grade quiz was asked again in a vocabulary quiz notebook whose grades are already in. // fork: Vocab
+                "quiz_graded" => tr("This quiz is already graded").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): asking Gemini failed; %s is a short English reason.
                 _ => cformat!(tr("Ask failed: %s"), if detail.is_empty() { key } else { detail }),
             }
@@ -1655,6 +1661,7 @@ pub fn ai_added_message(pages: u32) -> String {
 /// poll_jobs's end of an Ask: its result as one toast. When that notebook is the one open, its answer is put in
 /// at once (the pages, then the toast says how many); else it waits for the notebook's next open.
 pub fn ai_job_finished(a: &mut App, nb_id: &str) {
+    crate::vocab_review::vocab_due_invalidate(); // fork: Vocab (a Vocab or Grade quiz run fills the deck's inbox)
     crate::digest_job::digest_plan_invalidate(nb_id); // fork: Digest (a Digest-level run writes the plan file)
     let msg = ai_finished_message(&ai_env(), nb_id);
     let msg = match crate::editor::editor_ask_apply(a, nb_id) {
