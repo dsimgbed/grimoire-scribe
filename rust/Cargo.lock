@@ -240,6 +240,7 @@ dependencies = [
  "rustybuzz",
  "skrifa 0.46.2",
  "wasmi",
+ "zune-jpeg",
 ]
 
 [[package]]

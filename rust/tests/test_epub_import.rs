@@ -257,3 +257,89 @@ fn parse_survives_deep_nesting_and_junk() {
     assert_eq!(epubparse::resolve("OEBPS/t/c.xhtml", "../i/a%20b.png").as_deref(), Some("OEBPS/i/a b.png"));
     assert_eq!(epubparse::resolve("c.xhtml", "../../x"), None);
 }
+
+// ---- epublayout ----
+
+use grimoire::epublayout::{self, Op, Target};
+
+fn png_gray(w: u32, h: u32, v: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, w, h);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        let mut wr = e.write_header().unwrap();
+        wr.write_image_data(&vec![v; (w * h) as usize]).unwrap();
+    }
+    out
+}
+
+fn long_book() -> Vec<u8> {
+    let para = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. <i>Ut enim ad minim veniam</i>, quis nostrud exercitation.</p>";
+    let ch1 = format!(r#"<html><body><h1 id="c1">First</h1>{}<p>Jump to <a href="ch2.xhtml#end">the end</a> or <a href="http://example.com/">web</a>.</p><img src="p.png" alt="square"/><p dir="rtl">د پښتو ژبه</p></body></html>"#, para.repeat(40));
+    let ch2 = format!(r#"<html><body><h1>Second</h1>{}<h2>Late heading</h2><p id="end">The end.</p></body></html>"#, para.repeat(10));
+    let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">First</a></li><li><a href="ch2.xhtml">Second</a></li></ol></nav></body></html>"#;
+    let items = r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="p" href="p.png" media-type="image/png"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/><itemref idref="c2"/>"#, "");
+    let png = png_gray(40, 40, 0);
+    zip_raw(&[
+        ("mimetype", b"application/epub+zip", false, None),
+        ("META-INF/container.xml", CONTAINER.as_bytes(), true, None),
+        ("OEBPS/content.opf", o.as_bytes(), true, None),
+        ("OEBPS/nav.xhtml", nav.as_bytes(), true, None),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes(), true, None),
+        ("OEBPS/ch2.xhtml", ch2.as_bytes(), true, None),
+        ("OEBPS/p.png", &png, false, None),
+    ])
+}
+
+#[test]
+fn layout_pages_outline_links_and_text() {
+    let z = long_book();
+    let book = parse_book(&mut Zip::open(&z, CAPS).unwrap()).unwrap();
+    let (w, h) = (1860, 2480);
+    let laid = epublayout::layout(&book, w, h);
+    let n = laid.pages.len();
+    assert!(n >= 4, "pages: {n}");
+    assert_eq!(laid.text.len(), n);
+    // the outline: chapter one on page 1, chapter two on a later page that starts with its heading
+    assert_eq!(laid.outline.len(), 2);
+    assert_eq!((laid.outline[0].0.as_str(), laid.outline[0].2), ("First", 1));
+    let p2 = laid.outline[1].2 as usize;
+    assert!(p2 > 1 && laid.text[p2 - 1].starts_with("Second"), "{:?}", &laid.text[p2 - 1][..20.min(laid.text[p2 - 1].len())]);
+    // a new chapter starts a new page: the page before it does not hold "Second"
+    assert!(!laid.text[p2 - 2].contains("Second"));
+    // links: the internal one to the page holding "The end.", the web one kept
+    let end_page = laid.text.iter().position(|t| t.contains("The end.")).unwrap() as u32 + 1;
+    assert!(laid.links.iter().any(|l| l.target == Target::Page(end_page)), "{:?}", laid.links);
+    assert!(laid.links.iter().any(|l| l.target == Target::Web("http://example.com/".into())));
+    for l in &laid.links {
+        let (x, y, lw, lh) = l.rect;
+        assert!(x >= 0 && y >= 0 && x + lw <= w && y + lh <= h && l.page >= 1 && l.page as usize <= n);
+    }
+    // the heading is kept with what follows it: no page ends with "Late heading"
+    for t in &laid.text {
+        assert!(!t.trim_end().ends_with("Late heading"));
+    }
+    // italics are sheared runs, the picture is placed, the Pashto run is shaped
+    assert!(laid.pages.iter().flatten().any(|o| matches!(o, Op::Text { italic: true, .. })));
+    assert!(laid.pages.iter().flatten().any(|o| matches!(o, Op::Image { .. })));
+    assert!(laid.pages.iter().flatten().any(|o| matches!(o, Op::Arabic { .. })));
+    // drawing: page 1 has ink, every op inside the page
+    let px = epublayout::render_page(&laid, 1, &book.images).unwrap();
+    assert_eq!(px.len(), (w * h) as usize);
+    assert!(px.iter().filter(|&&v| v < 128).count() > 10_000);
+    let img_page = laid.pages.iter().position(|p| p.iter().any(|o| matches!(o, Op::Image { .. }))).unwrap();
+    let px = epublayout::render_page(&laid, img_page + 1, &book.images).unwrap();
+    let (x, y, iw, ih) = laid.pages[img_page].iter().find_map(|o| if let Op::Image { x, y, w, h, .. } = o { Some((*x, *y, *w, *h)) } else { None }).unwrap();
+    assert_eq!(px[((y + ih / 2) * w + x + iw / 2) as usize], 0, "the black square is drawn");
+    assert!(epublayout::render_page(&laid, n + 1, &book.images).is_none());
+}
+
+#[test]
+fn layout_images_decoders_refuse_junk() {
+    assert_eq!(epublayout::image_size(&png_gray(3, 2, 9)), Some((3, 2)));
+    assert_eq!(epublayout::decode_gray(&png_gray(3, 2, 9)).unwrap().2, vec![9; 6]);
+    assert_eq!(epublayout::image_size(b"\x89PNG\r\n\x1a\n...."), None);
+    assert!(epublayout::decode_gray(b"\xff\xd8\xff\xe0 junk").is_none());
+}

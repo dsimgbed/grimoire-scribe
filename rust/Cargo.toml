@@ -117,6 +117,9 @@ rustybuzz = { version = "=0.20.1", default-features = false, features = ["std"] 
 # EPUB import (fork): the worker inflates the book's ZIP entries (epubzip.rs) with the flate2 hayro-syntax and png
 # already bring, at the very version and backend they bring (zlib-rs), so the build gains no crate.
 flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }
+# EPUB import (fork): a book's JPEG pictures are decoded in the worker (epublayout.rs) by the zune-jpeg hayro-syntax
+# already brings, at that very version: no new crate.
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 
 [build-dependencies]
 cc = "1"
