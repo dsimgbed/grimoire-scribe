@@ -213,11 +213,14 @@ fn words_of(spans: &[crate::epubparse::Span], px: f32, pre: bool) -> Vec<Word> {
     words
 }
 
+/// A link before its target is known: page, area, where it points.
+type PendingLink = (u32, (i32, i32, i32, i32), Href);
+
 struct Pager<'a> {
     g: &'a Geom,
     pages: Vec<Vec<Op>>,
     text: Vec<String>,
-    links: Vec<(u32, (i32, i32, i32, i32), Href)>,
+    links: Vec<PendingLink>,
     y: i32,
 }
 

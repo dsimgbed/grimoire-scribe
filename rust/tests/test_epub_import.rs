@@ -343,3 +343,31 @@ fn layout_images_decoders_refuse_junk() {
     assert_eq!(epublayout::image_size(b"\x89PNG\r\n\x1a\n...."), None);
     assert!(epublayout::decode_gray(b"\xff\xd8\xff\xe0 junk").is_none());
 }
+
+// ---- epubwork ----
+
+#[test]
+fn work_records_match_the_pdf_protocol() {
+    use grimoire::epubwork::{links_records, open_book, text_records};
+    let z = long_book();
+    let book = open_book(&z).unwrap();
+    let laid = epublayout::layout(&book, 1860, 2480);
+    let recs = links_records(&laid);
+    assert!(recs.lines().any(|l| l.starts_with("L ")), "{recs}");
+    assert!(recs.lines().any(|l| l.starts_with("W ") && l.ends_with(" http://example.com/")));
+    assert!(recs.lines().any(|l| l == format!("O 1 {}", "First".bytes().map(|b| format!("{b:02x}")).collect::<String>())));
+    for l in recs.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        match f[0] {
+            "L" => assert_eq!(f.len(), 8),
+            "W" => assert_eq!(f.len(), 8),
+            "O" => assert_eq!(f.len(), 3),
+            _ => panic!("{l}"),
+        }
+    }
+    let t = text_records(&laid);
+    assert_eq!(t.lines().count(), laid.text.iter().filter(|x| !x.is_empty()).count());
+    assert!(t.starts_with("X 1 "));
+    // a DRM'd or broken book does not open
+    assert!(open_book(b"junk").is_err());
+}

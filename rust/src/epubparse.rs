@@ -144,9 +144,9 @@ pub fn tokenize(s: &str) -> Vec<Tok> {
             flush(&mut out, text_from, i);
             i = skip_to("-->", 4);
             text_from = i;
-        } else if r.starts_with("<![CDATA[") {
+        } else if let Some(body) = r.strip_prefix("<![CDATA[") {
             flush(&mut out, text_from, i);
-            let end = r[9..].find("]]>").map(|j| i + 9 + j).unwrap_or(b.len());
+            let end = body.find("]]>").map(|j| i + 9 + j).unwrap_or(b.len());
             out.push(Tok::Text(s[i + 9..end].to_string()));
             i = (end + 3).min(b.len());
             text_from = i;

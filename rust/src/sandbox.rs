@@ -140,6 +140,8 @@ pub enum WorkKind {
     /// a font of grimoire/fonts (fontcheck.rs, lane L10): its bytes come down fd 5, a verdict's records and a
     /// preview go back on fd 4
     Font,
+    /// an EPUB: laid out into pages, answering the PDF worker's protocol (epubwork.rs) // fork: EPUB import
+    Epub,
 }
 
 impl WorkKind {
@@ -148,6 +150,7 @@ impl WorkKind {
             WorkKind::Pdf => "pdf",
             WorkKind::Picture => "pic",
             WorkKind::Font => "font",
+            WorkKind::Epub => "epub",
         }
     }
     pub fn parse(s: &str) -> Option<WorkKind> {
@@ -155,6 +158,7 @@ impl WorkKind {
             "pdf" => Some(WorkKind::Pdf),
             "pic" => Some(WorkKind::Picture),
             "font" => Some(WorkKind::Font),
+            "epub" => Some(WorkKind::Epub),
             _ => None,
         }
     }
@@ -1030,6 +1034,7 @@ pub fn work_main(args: &[String]) -> i32 {
         WorkKind::Pdf => crate::pdfwork::worker_run(&a.limits),
         WorkKind::Picture => crate::picwork::worker_run(&a.limits),
         WorkKind::Font => crate::fontcheck::worker_run(&a.limits),
+        WorkKind::Epub => crate::epubwork::worker_run(&a.limits),
     }))
     .unwrap_or_else(|_| {
         out_line("E panic\n");
