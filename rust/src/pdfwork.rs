@@ -1486,13 +1486,20 @@ pub enum StartErr {
 /// A worker the filter ended at its start, at the probe or in the link walk (a page's is `Death::Sigsys`, which
 /// the import logs): the log names the call, in the words the pictures' and the fonts' writers use, and the
 /// caller gets the reason.
-fn refused_call(n: u32) -> &'static str {
-    crate::qlog!("work: a PDF's worker made call %d, which the sandbox does not allow", n as i32);
+fn refused_call(epub: bool, n: u32) -> &'static str {
+    // (an EPUB's worker speaks this protocol too, and says so in the log) // fork: EPUB import
+    if epub {
+        crate::qlog!("work: an EPUB's worker made call %d, which the sandbox does not allow", n as i32);
+    } else {
+        crate::qlog!("work: a PDF's worker made call %d, which the sandbox does not allow", n as i32);
+    }
     "the worker made a call the sandbox does not allow"
 }
 
 pub struct Session {
     w: Worker,
+    /// an EPUB's worker (epubwork.rs), for the log's words // fork: EPUB import
+    epub: bool,
     rec_bytes: usize,
     pub sandboxed: bool,
     pub pages: u32,
@@ -1555,12 +1562,12 @@ impl Session {
             }
             Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                 w.kill_and_reap();
-                return Err(StartErr::Worker(refused_call(n)));
+                return Err(StartErr::Worker(refused_call(kind == WorkKind::Epub, n)));
             }
             _ => return Err(StartErr::Worker("handshake")),
         }
         let probe_ms = page_watchdog_ms().saturating_mul(if kind == WorkKind::Epub { crate::epubwork::EPUB_PROBE_FACTOR } else { 1 });
-        Ok(Session { w, rec_bytes: 0, sandboxed, pages: 0, until, probe_ms })
+        Ok(Session { w, epub: kind == WorkKind::Epub, rec_bytes: 0, sandboxed, pages: 0, until, probe_ms })
     }
 
     /// The probe: the page count (the writer checks it against the caps).
@@ -1600,7 +1607,7 @@ impl Session {
                 }
                 Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                     self.w.kill_and_reap();
-                    return Err(StartErr::Failed(refused_call(n)));
+                    return Err(StartErr::Failed(refused_call(self.epub, n)));
                 }
                 _ => {
                     self.w.kill_and_reap();
@@ -1642,7 +1649,7 @@ impl Session {
                 }
                 Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                     self.w.kill_and_reap();
-                    return Err(refused_call(n));
+                    return Err(refused_call(self.epub, n));
                 }
                 _ => {
                     self.w.kill_and_reap();

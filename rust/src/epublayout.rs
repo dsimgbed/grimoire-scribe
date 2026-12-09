@@ -163,6 +163,8 @@ struct Word {
     /// a forced line break after this word
     brk: bool,
     arabic: bool,
+    /// in preformatted text, the spaces before it (its line's indent, or the gap after the word before)
+    lead: u16,
 }
 
 fn face_of(bold: bool, mono: bool) -> FontFace {
@@ -177,13 +179,15 @@ fn face_of(bold: bool, mono: bool) -> FontFace {
 fn words_of(spans: &[crate::epubparse::Span], px: f32, pre: bool) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let mut cur: Vec<Atom> = Vec::new();
-    let end_word = |cur: &mut Vec<Atom>, words: &mut Vec<Word>, brk: bool| {
+    // (preformatted text keeps its spaces: how many came before the word being read)
+    let mut sp: u16 = 0;
+    let end_word = |cur: &mut Vec<Atom>, words: &mut Vec<Word>, brk: bool, sp: &mut u16| {
         if cur.is_empty() {
             if brk {
                 if let Some(w) = words.last_mut() {
                     w.brk = true;
                 } else {
-                    words.push(Word { atoms: Vec::new(), width: 0, brk: true, arabic: false });
+                    words.push(Word { atoms: Vec::new(), width: 0, brk: true, arabic: false, lead: 0 });
                 }
             }
             return;
@@ -191,7 +195,8 @@ fn words_of(spans: &[crate::epubparse::Span], px: f32, pre: bool) -> Vec<Word> {
         let atoms = std::mem::take(cur);
         let width = atoms.iter().map(|a| a.width).sum();
         let arabic = atoms.iter().any(|a| a.arabic);
-        words.push(Word { atoms, width, brk, arabic });
+        words.push(Word { atoms, width, brk, arabic, lead: if pre { *sp } else { 0 } });
+        *sp = 0;
     };
     for s in spans {
         let face = face_of(s.bold, s.mono || pre);
@@ -208,17 +213,19 @@ fn words_of(spans: &[crate::epubparse::Span], px: f32, pre: bool) -> Vec<Word> {
         for c in s.text.chars() {
             if c == '\n' {
                 push_piece(&mut piece, &mut cur);
-                end_word(&mut cur, &mut words, true);
+                end_word(&mut cur, &mut words, true, &mut sp);
+                sp = 0;
             } else if c == ' ' || (c.is_whitespace() && c != '\u{a0}') {
                 push_piece(&mut piece, &mut cur);
-                end_word(&mut cur, &mut words, false);
+                end_word(&mut cur, &mut words, false, &mut sp);
+                sp = sp.saturating_add(if c == '\t' { 4 } else { 1 });
             } else {
                 piece.push(c);
             }
         }
         push_piece(&mut piece, &mut cur);
     }
-    end_word(&mut cur, &mut words, false);
+    end_word(&mut cur, &mut words, false, &mut sp);
     words
 }
 
@@ -390,8 +397,12 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                 _ => &b.spans,
             };
             let heading = matches!(b.kind, Kind::Heading(_));
-            let words = words_of(spans, px, b.kind == Kind::Pre);
-            let space = font_measure(FontFace::Regular, px, " ").max(1);
+            let pre = b.kind == Kind::Pre;
+            let words = words_of(spans, px, pre);
+            // (preformatted text: its own spaces, in the monospace face it is drawn in)
+            let space = font_measure(if pre { FontFace::Fixed } else { FontFace::Regular }, px, " ").max(1);
+            let gap_of = |w: &Word| if pre { w.lead as i32 * space } else { space };
+            let indent = |w: &Word| if pre { w.lead as i32 * space } else { 0 };
             let label = if let Kind::Item(m) = &b.kind { Some(m.clone()) } else { None };
             let first_indent = if b.kind == Kind::Para && !prev_heading && bi > 0 && b.align == Align::Justify { (px * 1.5) as i32 } else { 0 };
             let item_indent = if label.is_some() { (px * 1.6) as i32 } else { 0 };
@@ -403,7 +414,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                 let mut e = s;
                 let mut wsum = 0;
                 while e < words.len() {
-                    let add = words[e].width + if e > s { space } else { 0 };
+                    let add = words[e].width + if e > s { gap_of(&words[e]) } else { indent(&words[e]) };
                     if e > s && wsum + add > avail {
                         break;
                     }
@@ -455,7 +466,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                     wd.atoms.iter().for_each(|a| said.push_str(&a.text));
                 }
                 pg.say(&said, li == 0);
-                let natural: i32 = ws.iter().map(|w| w.width).sum::<i32>() + space * (ws.len().saturating_sub(1)) as i32;
+                let natural: i32 = ws.iter().map(|w| w.width).sum::<i32>() + ws.iter().skip(1).map(gap_of).sum::<i32>() + ws.first().map_or(0, indent);
                 let last = li + 1 == lines.len() || forced;
                 let avail = col - ind;
                 let (mut x, extra) = match b.align {
@@ -463,7 +474,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                     Align::Center => (left + ind + (avail - natural).max(0) / 2, 0.0),
                     Align::Right => (left + ind + (avail - natural).max(0), 0.0),
                     _ if rtl => (left + ind + (avail - natural).max(0), 0.0),
-                    _ => (left + ind, 0.0),
+                    _ => (left + ind + ws.first().map_or(0, indent), 0.0),
                 };
                 // visual order: runs of Arabic-script words read right to left
                 let mut order: Vec<usize> = (0..ws.len()).collect();
@@ -500,7 +511,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                         }
                         ax += a.width;
                     }
-                    x += wd.width + space;
+                    x += wd.width + order.get(k + 1).map_or(space, |&n| gap_of(&ws[n]));
                     if k + 1 < order.len() {
                         acc += extra;
                         let whole = acc as i32;
