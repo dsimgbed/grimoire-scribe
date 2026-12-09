@@ -456,6 +456,22 @@ mod e2e {
     }
 
     #[test]
+    fn an_awkward_book_keeps_its_names_links_and_text() {
+        let root = setup("awkward");
+        std::fs::write(format!("{root}/import/Awkward.epub"), awkward_book()).unwrap();
+        let (id, ends) = import_all("grimoire/import/Awkward.epub");
+        assert!(matches!(ends.last().unwrap(), SliceEnd::Done { blank: 0, .. }), "{ends:?}");
+        let dir = format!("{root}/notebooks/{id}");
+        let nav = std::fs::read_to_string(format!("{dir}/nav.ini")).unwrap();
+        assert!(nav.contains(grimoire::epubwork::name_cut(PASHTO_TITLE)), "{nav}");
+        // (its one long link points at its own chapter's first page: the writer refuses links to their own page)
+        let web = std::fs::read_to_string(format!("{dir}/weblinks.ini")).unwrap();
+        assert!(web.contains("https://ok.example.com/") && !web.contains("aaaa"), "{web}");
+        let text = std::fs::read_to_string(format!("{dir}/epubtext.ini")).unwrap();
+        assert!(text.contains("word word"));
+    }
+
+    #[test]
     fn a_drm_epub_is_refused_with_its_own_reason_and_stays() {
         let root = setup("drm");
         let drm = r#"<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>"#;
@@ -477,4 +493,139 @@ mod e2e {
         let (_, ends) = import_all("grimoire/import/Junk.epub");
         assert!(matches!(ends.last().unwrap(), SliceEnd::Failed(..)), "{ends:?}");
     }
+}
+
+// ---- review fixes (2026-12-09) ----
+
+const PASHTO_TITLE: &str = "د پښتو ژبې او ادب د تاریخ لومړی ټوک: د لرغونو شاعرانو کلام او ژوند";
+
+/// A book whose records once killed the worker: a long Pashto TOC title, web links the writer refuses, and one
+/// link over many words.
+fn awkward_book() -> Vec<u8> {
+    let long_url = format!("https://example.com/{}", "a".repeat(300));
+    let words = "word ".repeat(400);
+    let ch1 = format!(
+        r#"<html><body><h1>{PASHTO_TITLE}</h1><p><a href="{long_url}">long</a> <a href="https://exämple.com/x">idn</a> <a href="https://user@example.com/">userinfo</a> <a href="https://ok.example.com/">fine</a></p><p><a href="ch1.xhtml">{words}</a></p></body></html>"#
+    );
+    let nav = format!(r#"<html><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">{PASHTO_TITLE}</a></li></ol></nav></body></html>"#);
+    let items = r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/>"#, "");
+    zip(&[("mimetype", "application/epub+zip"), ("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &o), ("OEBPS/nav.xhtml", &nav), ("OEBPS/ch1.xhtml", &ch1)])
+}
+
+#[test]
+fn work_records_are_only_what_the_writer_takes() {
+    use grimoire::epubwork::{links_records, name_cut, open_book, NAME_MAX};
+    use grimoire::pdfwork::{parse_record, Collected};
+    let book = open_book(&awkward_book()).unwrap();
+    let laid = epublayout::layout(&book, 1860, 2480);
+    assert!(PASHTO_TITLE.len() > NAME_MAX);
+    let cut = name_cut(PASHTO_TITLE);
+    assert!(cut.len() <= NAME_MAX && PASHTO_TITLE.starts_with(cut) && !cut.is_empty());
+    let recs = links_records(&laid);
+    // every record goes through the writer's own grammar
+    let mut got = Collected::default();
+    for l in recs.lines() {
+        let r = parse_record(l.as_bytes()).unwrap_or_else(|_| panic!("{l}"));
+        got.take(r, laid.pages.len() as u32).unwrap_or_else(|v| panic!("{l}: {v:?}"));
+    }
+    let webs: Vec<&str> = recs.lines().filter(|l| l.starts_with("W ")).collect();
+    assert_eq!(webs.len(), 1, "{webs:?}");
+    assert!(webs[0].ends_with(" https://ok.example.com/"));
+    assert!(recs.lines().any(|l| l.starts_with("O 1 ")));
+    // the 400 words of one <a> are one area a line, not one a word
+    let lines_of_link = laid.links.iter().filter(|l| l.target == Target::Page(1)).count();
+    assert!(lines_of_link > 1 && lines_of_link < 60, "{lines_of_link}");
+    // never more than LINKS_MAX links, whatever the book has
+    let mut many = epublayout::Laid { w: 100, h: 100, pages: vec![vec![]; 2], ..Default::default() };
+    for i in 0..70_000 {
+        many.links.push(epublayout::Link { page: 1, rect: (i % 50, 0, 1, 1), target: Target::Page(2) });
+    }
+    assert_eq!(links_records(&many).lines().count(), grimoire::pdfwork::LINKS_MAX);
+}
+
+#[test]
+fn layout_text_lands_on_its_page_and_pages_stop_at_the_cap() {
+    // one long paragraph over several pages: each page's text is the lines on it
+    let para = format!("<p>{}</p>", "alpha beta gamma delta epsilon ".repeat(2000));
+    let items = r#"<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/>"#, "");
+    let z = zip(&[("mimetype", "application/epub+zip"), ("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &o), ("OEBPS/c1.xhtml", &format!("<html><body>{para}</body></html>"))]);
+    let book = parse_book(&mut Zip::open(&z, CAPS).unwrap()).unwrap();
+    let laid = epublayout::layout(&book, 1860, 2480);
+    assert!(laid.pages.len() >= 3);
+    for (i, t) in laid.text.iter().enumerate() {
+        assert!(!t.is_empty() && t.len() < 20_000, "page {}: {} bytes", i + 1, t.len());
+    }
+    // more chapters than a notebook holds pages: laid out to the cap and one more, no further
+    let n = grimoire::pdfimport::PDF_MAX_PAGES as usize + 50;
+    let mut items = String::new();
+    let mut spine = String::new();
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..n {
+        items.push_str(&format!(r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#));
+        spine.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+        files.push((format!("OEBPS/c{i}.xhtml"), format!("<html><body><p>{i}</p></body></html>")));
+    }
+    let o = opf(&items, &spine, "");
+    let mut all: Vec<(&str, &str)> = vec![("mimetype", "application/epub+zip"), ("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &o)];
+    all.extend(files.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+    let book = parse_book(&mut Zip::open(&zip(&all), CAPS).unwrap()).unwrap();
+    let laid = epublayout::layout(&book, 600, 800);
+    assert_eq!(laid.pages.len(), epublayout::MAX_PAGES);
+    assert_eq!(laid.text.len(), epublayout::MAX_PAGES);
+}
+
+#[test]
+fn layout_a_huge_picture_is_a_box() {
+    let big = png_gray(3000, 3000, 0); // 9 MP: over the decode cap
+    assert_eq!(epublayout::image_size(&big), Some((3000, 3000)));
+    assert!(epublayout::decode_gray(&big).is_none());
+    let items = r#"<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>"#;
+    let o = opf(items, r#"<itemref idref="c1"/>"#, "");
+    let z = zip_raw(&[
+        ("mimetype", b"application/epub+zip", false, None),
+        ("META-INF/container.xml", CONTAINER.as_bytes(), true, None),
+        ("OEBPS/content.opf", o.as_bytes(), true, None),
+        ("OEBPS/c1.xhtml", b"<html><body><img src='b.png'/></body></html>", true, None),
+        ("OEBPS/b.png", &big, false, None),
+    ]);
+    let book = parse_book(&mut Zip::open(&z, CAPS).unwrap()).unwrap();
+    let laid = epublayout::layout(&book, 600, 800);
+    let (x, y, w, h) = laid.pages[0].iter().find_map(|o| if let Op::Image { x, y, w, h, .. } = o { Some((*x, *y, *w, *h)) } else { None }).unwrap();
+    let px = epublayout::render_page(&laid, 1, &book.images).unwrap();
+    assert!(px[(y * 600 + x + w / 2) as usize] < 200, "the box's top edge");
+    assert_eq!(px[((y + h / 2) * 600 + x + w / 2) as usize], 255, "an empty box, not the black picture");
+}
+
+#[test]
+fn parse_entities_css_at_rules_caps_and_counters() {
+    // many `&` without `;`: linear, not quadratic
+    let t0 = std::time::Instant::now();
+    let amps = "&".repeat(400_000);
+    assert_eq!(epubparse::unescape(&amps).len(), 400_000);
+    assert!(t0.elapsed().as_secs() < 2);
+    assert_eq!(epubparse::unescape("a &amp; b &#x41; &nosuch; &"), "a & b A &nosuch; &");
+    // `;`-terminated at-rules before a block rule do not take it with them
+    let mut css = epubparse::Css::default();
+    css.add("@charset \"utf-8\";\n@import url(x.css);\n@namespace epub url(http://www.idpf.org/2007/ops);\np.b { font-weight: bold }\n@media print { p { display: none } }\n.i { font-style: italic }");
+    assert_eq!(css.props("p", "b").bold, Some(true));
+    assert_eq!(css.props("p", "").hidden, None);
+    assert_eq!(css.props("span", "i").italic, Some(true));
+    // specificity: tag.class over class over tag, in one pass
+    let mut css = epubparse::Css::default();
+    css.add("p.x { font-weight: normal } .x { font-weight: bold } p { font-weight: bold; font-style: italic }");
+    let p = css.props("p", "x");
+    assert_eq!((p.bold, p.italic), (Some(false), Some(true)));
+    // the rule cap holds across sheets
+    let mut css = epubparse::Css::default();
+    let sheet: String = (0..15_000).map(|i| format!(".c{i} {{ font-weight: bold }}\n")).collect();
+    css.add(&sheet);
+    css.add(&sheet);
+    assert_eq!(css.len(), epubparse::CSS_RULES_MAX);
+    // an ordered list counting from u32::MAX does not overflow
+    let toks = epubparse::tokenize("<ol start='4294967295'><li>a</li><li>b</li></ol>");
+    let bl = epubparse::blocks_of("c.xhtml", &toks, &mut epubparse::Css::default());
+    assert_eq!(bl[0].kind, Kind::Item("4294967295.".into()));
+    assert_eq!(bl[1].kind, Kind::Item("4294967295.".into()));
 }

@@ -187,6 +187,8 @@ const R_READY: u32 = 9;
 const R_FILED: u32 = 10;
 /// an EPUB whose content is encrypted (DRM): it cannot be read // fork: EPUB import
 const R_DRM: u32 = 11;
+/// an EPUB that lays out into more pages than a notebook holds // fork: EPUB import
+const R_BOOK_TOO_LONG: u32 = 12;
 
 thread_local! {
     static PROGRESS: Cell<usize> = const { Cell::new(0) };
@@ -1944,6 +1946,8 @@ pub enum FailWhy {
     Storage,
     /// an EPUB with DRM // fork: EPUB import
     Drm,
+    /// an EPUB laid out into more pages than a notebook holds (the number it holds) // fork: EPUB import
+    BookTooLong(u32),
 }
 
 /// The result record of import `id` as its job left it: (reason, arg, blank pages), None when the record is
@@ -2018,6 +2022,7 @@ pub fn finished(id: &str, ok: bool) -> Finished {
             R_PASSWORD => FailWhy::Password,
             R_DRM => FailWhy::Drm,
             R_TOO_LONG => FailWhy::TooLong(arg),
+            R_BOOK_TOO_LONG => FailWhy::BookTooLong(arg),
             R_TOO_BIG => FailWhy::TooBig(arg),
             R_STORAGE => FailWhy::Storage,
             _ => FailWhy::Generic,
@@ -2854,7 +2859,8 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
         return no_room();
     }
     let mut st = State { src: src.to_string(), size: source.size, mtime: source.mtime, key, pages: 0, next: 1, pick, name, folder, gamma, ..Default::default() };
-    let limits = Limits { as_bytes: worker_as_bytes(source.size, false), cpu_secs: s1::SLICE_CPU_SECS, mapped, file_len: source.size };
+    let cpu_secs = if epub { crate::epubwork::EPUB_SLICE_CPU_SECS } else { s1::SLICE_CPU_SECS }; // fork: EPUB import
+    let limits = Limits { as_bytes: worker_as_bytes(source.size, false), cpu_secs, mapped, file_len: source.size };
     let (spw, sph) = {
         let (mut w, mut h) = (0, 0);
         store_page_size(&mut w, &mut h);
@@ -2878,15 +2884,16 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
             let (lw, lh) = plan.as_ref().map_or((spw, sph), |p| (p.pw, p.ph));
             // the links and names, in the same worker: a failure costs the notebook them, not its pages
             if matches!(r, Ok(n) if n <= PDF_MAX_PAGES) {
-                match s.links(lw, lh) {
-                    Ok(c) => found = Some(c),
-                    Err(why) => qlog!("import: %s: the links and names could not be read (%s); the notebook has none", id, why),
-                }
+                // (an EPUB's text first: a worker the link walk ends would take the text layer with it)
                 if epub {
                     match s.text(crate::epubtext::EPUBTEXT_MAX) {
                         Ok(t) => epub_text = Some(crate::epubtext::epubtext_ini(&t)),
                         Err(why) => qlog!("import: %s: the book's text could not be read (%s); Ask sends page pictures", id, why),
                     }
+                }
+                match s.links(lw, lh) {
+                    Ok(c) => found = Some(c),
+                    Err(why) => qlog!("import: %s: the links and names could not be read (%s); the notebook has none", id, why),
                 }
             }
             s.end();
@@ -2933,7 +2940,7 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
     if pages > PDF_MAX_PAGES {
         qlog!("import: %s: %d pages; nothing imported (a notebook holds %d)", id, pages as i32, PDF_MAX_PAGES as i32);
         remove_work_folder(id);
-        return refuse(R_TOO_LONG, PDF_MAX_PAGES);
+        return refuse(if epub { R_BOOK_TOO_LONG } else { R_TOO_LONG }, PDF_MAX_PAGES);
     }
     if let Some(p) = &plan {
         // (a notebook holds 2000 pages: a fill past them adds none, as KOReader's route does)
@@ -3065,19 +3072,24 @@ fn later_slice(id: &str, src: &str, abs: &str, source: &Src, mut state: State) -
         (w, h)
     };
     let mem = read_mem_available();
-    let band_mode = mem.is_some_and(|a| a < s1::BAND_MODE_BELOW_AVAILABLE);
+    // (an EPUB's worker holds the laid-out book, not a renderer's band: bands save it nothing, and it keeps the
+    // whole-page allowance; its slices are larger and longer, as each one parses and lays out the book again)
+    let epub = source_is_epub(source); // fork: EPUB import
+    let band_mode = !epub && mem.is_some_and(|a| a < s1::BAND_MODE_BELOW_AVAILABLE);
     let bands = if band_mode { s1::BANDS } else { 1 };
     let mapped = can_map(std::os::fd::AsRawFd::as_raw_fd(&source.fd), source.size);
-    let limits = Limits { as_bytes: worker_as_bytes(source.size, band_mode), cpu_secs: s1::SLICE_CPU_SECS, mapped, file_len: source.size };
+    let cpu_secs = if epub { crate::epubwork::EPUB_SLICE_CPU_SECS } else { s1::SLICE_CPU_SECS };
+    let limits = Limits { as_bytes: worker_as_bytes(source.size, band_mode), cpu_secs, mapped, file_len: source.size };
     let mut sess: Option<Session> = None;
     let t0 = mono_ms_now();
     let mut made = 0usize;
     let mut probes_failed = 0u32;
     // the pages whose worker stalled right after a wake, tried again once without a strike (DESIGN.md 3.7)
     let mut woke_again: Vec<u32> = Vec::new();
-    let max_pages = slice_pages();
+    let max_pages = if epub { crate::epubwork::epub_slice_pages() } else { slice_pages() };
+    let wall_ms = if epub { crate::epubwork::EPUB_SLICE_WALL_MS } else { s1::SLICE_WALL_MS as u64 };
     let mut end: Option<SliceEnd> = None;
-    while state.next <= state.total() && made < max_pages && mono_ms_now() - t0 < s1::SLICE_WALL_MS as u64 {
+    while state.next <= state.total() && made < max_pages && mono_ms_now() - t0 < wall_ms {
         // (the page made, from 1, and the book page it is: the same for an import, a missing page for a fill)
         let n = state.next;
         let page = state.book_page(n);

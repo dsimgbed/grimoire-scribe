@@ -1499,7 +1499,13 @@ pub struct Session {
     /// the monotonic time (mono_ms) past which no read of this session waits: u64::MAX for an import, whose
     /// watchdogs alone hold it; a time of its own for a file's preview (bgwork_previews.rs), which is held to less
     until: u64,
+    /// how long the probe may take: the page watchdog, longer for an EPUB (which parses and lays out the whole
+    /// book before it answers: epubwork.rs, EPUB_PROBE_FACTOR) // fork: EPUB import
+    probe_ms: u64,
 }
+
+/// The longest TEXT record: a page's text at its cap, in hex, with the record's words. // fork: EPUB import
+const TEXT_LINE_MAX: usize = crate::epublayout::PAGE_TEXT_MAX * 2 + 32;
 
 impl Session {
     /// Starts a worker on the PDF and checks its handshake: the build line, then the sandbox line or
@@ -1553,7 +1559,8 @@ impl Session {
             }
             _ => return Err(StartErr::Worker("handshake")),
         }
-        Ok(Session { w, rec_bytes: 0, sandboxed, pages: 0, until })
+        let probe_ms = page_watchdog_ms().saturating_mul(if kind == WorkKind::Epub { crate::epubwork::EPUB_PROBE_FACTOR } else { 1 });
+        Ok(Session { w, rec_bytes: 0, sandboxed, pages: 0, until, probe_ms })
     }
 
     /// The probe: the page count (the writer checks it against the caps).
@@ -1562,7 +1569,7 @@ impl Session {
         let _ = self.w.send("PROBE\n");
         let mut pages = None;
         loop {
-            let deadline = (mono_ms() + page_watchdog_ms()).min(self.until);
+            let deadline = (mono_ms() + self.probe_ms).min(self.until);
             let line = match self.w.read_line(4096, deadline) {
                 Ok(l) => l,
                 Err(_) => {
@@ -1660,7 +1667,7 @@ impl Session {
         let mut total = 0usize;
         loop {
             let deadline = (mono_ms() + page_watchdog_ms()).min(self.until);
-            let Ok(line) = self.w.read_line(1 << 20, deadline) else {
+            let Ok(line) = self.w.read_line(TEXT_LINE_MAX, deadline) else {
                 self.w.kill_and_reap();
                 return Err("the worker died or stalled reading the text");
             };
@@ -1677,9 +1684,18 @@ impl Session {
                 Some((p, String::from_utf8_lossy(&b?).into_owned()))
             });
             match parsed {
-                Some((p, t)) if total + t.len() <= max && out.last().is_none_or(|(q, _)| *q < p) => {
-                    total += t.len();
-                    out.push((p, t));
+                // (past `max` the rest of the pages are read past: the layer is cut, not lost)
+                Some((p, _)) if out.last().is_some_and(|(q, _)| *q >= p) => {
+                    self.w.kill_and_reap();
+                    return Err("an unexpected text record");
+                }
+                Some((p, t)) => {
+                    if total + t.len() <= max {
+                        total += t.len();
+                        out.push((p, t));
+                    } else {
+                        total = max;
+                    }
                 }
                 _ => {
                     self.w.kill_and_reap();

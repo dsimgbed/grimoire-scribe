@@ -20,6 +20,31 @@ use crate::sandbox::{Limits, FD_IN, FD_OUT, FD_SOURCE};
 
 /// The archive's caps in the worker: inside the address space the writer gives it (sandbox.rs, AS_MARGIN_WHOLE).
 pub const WORK_CAPS: Caps = Caps { max_entries: 10_000, max_entry: 24 << 20, max_total: 64 << 20 };
+// The writer's limits for an EPUB's worker (pdfimport.rs), wider than a PDF's because every slice's worker parses
+// and lays out the whole book before its first page, where a PDF's renders one page at a time. Estimates, not yet
+// measured on the Scribe (docs/TESTING.md): on the host a 300-page novel parses and lays out in about a second; the
+// Scribe's Cortex-A7 is taken as some 10 to 20 times slower, so a long book's layout is up to about 30 s. Text
+// pages draw fast (no PDF content streams), well under a second each.
+/// The probe (parse and lay out) may take this many page watchdogs: 3 x 30 s on the Kindle.
+pub const EPUB_PROBE_FACTOR: u64 = 3;
+/// RLIMIT_CPU of an EPUB slice's worker: its layout (up to ~30 s) and its pages (up to EPUB_SLICE_PAGES at under
+/// a second), with room to spare: 150 s, against the PDF worker's 60 s.
+pub const EPUB_SLICE_CPU_SECS: u64 = 150;
+/// Pages an EPUB slice makes at most, so the layout each slice repeats is paid for fewer times (a PDF's: 25). Each
+/// page is written as it is made: a larger slice holds no more memory.
+pub const EPUB_SLICE_PAGES: usize = 100;
+/// The wall time an EPUB slice takes at most, its layout included (a PDF's: 20 s).
+pub const EPUB_SLICE_WALL_MS: u64 = 60_000;
+
+/// EPUB_SLICE_PAGES, or the tests' GRIMOIRE_PDF_SLICE_PAGES (not in the Kindle build).
+pub fn epub_slice_pages() -> usize {
+    #[cfg(not(feature = "kindle"))]
+    if let Some(n) = std::env::var("GRIMOIRE_PDF_SLICE_PAGES").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n;
+    }
+    EPUB_SLICE_PAGES
+}
+
 /// The largest EPUB file the worker reads.
 pub const EPUB_MAX_READ: u64 = 64 << 20;
 const PAGE_PX_MAX: u32 = 6000;
@@ -106,34 +131,55 @@ pub fn open_book(bytes: &[u8]) -> Result<Book, EpubErr> {
     parse_book(&mut z)
 }
 
-/// The LINKS reply's records for a laid-out book.
+/// A label cut to the most bytes a name record holds (the writer refuses longer: pdfwork.rs, Collected::take), on a
+/// character boundary.
+pub fn name_cut(label: &str) -> &str {
+    let mut end = label.len().min(NAME_MAX);
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    label[..end].trim_end()
+}
+
+/// The most bytes of a name record (Collected::take).
+pub const NAME_MAX: usize = 95;
+
+/// The LINKS reply's records for a laid-out book: only what the writer takes (its own checks), never more than
+/// LINKS_MAX links, so a book's odd link or long title never costs it the rest.
 pub fn links_records(laid: &Laid) -> String {
     let mut out = String::new();
     let mut idx: std::collections::HashMap<(u32, bool), u32> = std::collections::HashMap::new();
+    let mut sent = 0usize;
     for l in &laid.links {
+        if sent >= crate::pdfwork::LINKS_MAX {
+            break;
+        }
         let (x, y, w, h) = l.rect;
         match &l.target {
             Target::Page(dst) => {
                 let i = idx.entry((l.page, false)).or_insert(0);
                 out.push_str(&format!("L {} {} {x} {y} {w} {h} {}\n", l.page, dst, *i));
                 *i += 1;
+                sent += 1;
             }
             Target::Web(a) => {
-                if a.contains(char::is_whitespace) || a.len() > 2000 {
+                if !crate::weblinks::weblinks_address_ok(a.as_bytes()) {
                     continue;
                 }
                 let i = idx.entry((l.page, true)).or_insert(0);
                 if (*i as usize) < crate::weblinks::WEBLINKS_PER_PAGE {
                     out.push_str(&format!("W {} {x} {y} {w} {h} {} {a}\n", l.page, *i));
                     *i += 1;
+                    sent += 1;
                 }
             }
         }
     }
     let mut named = std::collections::HashSet::new();
     for (label, _, page) in &laid.outline {
-        if named.insert(*page) && !label.is_empty() {
-            out.push_str(&format!("O {page} {}\n", hex(label.as_bytes())));
+        let name = name_cut(label);
+        if !name.is_empty() && named.insert(*page) {
+            out.push_str(&format!("O {page} {}\n", hex(name.as_bytes())));
         }
     }
     out

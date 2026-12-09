@@ -14,10 +14,16 @@ use crate::epubparse::{Align, Book, Href, Kind};
 use crate::font::{font_ascent, font_descent, font_draw, font_family_find, font_gothic, font_init, font_measure, font_set_gothic, font_with_family, FontFace};
 use std::collections::HashMap;
 
-/// An image larger than this on a side is not drawn (its alt text is).
-pub const IMG_SIDE_MAX: u32 = 4096;
-/// Pages a book may lay out into (a notebook's limit is the importer's to apply).
-pub const MAX_PAGES: usize = 5000;
+/// An image larger than this on a side is not laid out (its alt text is).
+pub const IMG_SIDE_MAX: u32 = 16384;
+/// An image of more pixels than this is not decoded: a box stands in for it (a decoded RGBA picture takes four
+/// bytes a pixel in the worker, whose address space is the PDF worker's whole-page allowance).
+pub const IMG_PIXELS_MAX: u64 = 8_000_000;
+/// Pages a book lays out into at most: a notebook's limit and one more, so the importer sees it is too long and
+/// refuses it ("This book is too long") without the layout going on past it.
+pub const MAX_PAGES: usize = crate::pdfimport::PDF_MAX_PAGES as usize + 1;
+/// A page's text in the text layer, at most (bytes).
+pub const PAGE_TEXT_MAX: usize = 32 << 10;
 const SHEAR: f32 = 0.2;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +107,9 @@ pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
 /// An image as gray pixels (w, h, px), PNG through png and JPEG through zune-jpeg (both already linked).
 pub fn decode_gray(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = image_size(b)?;
+    if w as u64 * h as u64 > IMG_PIXELS_MAX {
+        return None;
+    }
     if b.starts_with(b"\x89PNG") {
         let mut dec = png::Decoder::new(std::io::Cursor::new(b));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -222,6 +231,8 @@ struct Pager<'a> {
     text: Vec<String>,
     links: Vec<PendingLink>,
     y: i32,
+    /// the page cap is reached: nothing more is laid out
+    full: bool,
 }
 
 impl Pager<'_> {
@@ -232,6 +243,8 @@ impl Pager<'_> {
         if self.pages.len() < MAX_PAGES {
             self.pages.push(Vec::new());
             self.text.push(String::new());
+        } else {
+            self.full = true;
         }
         self.y = self.g.top;
     }
@@ -242,16 +255,45 @@ impl Pager<'_> {
         self.g.bottom - self.y
     }
     fn op(&mut self, o: Op) {
+        if self.full {
+            return;
+        }
         if let Some(p) = self.pages.last_mut() {
             p.push(o);
         }
     }
-    fn say(&mut self, s: &str) {
+    /// Text for the text layer, on the page being laid out: a block's first line after a line break, its other
+    /// lines after a space.
+    fn say(&mut self, s: &str, new_block: bool) {
+        if self.full || s.is_empty() {
+            return;
+        }
         if let Some(t) = self.text.last_mut() {
+            if t.len() + s.len() + 1 > PAGE_TEXT_MAX {
+                return;
+            }
             if !t.is_empty() {
-                t.push('\n');
+                t.push(if new_block { '\n' } else { ' ' });
             }
             t.push_str(s);
+        }
+    }
+    /// A link's area: joined to the one just before it when that was the atom before it on this line, with the
+    /// same target (one rectangle for the words of one <a>, not one a word).
+    fn link(&mut self, rect: (i32, i32, i32, i32), href: &Href, joins: bool) {
+        if self.full {
+            return;
+        }
+        let n = self.page_no();
+        if let Some(last) = self.links.last_mut().filter(|l| joins && l.0 == n && l.1 .1 == rect.1 && l.2 == *href) {
+            let x0 = last.1 .0.min(rect.0);
+            let x1 = (last.1 .0 + last.1 .2).max(rect.0 + rect.2);
+            last.1 .0 = x0;
+            last.1 .2 = x1 - x0;
+            return;
+        }
+        if self.links.len() < crate::pdfwork::LINKS_MAX {
+            self.links.push((n, rect, href.clone()));
         }
     }
 }
@@ -265,17 +307,20 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
     let dpi = (h as f32 / 2480.0 * 300.0).max(72.0);
     let margin = mm(12.0, dpi);
     let g = Geom { left: margin, right: w - margin, top: mm(11.0, dpi), bottom: h - mm(14.0, dpi), body: mm(3.3, dpi) as f32 };
-    let mut pg = Pager { g: &g, pages: Vec::new(), text: Vec::new(), links: Vec::new(), y: g.top };
+    let mut pg = Pager { g: &g, pages: Vec::new(), text: Vec::new(), links: Vec::new(), y: g.top, full: false };
     pg.new_page();
     let mut anchors: HashMap<(String, Option<String>), u32> = HashMap::new();
     for ch in &book.chapters {
+        if pg.full {
+            break;
+        }
         if !pg.fresh() {
             pg.new_page();
         }
         anchors.entry((ch.path.clone(), None)).or_insert(pg.page_no());
         let mut prev_heading = true;
         for (bi, b) in ch.blocks.iter().enumerate() {
-            if pg.pages.len() >= MAX_PAGES && pg.room() < g.body as i32 * 2 {
+            if pg.full {
                 break;
             }
             let (px, gap_before) = match b.kind {
@@ -324,7 +369,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                         pg.op(Op::Image { key: key.clone(), x, y, w: dw, h: dh });
                         pg.y += dh + pitch / 3;
                         if !alt.is_empty() {
-                            pg.say(&format!("[{alt}]"));
+                            pg.say(&format!("[{alt}]"), true);
                         }
                         prev_heading = false;
                         continue;
@@ -385,7 +430,6 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                 pg.y += gap;
             }
             mark_ids(&pg, &mut anchors);
-            pg.say(&b.text());
             let rtl = words.iter().filter(|w| w.arabic).count() * 2 > words.len();
             let face0 = if heading { FontFace::Bold } else { FontFace::Regular };
             let asc = font_ascent(face0, px).max(if words.iter().any(|w| w.arabic) { line_metrics(px).0 } else { 0 });
@@ -393,12 +437,24 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                 if pg.room() < pitch {
                     pg.new_page();
                 }
+                if pg.full {
+                    break;
+                }
                 let base = pg.y + asc + (pitch - (px * 1.2) as i32) / 2;
                 let ind = item_indent + if li == 0 { first_indent } else { 0 };
                 if let (0, Some(m)) = (li, &label) {
                     pg.op(Op::Text { x: left, base, px, face: FontFace::Regular, italic: false, text: m.clone() });
                 }
                 let ws = &words[s..e];
+                // the text layer: this line's words, in reading order, on the page the line lands on
+                let mut said = label.as_ref().filter(|_| li == 0).map(|m| format!("{m} ")).unwrap_or_default();
+                for (k, wd) in ws.iter().enumerate() {
+                    if k > 0 {
+                        said.push(' ');
+                    }
+                    wd.atoms.iter().for_each(|a| said.push_str(&a.text));
+                }
+                pg.say(&said, li == 0);
                 let natural: i32 = ws.iter().map(|w| w.width).sum::<i32>() + space * (ws.len().saturating_sub(1)) as i32;
                 let last = li + 1 == lines.len() || forced;
                 let avail = col - ind;
@@ -425,6 +481,7 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                     }
                 }
                 let mut acc = 0.0f32;
+                let mut joins = false;
                 for (k, &wi) in order.iter().enumerate() {
                     let wd = &ws[wi];
                     let mut ax = x;
@@ -434,9 +491,12 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
                         } else {
                             pg.op(Op::Text { x: ax, base, px, face: a.face, italic: a.italic, text: a.text.clone() });
                         }
-                        if let Some(l) = &a.link {
-                            let n = pg.page_no();
-                            pg.links.push((n, (ax, pg.y, a.width.max(1), pitch), l.clone()));
+                        match &a.link {
+                            Some(l) => {
+                                pg.link((ax, pg.y, a.width.max(1), pitch), l, joins);
+                                joins = true;
+                            }
+                            None => joins = false,
                         }
                         ax += a.width;
                     }
@@ -490,8 +550,10 @@ pub fn render_page(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>) -> 
                 Op::Arabic { x, base, px, text } => draw_run(&mut c, &shape_rtl(text, *px), *px, *x, *base, 0),
                 Op::Rule { x0, x1, y, t } => canvas_hline(&mut c, *x0, *x1, *y, *t, 0),
                 Op::Image { key, x, y, w, h } => {
-                    if let Some((iw, ih, px)) = images.get(key).and_then(|b| decode_gray(b)) {
-                        blit_scaled(&mut c, &px, iw as i32, ih as i32, *x, *y, *w, *h);
+                    match images.get(key).and_then(|b| decode_gray(b)) {
+                        Some((iw, ih, px)) => blit_scaled(&mut c, &px, iw as i32, ih as i32, *x, *y, *w, *h),
+                        // too large to decode, or broken: a box keeps its place
+                        None => crate::canvas::canvas_rect_outline(&mut c, crate::util::Rect { x: *x, y: *y, w: *w, h: *h }, 3, 120),
                     }
                 }
             }

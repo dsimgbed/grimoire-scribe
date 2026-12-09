@@ -16,6 +16,8 @@ use std::collections::HashMap;
 pub const MAX_DEPTH: usize = 200;
 pub const MAX_SPINE: usize = 3000;
 pub const MAX_BLOCKS: usize = 400_000;
+/// CSS rules one chapter keeps, from all its sheets and <style> elements together.
+pub const CSS_RULES_MAX: usize = 20_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EpubErr {
@@ -106,7 +108,9 @@ pub fn unescape(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        match rest[1..].find(';').filter(|&j| j <= 10).and_then(|j| entity(&rest[1..1 + j]).map(|c| (c, j))) {
+        // (the `;` is looked for within the next 12 bytes only: a text of many `&` stays linear)
+        let semi = rest.as_bytes()[1..rest.len().min(13)].iter().position(|&c| c == b';');
+        match semi.filter(|&j| j <= 10).and_then(|j| entity(&rest[1..1 + j]).map(|c| (c, j))) {
             Some((c, j)) => {
                 out.push(c);
                 rest = &rest[j + 2..];
@@ -363,20 +367,29 @@ impl Css {
         }
         s.push_str(r);
         let mut r = s.as_str();
-        while let Some(open) = r.find('{') {
+        loop {
+            // a `;`-terminated at-rule (@charset, @import, @namespace) before the next block: skipped alone
+            let t = r.trim_start();
+            if t.starts_with('@') {
+                if let Some(semi) = t.find(';').filter(|&k| t.find('{').is_none_or(|b| k < b)) {
+                    r = &t[semi + 1..];
+                    continue;
+                }
+            }
+            let Some(open) = r.find('{') else { break };
             let sel = r[..open].trim();
             let Some(close) = r[open..].find('}').map(|j| open + j) else { break };
             if sel.starts_with('@') {
                 // skip the nested block: to the matching brace
                 let mut depth = 0;
                 let mut end = r.len();
-                for (j, c) in r.char_indices().skip(open) {
+                for (j, c) in r[open..].char_indices() {
                     match c {
                         '{' => depth += 1,
                         '}' => {
                             depth -= 1;
                             if depth == 0 {
-                                end = j + 1;
+                                end = open + j + 1;
                                 break;
                             }
                         }
@@ -396,30 +409,41 @@ impl Css {
                 if class.contains('.') {
                     continue;
                 }
-                self.rules.push((tag.to_ascii_lowercase(), class.to_string(), props));
-                if self.rules.len() > 20_000 {
+                // (the cap holds across every sheet and <style> a chapter adds)
+                if self.rules.len() >= CSS_RULES_MAX {
                     return;
                 }
+                self.rules.push((tag.to_ascii_lowercase(), class.to_string(), props));
             }
             r = &r[close + 1..];
         }
     }
 
+    /// How many rules are kept.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     pub fn props(&self, tag: &str, classes: &str) -> CssProps {
-        let mut p = CssProps::default();
-        // tag rules, then class rules, then tag.class rules (specificity, roughly)
-        for pass in 0..3 {
-            for (t, c, pr) in &self.rules {
-                let hit = match pass {
-                    0 => c.is_empty() && t == tag,
-                    1 => t.is_empty() && classes.split_ascii_whitespace().any(|x| x == c),
-                    _ => !t.is_empty() && !c.is_empty() && t == tag && classes.split_ascii_whitespace().any(|x| x == c),
-                };
-                if hit {
-                    p.over(pr);
-                }
-            }
+        // one pass: tag rules under class rules under tag.class rules (specificity, roughly)
+        let mut by = [CssProps::default(); 3];
+        let has = |c: &str| classes.split_ascii_whitespace().any(|x| x == c);
+        for (t, c, pr) in &self.rules {
+            let slot = match (t.is_empty(), c.is_empty()) {
+                (false, true) if t == tag => 0,
+                (true, false) if has(c) => 1,
+                (false, false) if t == tag && has(c) => 2,
+                _ => continue,
+            };
+            by[slot].over(pr);
         }
+        let mut p = by[0];
+        p.over(&by[1]);
+        p.over(&by[2]);
         p
     }
 }
@@ -909,8 +933,9 @@ pub fn blocks_of(base: &str, toks: &[Tok], css: &mut Css) -> Vec<Block> {
                     "li" => {
                         b.marker = Some(match b.lists.last_mut() {
                             Some(Some(n)) => {
-                                *n += 1;
-                                format!("{}.", *n - 1)
+                                let cur = *n;
+                                *n = n.saturating_add(1);
+                                format!("{cur}.")
                             }
                             _ => "•".to_string(),
                         })
