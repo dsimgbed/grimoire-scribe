@@ -122,6 +122,7 @@ pub mod send_record; // "Send to…": replace-path memory (sent.tsv), UTC time, 
 pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git Data API, one commit per send)
 pub mod send_job; // "Send to…": the background send job (export, upload, remember, result toast)
 pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, transcribe, prompt)
+pub mod github_fetch; // Two-way GitHub: fetch PDFs from a destination's fetch folder into import/ // fork: Two-way GitHub
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
