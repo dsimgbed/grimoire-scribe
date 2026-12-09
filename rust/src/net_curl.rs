@@ -23,6 +23,8 @@ pub struct CurlCall<'a> {
     /// Holds `curl.cfg` while the call runs. Two calls must not share a work dir at once.
     pub work_dir: &'a Path,
     pub timeout_s: u32,
+    /// fork: Two-way GitHub: curl's `--max-filesize` (a reply bigger than this is refused, exit 63).
+    pub max_filesize: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +134,9 @@ pub fn curl_run(c: &CurlCall) -> Result<CurlResponse, NetError> {
     }
     if let Some(b) = c.body_file {
         cmd.arg("--data-binary").arg(format!("@{}", b.display()));
+    }
+    if let Some(m) = c.max_filesize {
+        cmd.arg("--max-filesize").arg(m.to_string());
     }
     if let Some(h) = c.header_out_file {
         cmd.arg("-D").arg(h);

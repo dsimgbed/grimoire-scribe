@@ -26,7 +26,7 @@ def main():
             headers.append(a[i + 1]); i += 2
         elif x == "--data-binary":
             body_file = a[i + 1][1:] if a[i + 1].startswith("@") else None; i += 2
-        elif x in ("-w", "--connect-timeout", "--max-time", "-D"):
+        elif x in ("-w", "--connect-timeout", "--max-time", "-D", "--max-filesize"):
             i += 2
         elif x.startswith("-"):
             i += 1
@@ -77,9 +77,18 @@ def main():
         reply(200, {"object": {"sha": "c0"}})
     if method == "GET" and "/git/commits/" in path:
         reply(200, {"tree": {"sha": "t0"}})
-    if method == "GET" and "/git/trees/" in path:
-        with open(os.environ["FAKE_GH_TREE"], "rb") as f:
+    if method == "GET" and "/git/trees/" in path and "recursive=1" in path:
+        # the fetch folder's subtree (paths relative to it); after a PATCH, $FAKE_GH_TREE2 when set
+        tree = os.environ["FAKE_GH_TREE"]
+        if prior_patches > 0 and os.environ.get("FAKE_GH_TREE2"):
+            tree = os.environ["FAKE_GH_TREE2"]
+        with open(tree, "rb") as f:
             reply_bytes(200, f.read())
+    if method == "GET" and path.endswith("/git/trees/t0"):
+        items = [{"path": "README.md", "mode": "100644", "type": "blob", "sha": "r1", "size": 3}]
+        if not os.environ.get("FAKE_GH_NOFOLDER"):
+            items.append({"path": "to-kindle", "mode": "040000", "type": "tree", "sha": "d1"})
+        reply(200, {"sha": "t0", "tree": items, "truncated": False})
     if method == "GET" and "/git/blobs/" in path:
         sha = path.rsplit("/", 1)[-1]
         p = os.path.join(os.environ.get("FAKE_GH_BLOBS", "/nonexistent"), sha)

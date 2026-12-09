@@ -681,6 +681,8 @@ fn rank(j: &Job) -> i32 {
         BgKind::PackagePictures => 4,
         // (a digest the reader did not wait on: with the imports, behind exports and the mirror) // fork: Digest
         BgKind::Digest => 3,
+        // (an automatic GitHub fetch: behind exports and the mirror, with the imports of what it brings) // fork: Two-way GitHub
+        BgKind::GithubFetch => 3,
         // (an idle warm-up of the Pages view's previews: after anything asked for, with compaction)
         BgKind::PagePreviews => 5,
         _ => 5,

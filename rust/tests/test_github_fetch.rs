@@ -125,14 +125,49 @@ fn move_tree_json() {
 
 fn scheduling() {
     let t = 1_800_000_000i64;
-    check!(fetch_due(t, None, true, true, false));
-    check!(!fetch_due(t, None, false, true, false));
-    check!(!fetch_due(t, None, true, false, false));
-    check!(!fetch_due(t, None, true, true, true));
-    check!(!fetch_due(t, Some(t - FETCH_INTERVAL_S + 1), true, true, false));
-    check!(fetch_due(t, Some(t - FETCH_INTERVAL_S), true, true, false));
-    check!(fetch_due(t, Some(t + 3600), true, true, false));
+    check!(fetch_due(t, None, true, false));
+    check!(!fetch_due(t, None, false, false));
+    check!(!fetch_due(t, None, true, true));
+    check!(!fetch_due(t, Some(t - FETCH_INTERVAL_S + 1), true, false));
+    check!(fetch_due(t, Some(t - FETCH_INTERVAL_S), true, false));
+    check!(fetch_due(t, Some(t + 3600), true, false));
     check!(FETCH_INTERVAL_S == 15 * 60);
+}
+
+fn wifi_gate() {
+    use FetchStep::*;
+    // due: ask once; not due: nothing, whatever the (stale) status says
+    check!(fetch_tick_step(true, FetchGate::Idle, false, Some(true), 1000) == AskStatus);
+    check!(fetch_tick_step(false, FetchGate::Idle, false, Some(true), 1000) == Wait);
+    // asked: wait while the helper's job runs, then decide on the fresh status
+    check!(fetch_tick_step(true, FetchGate::Asked(1000), true, Some(true), 2000) == Wait);
+    check!(fetch_tick_step(true, FetchGate::Asked(1000), false, Some(true), 2000) == Queue);
+    check!(fetch_tick_step(true, FetchGate::Asked(1000), false, Some(false), 2000) == Skip);
+    check!(fetch_tick_step(true, FetchGate::Asked(1000), false, None, 2000) == Skip);
+    // no answer in time: decide on what is there
+    check!(fetch_tick_step(true, FetchGate::Asked(1000), true, Some(false), 1000 + FETCH_STATUS_WAIT_MS) == Skip);
+}
+
+fn warn_once() {
+    let mut warned = Vec::new();
+    let mut r = FetchResult { no_space: "b.pdf".into(), no_space_sha: "bbb".into(), ..Default::default() };
+    check!(fetch_warn_once(&mut warned, &mut r) && r.no_space == "b.pdf" && warned == vec!["bbb".to_string()]);
+    let mut r2 = r.clone();
+    check!(!fetch_warn_once(&mut warned, &mut r2) && r2.no_space.is_empty());
+    check!(fetch_result_message(&r2, false).is_none());
+    let mut none = FetchResult::default();
+    check!(!fetch_warn_once(&mut warned, &mut none) && warned.len() == 1);
+    for i in 0..60 {
+        let mut r = FetchResult { no_space: "x.pdf".into(), no_space_sha: format!("s{i}"), ..Default::default() };
+        fetch_warn_once(&mut warned, &mut r);
+    }
+    check!(warned.len() == 50 && warned.last().map(String::as_str) == Some("s59"));
+    // another error in the same run is never hidden behind the space warning (manual)
+    let r = FetchResult { error: Some(SendError::Offline), no_space: "b.pdf".into(), no_space_sha: "bbb".into(), ..Default::default() };
+    check!(fetch_result_message(&r, true).as_deref() == Some("Fetch failed: no Wi-Fi or GitHub unreachable"));
+    let r = FetchResult { error: Some(SendError::Offline), fetched: 2, ..Default::default() };
+    check!(fetch_result_message(&r, true).as_deref() == Some("Fetched 2 PDFs; Fetch failed: no Wi-Fi or GitHub unreachable"));
+    check!(fetch_result_message(&r, false).as_deref() == Some("Fetched 2 PDFs from GitHub"));
 }
 
 // ---- the job over the fake curl ----
@@ -150,9 +185,18 @@ struct J {
 const PDF_A: &[u8] = b"%PDF-1.4 a\n%%EOF\n";
 const PDF_B: &[u8] = b"%PDF-1.4 bb\n%%EOF\n";
 
+/// The fetch folder's subtree listing (as GitHub gives it: paths relative to the folder) for full repo paths.
 fn tree_of(entries: &[(&str, &str, usize)]) -> String {
-    let items: Vec<String> = entries.iter().map(|(p, s, n)| format!(r#"{{"path":"{p}","mode":"100644","type":"blob","sha":"{s}","size":{n}}}"#)).collect();
-    format!(r#"{{"sha":"t0","tree":[{}],"truncated":false}}"#, items.join(","))
+    tree_of_t(entries, false)
+}
+
+fn tree_of_t(entries: &[(&str, &str, usize)], truncated: bool) -> String {
+    let items: Vec<String> = entries.iter().map(|(p, s, n)| format!(r#"{{"path":"{}","mode":"100644","type":"blob","sha":"{s}","size":{n}}}"#, p.strip_prefix("to-kindle/").unwrap_or(p))).collect();
+    format!(r#"{{"sha":"d1","tree":[{}],"truncated":{truncated}}}"#, items.join(","))
+}
+
+fn set_tree(entries: &[(&str, &str, usize)]) {
+    std::fs::write(std::env::var("FAKE_GH_TREE").unwrap(), tree_of(entries)).unwrap();
 }
 
 fn job(tag: &str, repo: &str, token: bool) -> J {
@@ -174,6 +218,8 @@ fn job(tag: &str, repo: &str, token: bool) -> J {
     std::env::set_var("FAKE_CURL_LOG", &log);
     std::env::set_var("FAKE_GH_TREE", &tree);
     std::env::set_var("FAKE_GH_BLOBS", &blobs);
+    std::env::remove_var("FAKE_GH_TREE2");
+    std::env::remove_var("FAKE_GH_NOFOLDER");
     J { env: FetchEnv { send_dir, curl: fake_curl(), import_dir: base.join("import") }, log, blobs }
 }
 
@@ -202,12 +248,15 @@ fn job_happy_path() {
     let c = calls(&j);
     let blob_calls: Vec<&String> = c.iter().filter(|l| l.contains("/git/blobs/")).collect();
     check!(blob_calls.len() == 2 && blob_calls.iter().all(|l| l.contains("application/vnd.github.raw")));
+    let cap_a = format!("\"--max-filesize\", \"{}\"", PDF_A.len() as u64 + FETCH_SIZE_SLACK);
+    check!(blob_calls[0].contains(&cap_a));
     check!(c.iter().all(|l| !l.contains("ghp_TESTSECRET") && l.contains("\"cfg_has_auth\": true")));
     let tree_post: Vec<&String> = c.iter().filter(|l| l.contains("\"POST\"") && l.contains("/git/trees")).collect();
     check!(tree_post.len() == 1);
     check!(tree_post[0].contains("to-kindle/done/Readings/b.pdf") && tree_post[0].contains("\\\"sha\\\":null"));
     check!(c.iter().filter(|l| l.contains("\"PATCH\"")).count() == 1);
-    check!(c.iter().any(|l| l.contains("/git/trees/t0?recursive=1")));
+    // only the fetch folder's subtree is listed recursively, never the whole repo
+    check!(c.iter().any(|l| l.contains("/git/trees/d1?recursive=1")) && !c.iter().any(|l| l.contains("/git/trees/t0?recursive")));
     // nothing left in the work dir, no curl.cfg
     check!(!j.env.send_dir.join("fetch-tmp/curl.cfg").exists());
     let r2 = fetch_take_result(&j.env, "manual").expect("a result");
@@ -267,7 +316,7 @@ fn job_errors() {
     j.env.curl = String::new();
     check!(matches!(fetch_run(&j.env, "manual").error, Some(SendError::Setup(_))));
     check!(calls(&j).is_empty());
-    let r = FetchResult { error: Some(SendError::TokenRejected), fetched: 0, moved: false, repo: "x/ok".into(), no_space: String::new() };
+    let r = FetchResult { error: Some(SendError::TokenRejected), repo: "x/ok".into(), ..Default::default() };
     check!(fetch_result_message(&r, true).as_deref() == Some("Fetch failed: GitHub rejected the token (expired?)"));
 }
 
@@ -313,20 +362,105 @@ fn space_check() {
     // room for a.pdf and its margin, one byte short for b.pdf (a byte longer)
     std::env::set_var("GRIMOIRE_FETCH_FREE_BYTES", (PDF_A.len() as u64 + FETCH_FREE_MARGIN).to_string());
     let r = fetch_run(&j.env, "auto");
-    check!(r.error.is_none() && r.fetched == 1 && r.no_space == "b.pdf" && r.moved);
+    check!(r.error.is_none() && r.fetched == 1 && r.no_space == "b.pdf" && r.no_space_sha == "bbb" && r.moved);
     check!(j.env.import_dir.join("a.pdf").exists() && !j.env.import_dir.join("Readings/b.pdf").exists());
     check!(fetched_load(&j.env.send_dir) == vec!["aaa".to_string()]);
     let tree_post = calls(&j).into_iter().find(|l| l.contains("\"POST\"") && l.contains("/git/trees")).unwrap_or_default();
     check!(tree_post.contains("to-kindle/done/a.pdf") && !tree_post.contains("done/Readings/b.pdf"));
     check!(fetch_result_message(&r, false).as_deref() == Some("Fetched 1 PDF; not enough space for b.pdf"));
     let t = fetch_take_result(&j.env, "auto");
-    check!(t.as_ref().map(|t| t.no_space.as_str() == "b.pdf" && t.fetched == 1) == Some(true));
+    check!(t.as_ref().map(|t| t.no_space.as_str() == "b.pdf" && t.no_space_sha == "bbb" && t.fetched == 1) == Some(true));
     std::env::set_var("GRIMOIRE_FETCH_FREE_BYTES", "1000");
     let r = fetch_run(&j.env, "manual");
     check!(r.fetched == 0 && r.no_space == "b.pdf");
     check!(fetch_result_message(&r, false).as_deref() == Some("Not enough space for b.pdf"));
     check!(fetch_result_message(&r, true).as_deref() == Some("Not enough space for b.pdf"));
     std::env::remove_var("GRIMOIRE_FETCH_FREE_BYTES");
+}
+
+fn auto_runs_are_capped() {
+    let j = job("cap", "x/ok", true);
+    let mut entries = Vec::new();
+    for i in 0..7 {
+        std::fs::write(j.blobs.join(format!("s{i}")), PDF_A).unwrap();
+        entries.push((format!("to-kindle/p{i}.pdf"), format!("s{i}")));
+    }
+    let e: Vec<(&str, &str, usize)> = entries.iter().map(|(p, s)| (p.as_str(), s.as_str(), PDF_A.len())).collect();
+    set_tree(&e);
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && r.fetched == FETCH_AUTO_MAX && FETCH_AUTO_MAX == 5);
+    // (the fake's tree does not change: the 5 fetched are now "already fetched", the 2 left come next)
+    let r = fetch_run(&j.env, "auto");
+    check!(r.fetched == 2 && r.already == 5);
+    let j = job("nocap", "x/ok", true);
+    for i in 0..7 {
+        std::fs::write(j.blobs.join(format!("s{i}")), PDF_A).unwrap();
+    }
+    set_tree(&e);
+    check!(fetch_run(&j.env, "manual").fetched == 7);
+}
+
+fn same_blob_twice_downloads_once() {
+    let j = job("dup", "x/ok", true);
+    set_tree(&[("to-kindle/a.pdf", "aaa", PDF_A.len()), ("to-kindle/Copy/a.pdf", "aaa", PDF_A.len())]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.fetched == 1 && r.moved);
+    let c = calls(&j);
+    check!(c.iter().filter(|l| l.contains("/git/blobs/")).count() == 1);
+    let tree_post = c.iter().find(|l| l.contains("\"POST\"") && l.contains("/git/trees")).cloned().unwrap_or_default();
+    check!(tree_post.contains("to-kindle/done/a.pdf") && tree_post.contains("to-kindle/done/Copy/a.pdf"));
+    check!(fetched_load(&j.env.send_dir) == vec!["aaa".to_string()]);
+}
+
+fn retry_rereads_the_tree() {
+    let j = job("reread", "x/racy", true);
+    // after the first (refused) ref update, b.pdf is gone from the folder: its move is dropped
+    let t2 = j.blobs.parent().unwrap().join("tree2.json");
+    std::fs::write(&t2, tree_of(&[("to-kindle/a.pdf", "aaa", PDF_A.len())])).unwrap();
+    std::env::set_var("FAKE_GH_TREE2", &t2);
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && r.fetched == 2 && r.moved);
+    let posts: Vec<String> = calls(&j).into_iter().filter(|l| l.contains("\"POST\"") && l.contains("/git/trees")).collect();
+    check!(posts.len() == 2);
+    check!(posts[0].contains("done/Readings/b.pdf") && !posts[1].contains("Readings/b.pdf") && posts[1].contains("to-kindle/done/a.pdf"));
+    // everything gone on the retry: nothing to commit, and no error
+    let j = job("reread2", "x/racy", true);
+    let t2 = j.blobs.parent().unwrap().join("tree2.json");
+    std::fs::write(&t2, tree_of(&[])).unwrap();
+    std::env::set_var("FAKE_GH_TREE2", &t2);
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && r.fetched == 2);
+    check!(calls(&j).iter().filter(|l| l.contains("\"PATCH\"")).count() == 1);
+    std::env::remove_var("FAKE_GH_TREE2");
+}
+
+fn reuploads_and_listing() {
+    let j = job("reup", "x/ok", true);
+    check!(fetch_run(&j.env, "manual").fetched == 2);
+    // a.pdf put back in to-kindle/ later: moved again, no download, and the manual toast says why
+    set_tree(&[("to-kindle/a.pdf", "aaa", PDF_A.len())]);
+    let before = calls(&j).len();
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.fetched == 0 && r.already == 1 && r.already_name == "a.pdf" && r.moved);
+    check!(!calls(&j)[before..].iter().any(|l| l.contains("/git/blobs/")));
+    check!(fetch_result_message(&r, true).as_deref() == Some("a.pdf was already fetched before"));
+    check!(fetch_result_message(&r, false).is_none());
+    let r2 = FetchResult { already: 3, ..Default::default() };
+    check!(fetch_result_message(&r2, true).as_deref() == Some("3 PDFs were already fetched before"));
+    // a cut listing is said in the result and the manual toast
+    let j = job("trunc", "x/ok", true);
+    std::fs::write(std::env::var("FAKE_GH_TREE").unwrap(), tree_of_t(&[("to-kindle/a.pdf", "aaa", PDF_A.len())], true)).unwrap();
+    let r = fetch_run(&j.env, "manual");
+    check!(r.truncated && r.fetched == 1);
+    check!(fetch_take_result(&j.env, "manual").is_some_and(|t| t.truncated));
+    check!(fetch_result_message(&r, true).as_deref() == Some("Fetched 1 PDF; GitHub's list was cut short, fetch again"));
+    // no fetch folder in the repo: nothing, no error, no recursive listing
+    let j = job("nofolder", "x/ok", true);
+    std::env::set_var("FAKE_GH_NOFOLDER", "1");
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.fetched == 0);
+    check!(!calls(&j).iter().any(|l| l.contains("recursive")));
+    std::env::remove_var("FAKE_GH_NOFOLDER");
 }
 
 fn offered_only_with_fetch() {
@@ -361,6 +495,23 @@ fn queue_runs_in_background() {
     let t = fetch_take_result(&j.env, "manual");
     check!(t.as_ref().map(|t| t.error.is_none() && t.fetched == 2) == Some(true));
     check!(j.env.import_dir.join("a.pdf").exists() && j.env.import_dir.join("Readings/b.pdf").exists());
+    // an automatic run is queued without notify (it does not hold the slot ahead of imports), and its end
+    // still comes back through bg_poll_job (poll_jobs hands it to fetch_job_finished)
+    set_tree(&[("to-kindle/c.pdf", "aaa2", PDF_A.len())]);
+    std::fs::write(j.blobs.join("aaa2"), PDF_A).unwrap();
+    check!(fetch_queue(&j.env, false));
+    let (mut kind, mut res, mut id, mut ms) = (-1, 0, FixedStr::new(), 0);
+    while bg_busy() && ms < 60000 {
+        let r = bg_poll_job(Some(&mut kind), Some(&mut id));
+        if kind >= 0 {
+            res = r;
+            break;
+        }
+        sleep_ms(5);
+        ms += 5;
+    }
+    check!(kind == BgKind::GithubFetch as i32 && res == 0 && id.as_str() == "auto");
+    check!(fetch_take_result(&j.env, "auto").is_some_and(|t| t.error.is_none() && t.fetched == 1));
     std::env::remove_var("GRIMOIRE_SEND_CURL");
 }
 
@@ -374,6 +525,8 @@ fn test_github_fetch() {
     run!(fetched_roundtrip);
     run!(move_tree_json);
     run!(scheduling);
+    run!(wifi_gate);
+    run!(warn_once);
     run!(job_happy_path);
     run!(job_moves_leftovers);
     run!(job_retries_racy_ref);
@@ -381,6 +534,10 @@ fn test_github_fetch() {
     run!(job_skips_missing_blob);
     run!(stale_parts_cleaned);
     run!(space_check);
+    run!(auto_runs_are_capped);
+    run!(same_blob_twice_downloads_once);
+    run!(retry_rereads_the_tree);
+    run!(reuploads_and_listing);
     run!(offered_only_with_fetch);
     run!(queue_runs_in_background);
     done();

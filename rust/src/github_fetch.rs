@@ -1,6 +1,6 @@
 //! fork: Two-way GitHub (docs/superpowers/specs/2026-12-08-two-way-github-design.md): PDFs put under a
 //! Send destination's `fetch = to-kindle/` folder come into the Library. A background job (BgKind::GithubFetch)
-//! lists the branch's tree, downloads each new PDF into `import/<Folder>/` (a hidden temp name the import scan
+//! lists the fetch folder's subtree, downloads each new PDF into `import/<Folder>/` (a hidden temp name the import scan
 //! ignores, then a rename), remembers its blob in `send/fetched.tsv` and moves the fetched files to
 //! `<fetch>done/` in one commit. The import scan does the rest (its source.ini dedupe skips duplicates).
 //! Networking is net_curl's runner: the token reaches curl only through its `-K` file, never argv or a log.
@@ -10,7 +10,6 @@ use crate::prelude::*;
 use crate::send_config::{send_load_destinations, send_read_destinations, Destination};
 use crate::send_github::{gh_scrub, send_read_token, SendError, GH_API, SEND_MAX_PDF_BYTES};
 use crate::zotero_bridge::{json_quote, jstr, jtok, parse_json};
-use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +26,14 @@ const FETCHED_MAX: usize = 4 << 20;
 const FOLDER_CAP: usize = 64;
 const NAME_CAP: usize = 128;
 const WORK_DIR: &str = "fetch-tmp";
+/// An automatic run downloads at most this many PDFs; the next check takes the rest.
+pub const FETCH_AUTO_MAX: usize = 5;
+/// What `--max-filesize` allows beyond a blob's listed size.
+pub const FETCH_SIZE_SLACK: u64 = 4096;
+/// How long the automatic check waits for the Wi-Fi status it asked for.
+pub const FETCH_STATUS_WAIT_MS: u32 = 30_000;
+/// After a check found no Wi-Fi, the next one is asked for this much later (seconds).
+pub const FETCH_OFFLINE_RETRY_S: i64 = 120;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TreeBlob {
@@ -51,7 +58,7 @@ pub struct FetchEnv {
     pub import_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FetchResult {
     pub error: Option<SendError>,
     /// PDFs written into import/ by this run
@@ -60,6 +67,14 @@ pub struct FetchResult {
     pub moved: bool,
     /// the first PDF skipped for want of free space ("" none); it is neither recorded nor moved
     pub no_space: String,
+    /// that PDF's blob sha (an automatic run warns once a blob)
+    pub no_space_sha: String,
+    /// PDFs still in the fetch folder whose blob was fetched before (moved to done/ without a download)
+    pub already: usize,
+    /// the first of them, as its file name
+    pub already_name: String,
+    /// GitHub cut the folder's listing short: some files were not seen
+    pub truncated: bool,
     /// the last destination's `owner/name` (the Forbidden toast names it)
     pub repo: String,
 }
@@ -172,10 +187,83 @@ pub fn fetch_move_tree_json(base_tree: &str, prefix: &str, moves: &[TreeBlob]) -
     format!("{{\"base_tree\":{},\"tree\":[{}]}}", json_quote(base_tree), entries.join(","))
 }
 
-/// Whether the automatic check is due: the Library in front, Wi-Fi connected, no fetch queued or running,
-/// and 15 minutes since the last (a clock that went back counts as due).
-pub fn fetch_due(now: i64, last: Option<i64>, library: bool, wifi: bool, busy: bool) -> bool {
-    library && wifi && !busy && last.is_none_or(|l| now < l || now - l >= FETCH_INTERVAL_S)
+/// Whether the automatic check is due: the Library in front, no fetch queued or running, and 15 minutes since
+/// the last (a clock that went back counts as due). Wi-Fi is asked about after (fetch_tick_step).
+pub fn fetch_due(now: i64, last: Option<i64>, library: bool, busy: bool) -> bool {
+    library && !busy && last.is_none_or(|l| now < l || now - l >= FETCH_INTERVAL_S)
+}
+
+/// Where the automatic check is: idle, or waiting since `now_ms` for the Wi-Fi status it asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FetchGate {
+    #[default]
+    Idle,
+    Asked(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FetchStep {
+    /// nothing to do this tick
+    Wait,
+    /// ask the Wi-Fi helper for a fresh status (once), then decide on a later tick
+    AskStatus,
+    /// the fresh status says connected: queue the fetch
+    Queue,
+    /// not connected (or no answer in time): try again later
+    Skip,
+}
+
+/// The automatic check's next step. The status read is the one wifi.rs holds once its job is done (or after
+/// FETCH_STATUS_WAIT_MS, whatever it holds then).
+pub fn fetch_tick_step(due: bool, gate: FetchGate, wifi_busy: bool, connected: Option<bool>, now_ms: u32) -> FetchStep {
+    match gate {
+        FetchGate::Idle if due => FetchStep::AskStatus,
+        FetchGate::Idle => FetchStep::Wait,
+        FetchGate::Asked(at) if wifi_busy && now_ms.wrapping_sub(at) < FETCH_STATUS_WAIT_MS => FetchStep::Wait,
+        FetchGate::Asked(_) if connected == Some(true) => FetchStep::Queue,
+        FetchGate::Asked(_) => FetchStep::Skip,
+    }
+}
+
+/// An automatic run's no-space warning, once a blob: false (and `r.no_space` cleared) when `warned` has its
+/// sha already; otherwise the sha is added (the list kept to the last 50).
+pub fn fetch_warn_once(warned: &mut Vec<String>, r: &mut FetchResult) -> bool {
+    if r.no_space.is_empty() {
+        return false;
+    }
+    if warned.contains(&r.no_space_sha) {
+        r.no_space.clear();
+        return false;
+    }
+    warned.push(r.no_space_sha.clone());
+    let over = warned.len().saturating_sub(50);
+    warned.drain(..over);
+    true
+}
+
+/// The sha of the subtree `name` in a `git/trees/{sha}` answer (not recursive). None: no such folder.
+pub fn fetch_tree_child(body: &[u8], name: &str) -> Option<String> {
+    let (toks, n) = parse_json(body)?;
+    let toks = &toks[..n.max(0) as usize];
+    let (arr, at) = jtok(body, toks, 0, "tree")?;
+    if at.type_ != JsonType::Array {
+        return None;
+    }
+    let mut it = arr + 1;
+    for _ in 0..at.size {
+        if it < 0 || it as usize >= toks.len() {
+            break;
+        }
+        let item = it;
+        it = toks[it as usize].next;
+        if toks[item as usize].type_ == JsonType::Object
+            && jstr(body, toks, item, "type", 16).as_deref() == Some("tree")
+            && jstr(body, toks, item, "path", 4096).as_deref() == Some(name)
+        {
+            return jstr(body, toks, item, "sha", 128);
+        }
+    }
+    None
 }
 
 // ---- fetched.tsv ----
@@ -348,6 +436,7 @@ impl Net<'_> {
             header_out_file: None,
             work_dir: self.work,
             timeout_s: 120,
+            max_filesize: None,
         };
         let r = curl_run(&call);
         qlog!("fetch: %s %s -> %s", method, path, if r.is_ok() { "ok" } else { "failed" });
@@ -382,6 +471,29 @@ impl Net<'_> {
         Ok((commit, tree))
     }
 
+    /// The blobs under `d.fetch` (paths with the prefix put back) and whether GitHub cut the listing: the fetch
+    /// folder's own subtree, found a folder at a time from the commit's tree, listed recursively. A fetch folder
+    /// that is not there holds nothing.
+    fn list_fetch(&mut self, d: &Destination, root: &str) -> Result<(Vec<TreeBlob>, bool), SendError> {
+        let repo = &d.repo;
+        let mut sha = root.to_string();
+        for seg in d.fetch.split('/').filter(|s| !s.is_empty()) {
+            let r = self.call("GET", &format!("/repos/{repo}/git/trees/{sha}"), None, true)?;
+            match fetch_tree_child(&r, seg).filter(|s| sha_ok(s)) {
+                Some(s) => sha = s,
+                None => return Ok((Vec::new(), false)),
+            }
+        }
+        let body = self.call_raw("GET", &format!("/repos/{repo}/git/trees/{sha}?recursive=1"), None, TREE_CAP).map_err(|e| self.map(e, true))?;
+        let Some((mut blobs, truncated)) = fetch_parse_tree(&body) else {
+            return Err(SendError::Other("unexpected GitHub answer".into()));
+        };
+        for b in &mut blobs {
+            b.path = format!("{}{}", d.fetch, b.path);
+        }
+        Ok((blobs, truncated))
+    }
+
     /// Downloads blob `p` into `dir`: a hidden temp file, then a rename to a name not taken. The final path.
     fn download(&mut self, repo: &str, p: &FetchPick, dir: &Path) -> Result<PathBuf, SendError> {
         if !sha_ok(&p.blob.sha) {
@@ -404,6 +516,7 @@ impl Net<'_> {
             header_out_file: None,
             work_dir: self.work,
             timeout_s: (120 + p.blob.size / 50_000).min(1800) as u32,
+            max_filesize: Some(p.blob.size.saturating_add(FETCH_SIZE_SLACK)),
         };
         let r = curl_run(&call);
         qlog!("fetch: GET blob %s -> %s", p.blob.sha.as_str(), if r.is_ok() { "ok" } else { "failed" });
@@ -424,17 +537,25 @@ impl Net<'_> {
         Ok(fin)
     }
 
-    /// One commit moving `moves` to done/, retried on a ref that moved meanwhile.
+    /// One commit moving `moves` to done/, retried on a ref that moved meanwhile: the folder is listed again
+    /// then, and a move whose file (path and blob) is gone from it is dropped.
     fn move_commit(&mut self, d: &Destination, mut head: (String, String), moves: &[TreeBlob]) -> Result<(), SendError> {
         let repo = &d.repo;
-        let n = moves.len();
-        let msg = format!("kindle: fetched {n} file{} \u{2192} {}done/", if n == 1 { "" } else { "s" }, d.fetch);
+        let mut moves = moves.to_vec();
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 head = self.head(repo, &d.branch)?;
+                let (now, _) = self.list_fetch(d, &head.1)?;
+                moves.retain(|m| now.iter().any(|b| b.path == m.path && b.sha == m.sha));
+                if moves.is_empty() {
+                    qlog!("fetch: the files to move are gone from %s already", repo.as_str());
+                    return Ok(());
+                }
             }
+            let n = moves.len();
+            let msg = format!("kindle: fetched {n} file{} \u{2192} {}done/", if n == 1 { "" } else { "s" }, d.fetch);
             let (parent, base) = &head;
-            let r = self.call("POST", &format!("/repos/{repo}/git/trees"), Some(&fetch_move_tree_json(base, &d.fetch, moves)), false)?;
+            let r = self.call("POST", &format!("/repos/{repo}/git/trees"), Some(&fetch_move_tree_json(base, &d.fetch, &moves)), false)?;
             let tree = self.sha_in(&r, None)?;
             let body = format!("{{\"message\":{},\"tree\":{},\"parents\":[{}]}}", json_quote(&msg), json_quote(&tree), json_quote(parent));
             let r = self.call("POST", &format!("/repos/{repo}/git/commits"), Some(&body), false)?;
@@ -466,28 +587,42 @@ fn unique_name(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem} {}{ext}", wall_time()))
 }
 
-// One destination: list, download the new PDFs, move them (and earlier leftovers) to done/.
-fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult) -> Result<(), SendError> {
+// One destination: list, download the new PDFs (at most `cap`), move them (and earlier leftovers) to done/.
+fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult, cap: usize) -> Result<(), SendError> {
     if !branch_ok(&d.branch) {
         return Err(SendError::Setup("bad branch name".into()));
     }
     let head = net.head(&d.repo, &d.branch)?;
-    let body = net.call_raw("GET", &format!("/repos/{}/git/trees/{}?recursive=1", d.repo, head.1), None, TREE_CAP).map_err(|e| net.map(e, true))?;
-    let Some((blobs, truncated)) = fetch_parse_tree(&body) else {
-        return Err(SendError::Other("unexpected GitHub answer".into()));
-    };
+    let (blobs, truncated) = net.list_fetch(d, &head.1)?;
     if truncated {
-        qlog!("fetch: %s's tree is truncated; some files may be missed", d.repo.as_str());
+        qlog!("fetch: %s's listing is truncated; some files may be missed", d.repo.as_str());
+        res.truncated = true;
     }
     let (picks, mut moves) = fetch_pick(&blobs, &d.fetch, fetched);
+    if !moves.is_empty() {
+        res.already += moves.len();
+        if res.already_name.is_empty() {
+            res.already_name = fetch_map(moves[0].path.strip_prefix(d.fetch.as_str()).unwrap_or(&moves[0].path)).1;
+        }
+    }
     let mut err = None;
     let mut got = 0;
     for p in &picks {
+        // (the same blob at a second path, fetched a moment ago: only its move)
+        if fetched.contains(&p.blob.sha) {
+            moves.push(p.blob.clone());
+            continue;
+        }
+        if res.fetched + got >= cap {
+            qlog!("fetch: %d fetched, the rest waits for the next check", (res.fetched + got) as i32);
+            break;
+        }
         let dir = if p.folder.is_empty() { env.import_dir.clone() } else { env.import_dir.join(&p.folder) };
         if !fetch_space_ok(free_bytes_at(if dir.is_dir() { &dir } else { &env.import_dir }), p.blob.size) {
             qlog!("fetch: not enough space for %s, skipped", p.blob.path.as_str());
             if res.no_space.is_empty() {
                 res.no_space = p.name.clone();
+                res.no_space_sha = p.blob.sha.clone();
             }
             continue;
         }
@@ -527,7 +662,7 @@ fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<
     err.map_or(Ok(()), Err)
 }
 
-fn run_steps(env: &FetchEnv, res: &mut FetchResult, token: &mut String) -> Result<(), SendError> {
+fn run_steps(env: &FetchEnv, res: &mut FetchResult, token: &mut String, cap: usize) -> Result<(), SendError> {
     fetch_clean_stale(&env.import_dir);
     if env.curl.is_empty() {
         return Err(SendError::Setup("GRIMOIRE_SEND_CURL not set".into()));
@@ -549,7 +684,7 @@ fn run_steps(env: &FetchEnv, res: &mut FetchResult, token: &mut String) -> Resul
     let mut first = None;
     for d in &dests {
         res.repo = d.repo.clone();
-        if let Err(e) = fetch_dest(env, d, &mut net, &mut fetched, res) {
+        if let Err(e) = fetch_dest(env, d, &mut net, &mut fetched, res, cap) {
             first.get_or_insert(e);
         }
     }
@@ -583,9 +718,10 @@ fn one_line(s: &str) -> String {
 
 /// Runs the fetch (in the child, or a test's process) and writes `jobs/fetch-<mode>.result`.
 pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
-    let mut res = FetchResult { error: None, fetched: 0, moved: false, repo: String::new(), no_space: String::new() };
+    let mut res = FetchResult::default();
     let mut token = String::new();
-    res.error = run_steps(env, &mut res, &mut token).err();
+    let cap = if mode == "auto" { FETCH_AUTO_MAX } else { usize::MAX };
+    res.error = run_steps(env, &mut res, &mut token, cap).err();
     let scrub = |s: &str| if token.is_empty() { one_line(s) } else { one_line(&gh_scrub(s, &token)) };
     if let Some(SendError::Setup(m) | SendError::Other(m)) = &mut res.error {
         *m = scrub(m);
@@ -598,11 +734,15 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     qlog!("fetch: %d fetched, %s", res.fetched as i32, status);
     if mode_ok(mode) {
         let text = format!(
-            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\ndetail = {}\n",
+            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\nno_space_sha = {}\nalready = {}\nalready_name = {}\ntruncated = {}\ndetail = {}\n",
             res.fetched,
             if res.moved { "yes" } else { "no" },
             one_line(&res.repo),
             one_line(&res.no_space),
+            one_line(&res.no_space_sha),
+            res.already,
+            one_line(&res.already_name),
+            if res.truncated { "yes" } else { "no" },
             detail
         );
         let p = result_file(env, mode);
@@ -636,48 +776,87 @@ pub fn fetch_take_result(env: &FetchEnv, mode: &str) -> Option<FetchResult> {
         "setup" => Some(SendError::Setup(detail)),
         _ => Some(SendError::Other(detail)),
     };
-    Some(FetchResult { error, fetched: get("fetched").parse().unwrap_or(0), moved: get("moved") == "yes", repo: get("repo"), no_space: get("no_space") })
+    Some(FetchResult {
+        error,
+        fetched: get("fetched").parse().unwrap_or(0),
+        moved: get("moved") == "yes",
+        repo: get("repo"),
+        no_space: get("no_space"),
+        no_space_sha: get("no_space_sha"),
+        already: get("already").parse().unwrap_or(0),
+        already_name: get("already_name"),
+        truncated: get("truncated") == "yes",
+    })
 }
 
-/// The toast for a finished fetch, if any: an automatic one speaks only when it brought something.
+/// The failure sentence for an error (the manual toast).
+fn error_text(e: &SendError, repo: &str) -> String {
+    let mut msg = String::new();
+    match e {
+        // TRANSLATORS: a toast: fetching PDFs from GitHub failed because the Kindle is offline.
+        SendError::Offline => csnprintf!(&mut msg, 256, tr("Fetch failed: no Wi-Fi or GitHub unreachable")),
+        // TRANSLATORS: a toast: GitHub refused the access token in send/github_token.
+        SendError::TokenRejected => csnprintf!(&mut msg, 256, tr("Fetch failed: GitHub rejected the token (expired?)")),
+        // TRANSLATORS: a toast: the token has no access to the repo; %s is the GitHub repo (owner/name).
+        SendError::Forbidden => csnprintf!(&mut msg, 256, tr("Fetch failed: the token can't read %s"), repo),
+        // TRANSLATORS: a toast: the GitHub repo or branch in send/destinations.ini does not exist.
+        SendError::NotFound => csnprintf!(&mut msg, 256, tr("Fetch failed: repo or branch not found")),
+        // TRANSLATORS: a toast: someone else changed the GitHub repo while fetched files were being moved to done/.
+        SendError::Conflict => csnprintf!(&mut msg, 256, tr("Fetch failed: the repo changed, try again")),
+        // TRANSLATORS: a toast: fetching from GitHub failed; %s is a short English reason (from the setup or GitHub).
+        SendError::Setup(m) | SendError::Other(m) => csnprintf!(&mut msg, 256, tr("Fetch failed: %s"), m.as_str()),
+        // TRANSLATORS: a toast: fetching from GitHub ended without saying how; grimoire.log (a file name) has the reason.
+        _ => csnprintf!(&mut msg, 256, tr("Fetch failed: see grimoire.log")),
+    };
+    msg
+}
+
+/// The toast for a finished fetch, if any. An automatic one speaks only when it brought something or a PDF did
+/// not fit; a manual one always, an error first (never hidden behind the space warning).
 pub fn fetch_result_message(r: &FetchResult, manual: bool) -> Option<String> {
+    let n = r.fetched;
+    if manual {
+        if let Some(e) = &r.error {
+            let why = error_text(e, &r.repo);
+            if n > 0 {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, then the rest failed; %s is the failure sentence ("Fetch failed: ...").
+                return Some(cformat!(ng_("Fetched %d PDF; %s", "Fetched %d PDFs; %s", n as i64), n as i32, why.as_str()));
+            }
+            return Some(why);
+        }
+    }
     if !r.no_space.is_empty() {
-        // (said by the automatic check too: nothing else would tell why the PDF never comes)
-        if r.fetched > 0 {
+        if n > 0 {
             // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, but the PDF named %s was skipped because the Kindle's storage is nearly full.
-            return Some(cformat!(ng_("Fetched %d PDF; not enough space for %s", "Fetched %d PDFs; not enough space for %s", r.fetched as i64), r.fetched as i32, r.no_space.as_str()));
+            return Some(cformat!(ng_("Fetched %d PDF; not enough space for %s", "Fetched %d PDFs; not enough space for %s", n as i64), n as i32, r.no_space.as_str()));
         }
         let mut msg = String::new();
         // TRANSLATORS: a toast: a PDF in the GitHub repo was not downloaded because the Kindle's storage is nearly full; %s is its file name.
         csnprintf!(&mut msg, 256, tr("Not enough space for %s"), r.no_space.as_str());
         return Some(msg);
     }
-    if r.fetched > 0 {
+    if manual && r.truncated {
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came, but GitHub listed only part of the folder, so fetching again may bring more.
+        return Some(cformat!(ng_("Fetched %d PDF; GitHub's list was cut short, fetch again", "Fetched %d PDFs; GitHub's list was cut short, fetch again", n as i64), n as i32));
+    }
+    if n > 0 {
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): PDFs were downloaded from the GitHub repo into the Library; %d is how many.
-        return Some(cformat!(ng_("Fetched %d PDF from GitHub", "Fetched %d PDFs from GitHub", r.fetched as i64), r.fetched as i32));
+        return Some(cformat!(ng_("Fetched %d PDF from GitHub", "Fetched %d PDFs from GitHub", n as i64), n as i32));
     }
     if !manual {
         return None;
     }
     let mut msg = String::new();
-    match &r.error {
+    if r.already == 1 {
+        // TRANSLATORS: a toast: the PDF named %s, put in the GitHub repo again, had been fetched before, so it was only moved to done/.
+        csnprintf!(&mut msg, 256, tr("%s was already fetched before"), r.already_name.as_str());
+    } else if r.already > 1 {
+        // TRANSLATORS: a toast: %d PDFs put in the GitHub repo again had been fetched before, so they were only moved to done/.
+        msg = cformat!(ng_("%d PDF was already fetched before", "%d PDFs were already fetched before", r.already as i64), r.already as i32);
+    } else {
         // TRANSLATORS: a toast: Fetch from GitHub found no new PDFs in the repo.
-        None => csnprintf!(&mut msg, 256, tr("Nothing new on GitHub")),
-        // TRANSLATORS: a toast: fetching PDFs from GitHub failed because the Kindle is offline.
-        Some(SendError::Offline) => csnprintf!(&mut msg, 256, tr("Fetch failed: no Wi-Fi or GitHub unreachable")),
-        // TRANSLATORS: a toast: GitHub refused the access token in send/github_token.
-        Some(SendError::TokenRejected) => csnprintf!(&mut msg, 256, tr("Fetch failed: GitHub rejected the token (expired?)")),
-        // TRANSLATORS: a toast: the token has no access to the repo; %s is the GitHub repo (owner/name).
-        Some(SendError::Forbidden) => csnprintf!(&mut msg, 256, tr("Fetch failed: the token can't read %s"), r.repo.as_str()),
-        // TRANSLATORS: a toast: the GitHub repo or branch in send/destinations.ini does not exist.
-        Some(SendError::NotFound) => csnprintf!(&mut msg, 256, tr("Fetch failed: repo or branch not found")),
-        // TRANSLATORS: a toast: someone else changed the GitHub repo while fetched files were being moved to done/.
-        Some(SendError::Conflict) => csnprintf!(&mut msg, 256, tr("Fetch failed: the repo changed, try again")),
-        // TRANSLATORS: a toast: fetching from GitHub failed; %s is a short English reason (from the setup or GitHub).
-        Some(SendError::Setup(m) | SendError::Other(m)) => csnprintf!(&mut msg, 256, tr("Fetch failed: %s"), m.as_str()),
-        // TRANSLATORS: a toast: fetching from GitHub ended without saying how; grimoire.log (a file name) has the reason.
-        Some(_) => csnprintf!(&mut msg, 256, tr("Fetch failed: see grimoire.log")),
-    };
+        csnprintf!(&mut msg, 256, tr("Nothing new on GitHub"));
+    }
     Some(msg)
 }
 
@@ -699,7 +878,9 @@ pub fn fetch_queue(env: &FetchEnv, manual: bool) -> bool {
         let _ = std::fs::remove_file(result_file(env, mode));
     }
     let dir = env.send_dir.to_string_lossy().into_owned();
-    bg_queue(BgKind::GithubFetch, Some(mode), Some(&dir), 0.0, true);
+    // (an automatic run is no job anyone waits on: it ranks with the imports, behind exports and the mirror;
+    // its end still reaches poll_jobs, which takes every kind's)
+    bg_queue(BgKind::GithubFetch, Some(mode), Some(&dir), 0.0, manual);
     true
 }
 
@@ -716,76 +897,128 @@ pub fn fetch_job_run(mode: &str, send_dir: &str) -> i32 {
 
 // ---- the UI side ----
 
-thread_local! {
-    /// The last automatic check (unix seconds): None not read yet from send/fetch.ini, Some(None) never.
-    static LAST_CHECK: Cell<Option<Option<i64>>> = const { Cell::new(None) };
+/// send/fetch.ini as the UI keeps it (only the UI writes it): the last automatic check and the blobs an
+/// automatic run already warned about.
+#[derive(Default)]
+struct UiState {
+    loaded: bool,
+    send_dir: PathBuf,
+    last: Option<i64>,
+    warned: Vec<String>,
+    gate: FetchGate,
+    /// no check is asked for before this (wall seconds): set when one found no Wi-Fi
+    not_before: i64,
 }
 
-fn last_check(send_dir: &Path) -> Option<i64> {
-    if let Some(v) = LAST_CHECK.with(|c| c.get()) {
-        return v;
+thread_local! {
+    static UI: std::cell::RefCell<UiState> = std::cell::RefCell::new(UiState::default());
+}
+
+fn ui<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.loaded {
+            u.loaded = true;
+            u.send_dir = crate::send_job::send_env().send_dir;
+            if let Some(b) = read_file_max(&u.send_dir.join(FETCH_STATE_FILE).to_string_lossy(), 1 << 16) {
+                for l in String::from_utf8_lossy(&b).lines() {
+                    let Some((k, v)) = l.split_once('=') else { continue };
+                    match k.trim() {
+                        "last_check" => u.last = v.trim().parse().ok(),
+                        "warned" => u.warned = v.split(',').map(str::trim).filter(|s| sha_ok(s)).map(String::from).collect(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        f(&mut u)
+    })
+}
+
+fn ui_save(u: &UiState) {
+    if u.send_dir.is_dir() {
+        let text = format!("last_check = {}\nwarned = {}\n", u.last.unwrap_or(0), u.warned.join(","));
+        let _ = write_file_atomic(&u.send_dir.join(FETCH_STATE_FILE).to_string_lossy(), text.as_bytes());
     }
-    let v = read_file_max(&send_dir.join(FETCH_STATE_FILE).to_string_lossy(), 4096).and_then(|b| {
-        String::from_utf8_lossy(&b).lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "last_check").and_then(|(_, v)| v.trim().parse().ok()))
+}
+
+fn set_last_check(now: i64) {
+    ui(|u| {
+        u.last = Some(now);
+        ui_save(u);
     });
-    LAST_CHECK.with(|c| c.set(Some(v)));
-    v
 }
 
-fn set_last_check(send_dir: &Path, now: i64) {
-    LAST_CHECK.with(|c| c.set(Some(Some(now))));
-    if send_dir.is_dir() {
-        let _ = write_file_atomic(&send_dir.join(FETCH_STATE_FILE).to_string_lossy(), format!("last_check = {now}\n").as_bytes());
-    }
+fn library_front(a: &App) -> bool {
+    a.scr == ScreenId::Library && !a.asleep
 }
 
-thread_local! {
-    static SEND_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The main loop's tick: queues the automatic fetch when it is due (fetch_due).
+/// The main loop's tick: when the check is due, asks for a fresh Wi-Fi status once, and on a later tick queues
+/// the automatic fetch if it says connected (fetch_tick_step).
 pub fn github_fetch_tick(a: &mut App) {
-    let library = a.scr == ScreenId::Library && !a.asleep;
-    if !library {
+    if !library_front(a) {
+        ui(|u| u.gate = FetchGate::Idle);
         return;
     }
-    let wifi = wifi_status().and_then(|s| s.connected) == Some(true);
-    if !wifi {
-        return;
-    }
-    let send_dir = SEND_DIR.with(|s| s.borrow_mut().get_or_insert_with(|| crate::send_job::send_env().send_dir).clone());
     let now = wall_time();
-    if !fetch_due(now, last_check(&send_dir), library, wifi, bg_kind_count(BgKind::GithubFetch) > 0) {
+    let (gate, last, not_before) = ui(|u| (u.gate, u.last, u.not_before));
+    let due = gate == FetchGate::Idle && now >= not_before && fetch_due(now, last, true, bg_kind_count(BgKind::GithubFetch) > 0);
+    if gate == FetchGate::Idle && !due {
         return;
     }
-    // (stamped before the config is read: destinations.ini is looked at once every 15 minutes at most)
-    set_last_check(&send_dir, now);
-    let env = fetch_env();
-    if env.curl.is_empty() || !fetch_offered(&env.send_dir) {
-        return;
+    let connected = wifi_status().and_then(|s| s.connected);
+    match fetch_tick_step(due, gate, wifi_busy(), connected, now_ms()) {
+        FetchStep::Wait => {}
+        FetchStep::AskStatus => {
+            // (asked once: the answer is read on a later tick, when the helper's job is done)
+            let _ = wifi_request(WifiAction::Status);
+            ui(|u| u.gate = FetchGate::Asked(now_ms()));
+        }
+        FetchStep::Skip => ui(|u| {
+            u.gate = FetchGate::Idle;
+            u.not_before = now + FETCH_OFFLINE_RETRY_S;
+        }),
+        FetchStep::Queue => {
+            ui(|u| u.gate = FetchGate::Idle);
+            // (stamped before the config is read: destinations.ini is looked at once every 15 minutes at most)
+            set_last_check(now);
+            let env = fetch_env();
+            if env.curl.is_empty() || !fetch_offered(&env.send_dir) {
+                return;
+            }
+            qlog!("fetch: automatic check");
+            fetch_queue(&env, false);
+        }
     }
-    qlog!("fetch: automatic check");
-    fetch_queue(&env, false);
 }
 
 /// The Library's "Fetch from GitHub" row: the fetch now, and a static notice until its toast.
 pub fn fetch_manual(a: &mut App) {
     let env = fetch_env();
-    set_last_check(&env.send_dir, wall_time());
+    set_last_check(wall_time());
     fetch_queue(&env, true);
     // TRANSLATORS: a toast (about 1700 px at 44 px in bold) while Grimoire looks for new PDFs in the GitHub repo.
     app_toast(a, tr("Checking GitHub..."), 4000);
 }
 
-/// poll_jobs's end of a fetch: a toast, and the import scan looks at once when PDFs came.
+/// poll_jobs's end of a fetch: the import scan looks at once when PDFs came, and a toast (an automatic run's only
+/// with the Library in front, its space warning once a blob).
 pub fn fetch_job_finished(a: &mut App, mode: &str) {
     let manual = mode == "manual";
     let r = fetch_take_result(&fetch_env(), mode);
     if r.as_ref().is_some_and(|r| r.fetched > 0) {
         crate::pdfimport::rescan_soon();
     }
-    let msg = match &r {
-        Some(r) => fetch_result_message(r, manual),
+    if !manual && !library_front(a) {
+        return;
+    }
+    let msg = match r {
+        Some(mut r) => {
+            if !manual && ui(|u| fetch_warn_once(&mut u.warned, &mut r)) {
+                ui(|u| ui_save(u));
+            }
+            fetch_result_message(&r, manual)
+        }
         None if manual => Some(tr("Fetch failed: see grimoire.log").to_string()),
         None => None,
     };
