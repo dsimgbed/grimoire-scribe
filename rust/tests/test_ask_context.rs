@@ -359,7 +359,10 @@ fn whole_book_needs_known_pdf() {
 
 fn write_sized(path: &Path, size: usize, seed: u8) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let data: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    let mut data: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    // (a source PDF is looked for among files that begin as a PDF does; an .epub stand-in begins as a ZIP)
+    let head: &[u8] = if path.extension().is_some_and(|e| e == "epub") { b"PK\x03\x04" } else { b"%PDF" };
+    data[..4.min(size)].copy_from_slice(&head[..4.min(size)]);
     std::fs::write(path, data).unwrap();
 }
 
@@ -441,6 +444,11 @@ fn epub_text_layer_is_the_whole_book() {
     std::fs::write(dir.join(grimoire::epubtext::EPUBTEXT_FILE), grimoire::epubtext::epubtext_ini(&pages)).unwrap();
     check!(grimoire::epubtext::epubtext_parse(&grimoire::epubtext::epubtext_ini(&pages)) == pages);
     check!(find_source_pdf(&dir, &root, &docs).is_none());
+    // without the text layer too, a file the record names that is no PDF is never the source PDF
+    let bare = root.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("source.ini"), record_line(&data)).unwrap();
+    check!(find_source_pdf(&bare, &root, &docs).is_none());
     let a = NotebookAnswers::default();
     let mut plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &AiSettings::default(), &a);
     resolve_source_pdf(&nb, &mut plan, &docs);
@@ -448,6 +456,15 @@ fn epub_text_layer_is_the_whole_book() {
     let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("work")).unwrap();
     check!(!parts.iter().any(|p| matches!(p, Part::Pdf(_))));
     check!(matches!(&parts[0], Part::Text(t) if t.contains("from the imported EPUB") && t.contains("[Page 1]\nChapter One\nIt was a dark night.") && t.contains("Back\\slash")));
+    // the sheet's estimate counts the text (about four bytes a token), and the whole-book text takes the place of the
+    // nearby pages: only the target goes as a picture
+    check!(plan.context_pages.is_empty() && plan.targets.len() == 1);
+    let text_len = std::fs::metadata(dir.join(grimoire::epubtext::EPUBTEXT_FILE)).unwrap().len() as f64;
+    let s0 = AiSettings::default();
+    let pr = price_of(&s0, model_for(&preset(None), &s0));
+    check!(plan.est_images == 1);
+    check_near!(plan.est_cost, estimate_cost(1, &preset(None), &s0) + text_len / 4.0 * pr.input_per_m / 1e6, 1e-12);
+    check!(parts.iter().filter(|p| matches!(p, Part::Png(_))).count() == 1);
     // a narrower context sends no book text
     let near = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
     let parts = build_parts(&nb, &near, &preset(None), &a, &root.join("work2")).unwrap();

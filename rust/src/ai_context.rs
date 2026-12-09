@@ -357,6 +357,17 @@ pub(crate) fn file_sha256_hex(path: &Path) -> Option<String> { // fork: Digest
     Some(crate::sha256::sha256_hex(&h.finish()))
 }
 
+/// The file begins as a PDF does (`%PDF`). // fork: EPUB import
+fn starts_pdf(p: &Path) -> bool {
+    let mut b = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"%PDF"
+}
+
+/// The bytes of whole-book text an imported EPUB's Ask sends (epubtext.ini, capped), 0 for none. Cheap: one stat. // fork: EPUB import
+fn book_text_bytes(nb: &NotebookInfo) -> u64 {
+    nb_dir_of(nb).and_then(|d| std::fs::metadata(d.join(crate::epubtext::EPUBTEXT_FILE)).ok()).filter(|m| m.is_file()).map_or(0, |m| m.len().min(crate::epubtext::EPUB_ASK_TEXT_MAX as u64))
+}
+
 /// The PDF a notebook was made from: Zotero's `pdf_local_path` if that file exists; else the file matching
 /// `source.ini`'s `file=sha256:<hash>:<size>:<key>` record, found by size and then SHA-256 under
 /// `<store_root>/import/done/` and `docs_dir`. Reads whole files: call it from the job child only.
@@ -389,7 +400,8 @@ pub fn find_source_pdf_cached(nb_dir: &Path, store_root: &Path, docs_dir: &Path,
     for root in [store_root.join("import").join("done"), docs_dir.to_path_buf()] {
         files_of_size(&root, rec.size, 0, &mut left, &mut cands);
     }
-    let found = cands.into_iter().find(|c| file_sha256_hex(c).is_some_and(|h| h == rec.sha256));
+    // (only a PDF: the record of an imported EPUB names the EPUB, which is never sent as a PDF) // fork: EPUB import
+    let found = cands.into_iter().filter(|c| starts_pdf(c)).find(|c| file_sha256_hex(c).is_some_and(|h| h == rec.sha256));
     if let (Some(f), Some(p)) = (cache_file, &found) {
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -450,9 +462,11 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
     let source_pdf = zotero_pdf(nb);
     let want_whole_book = ctx == ContextLevel::WholeBook;
     let whole_book = if want_whole_book { source_pdf.clone() } else { None };
+    // an imported EPUB's text is its whole book: no nearby pages stand in for it (fork: EPUB import)
+    let text_bytes = if want_whole_book && whole_book.is_none() { book_text_bytes(nb) } else { 0 };
     let mut cix: Vec<i32> = Vec::new();
     // (the whole book with no known PDF reads the nearby pages instead, until the child finds one)
-    if whole_book.is_none() {
+    if whole_book.is_none() && text_bytes == 0 {
         let by_section = (ctx == ContextLevel::Section).then(|| book.section(centre(at))).flatten();
         match by_section {
             Some((lo, hi)) => cix = book.plain_in(lo, hi),
@@ -480,7 +494,8 @@ pub fn plan_ask(nb: &NotebookInfo, at: i32, p: &Preset, pages: PagesSel, ctx: Co
         context_pages: cix.iter().map(|&i| book.page_ref(i)).collect(),
         whole_book,
         est_images,
-        est_cost: estimate_cost(est_images, p, s),
+        // (the book's text at about four bytes a token, so the sheet and the monthly cap see it)
+        est_cost: estimate_cost(est_images, p, s) + (text_bytes as f64 / 4.0) * price_of(s, model_for(p, s)).input_per_m / 1e6,
         source_pdf,
         want_whole_book,
         confirm_new: pages == PagesSel::NewMarks,
