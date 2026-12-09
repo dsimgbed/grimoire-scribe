@@ -262,10 +262,14 @@ pub fn review_draw(r: &mut VocabReview, a: &mut App) -> Rect {
         for (k, t) in lines.iter().enumerate() {
             draw_word(c, Rect::new(details.x, details.y + k as i32 * lh, details.w, lh), t, ui_text_size(), FontFace::Regular);
         }
-        let name = notebook_name(&card.nb_id);
+        let (name, page) = notebook_source(&card.nb_id, card.page_id);
         let mut src = String::new();
-        // TRANSLATORS: the vocabulary review's source line (about 1500 px at 40 px), tapping it opens the page: %s is the notebook's name.
-        csnprintf!(&mut src, 512, tr("From: %s"), name.as_str());
+        match page {
+            // TRANSLATORS: the vocabulary review's source line (about 1500 px at 40 px), tapping it opens the page: %s is the notebook's name, %d the page number.
+            Some(n) => csnprintf!(&mut src, 512, tr("From: %s, p. %d"), name.as_str(), n),
+            // TRANSLATORS: the vocabulary review's source line (about 1500 px at 40 px), tapping it opens the page: %s is the notebook's name.
+            None => csnprintf!(&mut src, 512, tr("From: %s"), name.as_str()),
+        };
         ui_text(c, FontFace::Regular, ui_text_size(), ui_text_size() * 0.7, source, &src, 1, true, 0);
         hits_add(&mut r.hits, source, VR_SOURCE, 0);
         let bw = (buttons.w - gap) / 2;
@@ -289,12 +293,14 @@ pub fn review_draw(r: &mut VocabReview, a: &mut App) -> Rect {
     all
 }
 
-fn notebook_name(id: &str) -> String {
+/// The source notebook's name and the number (from 1) of page `page_id` in it, when the page is still there.
+fn notebook_source(id: &str, page_id: u32) -> (String, Option<i32>) {
     let mut nb = NotebookInfo::default();
     if id.is_empty() || store_load_info(id, &mut nb) != 0 {
-        return id.to_string();
+        return (id.to_string(), None);
     }
-    nb.name.as_str().to_string()
+    let page = nb.page_ids.iter().position(|&p| p == page_id).map(|i| i as i32 + 1);
+    (nb.name.as_str().to_string(), page)
 }
 
 /// Acts on a tapped control.

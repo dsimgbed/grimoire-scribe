@@ -154,6 +154,31 @@ pub fn vocab_heading(v: &VocabItem) -> String {
     }
 }
 
+/// A bold label and its text as one paragraph; or, when the text's Arabic-script letters outnumber the Latin
+/// letters of both (the typesetter would turn the whole paragraph right to left and put the label at the right),
+/// the label on its own line and the text under it.
+fn labelled(paras: &mut Vec<String>, label: &str, text: &str) {
+    let count = |s: &str| {
+        s.chars().fold((0usize, 0usize), |(l, r), c| {
+            if crate::ai_script::is_arabic_script(c) {
+                (l, r + 1)
+            } else if c.is_alphabetic() {
+                (l + 1, r)
+            } else {
+                (l, r)
+            }
+        })
+    };
+    let (ll, _) = count(label);
+    let (tl, tr_) = count(text);
+    if tr_ > ll + tl {
+        paras.push(format!("**{label}**"));
+        paras.push(text.to_string());
+    } else {
+        paras.push(format!("**{label}** {text}"));
+    }
+}
+
 /// What the answer page says under the heading, as light Markdown: the sense, the dictionary form when it
 /// differs, the example and the translation (each left out when empty).
 pub fn vocab_answer_text(v: &VocabItem) -> String {
@@ -163,15 +188,15 @@ pub fn vocab_answer_text(v: &VocabItem) -> String {
     }
     if !v.lemma.is_empty() && v.lemma != v.word {
         // TRANSLATORS: a label on a vocabulary answer page, before a word's dictionary form (bold, followed by the form).
-        paras.push(format!("**{}** {}", tr("Dictionary form:"), v.lemma));
+        labelled(&mut paras, tr("Dictionary form:"), &v.lemma);
     }
     if !v.example.is_empty() {
         // TRANSLATORS: a label on a vocabulary answer page, before an example sentence using the word.
-        paras.push(format!("**{}** {}", tr("Example:"), v.example));
+        labelled(&mut paras, tr("Example:"), &v.example);
     }
     if !v.translation.is_empty() {
         // TRANSLATORS: a label on a vocabulary answer page, before the word's translation.
-        paras.push(format!("**{}** {}", tr("Translation:"), v.translation));
+        labelled(&mut paras, tr("Translation:"), &v.translation);
     }
     if paras.is_empty() {
         paras.push(v.word.clone());

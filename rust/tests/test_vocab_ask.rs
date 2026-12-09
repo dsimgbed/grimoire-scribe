@@ -146,10 +146,12 @@ fn answer_text() {
     let v = parse_vocab(TWO_WORDS).unwrap();
     check!(vocab_heading(&v[0]) == "کتابونه (noun)");
     let t = vocab_answer_text(&v[0]);
-    check!(t.starts_with("books") && t.contains("**Dictionary form:** کتاب") && t.contains("**Example:** دا کتاب ښه دی.") && t.contains("**Translation:** books"));
+    check!(t.starts_with("books") && t.contains("**Dictionary form:** کتاب") && t.contains("**Example:**\n\nدا کتاب ښه دی.") && t.contains("**Translation:** books"));
     let t = vocab_answer_text(&v[1]);
     // no translation, and the lemma is the word: neither line is there
     check!(!t.contains("Translation") && !t.contains("Dictionary form") && t.contains("**Example:** Fame is ephemeral."));
+    // (a Pashto example puts its label on a line of its own: the typesetter would turn a mostly Arabic-script
+    // paragraph right to left, label and all; an English one keeps the label inline)
 }
 
 fn job_makes_pages_and_cards() {

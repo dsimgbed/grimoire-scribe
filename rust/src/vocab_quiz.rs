@@ -8,7 +8,7 @@
 //! offered again.
 //! Design: docs/superpowers/specs/2026-12-08-vocabulary-cards-design.md, "Written quiz (optional)".
 
-use crate::ai_answers::{strip_undrawable, typeset_pages, Block};
+use crate::ai_answers::{strip_undrawable, typeset_pages_with, Block};
 use crate::ai_presets::{ContextLevel, OutputKind, PagesSel, Placement, Preset};
 use crate::json_min::*;
 use crate::prelude::*;
@@ -258,7 +258,10 @@ fn put_picture(nb: &mut NotebookInfo, index: i32, png: &[u8]) -> Result<(), Stri
 
 /// The quiz page for the first `n` of `words`, typeset at `w`×`h`, `dpi`: the pages it takes.
 fn quiz_pages(name: &str, words: &[&Card], w: i32, h: i32, dpi: f32) -> Vec<Vec<u8>> {
-    typeset_pages(&quiz_blocks(name, words), w, h, dpi)
+    typeset_pages_with(&quiz_blocks(name, words), w, h, dpi, &|n, total| {
+        // TRANSLATORS: footer of a vocabulary quiz page, centred at 37 px in a 1500 px line: the page number and the page count, e.g. "Quiz · 1/1".
+        cformat!(tr("Quiz · %d/%d"), n as i32, total as i32)
+    })
 }
 
 /// How many of `words` fit on one quiz page (at least one), by the typesetter at the notebook's size.
