@@ -66,6 +66,7 @@ enum Modal {
     /// Built-in Zotero Library browser modal (Phase 2 unified reader; Rust only, 300..400 lane block)
     Zotero = 398,
     Send = 399, // fork: Send to GitHub (send_sheet.rs)
+    Vocab = 396, // fork: Vocab — the vocabulary review screen (vocab_review.rs)
     /// Settings > Pen > Ink edges (2.3, #320, Rust only; a number of its own, beside Darker lines'): Smooth or Solid, as
     /// the eraser's list
     InkEdges = 386,
@@ -308,6 +309,7 @@ const H_APP_PKG_BASE: i32 = 30_000;
 // The Zotero library browser's launcher on the home row and the All apps page (the bridge; built-in app id 4, which
 // no upstream app uses: 5 is free too). Named without H_: it is an H_APP argument, not a control id.
 const APP_ZOTERO: i32 = 4;
+const APP_VOCAB: i32 = 5; // fork: Vocab — the vocabulary review's launcher (built-in app id 5)
 // Send to GitHub (fork): a notebook's menu row, Send to... (numbered clear of the home's 270-283 and the C's ids).
 const H_MORE_SEND: i32 = 350;
 // Settings > Wi-Fi's top controls and lists: Nearby/Saved (arg: 0 or 1), Rescan, Other... (a hidden
@@ -607,6 +609,7 @@ pub struct LibraryState {
     /// Built-in Zotero Library browser modal state (`Modal::Zotero`).
     pub zotero: ZoteroView,
     pub send: SendSheet, // fork: Send to GitHub (Modal::Send)
+    pub vocab: crate::vocab_review::VocabReview, // fork: Vocab (Modal::Vocab)
     /// A picture came from the worker (an installed app's bundled icon: appicon.rs; a Package Store picture:
     /// packagestore.rs; 2.3, issue #236) and the screen that shows it has not been drawn again yet (a press was
     /// held: its lift comes first).
@@ -757,6 +760,7 @@ fn home_apps(s: &Settings) -> Vec<HomeApp> {
     if bridge_exists() {
         out.insert(3.min(out.len()), HomeApp { icon: AppIcon::glyph(IconKind::Library), label: "Zotero".to_string(), arg: APP_ZOTERO });
     }
+    if let Some(label) = crate::vocab_review::vocab_launcher() { out.insert(3.min(out.len()), HomeApp { icon: AppIcon::glyph(IconKind::Check), label, arg: APP_VOCAB }); } // fork: Vocab
     out
 }
 
@@ -7530,6 +7534,7 @@ fn home_app(a: &mut App, app: i32) {
             lib(a).zotero = zv;
             open_modal(a, Modal::Zotero);
         }
+        APP_VOCAB => { lib(a).modal = Modal::None; crate::vocab_review::vocab_open(&mut lib(a).vocab); open_modal(a, Modal::Vocab); } // fork: Vocab
         3 => {
             // The Package Store is a Library sheet of its own: it opens without the Settings stack.
             library_app_used(a, 3);
@@ -8413,6 +8418,7 @@ fn draw_modal(a: &mut App) {
             lib(a).zotero = zv;
         }
         Modal::Send => { let mut ss = std::mem::take(&mut lib(a).send); send_sheet_draw(&mut ss, a, Rect::new(0, 0, a.w, a.h)); lib(a).send = ss; } // fork: Send to GitHub
+        Modal::Vocab => { let mut vr = std::mem::take(&mut lib(a).vocab); crate::vocab_review::review_draw(&mut vr, a); lib(a).vocab = vr; } // fork: Vocab
         Modal::None => {}
     }
 }
@@ -8781,6 +8787,7 @@ fn close_modal(a: &mut App) {
         zotero_view_close(&mut lib(a).zotero);
     }
     if was == Modal::Send { lib(a).send.open = false; } // fork: Send to GitHub
+    if was == Modal::Vocab { lib(a).vocab.open = false; } // fork: Vocab
     if was == Modal::Store {
         crate::packagestore::store_leave(a);
     }
@@ -11116,6 +11123,7 @@ pub fn library_back(a: &mut App) -> bool {
         }
         Modal::Zotero => close_modal(a),
         Modal::Send => close_modal(a), // fork: Send to GitHub
+        Modal::Vocab => close_modal(a), // fork: Vocab
         Modal::New | Modal::Settings | Modal::More | Modal::FolderMore | Modal::Move | Modal::Delete
         | Modal::About | Modal::Exit | Modal::Merge | Modal::FilesMore | Modal::Apps | Modal::Add | Modal::Sort | Modal::Store => close_modal(a),
     }
@@ -11588,6 +11596,14 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
                 }
             }
         }
+        return;
+    }
+    if modal == Modal::Vocab { // fork: Vocab
+        use crate::vocab_review::*;
+        let (mut d, mut vr) = (Rect::default(), std::mem::take(&mut lib(a).vocab));
+        let r = review_pointer(&mut vr, a, ev, &mut d);
+        lib(a).vocab = vr;
+        match r { VrResult::Close => close_modal(a), VrResult::Changed => redraw(a, RefreshMode::Ui), VrResult::OpenSource(id, pid) => { close_modal(a); crate::editor::editor_open_notebook_at(a, &id, pid, false); } VrResult::Quiz => match vocab_quiz_make() { Ok(id) => { close_modal(a); crate::editor::editor_open_notebook(a, &id); } Err(m) => { redraw(a, RefreshMode::Ui); app_toast(a, &m, 6000); } }, VrResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
         return;
     }
     if modal == Modal::Send { // fork: Send to GitHub
@@ -12390,6 +12406,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "zotero");
     } else if key == "sheet" && s.modal == Modal::Send { csnprintf!(out, cap, "send"); // fork: Send to GitHub
     } else if let Some(k) = key.strip_prefix("send.") { csnprintf!(out, cap, "%s", &send_sheet_probe(&s.send, k).unwrap_or_default()); // fork: Send to GitHub
+    } else if let Some(k) = key.strip_prefix("vocab.") { csnprintf!(out, cap, "%s", &crate::vocab_review::review_probe(&s.vocab, k).unwrap_or_default()); // fork: Vocab
     } else if key == "sheet" && s.modal == Modal::FolderLook {
         csnprintf!(out, cap, "folder-look");
     } else if key == "sheet" && s.modal == Modal::FolderPicture {
@@ -12508,6 +12525,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             return 0;
         }
         if s.modal == Modal::Send { csnprintf!(out, cap, "%s", &send_sheet_hit_name(&s.send, x, y)); return 0; } // fork: Send to GitHub
+        if s.modal == Modal::Vocab { csnprintf!(out, cap, "%s", &crate::vocab_review::review_hit_name(&s.vocab, x, y)); return 0; } // fork: Vocab
         let hit = hits_find(&s.hits, x as f32, y as f32);
         let mut name = String::new();
         if let Some(hit) = hit {
@@ -16561,6 +16579,7 @@ pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
         let s=a.lib.as_deref()?;
         return (s.modal==Modal::Zotero && !s.files.open).then(||zotero_view_control_point(&s.zotero,n)).flatten();
     }
+    if let Some(n) = name.strip_prefix("vocab.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Vocab).then(||crate::vocab_review::review_control_point(&s.vocab,n)).flatten();} // fork: Vocab
     if name.starts_with("send.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Send && !s.files.open).then(||send_sheet_control_point(&s.send,name)).flatten();} // fork: Send to GitHub
     // Its From a notebook... pick (issue #195), named as the editor's pick of a notebook's pages: elsewhere.book.ID,
     // elsewhere.page.N, elsewhere.back, ...
