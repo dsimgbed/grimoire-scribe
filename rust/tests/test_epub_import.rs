@@ -629,3 +629,19 @@ fn parse_entities_css_at_rules_caps_and_counters() {
     assert_eq!(bl[0].kind, Kind::Item("4294967295.".into()));
     assert_eq!(bl[1].kind, Kind::Item("4294967295.".into()));
 }
+
+// ---- the scan's completeness look ----
+
+use grimoire::pdfimport::looks_complete;
+
+#[test]
+fn a_whole_epub_looks_complete_and_a_cut_one_does_not() {
+    let mut head = b"PK\x03\x04".to_vec();
+    head.extend_from_slice(&[0u8; 60]);
+    let mut tail = vec![7u8; 100];
+    tail.extend_from_slice(b"PK\x05\x06");
+    tail.extend_from_slice(&[0u8; 18]);
+    assert!(looks_complete(&head, &tail), "an end-of-central-directory record in the tail: complete");
+    assert!(!looks_complete(&head, &[7u8; 100]), "a ZIP cut before its end record waits");
+    assert!(!looks_complete(b"hello", &tail), "neither a PDF nor a ZIP");
+}

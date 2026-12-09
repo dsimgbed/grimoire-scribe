@@ -1004,6 +1004,9 @@ pub fn work_main(args: &[String]) -> i32 {
     if a.kind == WorkKind::Font {
         crate::fontcheck::warm_up();
     }
+    if a.kind == WorkKind::Epub {
+        crate::epubwork::warm_up(); // fork: EPUB import
+    }
     out_line(&format!("B {}\n", build_id()));
     let fail = injected_failure(&a);
     // (a build with the `linux-kernel` feature holds the steps it takes as a required sandbox does)

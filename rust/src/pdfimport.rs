@@ -1043,6 +1043,10 @@ fn unchanged_ms(seen: &[Seen], key: u64, now: u32) -> u32 {
 /// `%PDF-` in the first KiB and `%%EOF` (white space after it allowed) in the last KiB: a copy has ended.
 pub fn looks_complete(head: &[u8], tail: &[u8]) -> bool {
     let has = |h: &[u8], n: &[u8]| h.windows(n.len()).any(|w| w == n);
+    // (an EPUB is a ZIP: complete once its end-of-central-directory record is in the last KiB) // fork: EPUB import
+    if head.starts_with(b"PK\x03\x04") {
+        return has(tail, b"PK\x05\x06");
+    }
     if !has(head, b"%PDF-") {
         return false;
     }

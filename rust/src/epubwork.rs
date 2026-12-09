@@ -45,6 +45,14 @@ pub fn epub_slice_pages() -> usize {
     EPUB_SLICE_PAGES
 }
 
+/// What the worker warms up before the sandbox closes (sandbox.rs's step 1): the embedded fonts' tables and the
+/// Arabic face, which the layout reads through font.rs and ai_script.rs. Their first use sets up lazy state
+/// (thread-locals) that the filter would not allow once it is on: on the Kindle that ended every EPUB's worker.
+pub fn warm_up() {
+    let _ = crate::font::font_init();
+    let _ = crate::ai_script::shape_rtl("\u{628}", 40.0);
+}
+
 /// The largest EPUB file the worker reads.
 pub const EPUB_MAX_READ: u64 = 64 << 20;
 const PAGE_PX_MAX: u32 = 6000;
