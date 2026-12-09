@@ -185,6 +185,10 @@ const R_DEFERRED: u32 = 8;
 const R_READY: u32 = 9;
 /// a fill the UI put in place: its PDF filed, its work folder gone (the UI said so at its commit)
 const R_FILED: u32 = 10;
+/// an EPUB whose content is encrypted (DRM): it cannot be read // fork: EPUB import
+const R_DRM: u32 = 11;
+/// an EPUB that lays out into more pages than a notebook holds // fork: EPUB import
+const R_BOOK_TOO_LONG: u32 = 12;
 
 thread_local! {
     static PROGRESS: Cell<usize> = const { Cell::new(0) };
@@ -1039,6 +1043,10 @@ fn unchanged_ms(seen: &[Seen], key: u64, now: u32) -> u32 {
 /// `%PDF-` in the first KiB and `%%EOF` (white space after it allowed) in the last KiB: a copy has ended.
 pub fn looks_complete(head: &[u8], tail: &[u8]) -> bool {
     let has = |h: &[u8], n: &[u8]| h.windows(n.len()).any(|w| w == n);
+    // (an EPUB is a ZIP: complete once its end-of-central-directory record is in the last KiB) // fork: EPUB import
+    if head.starts_with(b"PK\x03\x04") {
+        return has(tail, b"PK\x05\x06");
+    }
     if !has(head, b"%PDF-") {
         return false;
     }
@@ -1232,7 +1240,20 @@ pub struct Found {
 fn is_pdf_name(n: &str) -> bool {
     // (the bytes, never the str: a name whose last four bytes begin inside a character must not panic the scan,
     // which the UI runs at every start; security review 2026-11)
-    n.len() > 4 && n.as_bytes()[n.len() - 4..].eq_ignore_ascii_case(b".pdf") && !n.starts_with('.')
+    (n.len() > 4 && n.as_bytes()[n.len() - 4..].eq_ignore_ascii_case(b".pdf") || is_epub_name(n)) && !n.starts_with('.')
+}
+
+/// An EPUB of import/: taken by the same scan, queue and commit as a PDF, read by the EPUB worker. // fork: EPUB import
+pub fn is_epub_name(n: &str) -> bool {
+    n.len() > 5 && n.as_bytes()[n.len() - 5..].eq_ignore_ascii_case(b".epub") && !n.starts_with('.')
+}
+
+/// The open file is a ZIP (an EPUB), not a PDF: its first bytes say so, whatever its name. // fork: EPUB import
+fn source_is_epub(src: &Src) -> bool {
+    let mut b = [0u8; 4];
+    // SAFETY: pread into a buffer we own, at offset 0 (the descriptor's own offset is not moved).
+    let n = unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(&src.fd), b.as_mut_ptr() as *mut libc::c_void, 4, 0) };
+    n == 4 && b == *b"PK\x03\x04"
 }
 
 /// The PDFs of import/ (top level, and one folder down), no links, regular files only, sorted by the
@@ -1927,6 +1948,10 @@ pub enum FailWhy {
     TooLong(u32),
     TooBig(u32),
     Storage,
+    /// an EPUB with DRM // fork: EPUB import
+    Drm,
+    /// an EPUB laid out into more pages than a notebook holds (the number it holds) // fork: EPUB import
+    BookTooLong(u32),
 }
 
 /// The result record of import `id` as its job left it: (reason, arg, blank pages), None when the record is
@@ -1999,7 +2024,9 @@ pub fn finished(id: &str, ok: bool) -> Finished {
     if !ok {
         return Finished::Failed(match reason {
             R_PASSWORD => FailWhy::Password,
+            R_DRM => FailWhy::Drm,
             R_TOO_LONG => FailWhy::TooLong(arg),
+            R_BOOK_TOO_LONG => FailWhy::BookTooLong(arg),
             R_TOO_BIG => FailWhy::TooBig(arg),
             R_STORAGE => FailWhy::Storage,
             _ => FailWhy::Generic,
@@ -2179,7 +2206,7 @@ pub fn import_name(given: &str, src: &str, all: &[NotebookInfo]) -> String {
     if clean.is_empty() {
         // no name given, or one that cleans to nothing (spaces): the file's (D28)
         let f = src.rsplit('/').next().unwrap_or(src);
-        let base = f.strip_suffix(".pdf").or_else(|| f.strip_suffix(".PDF")).or_else(|| (f.len() > 4 && f.as_bytes()[f.len() - 4..].eq_ignore_ascii_case(b".pdf")).then(|| &f[..f.len() - 4])).unwrap_or(f);
+        let base = f.strip_suffix(".pdf").or_else(|| f.strip_suffix(".PDF")).or_else(|| (f.len() > 4 && f.as_bytes()[f.len() - 4..].eq_ignore_ascii_case(b".pdf")).then(|| &f[..f.len() - 4])).or_else(|| is_epub_name(f).then(|| &f[..f.len() - 5])).unwrap_or(f);
         annotate_name(base.as_bytes(), &mut clean, STORE_NAME_LEN);
     }
     unique_import_name(&clean, all)
@@ -2570,7 +2597,9 @@ fn finish_pdf(abs: &str, src: &str, id: &str, source: &Src) -> bool {
     let mut moved = false;
     if mkdir_p(&done) == 0 {
         for k in 1..100 {
-            let to = if k == 1 { format!("{done}/{stem}-{stamp}.pdf") } else { format!("{done}/{stem}-{stamp}-{k}.pdf") };
+            // (an EPUB keeps its own extension) // fork: EPUB import
+            let ext = if is_epub_name(abs) { "epub" } else { "pdf" };
+            let to = if k == 1 { format!("{done}/{stem}-{stamp}.{ext}") } else { format!("{done}/{stem}-{stamp}-{k}.{ext}") };
             if exists(&to) {
                 continue;
             }
@@ -2655,7 +2684,15 @@ fn start_session(src: &Src, limits: &Limits, id: &str) -> Result<Session, StartE
     // beginning, wherever the one before it stopped (M1).
     // SAFETY: lseek on the descriptor this slice opened.
     unsafe { libc::lseek(src.fd.as_raw_fd(), 0, libc::SEEK_SET) };
-    let mut s = Session::start(src.fd.as_raw_fd(), src.size, limits)?;
+    // (an EPUB's worker lays the book out at the device's page size, told before the probe) // fork: EPUB import
+    let epub = source_is_epub(src);
+    let kind = if epub { crate::sandbox::WorkKind::Epub } else { crate::sandbox::WorkKind::Pdf };
+    let mut s = Session::start_kind(kind, src.fd.as_raw_fd(), src.size, limits, u64::MAX)?;
+    if epub {
+        let (mut w, mut h) = (0, 0);
+        store_page_size(&mut w, &mut h);
+        s.size(w, h);
+    }
     for (n, p) in test_hooks() {
         s.hook(n, p);
     }
@@ -2749,6 +2786,12 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
         qlog!("import: %s: a PDF over %d MB; nothing imported%s", id, (cap >> 20) as i32, if mapped { "" } else { " (the device refuses the private mapping)" });
         return refuse(R_TOO_BIG, (cap >> 20) as u32);
     }
+    let epub = source_is_epub(source); // fork: EPUB import
+    if epub && source.size > crate::epubwork::EPUB_MAX_READ {
+        qlog!("import: %s: an EPUB over %d MB; nothing imported", id, (crate::epubwork::EPUB_MAX_READ >> 20) as i32);
+        return refuse(R_TOO_BIG, (crate::epubwork::EPUB_MAX_READ >> 20) as u32);
+    }
+    let mut epub_text: Option<String> = None;
     let Some(key) = partial_md5_fd(std::os::fd::AsRawFd::as_raw_fd(&source.fd)) else {
         // (a read that fails is no key: one taken from the samples before it would be another file's)
         qlog!("import: %s: its book key could not be read (the storage failed a read); nothing imported", id);
@@ -2820,7 +2863,8 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
         return no_room();
     }
     let mut st = State { src: src.to_string(), size: source.size, mtime: source.mtime, key, pages: 0, next: 1, pick, name, folder, gamma, ..Default::default() };
-    let limits = Limits { as_bytes: worker_as_bytes(source.size, false), cpu_secs: s1::SLICE_CPU_SECS, mapped, file_len: source.size };
+    let cpu_secs = if epub { crate::epubwork::EPUB_SLICE_CPU_SECS } else { s1::SLICE_CPU_SECS }; // fork: EPUB import
+    let limits = Limits { as_bytes: worker_as_bytes(source.size, false), cpu_secs, mapped, file_len: source.size };
     let (spw, sph) = {
         let (mut w, mut h) = (0, 0);
         store_page_size(&mut w, &mut h);
@@ -2844,6 +2888,13 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
             let (lw, lh) = plan.as_ref().map_or((spw, sph), |p| (p.pw, p.ph));
             // the links and names, in the same worker: a failure costs the notebook them, not its pages
             if matches!(r, Ok(n) if n <= PDF_MAX_PAGES) {
+                // (an EPUB's text first: a worker the link walk ends would take the text layer with it)
+                if epub {
+                    match s.text(crate::epubtext::EPUBTEXT_MAX) {
+                        Ok(t) => epub_text = Some(crate::epubtext::epubtext_ini(&t)),
+                        Err(why) => qlog!("import: %s: the book's text could not be read (%s); Ask sends page pictures", id, why),
+                    }
+                }
                 match s.links(lw, lh) {
                     Ok(c) => found = Some(c),
                     Err(why) => qlog!("import: %s: the links and names could not be read (%s); the notebook has none", id, why),
@@ -2868,6 +2919,11 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
             set_result(id, R_FAILED, 0, 0);
             return SliceEnd::Sandbox;
         }
+        Err(StartErr::Password) if epub => {
+            qlog!("import: %s: the EPUB is DRM-protected; nothing imported", id);
+            remove_work_folder(id);
+            return refuse(R_DRM, 0);
+        }
         Err(StartErr::Password) => {
             qlog!("import: %s: the PDF needs a password; nothing imported", id);
             remove_work_folder(id);
@@ -2888,7 +2944,7 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
     if pages > PDF_MAX_PAGES {
         qlog!("import: %s: %d pages; nothing imported (a notebook holds %d)", id, pages as i32, PDF_MAX_PAGES as i32);
         remove_work_folder(id);
-        return refuse(R_TOO_LONG, PDF_MAX_PAGES);
+        return refuse(if epub { R_BOOK_TOO_LONG } else { R_TOO_LONG }, PDF_MAX_PAGES);
     }
     if let Some(p) = &plan {
         // (a notebook holds 2000 pages: a fill past them adds none, as KOReader's route does)
@@ -2915,6 +2971,12 @@ fn first_slice(id: &str, src: &str, abs: &str, source: &Src, mark: Option<&Mark>
             let _ = std::fs::remove_file(format!("{work}/links.part"));
             let _ = std::fs::remove_file(format!("{work}/names.part"));
             let _ = std::fs::remove_file(format!("{work}/{WEBS_PART}"));
+        }
+    }
+    // the EPUB's text layer rides in the work folder, which becomes the notebook (Ask reads it: ai_context.rs)
+    if let Some(t) = epub_text.filter(|t| !t.is_empty()) {
+        if write_file_atomic(&format!("{work}/{}", crate::epubtext::EPUBTEXT_FILE), t.as_bytes()) != 0 {
+            qlog!("import: %s: the book's text could not be kept; Ask sends page pictures", id);
         }
     }
     st.pages = pages;
@@ -3014,19 +3076,24 @@ fn later_slice(id: &str, src: &str, abs: &str, source: &Src, mut state: State) -
         (w, h)
     };
     let mem = read_mem_available();
-    let band_mode = mem.is_some_and(|a| a < s1::BAND_MODE_BELOW_AVAILABLE);
+    // (an EPUB's worker holds the laid-out book, not a renderer's band: bands save it nothing, and it keeps the
+    // whole-page allowance; its slices are larger and longer, as each one parses and lays out the book again)
+    let epub = source_is_epub(source); // fork: EPUB import
+    let band_mode = !epub && mem.is_some_and(|a| a < s1::BAND_MODE_BELOW_AVAILABLE);
     let bands = if band_mode { s1::BANDS } else { 1 };
     let mapped = can_map(std::os::fd::AsRawFd::as_raw_fd(&source.fd), source.size);
-    let limits = Limits { as_bytes: worker_as_bytes(source.size, band_mode), cpu_secs: s1::SLICE_CPU_SECS, mapped, file_len: source.size };
+    let cpu_secs = if epub { crate::epubwork::EPUB_SLICE_CPU_SECS } else { s1::SLICE_CPU_SECS };
+    let limits = Limits { as_bytes: worker_as_bytes(source.size, band_mode), cpu_secs, mapped, file_len: source.size };
     let mut sess: Option<Session> = None;
     let t0 = mono_ms_now();
     let mut made = 0usize;
     let mut probes_failed = 0u32;
     // the pages whose worker stalled right after a wake, tried again once without a strike (DESIGN.md 3.7)
     let mut woke_again: Vec<u32> = Vec::new();
-    let max_pages = slice_pages();
+    let max_pages = if epub { crate::epubwork::epub_slice_pages() } else { slice_pages() };
+    let wall_ms = if epub { crate::epubwork::EPUB_SLICE_WALL_MS } else { s1::SLICE_WALL_MS as u64 };
     let mut end: Option<SliceEnd> = None;
-    while state.next <= state.total() && made < max_pages && mono_ms_now() - t0 < s1::SLICE_WALL_MS as u64 {
+    while state.next <= state.total() && made < max_pages && mono_ms_now() - t0 < wall_ms {
         // (the page made, from 1, and the book page it is: the same for an import, a missing page for a fill)
         let n = state.next;
         let page = state.book_page(n);

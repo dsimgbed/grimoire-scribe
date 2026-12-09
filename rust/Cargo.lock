@@ -233,12 +233,14 @@ name = "grimoire"
 version = "0.0.0"
 dependencies = [
  "cc",
+ "flate2",
  "hayro",
  "libc",
  "png",
  "rustybuzz",
  "skrifa 0.46.2",
  "wasmi",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -359,7 +359,10 @@ fn whole_book_needs_known_pdf() {
 
 fn write_sized(path: &Path, size: usize, seed: u8) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let data: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    let mut data: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+    // (a source PDF is looked for among files that begin as a PDF does; an .epub stand-in begins as a ZIP)
+    let head: &[u8] = if path.extension().is_some_and(|e| e == "epub") { b"PK\x03\x04" } else { b"%PDF" };
+    data[..4.min(size)].copy_from_slice(&head[..4.min(size)]);
     std::fs::write(path, data).unwrap();
 }
 
@@ -425,6 +428,47 @@ fn resolve_finds_hash_for_whole_book() {
     let parts = build_parts(&nb, &plan, &preset(None), &a, &work).unwrap();
     check!(parts.len() == 3 && matches!(&parts[1], Part::Pdf(p) if *p == docs.join("Spain.pdf")) && matches!(&parts[2], Part::Png(_)));
     check!(matches!(&parts[0], Part::Text(t) if t.contains("whole source book")));
+}
+
+// fork: EPUB import: an imported EPUB's text layer is the whole book; its file record is never sent as a PDF
+fn epub_text_layer_is_the_whole_book() {
+    let (nb, root) = open_fixture("epubtext");
+    let dir = root.join("notebooks").join("spain");
+    set_pdf_path(&dir, "/nonexistent/book.pdf");
+    let docs = root.join("docs");
+    // the record names a file that is there (the EPUB in import/done): still no PDF
+    write_sized(&docs.join("Spain.epub"), 3000, 9);
+    let data = std::fs::read(docs.join("Spain.epub")).unwrap();
+    std::fs::write(dir.join("source.ini"), record_line(&data)).unwrap();
+    let pages = vec![(1, "Chapter One\nIt was a dark night.".to_string()), (2, "Back\\slash".to_string())];
+    std::fs::write(dir.join(grimoire::epubtext::EPUBTEXT_FILE), grimoire::epubtext::epubtext_ini(&pages)).unwrap();
+    check!(grimoire::epubtext::epubtext_parse(&grimoire::epubtext::epubtext_ini(&pages)) == pages);
+    check!(find_source_pdf(&dir, &root, &docs).is_none());
+    // without the text layer too, a file the record names that is no PDF is never the source PDF
+    let bare = root.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("source.ini"), record_line(&data)).unwrap();
+    check!(find_source_pdf(&bare, &root, &docs).is_none());
+    let a = NotebookAnswers::default();
+    let mut plan = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::WholeBook, &AiSettings::default(), &a);
+    resolve_source_pdf(&nb, &mut plan, &docs);
+    check!(plan.whole_book.is_none() && plan.source_pdf.is_none());
+    let parts = build_parts(&nb, &plan, &preset(None), &a, &root.join("work")).unwrap();
+    check!(!parts.iter().any(|p| matches!(p, Part::Pdf(_))));
+    check!(matches!(&parts[0], Part::Text(t) if t.contains("from the imported EPUB") && t.contains("[Page 1]\nChapter One\nIt was a dark night.") && t.contains("Back\\slash")));
+    // the sheet's estimate counts the text (about four bytes a token), and the whole-book text takes the place of the
+    // nearby pages: only the target goes as a picture
+    check!(plan.context_pages.is_empty() && plan.targets.len() == 1);
+    let text_len = std::fs::metadata(dir.join(grimoire::epubtext::EPUBTEXT_FILE)).unwrap().len() as f64;
+    let s0 = AiSettings::default();
+    let pr = price_of(&s0, model_for(&preset(None), &s0));
+    check!(plan.est_images == 1);
+    check_near!(plan.est_cost, estimate_cost(1, &preset(None), &s0) + text_len / 4.0 * pr.input_per_m / 1e6, 1e-12);
+    check!(parts.iter().filter(|p| matches!(p, Part::Png(_))).count() == 1);
+    // a narrower context sends no book text
+    let near = plan_ask(&nb, 1, &preset(None), PagesSel::ThisPage, ContextLevel::Nearby, &AiSettings::default(), &a);
+    let parts = build_parts(&nb, &near, &preset(None), &a, &root.join("work2")).unwrap();
+    check!(matches!(&parts[0], Part::Text(t) if !t.contains("imported EPUB")));
 }
 
 fn source_pdf_search_is_lazy_and_remembered() {
@@ -762,6 +806,7 @@ fn test_ask_context() {
     run!(find_pdf_by_hash);
     run!(resolve_finds_hash_for_whole_book);
     run!(source_pdf_search_is_lazy_and_remembered);
+    run!(epub_text_layer_is_the_whole_book);
     run!(parts_grey_answered);
     run!(context_text_names_targets_and_lists_answered);
     run!(context_pages_are_greyed_too);
