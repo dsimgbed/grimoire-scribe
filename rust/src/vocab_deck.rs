@@ -81,7 +81,7 @@ pub fn local_day_of(t: i64, gmtoff: i64) -> i64 {
 /// Today's local day number (as the Kindle's clock and zone say).
 pub fn local_day(t: i64) -> i64 {
     let tm = crate::util::local_tm(t);
-    local_day_of(t, tm.tm_gmtoff)
+    local_day_of(t, i64::from(tm.tm_gmtoff)) // c_long: 32-bit on the Kindle (armv7), 64-bit on desktops
 }
 
 /// `<store_root>/vocab`.
