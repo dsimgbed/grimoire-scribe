@@ -247,6 +247,27 @@ fn digest_failures_round_trip() {
     check!(digest_load(&ai, "sha256:fail").failure(3, 9).map(|f| f.tries) == Some(1));
 }
 
+fn digest_auto_round_trip() {
+    let ai = tmp_dir("auto");
+    let mut d = Digest::new("sha-x");
+    check!(!d.auto_off);
+    check!(!digest_to_text(&d).contains("auto"));
+    d.auto_off = true;
+    let text = digest_to_text(&d);
+    check!(text.lines().any(|l| l == "auto = off"));
+    check!(digest_parse(&text).auto_off);
+    check!(digest_to_text(&digest_parse(&text)).matches("auto =").count() == 1);
+    check!(digest_save(&ai, &d).is_ok());
+    let loaded = digest_load(&ai, "sha-x");
+    check!(loaded.auto_off && loaded.entries.is_empty() && loaded.pages == 0);
+    check!(!digest_parse("key = k\nauto = on\n").auto_off);
+    let u = digest_parse("key = k\nauto = off\n[unknown]\nx = 1\n");
+    check!(u.auto_off);
+    let out = digest_to_text(&u);
+    check!(out.contains("[unknown]\nx = 1\n") && out.contains("auto = off"));
+    check!(!out.contains("auto = on"));
+}
+
 #[test]
 fn test_digest_format() {
     run!(digest_round_trip);
@@ -258,5 +279,6 @@ fn test_digest_format() {
     run!(reading_round_trip);
     run!(digest_split_status_round_trip);
     run!(digest_failures_round_trip);
+    run!(digest_auto_round_trip);
     done();
 }

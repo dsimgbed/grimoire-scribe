@@ -68,6 +68,8 @@ pub struct Digest {
     pub pdf: String,
     /// The PDF's page count.
     pub pages: u32,
+    /// True when automatic digest work is switched off for this PDF (`auto = off`); // fork: Digest
+    pub auto_off: bool,
     /// Built chapters, one per exact page range.
     pub entries: Vec<DigestEntry>,
     /// Ranges whose build failed (`[failed A-B]`), one per exact page range.
@@ -318,6 +320,7 @@ pub fn digest_parse(text: &str) -> Digest {
                     }
                 }
                 "version" => {}
+                "auto" => d.auto_off = v == "off",
                 "split_status" => d.split_accepted = v == "accepted",
                 _ => d.extra.push(extra_line("", raw)),
             },
@@ -365,6 +368,9 @@ pub fn digest_to_text(d: &Digest) -> String {
     out.push_str("version = 1\n");
     out.push_str(&format!("pdf = {}\n", escape_value(&d.pdf)));
     out.push_str(&format!("pages = {}\n", d.pages));
+    if d.auto_off {
+        out.push_str("auto = off\n");
+    }
     if !d.split.is_empty() || d.split_accepted {
         out.push_str(&format!("split_status = {}\n", if d.split_accepted { "accepted" } else { "proposed" }));
     }
@@ -460,6 +466,7 @@ pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
     let parsed = digest_parse(&text);
     d.pdf = parsed.pdf;
     d.pages = parsed.pages;
+    d.auto_off = parsed.auto_off;
     d.entries = parsed.entries;
     d.failed = parsed.failed;
     d.split = parsed.split;
