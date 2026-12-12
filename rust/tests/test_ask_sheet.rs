@@ -797,7 +797,7 @@ fn sheet_book_rows_only_on_books() {
     let mut s = open(&f, 3);
     ask_sheet_layout(&mut s, 1860, 2480);
     let mut ys = Vec::new();
-    for n in ["query", "type", "book.recap", "book.outline", "book.build", "book.split", "book.use", "book.discard", "cancel", "ask"] {
+    for n in ["query", "type", "book.recap", "book.outline", "book.build", "book.split", "book.auto", "book.use", "book.discard", "cancel", "ask"] {
         match ask_sheet_control_point(&s, n) {
             Some((x, y)) => ys.push((n, x as i32, y as i32)),
             None => check!(false),
@@ -808,7 +808,7 @@ fn sheet_book_rows_only_on_books() {
     let y = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.2);
     let x = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.1);
     let mm8 = mm_to_px(8.0, 300.0) as i32;
-    check!(y("book.recap") > y("type") && y("book.build") - y("book.recap") >= mm8 && y("book.split") - y("book.build") >= mm8 && y("book.use") - y("book.split") >= mm8);
+    check!(y("book.recap") > y("type") && y("book.build") - y("book.recap") >= mm8 && y("book.split") - y("book.build") >= mm8 && y("book.auto") - y("book.split") >= mm8 && y("book.use") - y("book.auto") >= mm8);
     check!(y("book.recap") == y("book.outline") && x("book.outline") - x("book.recap") >= mm8 * 4);
     check!(y("cancel") - y("book.use") >= mm8 && y("book.use") == y("book.discard"));
     // a real tap on a Book row, as a finger lands on it
@@ -823,6 +823,43 @@ fn sheet_book_rows_only_on_books() {
     check!(ask_sheet_control_point(&s, "book.build").is_none());
 }
 
+fn book_auto_row_flips_and_persists() {
+    use grimoire::digest_job::digest_auto_off;
+    let f = fx("book-auto", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    std::fs::create_dir_all(f.env.ai_dir.join("digests/plans")).unwrap();
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), "key = nb-spain\nbook = 1\ndoc_pages = 3\nchapter = 1-2 1 A\nchapter = 3-3 0 B\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "on" && probe(&s, "rows.auto") == "Auto digest: On");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::Changed && s.open);
+    check!(probe(&s, "book.auto") == "off" && probe(&s, "rows.auto") == "Auto digest: Off");
+    check!(digest_auto_off(&f.env, &f.nb));
+    let mut s2 = open(&f, 3);
+    check!(probe(&s2, "book.auto") == "off");
+    check!(ask_sheet_set(&mut s2, "book.auto", "") == AskResult::Changed && probe(&s2, "book.auto") == "on");
+    check!(!digest_auto_off(&f.env, &f.nb));
+    // off for every book: the row says so and does nothing
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\ndigest_auto = off\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "all-off" && probe(&s, "rows.auto") == "Auto digest: Off (all books)");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::None && s.open);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(ask_sheet_control_point(&s, "book.auto").is_none());
+    // not a book: no row
+    let g = fx("book-auto-short", true, true);
+    let s = open(&g, 3);
+    check!(probe(&s, "book.auto") == "(none)");
+}
+
+fn book_auto_without_a_plan_toasts() {
+    let f = fx("book-auto-noplan", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "on");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::Toast("Try again in a moment: the book is still being prepared".into()));
+    check!(s.open && probe(&s, "book.auto") == "on");
+}
+
 #[test]
 fn test_ask_sheet() {
     // The simulator build (--features sim) presents a tap's press feedback into the display's own buffer, which
@@ -834,6 +871,8 @@ fn test_ask_sheet() {
     run!(rows_skip_what_cannot_work);
     run!(sheet_offers_digest_level_only_on_books);
     run!(sheet_book_rows_only_on_books);
+    run!(book_auto_row_flips_and_persists);
+    run!(book_auto_without_a_plan_toasts);
     run!(ask_is_off_when_it_cannot_run);
     run!(the_cost_line_and_the_request);
     run!(box_row_starts_box_mode);

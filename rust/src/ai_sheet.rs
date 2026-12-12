@@ -15,7 +15,7 @@
 use crate::ai_answers::{answers_load, NotebookAnswers};
 use crate::ai_context::{ask_options, plan_ask, AskOptions, AskPlan};
 use crate::ai_job::{ai_env, cap_allows, month_spend, AiEnv, AskRequest};
-use crate::digest_job::{digest_ask_upto, digest_estimate, digest_recap_estimate, digest_result_message, digest_split_estimate, plan_file_load, DigestKind, DigestOutcome, DigestRequest};
+use crate::digest_job::{digest_ask_upto, digest_auto_off, digest_estimate, digest_recap_estimate, digest_result_message, digest_set_auto, digest_split_estimate, plan_file_load, DigestKind, DigestOutcome, DigestRequest};
 use crate::ai_presets::{ai_load_or_init, clean_instruction, my_preset_delete, my_preset_save, my_presets_load, preset_is_own, preset_name_from, typed_preset, AiSettings, ContextLevel, OutputKind, PagesSel, Preset, HANDWRITTEN_ID, TYPED_ID};
 use crate::ai_prompts::{prompts_live, prompts_remove, prompts_save, NotebookPrompts, PromptBox};
 use crate::prelude::*;
@@ -42,11 +42,12 @@ const AS_BOOK_BUILD: i32 = 17;
 const AS_BOOK_SPLIT: i32 = 18;
 const AS_BOOK_USE: i32 = 19;
 const AS_BOOK_DISCARD: i32 = 20;
+const AS_BOOK_AUTO: i32 = 21; // fork: Digest
 
 /// The sheet's controls by the names scripts and tests tap (`tap panel ask.query`). Each belongs to one view:
 /// the first seven and `box`, `type`, `delete`, `book.*` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
 /// the delete confirmation, `type.save` to the Type a prompt view.
-const AS_NAMES: [(i32, &str); 20] = [
+const AS_NAMES: [(i32, &str); 21] = [
     (AS_QUERY, "query"),
     (AS_PAGES, "pages"),
     (AS_CONTEXT, "context"),
@@ -67,6 +68,7 @@ const AS_NAMES: [(i32, &str); 20] = [
     (AS_BOOK_SPLIT, "book.split"),
     (AS_BOOK_USE, "book.use"),
     (AS_BOOK_DISCARD, "book.discard"),
+    (AS_BOOK_AUTO, "book.auto"),
 ];
 
 /// Which card the sheet shows.
@@ -126,6 +128,16 @@ struct BookInfo {
     recap_upto: u32,
     /// a smart-split proposal waits for Use these chapters / Discard
     proposal: bool,
+    /// the automatic digest of this book: on, off for this PDF, or off for every book (settings)
+    auto: BookAuto,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BookAuto {
+    #[default]
+    On,
+    Off,
+    AllOff,
 }
 
 pub struct AskSheet {
@@ -442,7 +454,7 @@ fn act_main(s: &mut AskSheet, id: i32) -> AskResult {
             s.view = AskView::ConfirmDelete;
             return AskResult::Changed;
         }
-        AS_BOOK_RECAP..=AS_BOOK_DISCARD if book_shown(s) => return book_tap(s, id), // fork: Digest
+        AS_BOOK_RECAP..=AS_BOOK_AUTO if book_shown(s) => return book_tap(s, id), // fork: Digest
         AS_CANCEL => {
             s.open = false;
             return AskResult::Close;
@@ -660,7 +672,15 @@ fn book_info(s: &AskSheet) -> BookInfo {
     };
     let doc_pages = plan.as_ref().filter(|p| p.book).map_or_else(|| crate::ai_context::document_pages(&s.nb).len() as u32, |p| p.doc_pages);
     let recap_upto = digest_ask_upto(&s.nb, s.at, &s.ai_dir);
+    let auto = if !s.settings.digest_auto {
+        BookAuto::AllOff
+    } else if digest_auto_off(&AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() }, &s.nb) {
+        BookAuto::Off
+    } else {
+        BookAuto::On
+    };
     BookInfo {
+        auto,
         built,
         total,
         build_est: digest_estimate(&s.nb, u32::MAX, &s.settings, &s.ai_dir).1,
@@ -681,9 +701,9 @@ fn book_lines(s: &AskSheet) -> i32 {
     if !book_shown(s) {
         0
     } else if s.book.proposal {
-        4
+        5
     } else {
-        3
+        4
     }
 }
 
@@ -704,6 +724,17 @@ fn book_build_label(s: &AskSheet) -> String {
 fn book_split_label(s: &AskSheet) -> String {
     // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px): Gemini looks at every page of the book and proposes where its chapters start; %s is what that costs (like 2¢).
     cformat!(tr("Find chapters with Gemini (~%s)"), est_money(s.book.split_est).as_str())
+}
+
+fn book_auto_label(s: &AskSheet) -> &'static str {
+    match s.book.auto {
+        // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px), a switch: when On, the book's digest is built automatically as the reader turns pages past a chapter.
+        BookAuto::On => tr("Auto digest: On"),
+        // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px), a switch: Off stops the automatic digest of this book; the manual rows still work.
+        BookAuto::Off => tr("Auto digest: Off"),
+        // TRANSLATORS: the Ask sheet's Book row (about 1500 px at 44 px), grayed: the automatic digest is switched off for every book in the settings, so this row cannot turn it on.
+        BookAuto::AllOff => tr("Auto digest: Off (all books)"),
+    }
 }
 
 fn book_recap_label() -> &'static str {
@@ -729,6 +760,23 @@ fn book_discard_label() -> &'static str {
 /// A tap on a Book row: the request for the editor to queue, or a toast when this month's budget would not pay
 /// for it (the sheet stays then). Outline, Use these chapters and Discard cost nothing.
 fn book_tap(s: &mut AskSheet, id: i32) -> AskResult {
+    if id == AS_BOOK_AUTO {
+        if s.book.auto == BookAuto::AllOff {
+            return AskResult::None;
+        }
+        let off = s.book.auto == BookAuto::On;
+        let env = AiEnv { ai_dir: s.ai_dir.clone(), curl: String::new() };
+        return match digest_set_auto(&env, &s.nb, !off) {
+            Ok(()) => {
+                s.book.auto = if off { BookAuto::Off } else { BookAuto::On };
+                AskResult::Changed
+            }
+            // TRANSLATORS: a toast on the Ask sheet's Auto digest row: the book has no plan yet (it is prepared a moment after it is opened), so the switch cannot be saved; try again shortly.
+            Err(e) if e == "no plan" => AskResult::Toast(tr("Try again in a moment: the book is still being prepared").to_string()),
+            // TRANSLATORS: a toast on the Ask sheet's Auto digest row: the switch could not be written to the book's digest file.
+            Err(_) => AskResult::Toast(tr("Could not save the auto digest setting").to_string()),
+        };
+    }
     let at_page_id = s.at_page_id;
     let (kind, upto, est) = match id {
         AS_BOOK_RECAP => (DigestKind::Recap { at_page_id }, s.book.recap_upto, s.book.recap_est),
@@ -1034,6 +1082,7 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
         let build_on = book_build_on(s);
         line(s, &mut y, &[(AS_BOOK_BUILD, build_on)]);
         line(s, &mut y, &[(AS_BOOK_SPLIT, true)]);
+        line(s, &mut y, &[(AS_BOOK_AUTO, s.book.auto != BookAuto::AllOff)]);
         if s.book.proposal {
             line(s, &mut y, &[(AS_BOOK_USE, true), (AS_BOOK_DISCARD, true)]);
         }
@@ -1115,6 +1164,7 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
                 rows.push((AS_BOOK_OUTLINE, IconKind::Notebook, book_outline_label().to_string(), ButtonStyle::Plain));
                 rows.push((AS_BOOK_BUILD, IconKind::Down, book_build_label(s), if book_build_on(s) { ButtonStyle::Plain } else { ButtonStyle::Disabled }));
                 rows.push((AS_BOOK_SPLIT, IconKind::Search, book_split_label(s), ButtonStyle::Plain));
+                rows.push((AS_BOOK_AUTO, IconKind::Tune, book_auto_label(s).to_string(), if s.book.auto == BookAuto::AllOff { ButtonStyle::Disabled } else { ButtonStyle::Plain }));
                 if s.book.proposal {
                     rows.push((AS_BOOK_USE, IconKind::Check, book_use_label().to_string(), ButtonStyle::Plain));
                     rows.push((AS_BOOK_DISCARD, IconKind::Close, book_discard_label().to_string(), ButtonStyle::Plain));
@@ -1429,6 +1479,8 @@ pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
         "book" => Some(if book_shown(s) { "shown" } else { "hidden" }.to_string()),
         "rows.build" if book_shown(s) => Some(book_build_label(s)),
         "rows.split" if book_shown(s) => Some(book_split_label(s)),
+        "rows.auto" if book_shown(s) => Some(book_auto_label(s).to_string()),
+        "book.auto" if book_shown(s) => Some(match s.book.auto { BookAuto::On => "on", BookAuto::Off => "off", BookAuto::AllOff => "all-off" }.to_string()),
         "book.proposal" if book_shown(s) => Some(if s.book.proposal { "yes" } else { "no" }.to_string()),
         _ => None,
     }
