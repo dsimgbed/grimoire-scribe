@@ -3,6 +3,10 @@
 //! One file per PDF, shared by every notebook on it. Values are single lines: a backslash is written `\\`
 //! and a newline `\n`. Full-line comments are kept, as are unknown top keys, unknown keys inside a known
 //! section and whole unknown sections, so a future format can add to the file without breaking old readers.
+//!
+//! The top key `auto = off` switches the automatic work for that PDF off (the Ask sheet's Auto digest row); no key
+//! means on. It is kept by every rewrite, also by an older binary (an unknown top key), and read by the UI from the top
+//! of the file only (`digest_auto_off`, at most 4 KiB). Built entries are never removed by it.
 
 use crate::util::{read_file_max, write_file_atomic};
 use std::path::{Path, PathBuf};

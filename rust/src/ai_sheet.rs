@@ -11,6 +11,12 @@
 //! preset can be deleted from the Query row; and the sheet has three more views, `AskView`: the menu of one
 //! box (Ask / Ask again, Save as preset, Delete box), the save card (the name, typed on the keyboard docked
 //! under the card) and the delete confirmation.
+//!
+//! The query list and the Auto digest switch (docs/superpowers/specs/2026-12-11-ask-sheet-query-list-and-auto-digest-switch-design.md):
+//! a tap on the Query row opens a further view, `AskView::Queries(page)`, a card with one row per query (the chosen one
+//! checked; a More row pages through the list when it is longer than `QUERIES_PER_PAGE + 1`); picking a row sets the
+//! query and returns to the main card. The Book section has an Auto digest On/Off row, read on the UI thread from the
+//! notebook's plan file (`digest_auto_off`) and written through `digest_set_auto`.
 
 use crate::ai_answers::{answers_load, NotebookAnswers};
 use crate::ai_context::{ask_options, plan_ask, AskOptions, AskPlan};
@@ -50,8 +56,9 @@ const AS_PICK_BASE: i32 = 100;
 const QUERIES_PER_PAGE: usize = 9;
 
 /// The sheet's controls by the names scripts and tests tap (`tap panel ask.query`). Each belongs to one view:
-/// the first seven and `box`, `type`, `delete`, `book.*` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
-/// the delete confirmation, `type.save` to the Type a prompt view.
+/// the first seven and `box`, `type`, `delete`, `book.*` (including `book.auto`) to the main one, `menu.*` to the box menu,
+/// `confirm` (and `cancel`) to the delete confirmation, `type.save` to the Type a prompt view, and `queries.N` (the query
+/// at index N of the presets, not of the page) and `queries.more` to the query list (named by `pick_id`, not in this table).
 const AS_NAMES: [(i32, &str); 21] = [
     (AS_QUERY, "query"),
     (AS_PAGES, "pages"),
@@ -1296,7 +1303,12 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
         };
         let mut row = Row::new(*icon, label);
         row.style = *style;
-        ui_row(c, r, &row.named());
+        if matches!(s.view, AskView::Queries(_)) && *icon == IconKind::None {
+            // fork: Ask. (an empty icon slot, so every query's words start at the same x as the checked one's)
+            crate::ui::ui_row_app_icon(c, r, &row.named(), &crate::appicon::AppIcon::glyph(IconKind::None));
+        } else {
+            ui_row(c, r, &row.named());
+        }
     }
     if let Some(d) = own_delete {
         ui_button(c, d, IconKind::Trash, delete_label(), ButtonStyle::Plain);
@@ -1547,10 +1559,11 @@ pub fn ask_sheet_control_point(s: &AskSheet, name: &str) -> Option<(f32, f32)> {
     hit_rect(s, id).map(|r| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))
 }
 
-/// The sheet's probes (`editor.ask.KEY`): `state` (closed|open), `view` (main|box-menu|save|confirm), `query`
+/// The sheet's probes (`editor.ask.KEY`): `state` (closed|open), `view` (main|box-menu|save|confirm|type|queries), `query`
 /// (its id), `query.label`, `pages`, `context`, `web` (on|off), `ask` (enabled|disabled), `line` (the cost line,
 /// or the view's words), `menu.ask` (the menu's first row: Ask or Ask again), `menu.save` (enabled|disabled), and
-/// the save card's keyboard: `kb.title`, `kb.text`. None for an unknown key, or any but `state` while closed.
+/// the save card's keyboard: `kb.title`, `kb.text`; in the query list `queries.page` (the page shown, from 0); and in the
+/// Book section `book.auto` (on|off|all-off) and `rows.auto` (the Auto digest row's label). None for an unknown key, or any but `state` while closed.
 pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
     if key == "state" {
         return Some(if s.open { "open" } else { "closed" }.to_string());

@@ -738,7 +738,7 @@ fn sheet_book_rows_only_on_books() {
     // a book: the rows say what is built and what the rest costs
     let f = fx("book-rows", true, true);
     std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
-    let mut s = open(&f, 3);
+    let s = open(&f, 3);
     check!(probe(&s, "book") == "shown" && probe(&s, "book.proposal") == "no");
     // (no plan file yet: nothing built, the chunks a plan would make: one at the default 20 pages)
     check!(probe(&s, "rows.build") == "Build digest (0 of 1 built \u{b7} ~1\u{a2})");

@@ -4101,6 +4101,14 @@ refreshes covered while it was down cleaned once after the lift. While an app is
 open the keys are its own, before the shortcuts; only `back` and `home` act, and leave it (`app.rs`,
 `APP_LEAVE_ACTIONS`). On the Kindle keys are read only while Settings > Shortcuts is on.
 
+## Ask sheet query list (fork: Ask, design in docs/superpowers/specs/2026-12-11-ask-sheet-query-list-and-auto-digest-switch-design.md)
+
+A tap on the Ask sheet's Query row opens a card listing every query (built-in presets, then the reader's own), the
+current one checked and every row's text aligned after the icon slot. Picking a row sets the query as cycling used to
+(resetting the other rows to its defaults) and returns to the main card; a long list shows `QUERIES_PER_PAGE` (9) at a
+time with a More row that pages on and wraps. The `query` set-key still cycles. Probes: `editor.ask.view` = `queries`,
+`editor.ask.queries.page`; controls `queries.N` (preset index) and `queries.more`. Scenario: tests/scenarios/zz_ask_queries.qs.
+
 ## Book digest (fork: Ask Gemini, design in docs/superpowers/specs/2026-12-04-grimoire-book-digest-design.md)
 
 A notebook with at least `digest_min_pages` document pages (pages with an imported-PDF paper; 60 by default) is a
@@ -4129,7 +4137,15 @@ hook) and the Book rows of `ai_sheet.rs`; the editor's side is in `editor/ask.rs
   document pages. Making an outline or proposal again replaces the old one unless it has ink; recaps add up.
 - **Settings** (`<ai_dir>/settings.ini`): `digest_model` (`gemini-3.1-flash-lite`), `digest_auto` (`on`),
   `digest_min_pages` (60), `digest_chunk` (20, 1 to 200), `recap_after_days` (3, 0 turns the automatic recap off).
-- **Probes** for scripts (tests/scenarios/zz_digest.qs): `editor.ask.book` (shown|hidden), `editor.ask.rows.build`,
+- **Auto digest switch:** the Ask sheet's Book section has an Auto digest On/Off row (spec:
+  docs/superpowers/specs/2026-12-11-ask-sheet-query-list-and-auto-digest-switch-design.md). Off writes `auto = off` as a
+  top key of the PDF's digest file (created with just the header and `key` if there is none), so it holds for every
+  notebook on that PDF and an older binary keeps it. It stops only the automatic work: the page-turn builds, a running
+  automatic build before its next chapter, and the automatic recap; Build digest, Where was I?, Chapter outline, Find
+  chapters and the "Nearby pages + book digest" context still work and built entries stay. The sheet reads the switch on
+  the UI thread from the notebook's plan file (`digest_auto_off`, top 4 KiB only); with no plan file yet it reads as on
+  (the free plan-only run still happens), and tapping it then toasts "Try again in a moment: the book is still being prepared".
+- **Probes** for scripts (tests/scenarios/zz_digest.qs): `editor.ask.book` (shown|hidden), `editor.ask.rows.build`, `editor.ask.rows.auto`, `editor.ask.book.auto` (on|off|all-off),
   `editor.ask.digest.pages|recap|outline|split` (counts of tagged pages), `editor.ask.page.name`.
 
 ## Shared building blocks (2.1, lane L0)
