@@ -43,6 +43,11 @@ const AS_BOOK_SPLIT: i32 = 18;
 const AS_BOOK_USE: i32 = 19;
 const AS_BOOK_DISCARD: i32 = 20;
 const AS_BOOK_AUTO: i32 = 21; // fork: Digest
+// The query list card: the More row, and one row per query (AS_PICK_BASE + its index in the presets). // fork: Ask
+const AS_PICK_MORE: i32 = 22;
+const AS_PICK_BASE: i32 = 100;
+/// How many queries one page of the list shows (when more than `QUERIES_PER_PAGE + 1` exist, a More row follows). // fork: Ask
+const QUERIES_PER_PAGE: usize = 9;
 
 /// The sheet's controls by the names scripts and tests tap (`tap panel ask.query`). Each belongs to one view:
 /// the first seven and `box`, `type`, `delete`, `book.*` to the main one, `menu.*` to the box menu, `confirm` (and `cancel`) to
@@ -84,6 +89,8 @@ pub enum AskView {
     ConfirmDelete,
     /// a prompt typed on the keyboard docked under the card, asked about this page (typed prompts)
     Type,
+    /// the list of queries to pick one from (the page shown, from 0) // fork: Ask
+    Queries(u32),
 }
 
 /// What a tap on the sheet asks the editor to do.
@@ -418,6 +425,7 @@ fn act(s: &mut AskSheet, id: i32) -> AskResult {
         AskView::BoxMenu(b) => act_menu(s, id, b),
         AskView::ConfirmDelete => act_confirm(s, id),
         AskView::Type => act_type(s, id),
+        AskView::Queries(page) => act_queries(s, id, page),
         // (the save card's controls are the keyboard's: Cancel on the sheet is the keyboard's)
         AskView::Save(b) => {
             if id == AS_CANCEL {
@@ -431,7 +439,15 @@ fn act(s: &mut AskSheet, id: i32) -> AskResult {
 
 fn act_main(s: &mut AskSheet, id: i32) -> AskResult {
     let changed = match id {
-        AS_QUERY => cycle_query(s),
+        AS_QUERY => {
+            // (one query: nothing to pick from) // fork: Ask
+            if s.presets.len() < 2 {
+                return AskResult::None;
+            }
+            let at = s.preset_ix.min(s.presets.len() - 1);
+            s.view = AskView::Queries((at / queries_per_page(s.presets.len())) as u32);
+            return AskResult::Changed;
+        }
         AS_PAGES => cycle_pages(s),
         AS_CONTEXT => cycle_context(s),
         AS_WEB => {
@@ -517,6 +533,57 @@ fn act_menu(s: &mut AskSheet, id: i32, box_id: u32) -> AskResult {
         AS_CANCEL => {
             s.open = false;
             AskResult::Close
+        }
+        _ => AskResult::None,
+    }
+}
+
+/// Whether the list needs More rows: more than ten queries show nine to a page.
+fn queries_paged(n: usize) -> bool {
+    n > QUERIES_PER_PAGE + 1
+}
+
+/// How many queries a page of the list shows.
+fn queries_per_page(n: usize) -> usize {
+    if queries_paged(n) {
+        QUERIES_PER_PAGE
+    } else {
+        n
+    }
+}
+
+fn queries_pages(n: usize) -> usize {
+    n.div_ceil(queries_per_page(n).max(1)).max(1)
+}
+
+/// The presets' indexes the list shows on this page.
+fn queries_on_page(s: &AskSheet, page: u32) -> std::ops::Range<usize> {
+    let n = s.presets.len();
+    let per = queries_per_page(n);
+    let from = (page as usize * per).min(n);
+    from..(from + per).min(n)
+}
+
+/// The list card: a query's row chooses it (the card goes back to the main one), More shows the next page, Cancel changes nothing. // fork: Ask
+fn act_queries(s: &mut AskSheet, id: i32, page: u32) -> AskResult {
+    match id {
+        AS_PICK_MORE if queries_paged(s.presets.len()) => {
+            s.view = AskView::Queries(((page as usize + 1) % queries_pages(s.presets.len())) as u32);
+            AskResult::Changed
+        }
+        AS_CANCEL => {
+            s.view = AskView::Main;
+            AskResult::Changed
+        }
+        i if i >= AS_PICK_BASE && queries_on_page(s, page).contains(&((i - AS_PICK_BASE) as usize)) => {
+            let ix = (i - AS_PICK_BASE) as usize;
+            s.view = AskView::Main;
+            if ix != s.preset_ix {
+                s.preset_ix = ix;
+                reset_to_preset(s);
+                replan(s);
+            }
+            AskResult::Changed
         }
         _ => AskResult::None,
     }
@@ -889,6 +956,15 @@ fn cost_line(s: &AskSheet) -> String {
         }
         // TRANSLATORS: the Ask sheet's line asking whether to delete a preset the reader saved (about 1500 px at 44 px): %s is the preset's name.
         AskView::ConfirmDelete => cformat!(tr("Delete the preset \u{201c}%s\u{201d}?"), preset(s).map_or("", |q| q.label.as_str())),
+        AskView::Queries(page) => {
+            let n = s.presets.len();
+            if queries_paged(n) {
+                // TRANSLATORS: the Ask sheet's line on the query list (about 1500 px at 44 px): %d is the page shown, then %d how many pages the list has.
+                cformat!(tr("Page %d of %d"), page as i32 + 1, queries_pages(n) as i32)
+            } else {
+                String::new()
+            }
+        }
         AskView::Type => {
             if s.type_over_cap {
                 cap_text(s)
@@ -998,13 +1074,14 @@ pub fn ask_sheet_close(s: &mut AskSheet) {
 }
 
 /// What each view has: its rows, whether it has the Cancel / Ask buttons.
-fn view_parts(v: AskView) -> (i32, bool) {
-    match v {
+fn view_parts(s: &AskSheet) -> (i32, bool) {
+    match s.view {
         AskView::Main => (6, true),
         AskView::BoxMenu(_) => (3, true),
         AskView::Save(_) => (0, false),
         AskView::ConfirmDelete => (0, true),
         AskView::Type => (1, false),
+        AskView::Queries(page) => (queries_on_page(s, page).len() as i32 + i32::from(queries_paged(s.presets.len())), true), // fork: Ask
     }
 }
 
@@ -1026,7 +1103,7 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
     }
     let (rh, gap) = (row_h(s), ui_px(20.0));
     let line_h = ui_px(110.0);
-    let (nrows, buttons) = view_parts(s.view);
+    let (nrows, buttons) = view_parts(s);
     let nrows = nrows + book_lines(s); // fork: Digest
     let body = nrows * (rh + gap) + line_h + gap + if buttons { rh } else { 0 } + gap;
     let frame = ui_sheet_inner(Rect::new(0, 0, 1000, 10000), true);
@@ -1043,14 +1120,15 @@ pub fn ask_sheet_layout(s: &mut AskSheet, aw: i32, ah: i32) {
     }
     let inner = ui_sheet_inner(card, true);
     let mut y = inner.y;
-    let ids: &[i32] = match s.view {
-        AskView::Main => &[AS_QUERY, AS_PAGES, AS_CONTEXT, AS_WEB, AS_BOX, AS_TYPE],
-        AskView::Type => &[AS_TYPE_SAVE],
-        AskView::BoxMenu(_) => &[AS_MENU_ASK, AS_MENU_SAVE, AS_MENU_DELETE],
-        _ => &[],
+    let ids: Vec<i32> = match s.view {
+        AskView::Main => vec![AS_QUERY, AS_PAGES, AS_CONTEXT, AS_WEB, AS_BOX, AS_TYPE],
+        AskView::Type => vec![AS_TYPE_SAVE],
+        AskView::BoxMenu(_) => vec![AS_MENU_ASK, AS_MENU_SAVE, AS_MENU_DELETE],
+        AskView::Queries(page) => queries_on_page(s, page).map(|i| AS_PICK_BASE + i as i32).chain(queries_paged(s.presets.len()).then_some(AS_PICK_MORE)).collect(), // fork: Ask
+        _ => Vec::new(),
     };
     let save_ok = matches!(s.view, AskView::BoxMenu(id) if box_of(s, id).is_some_and(|b| !b.text.is_empty()));
-    for &id in ids {
+    for id in ids {
         let r = Rect::new(inner.x, y, inner.w, rh);
         s.row_rs.push((id, r));
         if id != AS_MENU_SAVE || save_ok {
@@ -1118,6 +1196,8 @@ fn view_title(s: &AskSheet) -> &'static str {
         AskView::Save(_) => menu_save_label(),
         AskView::ConfirmDelete => delete_label(),
         AskView::Type => type_label(),
+        // TRANSLATORS: the title of the Ask sheet's list of queries (about 1600 px at 64 px in bold): the reader picks which query to ask Gemini.
+        AskView::Queries(_) => tr("Choose a query"),
     }
 }
 
@@ -1177,6 +1257,17 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
             let label = if s.type_save { tr("Also save as a preset: On") } else { tr("Also save as a preset: Off") };
             vec![(AS_TYPE_SAVE, if s.type_save { IconKind::Check } else { IconKind::None }, label.to_string(), ButtonStyle::Plain)]
         }
+        AskView::Queries(page) => {
+            // fork: Ask
+            let mut rows: Vec<_> = queries_on_page(s, page)
+                .map(|i| (AS_PICK_BASE + i as i32, if i == s.preset_ix { IconKind::Check } else { IconKind::None }, s.presets[i].label.clone(), ButtonStyle::Plain))
+                .collect();
+            if queries_paged(s.presets.len()) {
+                // TRANSLATORS: the last row of the Ask sheet's list of queries (about 1500 px at 44 px): shows the next queries of the list; after the last ones it goes back to the first.
+                rows.push((AS_PICK_MORE, IconKind::Down, tr("More queries").to_string(), ButtonStyle::Plain));
+            }
+            rows
+        }
         AskView::BoxMenu(id) => {
             let b = box_of(s, id);
             let asked = b.is_some_and(|b| b.asked);
@@ -1226,7 +1317,7 @@ pub fn ask_sheet_draw(s: &mut AskSheet, a: &mut App, _r: Rect) -> Rect {
             // TRANSLATORS: (see "Cancel" above) asks Gemini the question the rows describe.
             ui_button(c, rr, IconKind::Check, tr("Ask"), if ask_on { ButtonStyle::Primary } else { ButtonStyle::Disabled });
         }
-        AskView::BoxMenu(_) => ui_button(c, lr, IconKind::Close, tr("Cancel"), ButtonStyle::Plain),
+        AskView::BoxMenu(_) | AskView::Queries(_) => ui_button(c, lr, IconKind::Close, tr("Cancel"), ButtonStyle::Plain),
         AskView::ConfirmDelete => {
             ui_button(c, lr, IconKind::Close, tr("Cancel"), ButtonStyle::Plain);
             ui_button(c, rr, IconKind::Trash, delete_label(), ButtonStyle::Primary);
@@ -1368,12 +1459,13 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
     }
     if s.view != AskView::Main {
         // (the other views take their buttons by name: act ignores a control the view has not)
-        let id = if key == "close" { Some(AS_CANCEL) } else { AS_NAMES.iter().find(|(_, n)| *n == key).map(|(i, _)| *i) };
+        let id = if key == "close" { Some(AS_CANCEL) } else { pick_id(key).or_else(|| AS_NAMES.iter().find(|(_, n)| *n == key).map(|(i, _)| *i)) };
         return id.map_or(AskResult::None, |id| act(s, id));
     }
     let value = value.trim();
     let changed = match (key, value) {
-        ("query", "") => return act(s, AS_QUERY),
+        // (the set key keeps cycling; only a tap opens the list)
+        ("query", "") => cycle_query(s),
         ("pages", "") => return act(s, AS_PAGES),
         ("context", "") => return act(s, AS_CONTEXT),
         ("web", "") => return act(s, AS_WEB),
@@ -1411,6 +1503,25 @@ pub fn ask_sheet_set(s: &mut AskSheet, key: &str, value: &str) -> AskResult {
     AskResult::Changed
 }
 
+/// Leaves the sheet one query, the one with this id (the tests' way to reach the one-query case: the built-in
+/// Handwritten and Vocab queries are always there). False if there is no such query. // fork: Ask
+#[cfg(feature = "sim")]
+pub fn ask_sheet_keep_only(s: &mut AskSheet, id: &str) -> bool {
+    let Some(q) = s.presets.iter().find(|q| q.id == id).cloned() else { return false };
+    s.presets = vec![q];
+    s.preset_ix = 0;
+    true
+}
+
+/// The id of a query list control by name: `queries.more`, or `queries.N` for the preset at index N. // fork: Ask
+fn pick_id(name: &str) -> Option<i32> {
+    let k = name.strip_prefix("queries.")?;
+    if k == "more" {
+        return Some(AS_PICK_MORE);
+    }
+    k.parse::<u32>().ok().map(|i| AS_PICK_BASE + i as i32)
+}
+
 /// The centre of a named control as last laid out (`tap panel ask.NAME`; on the save card also the keyboard's keys, `ask.kb.KEY`); None while closed, for a control the
 /// view has not, or for a button that is off (a disabled Ask has no hit, as a human tap finds nothing).
 pub fn ask_sheet_control_point(s: &AskSheet, name: &str) -> Option<(f32, f32)> {
@@ -1429,7 +1540,10 @@ pub fn ask_sheet_control_point(s: &AskSheet, name: &str) -> Option<(f32, f32)> {
         let mut r = RECT_EMPTY;
         return (s.kb.open && keyboard_key_rect(&s.kb, code, &mut r)).then(|| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32));
     }
-    let id = AS_NAMES.iter().find(|(_, n)| *n == name)?.0;
+    let id = match pick_id(name) {
+        Some(id) => id,
+        None => AS_NAMES.iter().find(|(_, n)| *n == name)?.0,
+    };
     hit_rect(s, id).map(|r| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))
 }
 
@@ -1452,9 +1566,14 @@ pub fn ask_sheet_probe(s: &AskSheet, key: &str) -> Option<String> {
                 AskView::Save(_) => "save",
                 AskView::ConfirmDelete => "confirm",
                 AskView::Type => "type",
+                AskView::Queries(_) => "queries",
             }
             .to_string(),
         ),
+        "queries.page" => match s.view {
+            AskView::Queries(p) => Some(p.to_string()),
+            _ => None,
+        },
         "menu.ask" => match s.view {
             AskView::BoxMenu(id) => Some(menu_ask_label(box_of(s, id).is_some_and(|b| b.asked)).to_string()),
             _ => None,

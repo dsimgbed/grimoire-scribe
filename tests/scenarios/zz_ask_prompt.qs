@@ -103,16 +103,14 @@ expect editor.ask.kb.text is kings
 tap panel ask.kb.done
 expect editor.ask.state is closed
 expect toast is Saved preset “kings”
-# The Query row cycles to it (after the five and Handwritten), with a Delete button at the row's end.
+# The query list has it (after the five and Handwritten), with a Delete button at the row's end.
 tap panel ask
 expect editor.ask.query is explain-marks
 tap panel ask.query
-tap panel ask.query
-tap panel ask.query
-tap panel ask.query
-tap panel ask.query
+tap panel ask.queries.5
 expect editor.ask.query is handwritten
 tap panel ask.query
+tap panel ask.queries.7
 expect editor.ask.query.label is kings
 shot own-preset
 tap panel ask.cancel
