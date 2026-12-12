@@ -456,7 +456,7 @@ fn taps_and_the_keyboard() {
     a.w = 1860;
     a.h = 2480;
     let r = Rect::new(0, 0, 1860, 2480);
-    // main: a tap on the Query row cycles; on Delete (where an own preset is chosen) confirms; on Draw a prompt box starts box mode
+    // main: a tap on the Query row opens the list of queries; on Delete (where an own preset is chosen) confirms; on Draw a prompt box starts box mode
     let mut s = open(&f, 0);
     ask_sheet_layout(&mut s, 1860, 2480);
     check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "view") == "queries");
@@ -964,6 +964,7 @@ fn query_list_after_own_preset_delete() {
     check!(tap_ctl(&mut a, &mut s, "queries.0") == AskResult::Changed && probe(&s, "query") == "explain-marks");
 }
 
+#[cfg(feature = "sim")]
 fn query_tap_with_one_query_does_nothing() {
     let f = fx("query-one", true, true);
     let mut s = open(&f, 0);
@@ -1008,6 +1009,7 @@ fn test_ask_sheet() {
     run!(query_tap_opens_list);
     run!(query_list_pages);
     run!(query_list_after_own_preset_delete);
+    #[cfg(feature = "sim")]
     run!(query_tap_with_one_query_does_nothing);
     run!(type_view_lays_out_and_takes_taps);
     display_close();

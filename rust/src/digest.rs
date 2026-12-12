@@ -463,10 +463,16 @@ pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
     }
     let path = digest_path(ai_dir, key);
     let Some(bytes) = read_file_max(&path.to_string_lossy(), DIGEST_MAX + 1) else { return d };
+    digest_from_bytes(key, &bytes)
+}
+
+/// The digest `key` that file contents `bytes` hold: empty when they are over `DIGEST_MAX`.
+pub fn digest_from_bytes(key: &str, bytes: &[u8]) -> Digest {
+    let mut d = Digest::new(key);
     if bytes.len() > DIGEST_MAX {
         return d;
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     let parsed = digest_parse(&text);
     d.pdf = parsed.pdf;
     d.pages = parsed.pages;

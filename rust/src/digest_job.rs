@@ -1266,6 +1266,12 @@ fn run_recap(b: &mut PageJob, req_upto: u32, at_page_id: u32, now: i64) -> Resul
     let (cur_first, cur_title) = (b.plan.chapters[cur].first, b.plan.chapters[cur].title.clone());
     // the chapters before this one are built first (what a recap says of the book so far comes from them)
     let built = b.build(cur_first.saturating_sub(1).max(req_upto), now)?;
+    // fork: Digest: an automatic recap that was queued or running when the book's switch was turned off stops here, with
+    // no Gemini call and no page; as a failed automatic request it says nothing (a tapped recap does not care)
+    if !b.explicit && crate::digest::digest_auto_off_at(&b.env.ai_dir, &b.key) {
+        qlog!("digest: %s: auto digest switched off, no recap", nb.id.as_str());
+        return Err("auto_off: the auto digest is switched off".to_string());
+    }
     let start = cur_first.max(page.saturating_sub(RECAP_PAGES_MAX as u32 - 1));
     let pages: Vec<usize> = (start..=page).filter_map(|p| index_of_pdf_page(&b.plan.doc_pages, p)).collect();
     if pages.is_empty() {
@@ -1998,15 +2004,20 @@ pub fn digest_set_auto(env: &AiEnv, nb: &NotebookInfo, on: bool) -> Result<(), S
     let key = ui_key(env, nb).ok_or_else(|| "no plan".to_string())?;
     let path = digest_path(&env.ai_dir, &key);
     let exists = std::fs::symlink_metadata(&path).is_ok();
+    let mut read = None;
     if exists {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > DIGEST_MAX as u64) {
             return Err("too big".to_string());
         }
-        if crate::util::read_file_max(&path.to_string_lossy(), DIGEST_MAX + 1).is_none() {
+        read = crate::util::read_file_max(&path.to_string_lossy(), DIGEST_MAX + 1);
+        if read.is_none() {
             return Err("unreadable".to_string());
         }
     }
-    let mut d = if exists { digest_load(&env.ai_dir, &key) } else { Digest::new(&key) };
+    let mut d = match read {
+        Some(bytes) => crate::digest::digest_from_bytes(&key, &bytes),
+        None => Digest::new(&key),
+    };
     d.auto_off = !on;
     digest_save(&env.ai_dir, &d)?;
     NOTES.with(|n| {

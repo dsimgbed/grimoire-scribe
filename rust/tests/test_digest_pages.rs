@@ -436,6 +436,25 @@ fn auto_recap_skips_switched_off_book() {
     drain();
 }
 
+fn queued_auto_recap_stops_when_switched_off() {
+    // an automatic recap queued before the switch was turned off: no Gemini call, no page, and (being automatic) no toast
+    let f = fx("auto-off-recap", &[&chapter(), &reply_for_recap()]);
+    let nb = f.nb.clone();
+    check!(digest_build_upto(&f.env, &nb, 0, NOW) == Ok(0)); // (the plan file, which holds the key)
+    check!(digest_set_auto(&f.env, &nb, false) == Ok(()));
+    let mut r = req(DigestKind::Recap { at_page_id: 4 }, 0);
+    r.auto = true;
+    check!(digest_write_request(&f.env, &r) == 0);
+    let _ = digest_job_run("spain", f.env.ai_dir.to_str().unwrap());
+    check!(matches!(digest_read_result(&f.env, "spain"), Some(DigestOutcome::Failed(m)) if m.starts_with("auto_off")));
+    check!(f.calls().is_empty());
+    check!(page_of_tag(&f, "recap").is_empty());
+    check!(digest_finished_message(&f.env, "spain").is_empty());
+    // a tapped recap does not care about the switch
+    check!(matches!(run_job(&f, DigestKind::Recap { at_page_id: 4 }, 0), Some(DigestOutcome::Pages { .. })));
+    check!(!f.calls().is_empty());
+}
+
 fn recap_zero_days_disables() {
     let f = fx("zero", &[]);
     f.set_settings("digest_min_pages = 3\ndigest_chunk = 2\nrecap_after_days = 0\n");
@@ -908,6 +927,7 @@ fn test_digest_pages() {
     run!(inked_recap_kept_new_one_added);
     run!(auto_recap_after_3_days_only);
     run!(auto_recap_skips_switched_off_book);
+    run!(queued_auto_recap_stops_when_switched_off);
     run!(recap_zero_days_disables);
     run!(no_reading_pos_no_recap);
     run!(reading_position_kept_while_open_and_on_leave);
