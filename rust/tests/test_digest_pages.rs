@@ -422,6 +422,7 @@ fn auto_recap_after_3_days_only() {
 fn auto_recap_skips_switched_off_book() {
     let f = fx("auto-off-book", &[]);
     let nb = f.nb.clone();
+    check!(digest_build_upto(&f.env, &nb, 0, NOW) == Ok(0)); // (the plan file, which holds the key)
     block_slot(&f);
     check!(digest_set_auto(&f.env, &nb, false) == Ok(()));
     reading_save(&f.env.ai_dir, "spain", &ReadingPos { last_read: NOW - 4 * DAY, page_id: 3 }).unwrap();

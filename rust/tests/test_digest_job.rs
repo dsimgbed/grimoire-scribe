@@ -520,13 +520,16 @@ fn book_switch_off_queues_nothing() {
         digest_note_page(&f.nb, i);
     }
     check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
-    // not even a plan-only run
-    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
-    digest_note_reset();
-    digest_note_page(&f.nb, 3);
-    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
     let key = digest_key(&f.nb, &f.env);
     check!(f.digest_file(&key).exists() && digest_auto_off(&f.env, &f.nb));
+    // with no plan file the free plan-only run (no Gemini call) is still queued; nothing that builds is
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    digest_note_reset();
+    block_slot(&f);
+    digest_note_page(&f.nb, 3);
+    check!(queued_request(&f).is_none_or(|r| r.upto_pdf_page == 0));
+    check!(f.calls().is_empty());
+    release(&f);
 }
 
 fn switch_back_on_queues_again() {
@@ -542,6 +545,13 @@ fn switch_back_on_queues_again() {
     release(&f);
 }
 
+fn set_auto_needs_a_plan_file() {
+    let f = fx("no-plan", &[]);
+    check!(digest_set_auto(&f.env, &f.nb, false).is_err());
+    check!(!digest_auto_off(&f.env, &f.nb));
+    check!(!f.env.ai_dir.join("digests").exists() || std::fs::read_dir(f.env.ai_dir.join("digests")).unwrap().all(|e| e.unwrap().path().is_dir()));
+}
+
 fn switch_is_per_pdf() {
     let f = fx("per-pdf", &[]);
     write_source_record(&f.nb_dir());
@@ -549,6 +559,8 @@ fn switch_is_per_pdf() {
     copy_dir(&f.nb_dir(), &second_dir);
     let mut nb2 = NotebookInfo::default();
     check!(store_load_info("portugal", &mut nb2) == 0);
+    check!(digest_build_upto(&f.env, &f.nb, 0, NOW) == Ok(0));
+    check!(digest_build_upto(&f.env, &nb2, 0, NOW) == Ok(0));
     check!(!digest_auto_off(&f.env, &f.nb) && !digest_auto_off(&f.env, &nb2));
     check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
     check!(digest_auto_off(&f.env, &nb2));
@@ -585,7 +597,7 @@ fn child_write_keeps_switch() {
 }
 
 fn set_auto_refuses_oversized_file() {
-    let f = fx("oversize", &[]);
+    let f = lazy_fx("oversize", false);
     let key = digest_key(&f.nb, &f.env);
     let path = digest_path(&f.env.ai_dir, &key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1129,6 +1141,7 @@ fn test_digest_job() {
     run!(auto_off_queues_nothing);
     run!(book_switch_off_queues_nothing);
     run!(switch_back_on_queues_again);
+    run!(set_auto_needs_a_plan_file);
     run!(switch_is_per_pdf);
     run!(running_auto_build_stops_when_switched_off);
     run!(child_write_keeps_switch);

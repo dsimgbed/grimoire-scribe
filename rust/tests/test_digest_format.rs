@@ -24,6 +24,26 @@ fn entry(first: u32, last: u32, title: &str) -> DigestEntry {
     }
 }
 
+fn digest_auto_off_at_reads_the_top_only() {
+    let dir = std::path::PathBuf::from(tl_tmp()).join(format!("auto-off-at-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    check!(!digest_auto_off_at(&dir, "k1")); // missing file
+    let mut d = Digest::new("k1");
+    d.pdf = "x".repeat(3000);
+    d.pages = 3;
+    d.auto_off = true;
+    digest_save(&dir, &d).unwrap();
+    check!(digest_auto_off_at(&dir, "k1")); // after a long pdf line that fits in 4 KiB
+    d.auto_off = false;
+    digest_save(&dir, &d).unwrap();
+    check!(!digest_auto_off_at(&dir, "k1"));
+    // an `auto = off` line below a section is not a top key
+    std::fs::write(digest_path(&dir, "k2"), "# Grimoire digest\nversion = 1\n[chapter 1-2]\nauto = off\n").unwrap();
+    check!(!digest_auto_off_at(&dir, "k2"));
+    std::fs::write(digest_path(&dir, "k3"), "# Grimoire digest\nauto = on\n").unwrap();
+    check!(!digest_auto_off_at(&dir, "k3"));
+}
+
 fn digest_round_trip() {
     let mut d = Digest::new("sha256:abcdef");
     d.pdf = "sha256:abcdef:12345".to_string();
@@ -270,6 +290,7 @@ fn digest_auto_round_trip() {
 
 #[test]
 fn test_digest_format() {
+    run!(digest_auto_off_at_reads_the_top_only);
     run!(digest_round_trip);
     run!(digest_keeps_unknown_sections_and_keys);
     run!(digest_multiline_summary_escaped);

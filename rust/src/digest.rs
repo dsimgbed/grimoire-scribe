@@ -475,6 +475,35 @@ pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
     d
 }
 
+/// Whether the digest file `key` has `auto = off` among its top keys. Reads only the first 4 KiB (the top keys come
+/// first, before any section), so it is cheap enough for the UI thread. A missing or unreadable file is false.
+pub fn digest_auto_off_at(ai_dir: &Path, key: &str) -> bool {
+    use std::io::Read;
+    if !safe_component(key) {
+        return false;
+    }
+    let Ok(f) = std::fs::File::open(digest_path(ai_dir, key)) else { return false };
+    let mut buf = Vec::new();
+    if f.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop(); // (the last piece has no line end: a cut or empty line)
+    for line in lines {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "auto" {
+                return v.trim() == "off";
+            }
+        }
+    }
+    false
+}
+
 /// Writes a digest atomically (temp file, then rename), making `<ai_dir>/digests/` if needed. Refuses a
 /// file over 256 KiB, and a key that could point outside that folder.
 pub fn digest_save(ai_dir: &Path, d: &Digest) -> Result<(), String> {

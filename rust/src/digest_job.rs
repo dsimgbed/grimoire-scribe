@@ -882,7 +882,7 @@ fn build_chapters(env: &AiEnv, nb: &NotebookInfo, settings: &crate::ai_presets::
             continue;
         }
         // fork: Digest: an automatic run stops when the book's switch is turned off meanwhile (a manual one does not care)
-        if !explicit && digest_load(&env.ai_dir, &digest.key).auto_off {
+        if !explicit && crate::digest::digest_auto_off_at(&env.ai_dir, &digest.key) {
             qlog!("digest: %s: auto digest switched off, stopping", nb.id.as_str());
             return Ok(built);
         }
@@ -1865,7 +1865,7 @@ struct NoteCache {
     planned: bool,
     /// The highest PDF page an Upto job was queued for this session.
     queued_upto: u32,
-    /// The book's own switch `auto = off` in its digest file (read when the entry loads).
+    /// The book's own switch `auto = off` in its digest file (read when the plan loads; false with no plan yet).
     auto_off: bool,
 }
 
@@ -1923,15 +1923,15 @@ pub fn digest_note_page_at(nb: &NotebookInfo, index: i32, now: i64) {
             e.book = nb.page_ids.iter().filter(|p| docs.contains(p)).count() >= settings.digest_min_pages as usize;
             e.docs = docs;
             e.settings = settings;
-            e.auto_off = e.settings.digest_auto && e.available && e.book && digest_auto_off(&env, nb);
             e.ai_dir = env.ai_dir;
             e.loaded = true;
         }
-        if !e.settings.digest_auto || !e.available || !e.book || e.auto_off {
+        if !e.settings.digest_auto || !e.available || !e.book {
             return None;
         }
         if !e.plan_loaded {
             e.plan = plan_file_load(&e.ai_dir, id);
+            e.auto_off = e.plan.as_ref().is_some_and(|p| !p.key.is_empty() && crate::digest::digest_auto_off_at(&e.ai_dir, &p.key));
             e.plan_loaded = true;
         }
         let Some(plan) = e.plan.as_ref() else {
@@ -1941,7 +1941,7 @@ pub fn digest_note_page_at(nb: &NotebookInfo, index: i32, now: i64) {
             e.planned = true;
             return Some(0);
         };
-        if !plan.book {
+        if !plan.book || e.auto_off {
             return None;
         }
         let flags: Vec<bool> = nb.page_ids.iter().map(|p| e.docs.contains(p)).collect();
@@ -1985,25 +1985,33 @@ pub fn digest_note_page_at(nb: &NotebookInfo, index: i32, now: i64) {
 }
 
 /// Whether the book (the PDF of `nb`) has its own automatic digest switched off (`auto = off` in its digest file).
+/// UI-thread safe: the key is the plan file's, and only the top of the digest file is read. False with no plan file.
 pub fn digest_auto_off(env: &AiEnv, nb: &NotebookInfo) -> bool {
-    digest_load(&env.ai_dir, &digest_key(nb, env)).auto_off
+    ui_key(env, nb).is_some_and(|k| crate::digest::digest_auto_off_at(&env.ai_dir, &k))
 }
 
 /// Turns the automatic digest of the book on or off (the digest file's `auto` key, shared by the notebooks of one
-/// PDF). The page-turn hook reads it again at the next turn and forgets what it queued. Refuses a digest file too
-/// big to be read (saving the empty digest `digest_load` gives for it would destroy it).
+/// PDF). The page-turn hook reads it again at the next turn and forgets what it queued. Err("no plan") without a
+/// plan file (no key yet); refuses a digest file that is too big or cannot be read (saving the empty digest
+/// `digest_load` gives for it would destroy it).
 pub fn digest_set_auto(env: &AiEnv, nb: &NotebookInfo, on: bool) -> Result<(), String> {
-    let key = digest_key(nb, env);
+    let key = ui_key(env, nb).ok_or_else(|| "no plan".to_string())?;
     let path = digest_path(&env.ai_dir, &key);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > DIGEST_MAX as u64) {
-        return Err("too big".to_string());
+    let exists = std::fs::symlink_metadata(&path).is_ok();
+    if exists {
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > DIGEST_MAX as u64) {
+            return Err("too big".to_string());
+        }
+        if crate::util::read_file_max(&path.to_string_lossy(), DIGEST_MAX + 1).is_none() {
+            return Err("unreadable".to_string());
+        }
     }
-    let mut d = if path.exists() { digest_load(&env.ai_dir, &key) } else { Digest::new(&key) };
+    let mut d = if exists { digest_load(&env.ai_dir, &key) } else { Digest::new(&key) };
     d.auto_off = !on;
     digest_save(&env.ai_dir, &d)?;
     NOTES.with(|n| {
         if let Some(e) = n.borrow_mut().get_mut(nb.id.as_str()) {
-            e.loaded = false;
+            e.plan_loaded = false;
             e.queued_upto = 0;
             e.planned = false;
         }
@@ -2045,6 +2053,10 @@ fn digest_auto_recap(nb: &NotebookInfo, index: i32, env: &AiEnv, settings: &crat
     }
     let at_page_id = *usize::try_from(index).ok().and_then(|i| nb.page_ids.get(i))?;
     let upto = digest_ask_upto(nb, index, &env.ai_dir);
+    // fork: Digest: the book's switch is looked at last, so its file is read only when a recap would be queued
+    if upto == 0 || digest_auto_off(env, nb) {
+        return None;
+    }
     (upto > 0).then(|| DigestRequest { nb_id: nb.id.as_str().to_string(), kind: DigestKind::Recap { at_page_id }, upto_pdf_page: upto, auto: true })
 }
 
@@ -2061,7 +2073,7 @@ pub fn digest_open_check(nb: &NotebookInfo, index: i32, env: &AiEnv, now: i64) -
     let docs = document_pages(nb); // (once: it reads bg/pages.ini)
     let book = nb.page_ids.iter().filter(|p| docs.contains(p)).count() >= settings.digest_min_pages as usize;
     let before = reading_load(&env.ai_dir, id).map(|r| r.last_read);
-    let want = if book && digest_auto_off(env, nb) { None } else { digest_auto_recap(nb, index, env, &settings, book, before, now) }; // fork: Digest
+    let want = digest_auto_recap(nb, index, env, &settings, book, before, now);
     if book {
         if let Some(&pid) = usize::try_from(index).ok().and_then(|i| nb.page_ids.get(i)) {
             if let Err(e) = reading_save(&env.ai_dir, id, &ReadingPos { last_read: now, page_id: pid }) {
