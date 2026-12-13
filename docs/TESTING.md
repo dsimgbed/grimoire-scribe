@@ -3679,8 +3679,11 @@ The first stable release of 2.4, from `release/2.4.0`: 2.4.0-beta.1 (tag `v2.4.0
 device tests below), then the bump, after the owner chose (2026-12-12) to make 2.4 stable on the Kindle, with the
 Supernote build left on its 2.4 beta 1 (issue #514). The code is 2.4.0-beta.1's; the build differs in `VERSION` and
 What's new (docs/whatsnew/2.4.0.md: 2.4.0-beta.1's list for a 2.3.1 install, with a thanks line). Polish and Japanese
-show the same texts in English as in 2.4.0-beta.1. Automated: the full gate on the release commit with the pinned
-toolchain. Not yet on a Kindle.
+show the same texts in English as in 2.4.0-beta.1. Automated: the full gate on the release commit (`c64ad7aa`) from an
+empty `build/` with the pinned toolchain (rustc 1.97.1, zig 0.16.0); every crate is at least 14 days old on 2026-12-12
+(`tools/check-crate-dates.py --tag-date 2026-12-12`).
+On the owner's Scribe (firmware 5.20.3): `c64ad7aa` (build `71c53d7aff79`, the gate's KPM package, installed after a
+backup of Grimoire's folder, with the notebooks and settings left as they were). The owner: "it's good".
 
 ## 2.4.0-beta.1
 
