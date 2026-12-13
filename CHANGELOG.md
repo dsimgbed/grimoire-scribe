@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.0 (2026-12-12)
+
+- The first stable release of 2.4: 2.4.0-beta.1, now on the stable channel too (KPM 2.4.9999; a preview
+  subscriber is offered it as well). A 2.3.1 install gets everything in the 2.4.0-beta.1 section with it. Fixes come
+  as 2.4.1, 2.4.2 and so on, new features as 2.5.
+- What's new for 2.4.0 is written for a 2.3.1 install: 2.4.0-beta.1's list, with thanks to nebuff and badruk.
+- Polish and Japanese still show some of the newest texts in English (most of them 2.4's new texts and the Package
+  Store's newest steps); they come in a later update.
+
 ## 2.4.0-beta.1 (2026-12-10)
 
 - **Link to Napture** (#448 by nebuff, #449, #458): a computer running Napture, nebuff's desktop app, pairs with the
