@@ -10,7 +10,7 @@ use crate::lasso::{page_erasers, stroke_visible_runs, Erasers};
 use crate::page::{page_floors, stroke_append, stroke_new, FloorTable};
 use crate::prelude::{
     is_floor_marker, paper_is_document, paper_is_image, rect_intersect, rect_is_empty, stroke_is_erase, Canvas, Page,
-    PaperKind, Rect, Stroke, ToolParams, TOOL_HIGHLIGHTER,
+    PaperKind, Rect, Stroke, ToolParams, TOOL_HIGHLIGHTER, TOOL_SHADER, TOOL_SPRAY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,14 +117,28 @@ pub fn width_px_to_pt(px: f64, fit: &PageFit) -> f64 {
     round2(w.clamp(0.5, 200.0)).unwrap_or(0.5)
 }
 
+/// Whether s becomes Zotero ink. Not: erasing, floor markers, and (2.4) what a line in Zotero cannot show:
+/// pixel art's cell strokes (a piece would arrive as thousands of short lines) and the Spray (a scatter of dots
+/// along its path, which a line several millimetres wide would black out). They stay on the Kindle only.
 pub fn stroke_exportable(s: &Stroke) -> bool {
-    !stroke_is_erase(s) && !is_floor_marker(s) && !s.pts.is_empty()
+    !stroke_is_erase(s) && !is_floor_marker(s) && !s.pts.is_empty() && !crate::lasso::stroke_cells(s) && s.tool != TOOL_SPRAY
 }
 
-/// The highlighter's Zotero yellow, else black. (ext[0] is documented as "colour" but this version
-/// writes 0 and gives it no meaning, docs/FORMAT.md, so it is not read.)
+/// The Shader's light gray wash (2.4, the Highlighter's shading tip) as Zotero ink, so its wide line does not
+/// arrive black.
+pub const ZOTERO_SHADER_COLOR: &str = "#aaaaaa";
+
+/// The highlighter's Zotero yellow, the Shader's gray, else black. (ext[0] is documented as "colour" but this
+/// version writes 0 and gives it no meaning, docs/FORMAT.md, so it is not read.)
 pub fn stroke_color_hex(s: &Stroke) -> String {
-    if s.tool == TOOL_HIGHLIGHTER { ZOTERO_HIGHLIGHTER_COLOR } else { BLACK }.to_string()
+    if s.tool == TOOL_HIGHLIGHTER {
+        ZOTERO_HIGHLIGHTER_COLOR
+    } else if s.tool == TOOL_SHADER {
+        ZOTERO_SHADER_COLOR
+    } else {
+        BLACK
+    }
+    .to_string()
 }
 
 /// Bounding box (x0,y0,x1,y1) of the four transformed corners of a user-space rect.
@@ -2382,6 +2396,23 @@ mod tests {
             s.pts.push(PenSample { x, y, pressure: 0.5, ..Default::default() });
         }
         s
+    }
+
+    #[test]
+    fn new_pens_of_2_4_export_as_zotero_can_show_them() {
+        use crate::prelude::{TOOL_BALLPOINT, TOOL_SHADER, TOOL_SPRAY};
+        let line = [(10.0, 10.0), (40.0, 12.0)];
+        assert!(stroke_exportable(&stroke(TOOL_BALLPOINT, &line)));
+        // pixel art's cell strokes (the ballpoint's cells tip) and the Spray stay on the Kindle
+        let mut cells = stroke(TOOL_BALLPOINT, &line);
+        cells.ext[2] = (cells.ext[2] & 0xF0) | crate::brush::TIP_BALLPOINT_CELLS;
+        assert!(!stroke_exportable(&cells));
+        assert!(!stroke_exportable(&stroke(TOOL_SPRAY, &line)));
+        // the Shader goes as light gray ink, not black
+        let shader = stroke(TOOL_SHADER, &line);
+        assert!(stroke_exportable(&shader));
+        assert_eq!(stroke_color_hex(&shader), ZOTERO_SHADER_COLOR);
+        assert_eq!(stroke_color_hex(&stroke(TOOL_BALLPOINT, &line)), BLACK);
     }
 
     fn a4() -> ZkPdfPageGeometry {
