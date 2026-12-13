@@ -545,6 +545,10 @@ pub fn ai_load_or_init(ai_dir: &Path) -> (Vec<Preset>, AiSettings, Vec<String>) 
     if !presets.iter().any(|p| p.id == HANDWRITTEN_ID) {
         presets.push(handwritten_preset());
     }
+    // fork: Vocab — the built-in Vocab query, unless queries.ini has its own [vocab]
+    if !presets.iter().any(|p| p.id == crate::vocab_ask::VOCAB_ID) {
+        presets.push(crate::vocab_ask::vocab_preset());
+    }
     presets.extend(my_presets_load(ai_dir));
     (presets, settings, warns)
 }

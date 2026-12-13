@@ -304,7 +304,7 @@ fn settings_overrides_and_warnings() {
 fn init_writes_defaults() {
     let d = tmp_dir("init");
     let (p, s, w) = ai_load_or_init(&d.join("ai"));
-    check!(p.len() == 6 && w.is_empty() && s.monthly_cap == 8.0);
+    check!(p.len() == 7 && w.is_empty() && s.monthly_cap == 8.0);
     check!(std::fs::read_to_string(d.join("ai/queries.ini")).unwrap() == DEFAULT_QUERIES);
     check!(std::fs::read_to_string(d.join("ai/settings.ini")).unwrap() == DEFAULT_SETTINGS);
 }
@@ -317,14 +317,14 @@ fn init_never_overwrites() {
     std::fs::write(d.join("settings.ini"), "monthly_cap = 3\n").unwrap();
     let (p, s, w) = ai_load_or_init(&d);
     // (the built-in Handwritten prompt follows the file's queries)
-    check!(ids(&p) == ["mine", "handwritten"] && p[0].prompt == "my prompt");
+    check!(ids(&p) == ["mine", "handwritten", "vocab"] && p[0].prompt == "my prompt");
     check!(s.monthly_cap == 3.0 && w.is_empty());
     check!(std::fs::read_to_string(d.join("queries.ini")).unwrap() == mine);
     check!(std::fs::read_to_string(d.join("settings.ini")).unwrap() == "monthly_cap = 3\n");
     // an emptied queries.ini stays empty: the owner's choice, not a missing file
     std::fs::write(d.join("queries.ini"), "").unwrap();
     let (p, _, _) = ai_load_or_init(&d);
-    check!(ids(&p) == ["handwritten"]);
+    check!(ids(&p) == ["handwritten", "vocab"]);
     check!(std::fs::read_to_string(d.join("queries.ini")).unwrap().is_empty());
 }
 
@@ -362,7 +362,7 @@ fn handwritten_is_built_in() {
     let d = tmp_dir("hw");
     let (p, _, w) = ai_load_or_init(&d.join("ai"));
     check!(w.is_empty());
-    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten"]);
+    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten", "vocab"]);
     let h = &p[5];
     check!(h.id == HANDWRITTEN_ID && h.label == "Handwritten prompt");
     check!(h.output == OutputKind::Marks && h.pages == PagesSel::ThisPage && h.context == ContextLevel::Nearby && h.web);
@@ -377,7 +377,7 @@ fn handwritten_is_built_in() {
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("queries.ini"), "[handwritten]\nlabel = Mine\nprompt = x\n").unwrap();
     let (p, _, _) = ai_load_or_init(&d);
-    check!(ids(&p) == ["handwritten"] && p[0].label == "Mine");
+    check!(ids(&p) == ["handwritten", "vocab"] && p[0].label == "Mine");
 }
 
 fn own_presets_round_trip() {
@@ -436,7 +436,7 @@ fn resetting_queries_keeps_own_presets() {
     std::fs::remove_file(ai.join("queries.ini")).unwrap();
     let (p, _, _) = ai_load_or_init(&ai);
     check!(std::fs::read_to_string(ai.join("queries.ini")).unwrap() == DEFAULT_QUERIES);
-    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten", "my-mine"]);
+    check!(ids(&p) == ["explain-marks", "check-notes", "background-brief", "quiz-me", "pashto", "handwritten", "vocab", "my-mine"]);
 }
 
 fn my_sections_reserved_in_queries() {

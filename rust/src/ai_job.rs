@@ -443,6 +443,8 @@ struct RawItem {
     question: String,
     answer: String,
     source_kind: String,
+    /// the card a Vocab item makes (fork: Vocab); None for every other query
+    vocab: Option<crate::vocab_ask::VocabItem>,
 }
 
 struct Marks {
@@ -526,6 +528,7 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
             question: d.string(d.get(it, "question")).unwrap_or_default(),
             answer,
             source_kind: d.string(d.get(it, "source_kind")).unwrap_or_default(),
+            vocab: None,
         });
     }
     if listed > 0 && items.is_empty() {
@@ -541,6 +544,24 @@ fn parse_marks(text: &str) -> Result<Marks, String> {
         prompts.push((id, d.string(d.get(t, "text")).unwrap_or_default()));
     }
     Ok(Marks { items, prompts })
+}
+
+/// The Vocab query's reply as marks (fork: Vocab): each card is an item whose heading is the word and its part
+/// of speech and whose answer is the card's text, carrying the card itself.
+fn vocab_marks(text: &str) -> Result<Marks, String> {
+    let items = crate::vocab_ask::parse_vocab(text)?
+        .into_iter()
+        .map(|v| RawItem {
+            page: v.page,
+            box4: v.box4,
+            quote: v.word.clone(),
+            question: crate::vocab_ask::vocab_heading(&v),
+            answer: crate::vocab_ask::vocab_answer_text(&v),
+            source_kind: "background".to_string(),
+            vocab: Some(v),
+        })
+        .collect();
+    Ok(Marks { items, prompts: Vec::new() })
 }
 
 /// `bgimage_key` of a PNG as the editor will decode it (None when it does not decode).
@@ -833,7 +854,11 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
         qlog!("ask: %s", w.as_str());
     }
     let typed;
-    let preset = if req.preset_id == TYPED_ID {
+    let quiz_preset; // fork: Vocab — the Grade quiz query is built in and never in the list
+    let preset = if req.preset_id == crate::vocab_quiz::GRADE_QUIZ_ID {
+        quiz_preset = crate::vocab_quiz::grade_quiz_preset();
+        &quiz_preset
+    } else if req.preset_id == TYPED_ID {
         if clean_instruction(&req.instruction).is_empty() {
             return Err(fail("setup", "no typed prompt"));
         }
@@ -882,12 +907,23 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let (parts, reused) = upload_big_pdfs(&net, &mut files, send_parts.clone(), plan.whole_book.as_deref(), now, false).map_err(gem_stop)?;
     let model = model_for(preset, &settings).to_string();
     let marks = preset.output == OutputKind::Marks;
+    let vocab = preset.id == crate::vocab_ask::VOCAB_ID; // fork: Vocab
+    // fork: Vocab — a Grade quiz run carries the quiz's answer key, and has no quiz without one
+    let vdir = crate::vocab_deck::vocab_dir();
+    let quiz = (preset.id == crate::vocab_quiz::GRADE_QUIZ_ID).then(|| crate::vocab_quiz::quiz_cards(&vdir, nb_id)).map(|c| c.ok_or_else(|| fail("setup", "not a quiz notebook"))).transpose()?;
+    if quiz.is_some() && crate::vocab_deck::quiz_is_graded(&vdir, nb_id) {
+        return Err(fail("quiz_graded", ""));
+    }
+    let system = match &quiz {
+        Some(_) => format!("{}\n\n{}", preset.prompt, crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default()),
+        None => preset.prompt.clone(),
+    };
     let mut greq = GeminiRequest {
         model: model.clone(),
-        system: preset.prompt.clone(),
+        system,
         parts,
         web_search: req.web,
-        json_schema: marks.then(|| if preset.id == HANDWRITTEN_ID { PROMPT_MARKS_SCHEMA } else { MARKS_SCHEMA }.to_string()),
+        json_schema: if quiz.is_some() { Some(crate::vocab_quiz::QUIZ_SCHEMA.to_string()) } else { marks.then(|| if preset.id == HANDWRITTEN_ID { PROMPT_MARKS_SCHEMA } else if vocab { crate::vocab_ask::VOCAB_SCHEMA } else { MARKS_SCHEMA }.to_string()) },
         thinking: Some(preset.thinking.clone().unwrap_or_else(|| settings.thinking.clone())),
         max_output_tokens: MAX_OUT_TOKENS,
     };
@@ -920,7 +956,8 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     let mut inserts = Vec::new();
     let mut prompts = Vec::new();
     if marks {
-        let found = parse_marks(&answer.text).map_err(|m| fail("bad_answer", m))?;
+        let found = if vocab { vocab_marks(&answer.text) } else { parse_marks(&answer.text) }.map_err(|m| fail("bad_answer", m))?;
+        let mut cards = Vec::new(); // fork: Vocab
         // every box the request asked for is marked asked, with the text the model read (or none)
         prompts = built.prompt_ids.iter().map(|&id| (id, found.prompts.iter().find(|p| p.0 == id).map(|p| cut_chars(&strip_undrawable(&p.1), PROMPT_TEXT_MAX)).unwrap_or_default())).collect();
         let sent_refs: Vec<&PageRef> = plan.targets.iter().filter(|t| built.sent.iter().any(|s| s.page_id == t.page_id)).collect();
@@ -943,6 +980,9 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             let mut shown = Vec::new();
             let mut marks_here = Vec::new();
             for it in its {
+                if let Some(v) = &it.vocab {
+                    cards.push(crate::vocab_ask::vocab_new_card(v, nb_id, page.page_id));
+                }
                 shown.push(AnswerItem { n, question: it.question.clone(), quote: it.quote.clone(), answer: it.answer.clone(), source_kind: it.source_kind.clone() });
                 marks_here.push(MarkItem { n, page_id: page.page_id, box_k: clamp_box(it.box4), answer_page_id: 0, quote: strip_undrawable(&it.quote) });
                 n += 1;
@@ -958,8 +998,25 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
             .replacen("%d", &page_token(page.index + 1), 1);
             inserts.extend(make_inserts(&work.dir, &blocks, (w, h), dpi, &mut k, page.page_id, &name, marks_here)?);
         }
+        // fork: Vocab — the cards go to the deck's inbox; the UI merges them into the deck (only it writes the deck)
+        if !cards.is_empty() {
+            if let Err(e) = crate::vocab_deck::inbox_write(&crate::vocab_deck::vocab_dir(), nb_id, now, &cards) {
+                qlog!("ask: %s", e.as_str());
+            }
+        }
     } else {
-        let mut blocks = parse_light_markdown(&strip_undrawable(&answer.text));
+        let mut blocks = match &quiz {
+            // fork: Vocab — the grades go to the deck's inbox (Knew it / Missed); the page is the feedback
+            Some(ids) => {
+                let grades = crate::vocab_quiz::parse_quiz(&answer.text).map_err(|m| fail("bad_answer", m))?;
+                let day = crate::vocab_quiz::quiz_day(&vdir, nb_id).unwrap_or(0);
+                if let Err(e) = crate::vocab_deck::grades_inbox_write(&vdir, nb_id, day, &crate::vocab_quiz::quiz_grade_ids(ids, &grades)) {
+                    qlog!("ask: %s", e.as_str());
+                }
+                crate::vocab_quiz::quiz_feedback_blocks(&vdir, ids, &grades)
+            }
+            None => parse_light_markdown(&strip_undrawable(&answer.text)),
+        };
         if answer.text.trim().is_empty() || blocks.is_empty() {
             return Err(fail("bad_answer", "the answer page is empty"));
         }
@@ -1567,6 +1624,8 @@ pub fn ai_result_message(o: &AskOutcome, sent: u32) -> String {
                 "no_pages" => tr("Ask failed: no pages to ask about").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the Handwritten prompt query found no prompt box on the pages to follow (the box was deleted, or was already answered).
                 "no_prompt" => tr("Ask: no prompt box to follow").to_string(),
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): Grade quiz was asked again in a vocabulary quiz notebook whose grades are already in. // fork: Vocab
+                "quiz_graded" => tr("This quiz is already graded").to_string(),
                 // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): asking Gemini failed; %s is a short English reason.
                 _ => cformat!(tr("Ask failed: %s"), if detail.is_empty() { key } else { detail }),
             }
@@ -1602,6 +1661,7 @@ pub fn ai_added_message(pages: u32) -> String {
 /// poll_jobs's end of an Ask: its result as one toast. When that notebook is the one open, its answer is put in
 /// at once (the pages, then the toast says how many); else it waits for the notebook's next open.
 pub fn ai_job_finished(a: &mut App, nb_id: &str) {
+    crate::vocab_review::vocab_due_invalidate(); // fork: Vocab (a Vocab or Grade quiz run fills the deck's inbox)
     crate::digest_job::digest_plan_invalidate(nb_id); // fork: Digest (a Digest-level run writes the plan file)
     let msg = ai_finished_message(&ai_env(), nb_id);
     let msg = match crate::editor::editor_ask_apply(a, nb_id) {
