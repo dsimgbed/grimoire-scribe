@@ -47,7 +47,7 @@ expect editor.back is 1 1
 key 48 0
 wait 300
 expect editor.page is 1
-expect editor.back is 0 0
+expect editor.nav_history has 2 0
 # a finger resting on a link while the pen comes near follows nothing
 finger 1 down 600 1100
 frame
