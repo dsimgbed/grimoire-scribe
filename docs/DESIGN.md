@@ -2064,6 +2064,18 @@ PenDown, and the stroke is swallowed (`draw_begin` never runs, so pen mode is ne
 every-30th-Ui promotion to Full stays.
 
 
+### Back and Forward (fork, 2026-12-13)
+
+`navhistory.rs` keeps one reading history of places (notebook, page, view) with a cursor, saved to
+`root/nav-history.ini` and capped at 50 places. Every jump (a link, Find, the Pages view, opening a
+notebook from the Library or Graph, or start-up on a different place) records a place, while
+ordinary page turns only update the current place's page and view; a new jump after Go back drops
+the places ahead (the browser rule). Go back and Go forward (`go-forward`) move the cursor and
+reopen the place with its view, skipping and dropping deleted pages or notebooks; Back with nothing
+before returns to the Graph when the notebook was opened from it. The Links bar's "Back to …" and
+"Forward to …" chips read from the same history. Upstream's `back` and `notebook_back` lists are
+still maintained for merge ease, but Go back no longer reads them.
+
 ### Clock corner after RC1 feedback
 
 The status strip is retired: `status_reserved` always returns zero and the corner overlays the
