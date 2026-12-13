@@ -457,7 +457,7 @@ pub fn digest_to_text(d: &Digest) -> String {
 /// Reads `<ai_dir>/digests/<key>.ini`. A missing, unreadable, over-cap or unreadable-as-text file is an
 /// empty digest with `key` set, so a damaged file is never partly applied or rewritten.
 pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
-    let mut d = Digest::new(key);
+    let d = Digest::new(key);
     if !safe_component(key) {
         return d;
     }
