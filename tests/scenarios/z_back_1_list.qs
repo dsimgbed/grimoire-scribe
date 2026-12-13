@@ -51,7 +51,7 @@ expect editor.back is 1 1
 key 48 0
 wait 300
 expect editor.page is 1
-expect editor.back is 0 0
+expect editor.nav_history has 2 0
 # the Pages view's Open does too
 pentap panel pages
 wait 300
@@ -59,31 +59,31 @@ tap panel pages.page.2
 tap panel pages.page.2
 wait 400
 expect editor.page is 2
-expect editor.back is 1 1
+expect editor.nav_history has 2 1
 key 48 0
 wait 300
 expect editor.page is 1
-expect editor.back is 0 0
+expect editor.nav_history has 2 0
 # the same page again leaves nothing, and a stack goes back one page at a time
 tap 600 1100
 wait 300
 expect editor.page is 3
-expect editor.back is 1 1
+expect editor.nav_history has 2 1
 pentap panel pages
 wait 300
 tap panel pages.page.2
 tap panel pages.page.2
 wait 400
 expect editor.page is 2
-expect editor.back is 2 3
+expect editor.nav_history has 3 2
 key 48 0
 wait 300
 expect editor.page is 3
-expect editor.back is 1 1
+expect editor.nav_history has 3 1
 key 48 0
 wait 300
 expect editor.page is 1
-expect editor.back is 0 0
+expect editor.nav_history has 3 0
 # link-areas flips the eye's setting (what it draws is the eye's own scenario)
 key 30 0
 expect settings.link_areas is 1

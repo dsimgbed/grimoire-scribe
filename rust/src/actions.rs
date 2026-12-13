@@ -71,6 +71,8 @@ pub const SHORTCUT_QUICK_SIZE: i32 = 107;
 /// shortcuts.ini or gestures.ini as the Library's other actions are (105 to 107 are the size keys').
 pub const SHORTCUT_FILES: i32 = 108;
 pub const SHORTCUT_HOME: i32 = 109;
+/// Go forward in the reading history (fork).
+pub const SHORTCUT_GO_FORWARD: i32 = 110;
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -314,11 +316,12 @@ static K_PAGES: [LearnRow; 11] = [
     lr(None, [SHORTCUT_PEN_ZOOM, 0], IconKind::Expand),
 ];
 
-static K_INDEX: [LearnRow; 7] = [
+static K_INDEX: [LearnRow; 8] = [
     lr(None, [SHORTCUT_LINKS, 0], IconKind::Link),
     lr(None,[SHORTCUT_INDEX_MAP,0],IconKind::Grid),
     lr(None, [SHORTCUT_GO_TO_PAGE, 0], IconKind::Search),
     lr(None, [SHORTCUT_GO_BACK, 0], IconKind::Back),
+    lr(None, [SHORTCUT_GO_FORWARD, 0], IconKind::Next),
     lr(None, [SHORTCUT_ADD_LINK, 0], IconKind::LinkPlus),
     lr(None, [SHORTCUT_NAME_PAGE, 0], IconKind::Rename),
     lr(None, [SHORTCUT_LINK_AREAS, 0], IconKind::Eye),
@@ -432,7 +435,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 83] = [
+pub static K_ACTIONS: [(&str, i32); 84] = [
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -463,6 +466,7 @@ pub static K_ACTIONS: [(&str, i32); 83] = [
     ("links", SHORTCUT_LINKS),
     ("go-to-page", SHORTCUT_GO_TO_PAGE),
     ("go-back", SHORTCUT_GO_BACK),
+    ("go-forward", SHORTCUT_GO_FORWARD),
     ("link-areas", SHORTCUT_LINK_AREAS),
     ("landscape-fit", SHORTCUT_LANDSCAPE_FIT),
     ("status-corner", SHORTCUT_STATUS_CORNER),
@@ -530,7 +534,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER] = [
     ("tool:inkpen", SHORTCUT_TOOL_BASE + 10),
 ];
 
-static ACTIONS: [ActionInfo; 93] = [
+static ACTIONS: [ActionInfo; 94] = [
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -896,6 +900,16 @@ static ACTIONS: [ActionInfo; 93] = [
         n_("Back to the page before"),
         GROUP_INDEX,
         IconKind::Back,
+        ActionKind::OneShot,
+    ),
+    nm(
+        SHORTCUT_GO_FORWARD,
+        "go-forward",
+        // TRANSLATORS: (shortcuts and gestures lists, about 1100 px at 44 px in bold) in the editor:
+        // go forward to the page after in the reading history.
+        n_("Forward to the page after"),
+        GROUP_INDEX,
+        IconKind::Next,
         ActionKind::OneShot,
     ),
     nm(
@@ -1356,6 +1370,7 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_STATUS, PL_ALL),
     (SHORTCUT_GO_TO_PAGE, PL_PAGE | PL_PAGES | PL_GRAPH),
     (SHORTCUT_GO_BACK, PL_PAGE | PL_GRAPH),
+    (SHORTCUT_GO_FORWARD, PL_PAGE),
     (SHORTCUT_STATUS_CORNER, PL_ALL),
     (SHORTCUT_ZOOM_OUT, PL_PAGE | PL_GRAPH),
     (SHORTCUT_ZOOM_IN, PL_PAGE | PL_GRAPH),

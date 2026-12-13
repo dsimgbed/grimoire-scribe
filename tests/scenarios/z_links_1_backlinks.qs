@@ -37,7 +37,7 @@ key 48 0
 expect editor.notebook_id is C
 expect editor.page is 2
 expect editor.view is 2.25 517 667
-expect editor.notebook_back is 0
+expect editor.nav_history is 2 0 C 2
 shot 03-back-zoomed
 # Page 2's card in the Pages view says how many pages link to it.
 tap panel pages
