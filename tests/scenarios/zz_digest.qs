@@ -19,6 +19,8 @@ expect editor.ask.state is open
 expect editor.ask.book is shown
 expect editor.ask.book.proposal is no
 shot sheet_book_rows
+# digest_auto is off for every book here: the Auto digest row says so, grayed (zz_digest_auto.qs has the switch).
+expect editor.ask.book.auto is all-off
 # Chapter outline: one page, before the book's first page, named in the Index; it costs no call.
 tap panel ask.book.outline
 expect editor.ask.state is closed

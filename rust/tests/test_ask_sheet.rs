@@ -456,10 +456,11 @@ fn taps_and_the_keyboard() {
     a.w = 1860;
     a.h = 2480;
     let r = Rect::new(0, 0, 1860, 2480);
-    // main: a tap on the Query row cycles; on Delete (where an own preset is chosen) confirms; on Draw a prompt box starts box mode
+    // main: a tap on the Query row opens the list of queries; on Delete (where an own preset is chosen) confirms; on Draw a prompt box starts box mode
     let mut s = open(&f, 0);
     ask_sheet_layout(&mut s, 1860, 2480);
-    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "query") == "check-notes");
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "view") == "queries");
+    check!(tap_ctl(&mut a, &mut s, "queries.1") == AskResult::Changed && probe(&s, "view") == "main" && probe(&s, "query") == "check-notes");
     ask_sheet_set(&mut s, "query", "my-simple");
     check!(tap_ctl(&mut a, &mut s, "delete") == AskResult::Changed && probe(&s, "view") == "confirm");
     check!(tap_ctl(&mut a, &mut s, "cancel") == AskResult::Changed && probe(&s, "view") == "main");
@@ -737,7 +738,7 @@ fn sheet_book_rows_only_on_books() {
     // a book: the rows say what is built and what the rest costs
     let f = fx("book-rows", true, true);
     std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
-    let mut s = open(&f, 3);
+    let s = open(&f, 3);
     check!(probe(&s, "book") == "shown" && probe(&s, "book.proposal") == "no");
     // (no plan file yet: nothing built, the chunks a plan would make: one at the default 20 pages)
     check!(probe(&s, "rows.build") == "Build digest (0 of 1 built \u{b7} ~1\u{a2})");
@@ -797,7 +798,7 @@ fn sheet_book_rows_only_on_books() {
     let mut s = open(&f, 3);
     ask_sheet_layout(&mut s, 1860, 2480);
     let mut ys = Vec::new();
-    for n in ["query", "type", "book.recap", "book.outline", "book.build", "book.split", "book.use", "book.discard", "cancel", "ask"] {
+    for n in ["query", "type", "book.recap", "book.outline", "book.build", "book.split", "book.auto", "book.use", "book.discard", "cancel", "ask"] {
         match ask_sheet_control_point(&s, n) {
             Some((x, y)) => ys.push((n, x as i32, y as i32)),
             None => check!(false),
@@ -808,7 +809,7 @@ fn sheet_book_rows_only_on_books() {
     let y = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.2);
     let x = |n: &str| ys.iter().find(|t| t.0 == n).map_or(0, |t| t.1);
     let mm8 = mm_to_px(8.0, 300.0) as i32;
-    check!(y("book.recap") > y("type") && y("book.build") - y("book.recap") >= mm8 && y("book.split") - y("book.build") >= mm8 && y("book.use") - y("book.split") >= mm8);
+    check!(y("book.recap") > y("type") && y("book.build") - y("book.recap") >= mm8 && y("book.split") - y("book.build") >= mm8 && y("book.auto") - y("book.split") >= mm8 && y("book.use") - y("book.auto") >= mm8);
     check!(y("book.recap") == y("book.outline") && x("book.outline") - x("book.recap") >= mm8 * 4);
     check!(y("cancel") - y("book.use") >= mm8 && y("book.use") == y("book.discard"));
     // a real tap on a Book row, as a finger lands on it
@@ -823,6 +824,158 @@ fn sheet_book_rows_only_on_books() {
     check!(ask_sheet_control_point(&s, "book.build").is_none());
 }
 
+fn book_auto_row_flips_and_persists() {
+    use grimoire::digest_job::digest_auto_off;
+    let f = fx("book-auto", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    std::fs::create_dir_all(f.env.ai_dir.join("digests/plans")).unwrap();
+    std::fs::write(f.env.ai_dir.join("digests/plans/spain.ini"), "key = nb-spain\nbook = 1\ndoc_pages = 3\nchapter = 1-2 1 A\nchapter = 3-3 0 B\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "on" && probe(&s, "rows.auto") == "Auto digest: On");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::Changed && s.open);
+    check!(probe(&s, "book.auto") == "off" && probe(&s, "rows.auto") == "Auto digest: Off");
+    check!(digest_auto_off(&f.env, &f.nb));
+    let mut s2 = open(&f, 3);
+    check!(probe(&s2, "book.auto") == "off");
+    check!(ask_sheet_set(&mut s2, "book.auto", "") == AskResult::Changed && probe(&s2, "book.auto") == "on");
+    check!(!digest_auto_off(&f.env, &f.nb));
+    // off for every book: the row says so and does nothing
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\ndigest_auto = off\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "all-off" && probe(&s, "rows.auto") == "Auto digest: Off (all books)");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::None && s.open);
+    ask_sheet_layout(&mut s, 1860, 2480);
+    check!(ask_sheet_control_point(&s, "book.auto").is_none());
+    // not a book: no row
+    let g = fx("book-auto-short", true, true);
+    let s = open(&g, 3);
+    check!(probe(&s, "book.auto") == "(none)");
+}
+
+fn book_auto_without_a_plan_toasts() {
+    let f = fx("book-auto-noplan", true, true);
+    std::fs::write(f.env.ai_dir.join("settings.ini"), "digest_min_pages = 3\n").unwrap();
+    let mut s = open(&f, 3);
+    check!(probe(&s, "book.auto") == "on");
+    check!(ask_sheet_set(&mut s, "book.auto", "") == AskResult::Toast("Try again in a moment: the book is still being prepared".into()));
+    check!(s.open && probe(&s, "book.auto") == "on");
+}
+
+/// A sheet and an app for tapping, with the screen drawn once. // fork: Ask
+fn tap_app() -> App {
+    ui_init(300.0);
+    check!(font_init() == 0);
+    let mut a = App { dpi: 300.0, ..Default::default() };
+    check!(canvas_init(&mut a.screen, 1860, 2480) == 0);
+    a.w = 1860;
+    a.h = 2480;
+    a
+}
+
+fn query_tap_opens_list() {
+    let f = fx("query-list", true, true);
+    let mut a = tap_app();
+    let r = Rect::new(0, 0, 1860, 2480);
+    let mut s = open(&f, 0);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed);
+    check!(probe(&s, "view") == "queries" && probe(&s, "queries.page") == "0" && probe(&s, "line") == "");
+    ask_sheet_draw(&mut s, &mut a, r);
+    for i in 0..7 {
+        check!(ask_sheet_control_point(&s, &format!("queries.{i}")).is_some());
+    }
+    check!(ask_sheet_control_point(&s, "queries.7").is_none() && ask_sheet_control_point(&s, "queries.more").is_none());
+    check!(ask_sheet_control_point(&s, "cancel").is_some() && ask_sheet_control_point(&s, "ask").is_none());
+    // choosing one: its own rows
+    check!(ask_sheet_set(&mut s, "web", "on") == AskResult::None);
+    check!(tap_ctl(&mut a, &mut s, "queries.3") == AskResult::Changed);
+    check!(probe(&s, "view") == "main" && probe(&s, "query") == "quiz-me");
+    let (pages, web) = (probe(&s, "pages"), probe(&s, "web"));
+    // the current query's row: back to the main card, unchanged
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed);
+    ask_sheet_set(&mut s, "queries.3", "");
+    check!(probe(&s, "view") == "main" && probe(&s, "query") == "quiz-me" && probe(&s, "pages") == pages && probe(&s, "web") == web);
+    // Cancel from the list leaves the query as it was
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "view") == "queries");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "cancel") == AskResult::Changed);
+    check!(probe(&s, "view") == "main" && probe(&s, "query") == "quiz-me");
+    // the set key still cycles
+    check!(ask_sheet_set(&mut s, "query", "") == AskResult::Changed && probe(&s, "view") == "main" && probe(&s, "query") != "quiz-me");
+}
+
+fn query_list_pages() {
+    let f = fx("query-pages", true, true);
+    for i in 0..5 {
+        my_preset_save(&f.env.ai_dir, &format!("Mine {i}"), &format!("Explain {i}")).unwrap();
+    }
+    let mut a = tap_app();
+    let r = Rect::new(0, 0, 1860, 2480);
+    let mut s = open(&f, 0);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed);
+    ask_sheet_draw(&mut s, &mut a, r);
+    for i in 0..9 {
+        check!(ask_sheet_control_point(&s, &format!("queries.{i}")).is_some());
+    }
+    check!(ask_sheet_control_point(&s, "queries.9").is_none() && ask_sheet_control_point(&s, "queries.more").is_some());
+    check!(probe(&s, "line") == "Page 1 of 2");
+    check!(tap_ctl(&mut a, &mut s, "queries.more") == AskResult::Changed && probe(&s, "queries.page") == "1");
+    ask_sheet_draw(&mut s, &mut a, r);
+    for i in 9..12 {
+        check!(ask_sheet_control_point(&s, &format!("queries.{i}")).is_some());
+    }
+    check!(ask_sheet_control_point(&s, "queries.0").is_none() && ask_sheet_control_point(&s, "queries.12").is_none());
+    check!(probe(&s, "line") == "Page 2 of 2");
+    check!(tap_ctl(&mut a, &mut s, "queries.more") == AskResult::Changed && probe(&s, "queries.page") == "0");
+    check!(probe(&s, "line") == "Page 1 of 2");
+    // an own preset on the second page: chosen, with its Delete button
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "queries.more") == AskResult::Changed);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "queries.10") == AskResult::Changed && probe(&s, "view") == "main");
+    check!(probe(&s, "query").starts_with("my-"));
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(ask_sheet_control_point(&s, "delete").is_some());
+    // opening the list again starts on the chosen query's page
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "queries.page") == "1");
+}
+
+fn query_list_after_own_preset_delete() {
+    let f = fx("query-delete", true, true);
+    assert_eq!(my_preset_save(&f.env.ai_dir, "Simple", "Explain simply").unwrap(), "my-simple");
+    let mut a = tap_app();
+    let r = Rect::new(0, 0, 1860, 2480);
+    let mut s = open(&f, 0);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "queries.7") == AskResult::Changed && probe(&s, "query") == "my-simple");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "delete") == AskResult::Changed);
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "confirm") == AskResult::Changed && probe(&s, "view") == "main");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::Changed && probe(&s, "view") == "queries");
+    ask_sheet_draw(&mut s, &mut a, r);
+    check!(ask_sheet_control_point(&s, "queries.6").is_some() && ask_sheet_control_point(&s, "queries.7").is_none());
+    check!(tap_ctl(&mut a, &mut s, "queries.0") == AskResult::Changed && probe(&s, "query") == "explain-marks");
+}
+
+#[cfg(feature = "sim")]
+fn query_tap_with_one_query_does_nothing() {
+    let f = fx("query-one", true, true);
+    let mut s = open(&f, 0);
+    check!(ask_sheet_keep_only(&mut s, "quiz-me"));
+    check!(ask_sheet_set(&mut s, "query", "") == AskResult::None && probe(&s, "view") == "main");
+    // (the tap itself)
+    let mut a = tap_app();
+    ask_sheet_draw(&mut s, &mut a, Rect::new(0, 0, 1860, 2480));
+    check!(tap_ctl(&mut a, &mut s, "query") == AskResult::None && probe(&s, "view") == "main");
+}
+
 #[test]
 fn test_ask_sheet() {
     // The simulator build (--features sim) presents a tap's press feedback into the display's own buffer, which
@@ -834,6 +987,8 @@ fn test_ask_sheet() {
     run!(rows_skip_what_cannot_work);
     run!(sheet_offers_digest_level_only_on_books);
     run!(sheet_book_rows_only_on_books);
+    run!(book_auto_row_flips_and_persists);
+    run!(book_auto_without_a_plan_toasts);
     run!(ask_is_off_when_it_cannot_run);
     run!(the_cost_line_and_the_request);
     run!(box_row_starts_box_mode);
@@ -851,6 +1006,11 @@ fn test_ask_sheet() {
     run!(type_view_waits_for_a_running_job);
     run!(type_view_saves_preset_when_toggled);
     run!(type_cancel_returns_to_main);
+    run!(query_tap_opens_list);
+    run!(query_list_pages);
+    run!(query_list_after_own_preset_delete);
+    #[cfg(feature = "sim")]
+    run!(query_tap_with_one_query_does_nothing);
     run!(type_view_lays_out_and_takes_taps);
     display_close();
     std::env::remove_var("GRIMOIRE_SCRIPT");

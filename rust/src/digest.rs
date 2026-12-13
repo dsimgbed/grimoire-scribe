@@ -3,6 +3,10 @@
 //! One file per PDF, shared by every notebook on it. Values are single lines: a backslash is written `\\`
 //! and a newline `\n`. Full-line comments are kept, as are unknown top keys, unknown keys inside a known
 //! section and whole unknown sections, so a future format can add to the file without breaking old readers.
+//!
+//! The top key `auto = off` switches the automatic work for that PDF off (the Ask sheet's Auto digest row); no key
+//! means on. It is kept by every rewrite, also by an older binary (an unknown top key), and read by the UI from the top
+//! of the file only (`digest_auto_off`, at most 4 KiB). Built entries are never removed by it.
 
 use crate::util::{read_file_max, write_file_atomic};
 use std::path::{Path, PathBuf};
@@ -68,6 +72,8 @@ pub struct Digest {
     pub pdf: String,
     /// The PDF's page count.
     pub pages: u32,
+    /// True when automatic digest work is switched off for this PDF (`auto = off`); // fork: Digest
+    pub auto_off: bool,
     /// Built chapters, one per exact page range.
     pub entries: Vec<DigestEntry>,
     /// Ranges whose build failed (`[failed A-B]`), one per exact page range.
@@ -318,6 +324,7 @@ pub fn digest_parse(text: &str) -> Digest {
                     }
                 }
                 "version" => {}
+                "auto" => d.auto_off = v == "off",
                 "split_status" => d.split_accepted = v == "accepted",
                 _ => d.extra.push(extra_line("", raw)),
             },
@@ -365,6 +372,9 @@ pub fn digest_to_text(d: &Digest) -> String {
     out.push_str("version = 1\n");
     out.push_str(&format!("pdf = {}\n", escape_value(&d.pdf)));
     out.push_str(&format!("pages = {}\n", d.pages));
+    if d.auto_off {
+        out.push_str("auto = off\n");
+    }
     if !d.split.is_empty() || d.split_accepted {
         out.push_str(&format!("split_status = {}\n", if d.split_accepted { "accepted" } else { "proposed" }));
     }
@@ -447,25 +457,61 @@ pub fn digest_to_text(d: &Digest) -> String {
 /// Reads `<ai_dir>/digests/<key>.ini`. A missing, unreadable, over-cap or unreadable-as-text file is an
 /// empty digest with `key` set, so a damaged file is never partly applied or rewritten.
 pub fn digest_load(ai_dir: &Path, key: &str) -> Digest {
-    let mut d = Digest::new(key);
+    let d = Digest::new(key);
     if !safe_component(key) {
         return d;
     }
     let path = digest_path(ai_dir, key);
     let Some(bytes) = read_file_max(&path.to_string_lossy(), DIGEST_MAX + 1) else { return d };
+    digest_from_bytes(key, &bytes)
+}
+
+/// The digest `key` that file contents `bytes` hold: empty when they are over `DIGEST_MAX`.
+pub fn digest_from_bytes(key: &str, bytes: &[u8]) -> Digest {
+    let mut d = Digest::new(key);
     if bytes.len() > DIGEST_MAX {
         return d;
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     let parsed = digest_parse(&text);
     d.pdf = parsed.pdf;
     d.pages = parsed.pages;
+    d.auto_off = parsed.auto_off;
     d.entries = parsed.entries;
     d.failed = parsed.failed;
     d.split = parsed.split;
     d.split_accepted = parsed.split_accepted;
     d.extra = parsed.extra;
     d
+}
+
+/// Whether the digest file `key` has `auto = off` among its top keys. Reads only the first 4 KiB (the top keys come
+/// first, before any section), so it is cheap enough for the UI thread. A missing or unreadable file is false.
+pub fn digest_auto_off_at(ai_dir: &Path, key: &str) -> bool {
+    use std::io::Read;
+    if !safe_component(key) {
+        return false;
+    }
+    let Ok(f) = std::fs::File::open(digest_path(ai_dir, key)) else { return false };
+    let mut buf = Vec::new();
+    if f.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop(); // (the last piece has no line end: a cut or empty line)
+    for line in lines {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "auto" {
+                return v.trim() == "off";
+            }
+        }
+    }
+    false
 }
 
 /// Writes a digest atomically (temp file, then rename), making `<ai_dir>/digests/` if needed. Refuses a

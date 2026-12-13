@@ -39,6 +39,7 @@ tap panel ask.context
 expect editor.ask.context is section
 # Another query resets the other rows to its own: one page, no web, nearby pages.
 tap panel ask.query
+tap panel ask.queries.1
 expect editor.ask.query is check-notes
 expect editor.ask.pages is this-page
 expect editor.ask.context is nearby
@@ -46,20 +47,25 @@ expect editor.ask.web is off
 tap panel ask.web
 expect editor.ask.web is on
 shot sheet-check-notes
-# The query row cycles through all six: check-notes, background-brief, quiz-me, pashto, handwritten, back to explain-marks.
+# The query row opens the list of queries; a tap on one of them chooses it (check-notes, background-brief, quiz-me, pashto, handwritten, explain-marks).
 tap panel ask.query
+tap panel ask.queries.2
 expect editor.ask.query is background-brief
 tap panel ask.query
+tap panel ask.queries.3
 expect editor.ask.query is quiz-me
 tap panel ask.query
+tap panel ask.queries.4
 expect editor.ask.query is pashto
 expect editor.ask.pages is new-marks
 expect editor.ask.web is off
 tap panel ask.query
+tap panel ask.queries.5
 expect editor.ask.query is handwritten
 expect editor.ask.pages is this-page
 expect editor.ask.web is on
 tap panel ask.query
+tap panel ask.queries.0
 expect editor.ask.query is explain-marks
 expect editor.ask.pages is new-marks
 expect editor.ask.web is on
@@ -129,6 +135,7 @@ expect toast is 1 answer page added
 # Nor mid stroke: a Check my notes answer waits for the pen to lift.
 tap panel ask
 tap panel ask.query
+tap panel ask.queries.1
 expect editor.ask.query is check-notes
 tap panel ask.ask
 expect toast is Asking Gemini…

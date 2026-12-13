@@ -511,6 +511,102 @@ fn page_turn_within_chapter_queues_nothing() {
     release(&f);
 }
 
+fn book_switch_off_queues_nothing() {
+    let f = lazy_fx("book-off", false);
+    set_settings(&f, "digest_min_pages = 3\ndigest_chunk = 2\n");
+    check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
+    digest_note_reset();
+    for i in [0, 3, 2] {
+        digest_note_page(&f.nb, i);
+    }
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    let key = digest_key(&f.nb, &f.env);
+    check!(f.digest_file(&key).exists() && digest_auto_off(&f.env, &f.nb));
+    // with no plan file the free plan-only run (no Gemini call) is still queued; nothing that builds is
+    let _ = std::fs::remove_file(f.env.ai_dir.join("digests/plans/spain.ini"));
+    digest_note_reset();
+    block_slot(&f);
+    digest_note_page(&f.nb, 3);
+    check!(queued_request(&f).is_none_or(|r| r.upto_pdf_page == 0));
+    check!(f.calls().is_empty());
+    release(&f);
+}
+
+fn switch_back_on_queues_again() {
+    let f = lazy_fx("back-on", true);
+    check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
+    digest_note_reset();
+    digest_note_page(&f.nb, 3);
+    check!(!bg_pending(BgKind::Digest, "spain") && queued_request(&f).is_none());
+    check!(digest_set_auto(&f.env, &f.nb, true) == Ok(()));
+    block_slot(&f);
+    digest_note_page(&f.nb, 3);
+    check!(queued_request(&f) == Some(req(DigestKind::Upto, 2)));
+    release(&f);
+}
+
+fn set_auto_needs_a_plan_file() {
+    let f = fx("no-plan", &[]);
+    check!(digest_set_auto(&f.env, &f.nb, false).is_err());
+    check!(!digest_auto_off(&f.env, &f.nb));
+    check!(!f.env.ai_dir.join("digests").exists() || std::fs::read_dir(f.env.ai_dir.join("digests")).unwrap().all(|e| e.unwrap().path().is_dir()));
+}
+
+fn switch_is_per_pdf() {
+    let f = fx("per-pdf", &[]);
+    write_source_record(&f.nb_dir());
+    let second_dir = f.base.join("root/notebooks/portugal");
+    copy_dir(&f.nb_dir(), &second_dir);
+    let mut nb2 = NotebookInfo::default();
+    check!(store_load_info("portugal", &mut nb2) == 0);
+    check!(digest_build_upto(&f.env, &f.nb, 0, NOW) == Ok(0));
+    check!(digest_build_upto(&f.env, &nb2, 0, NOW) == Ok(0));
+    check!(!digest_auto_off(&f.env, &f.nb) && !digest_auto_off(&f.env, &nb2));
+    check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
+    check!(digest_auto_off(&f.env, &nb2));
+    check!(digest_set_auto(&f.env, &nb2, true) == Ok(()));
+    check!(!digest_auto_off(&f.env, &f.nb));
+}
+
+fn running_auto_build_stops_when_switched_off() {
+    let f = lazy_fx("stop-off", true);
+    for n in 1..=3 {
+        std::fs::write(f.replies.join(format!("{n}.json")), good(n)).unwrap();
+    }
+    check!(digest_build_upto(&f.env, &f.nb, 1, NOW) == Ok(1));
+    check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
+    check!(digest_build_upto(&f.env, &f.nb, u32::MAX, NOW) == Ok(0));
+    check!(f.calls().len() == 1);
+    let key = digest_key(&f.nb, &f.env);
+    check!(digest_load(&f.env.ai_dir, &key).entries.len() == 1);
+    // a manual Build ignores the switch
+    check!(digest_build_explicit(&f.env, &f.nb, u32::MAX, NOW) == Ok(2));
+    check!(digest_load(&f.env.ai_dir, &key).entries.len() == 3);
+}
+
+fn child_write_keeps_switch() {
+    let f = lazy_fx("child-keeps", true);
+    for n in 1..=3 {
+        std::fs::write(f.replies.join(format!("{n}.json")), good(n)).unwrap();
+    }
+    check!(digest_set_auto(&f.env, &f.nb, false) == Ok(()));
+    check!(digest_build_explicit(&f.env, &f.nb, u32::MAX, NOW) == Ok(3));
+    let key = digest_key(&f.nb, &f.env);
+    let d = digest_load(&f.env.ai_dir, &key);
+    check!(d.auto_off && d.entries.len() == 3);
+}
+
+fn set_auto_refuses_oversized_file() {
+    let f = lazy_fx("oversize", false);
+    let key = digest_key(&f.nb, &f.env);
+    let path = digest_path(&f.env.ai_dir, &key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let big = vec![b'#'; DIGEST_MAX + 1];
+    std::fs::write(&path, &big).unwrap();
+    check!(digest_set_auto(&f.env, &f.nb, false).is_err());
+    check!(std::fs::read(&path).unwrap() == big);
+}
+
 fn auto_off_queues_nothing() {
     let f = lazy_fx("auto-off", false);
     set_settings(&f, "digest_min_pages = 3\ndigest_chunk = 2\ndigest_auto = off\n");
@@ -1043,6 +1139,13 @@ fn test_digest_job() {
     run!(page_turn_past_chapter_queues_once);
     run!(page_turn_within_chapter_queues_nothing);
     run!(auto_off_queues_nothing);
+    run!(book_switch_off_queues_nothing);
+    run!(switch_back_on_queues_again);
+    run!(set_auto_needs_a_plan_file);
+    run!(switch_is_per_pdf);
+    run!(running_auto_build_stops_when_switched_off);
+    run!(child_write_keeps_switch);
+    run!(set_auto_refuses_oversized_file);
     run!(short_pdf_queues_nothing);
     run!(no_plan_file_queues_plan_only_once);
     run!(plan_file_written_by_job);
