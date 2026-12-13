@@ -78,6 +78,7 @@ pub use util as common;
 // ---- wave 2: the model ----
 pub mod annotate;
 pub mod backlinks; // which pages of other notebooks link here: root/backlinks.ini, a cache (Rust only, 2.0.0-beta.2)
+pub mod navhistory; // Back/Forward history of places: root/nav-history.ini (fork)
 pub mod libindex; // every notebook's pages, names and links for the Graph of all notebooks: root/graph-index.ini (Rust only, 2.0.0-beta.2)
 pub mod bgimage;
 pub mod bgjob;
