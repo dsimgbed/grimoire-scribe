@@ -229,6 +229,60 @@ fn islands_never_overlap() {
     }
 }
 
+// The groups the view arranges (graph_groups, 2.4.0) are the components: each one's home is the notebook most of its
+// pages are in (ties to the lower id, a tie across two notebooks included), its box holds every placed page's disc,
+// its count is its placed pages and its oldest page is the lowest page id of its home's pages in it. One notebook's
+// model has none.
+fn groups_are_components_with_their_home_and_box() {
+    for seed in [3u64, 19] {
+        let lib = library(15, 40, 1.2, 0.08, seed);
+        let g = laid(&refs(&lib));
+        let gs = graph_groups(&g);
+        check!(gs.len() == g.ncomp as usize);
+        for (c, gr) in gs.iter().enumerate() {
+            let members: Vec<&GraphNode> = g.nodes.iter().filter(|n| n.comp == c as i32).collect();
+            let mut books: Vec<u16> = members.iter().map(|n| n.book).collect();
+            books.sort_unstable();
+            let mut home = (0usize, 0u16);
+            let mut k = 0;
+            while k < books.len() {
+                let j = books[k..].iter().take_while(|&&b| b == books[k]).count();
+                if j > home.0 {
+                    home = (j, books[k]);
+                }
+                k += j;
+            }
+            check!(gr.book == home.1);
+            check!(gr.nodes as usize == members.iter().filter(|n| n.placed).count());
+            check!(members.iter().filter(|n| n.placed).all(|n| n.x - n.r >= gr.bx[0] - 0.5 && n.x + n.r <= gr.bx[2] + 0.5
+                && n.y - n.r >= gr.bx[1] - 0.5 && n.y + n.r <= gr.bx[3] + 0.5));
+            check!(gr.first == members.iter().filter(|n| n.book == gr.book).map(|n| n.pid).min().unwrap_or(u32::MAX));
+        }
+    }
+    // (one link between A's page 1 and B's page 1: a group of one page of each, at home in A, the lower id)
+    let mut a = page("A", &[1, 2]);
+    let b = page("B", &[1, 2]);
+    to_other(&mut a, 1, "B", 1);
+    let g = laid(&[&a, &b]);
+    let gs = graph_groups(&g);
+    check!(gs.len() == 1 && gs[0].book == 0 && gs[0].nodes == 2 && gs[0].first == 1);
+    // (A's pages 2 and 3 and B's page 1: at home in A, its oldest page A's page 2, not B's page 1)
+    let mut a = page("A", &[1, 2, 3]);
+    to_page(&mut a, 2, 3);
+    to_other(&mut a, 3, "B", 1);
+    let g = laid(&[&a, &b]);
+    let gs = graph_groups(&g);
+    check!(gs.len() == 1 && gs[0].book == 0 && gs[0].nodes == 3 && gs[0].first == 2);
+    let nb = NotebookInfo { page_ids: vec![1, 2], ..Default::default() };
+    let mut nav = Nav::default();
+    nav_init(&mut nav);
+    check!(nav_link_set(&mut nav, 1, 1, "p2") == 0);
+    let mut one = GraphModel::default();
+    check!(graph_build(&mut one, &nb, &nav, 1, true) == 0);
+    check!(graph_layout(&mut one, &mut || {}));
+    check!(graph_groups(&one).is_empty());
+}
+
 // Left out of the Graph (2.0.0-beta.2, the owner's ruling of 2026-11-03): a notebook by its own setting, or
 // by a folder it is in at any depth (a notebook moved into it with it); "School" does not cover "Schoolwork".
 // Built without the left-out notebook (as libindex_graph builds, the notebook in skip), a link to it is no edge
@@ -567,6 +621,7 @@ fn test_graph_all() {
     run!(caps_are_refused);
     run!(deterministic);
     run!(islands_never_overlap);
+    run!(groups_are_components_with_their_home_and_box);
     run!(left_out_notebooks_and_folders);
     run!(ini_round_trip_and_refusal);
     run!(stable_across_notebooks);

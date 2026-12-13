@@ -143,24 +143,24 @@ fn walk(mut s: Settings, step: fn(&Settings, bool) -> ToolKind, next: bool, out:
 fn next_tool_walks_the_panels_pens() {
     let mut s = Settings::default();
     settings_default(&mut s);
-    s.draw_tool = TOOL_FOUNTAIN;
+    s.draw_tool = TOOL_SPRAY;
     s.pins[0] = TOOL_HIGHLIGHTER;
     s.pins[1] = TOOL_INK_PEN;
     s.npins = 2;
-    s.current_tool = TOOL_FOUNTAIN;
+    s.current_tool = TOOL_SPRAY;
     s.before_eraser = -1;
     let mut pens = [ToolKind::default(); PANEL_PINS_MAX + 1];
     let mut got = [ToolKind::default(); 6];
-    check!(panel_pens(&s, &mut pens) == 3 && pens[0] == TOOL_FOUNTAIN && pens[1] == TOOL_HIGHLIGHTER && pens[2] == TOOL_INK_PEN);
+    check!(panel_pens(&s, &mut pens) == 3 && pens[0] == TOOL_SPRAY && pens[1] == TOOL_HIGHLIGHTER && pens[2] == TOOL_INK_PEN);
     walk(s, panel_step, true, &mut got, 6);
-    check!(got[0] == TOOL_HIGHLIGHTER && got[1] == TOOL_INK_PEN && got[2] == TOOL_FOUNTAIN);
-    check!(got[3] == TOOL_HIGHLIGHTER && got[4] == TOOL_INK_PEN && got[5] == TOOL_FOUNTAIN);
+    check!(got[0] == TOOL_HIGHLIGHTER && got[1] == TOOL_INK_PEN && got[2] == TOOL_SPRAY);
+    check!(got[3] == TOOL_HIGHLIGHTER && got[4] == TOOL_INK_PEN && got[5] == TOOL_SPRAY);
     walk(s, panel_step, false, &mut got, 3);
-    check!(got[0] == TOOL_INK_PEN && got[1] == TOOL_HIGHLIGHTER && got[2] == TOOL_FOUNTAIN);
+    check!(got[0] == TOOL_INK_PEN && got[1] == TOOL_HIGHLIGHTER && got[2] == TOOL_SPRAY);
     // From the eraser: the pen it goes back to (a pin), or the tool button's once that is off the panel.
     s.current_tool = TOOL_ERASER;
     s.before_eraser = TOOL_HIGHLIGHTER.0;
-    check!(panel_step(&s, true) == TOOL_INK_PEN && panel_step(&s, false) == TOOL_FOUNTAIN);
+    check!(panel_step(&s, true) == TOOL_INK_PEN && panel_step(&s, false) == TOOL_SPRAY);
     s.before_eraser = TOOL_MARKER.0;
     check!(panel_step(&s, true) == TOOL_HIGHLIGHTER && panel_step(&s, false) == TOOL_INK_PEN);
     // The tool button's pen pinned (the button shows a grid): the pins alone, its pin in its place.
@@ -205,11 +205,11 @@ fn next_tool_walks_the_panels_pens() {
 fn picker_step_walks_the_nine() {
     let mut s = Settings::default();
     settings_default(&mut s);
-    s.draw_tool = TOOL_FOUNTAIN;
+    s.draw_tool = TOOL_SPRAY;
     s.pins[0] = TOOL_HIGHLIGHTER;
     s.pins[1] = TOOL_INK_PEN;
     s.npins = 2;
-    s.current_tool = TOOL_FOUNTAIN;
+    s.current_tool = TOOL_SPRAY;
     s.before_eraser = -1;
     let mut nine = [ToolKind::default(); TOOL_PENS];
     walk(s, picker_step, true, &mut nine, TOOL_PENS);
@@ -223,6 +223,53 @@ fn picker_step_walks_the_nine() {
     s.current_tool = TOOL_ERASER;
     s.before_eraser = TOOL_INK_PEN.0;
     check!(picker_step(&s, true) == TOOL_MARKER && picker_step(&s, false) == TOOL_BALLPOINT);
+}
+
+// The Shader is the Highlighter's tip (2.4, #400): with it the Highlighter's tip, the picker's nine and next and
+// previous tool step to it in the Highlighter's place and on from there, never to the Highlighter's edge; a pinned
+// Highlighter is the Shader then (settings_highlighter_tip_set), and the panel's steps go to its pin. Its edge again,
+// the steps are the Highlighter's.
+fn the_shader_steps_in_the_highlighters_place() {
+    let mut s = Settings::default();
+    settings_default(&mut s);
+    s.npins = 0;
+    s.current_tool = TOOL_PENCIL;
+    s.draw_tool = TOOL_PENCIL;
+    s.before_eraser = -1;
+    settings_highlighter_tip_set(&mut s, TOOL_SHADER);
+    check!(s.highlighter_tip == 1 && s.current_tool == TOOL_PENCIL);
+    check!(panel_step(&s, false) == TOOL_SHADER && picker_step(&s, false) == TOOL_SHADER);
+    let mut nine = [ToolKind::default(); TOOL_PENS];
+    walk(s, picker_step, true, &mut nine, TOOL_PENS);
+    for i in 0..TOOL_PENS {
+        let want = TOOL_ORDER[(1 + i) % TOOL_PENS];
+        check!(nine[i] == if want == TOOL_HIGHLIGHTER { TOOL_SHADER } else { want });
+    }
+    // (from the Shader: on to the pencil, back to the calligraphy pen)
+    s.current_tool = TOOL_SHADER;
+    check!(picker_step(&s, true) == TOOL_PENCIL && picker_step(&s, false) == TOOL_CALLIGRAPHY);
+    check!(panel_step(&s, true) == TOOL_PENCIL && panel_step(&s, false) == TOOL_CALLIGRAPHY);
+    // Pinned with the ink pen: its pin is the Shader's, and the panel's two pens are the ink pen and the Shader
+    s.current_tool = TOOL_INK_PEN;
+    s.draw_tool = TOOL_INK_PEN;
+    s.pins[0] = TOOL_HIGHLIGHTER;
+    s.npins = 1;
+    settings_highlighter_tip_set(&mut s, TOOL_SHADER);
+    check!(s.pins[0] == TOOL_SHADER && settings_pinned(&s, TOOL_SHADER) && !settings_pinned(&s, TOOL_HIGHLIGHTER));
+    check!(panel_step(&s, true) == TOOL_SHADER && panel_step(&s, false) == TOOL_SHADER);
+    // The eraser before which the Shader was: the step keeps its place
+    s.current_tool = TOOL_ERASER;
+    s.before_eraser = TOOL_SHADER.0;
+    check!(picker_step(&s, true) == TOOL_PENCIL && panel_step(&s, true) == TOOL_INK_PEN);
+    // Its edge again: the pin, the pen before the eraser and the steps are the Highlighter's
+    settings_highlighter_tip_set(&mut s, TOOL_HIGHLIGHTER);
+    check!(s.highlighter_tip == 0 && s.pins[0] == TOOL_HIGHLIGHTER && s.before_eraser == TOOL_HIGHLIGHTER.0);
+    s.current_tool = TOOL_PENCIL;
+    check!(picker_step(&s, false) == TOOL_HIGHLIGHTER);
+    // (another tool is no tip: nothing changes)
+    let before = s;
+    settings_highlighter_tip_set(&mut s, TOOL_MARKER);
+    check!(s == before);
 }
 
 /// Whether every label "p / m", p from 1 to m, fits the page chip at px (as the chip draws it: Bold, within
@@ -338,5 +385,6 @@ fn test_panel() {
     run!(three_pins_roundtrip_and_a_fourth_is_refused);
     run!(next_tool_walks_the_panels_pens);
     run!(picker_step_walks_the_nine);
+    run!(the_shader_steps_in_the_highlighters_place);
     done();
 }

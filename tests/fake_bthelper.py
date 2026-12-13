@@ -2,7 +2,11 @@
 """A stand-in for the Bluetooth helper's local API (kindle-hid-passthrough 3.18's, as far as Grimoire
 asks it), for tests/bt_check.sh: /health, /status, /scan and /scan-status (two controllers found
 after a moment, one with a name that is not printable), /pair and /pair-status (pairs the first,
-refuses the second), /remove. Every request is logged to stdout, one line each. With a file named, it
+refuses the second), /remove. Addresses are written as the helper writes them: a public one with "/P"
+after it, a random one without; the paired list and its sessions give the digits alone. The first is a
+BLE device at a public address, which pairs only when asked for with its "/P", as with the helper:
+without it the helper connects to a random address of the same digits, which nobody answers. Classic
+pairing does not look at the mark. Every request is logged to stdout, one line each. With a file named, it
 writes the port it listens on there once it does (port 0: any free one).
 usage: fake_bthelper.py <port> [port-file]"""
 import json
@@ -15,9 +19,23 @@ from socketserver import TCPServer
 from urllib.parse import parse_qs, urlparse
 
 FOUND = [
-    {"address": "02:00:5E:10:20:30", "name": "Pro Controller", "protocol": "classic", "rssi": -48},
+    {"address": "02:00:5E:10:20:30/P", "name": "Pro Controller", "protocol": "ble", "rssi": -48},
     {"address": "02:00:5E:10:20:31", "name": "Stick\u0007 é", "protocol": "ble", "rssi": -70},
 ]
+PAIRS = {"02:00:5E:10:20:30"}  # the digits of the ones that pair
+
+
+def digits(addr):
+    return addr.split('/')[0].upper()
+
+
+def pairs(addr, protocol):
+    dev = next((d for d in FOUND if digits(d["address"]) == digits(addr)), None)
+    if dev is None or digits(addr) not in PAIRS:
+        return None
+    if protocol != "classic" and addr != dev["address"]:
+        return None
+    return dev
 state = {"paired": [], "scan_at": None, "pair": None}
 lock = threading.Lock()
 
@@ -63,23 +81,25 @@ class H(BaseHTTPRequestHandler):
                 return self.send({"ok": True, "devices": FOUND})
             if u.path == '/pair':
                 addr = q.get("addr", "")
-                ok = addr == FOUND[0]["address"]
-                state["pair"] = (now, addr, ok)
+                dev = pairs(addr, q.get("protocol", "ble"))
+                ok = dev is not None
+                state["pair"] = (now, addr, dev)
                 return self.send({"ok": True, "message": "Pairing started"})
             if u.path == '/pair-status':
                 if not state["pair"]:
                     return self.send({"ok": False, "error": "No pairing in progress"})
-                t, addr, ok = state["pair"]
+                t, addr, dev = state["pair"]
+                ok = dev is not None
                 if now - t < 0.8:
                     return self.send({"ok": True, "pairing": True})
-                if ok and not any(d["address"] == addr for d in state["paired"]):
-                    state["paired"].append(dict(FOUND[0]))
+                if ok and not any(d["address"] == digits(addr) for d in state["paired"]):
+                    state["paired"].append(dict(dev, address=digits(addr)))
                 return self.send({"ok": ok, "address": addr,
                                   **({"message": "Paired successfully"} if ok else {"error": "Pairing failed"})})
             if u.path == '/remove':
                 addr = q.get("addr", "")
                 before = len(state["paired"])
-                state["paired"] = [d for d in state["paired"] if d["address"] != addr]
+                state["paired"] = [d for d in state["paired"] if d["address"] != digits(addr)]
                 if len(state["paired"]) < before:
                     return self.send({"ok": True, "message": "Device removed", "address": addr})
                 return self.send({"ok": False, "error": "Device not found: " + addr})

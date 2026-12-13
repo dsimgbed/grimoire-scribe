@@ -645,19 +645,47 @@ annotation folders out. The notebooks in `.notebooks/` are never changed. A note
 Amazon's cloud is listed in the catalog but has no `nbk` on the Kindle yet: open it once, close it, and tap
 the row again; the row says how many are cloud-only. The
 notebook appears with the name the Scribe gives it (its
-folder's name when its metadata holds none), one page per page, its ink scaled to the Scribe's page; the
-Scribe's paper is blank in Grimoire, its pressure is kept, and Amazon's brushes become Grimoire's (pen and
+folder's name when its metadata holds none), one page per page, its ink scaled to the Scribe's page and each page
+on the layout the Scribe wrote it on (below); its pressure is kept, and Amazon's brushes become Grimoire's (pen and
 original pen: ballpoint; pencil; fountain pen; marker; highlighter). Ink colour is not kept: Grimoire's ink is
-monochrome. The page order is the notebook's own; its blank `note_template_collection` pages are not imported,
-nor is text or any other non-ink content.
+monochrome. The page order is the notebook's own; its `note_template_collection` pages (its layouts) are not
+imported as pages, nor is text or any other non-ink content.
+
+**Layouts** (2.4.0-beta.1, #480). A notebook holds each layout its pages use (lines, dots, a grid, boxes, a
+planner's printed words) as a drawing of paths, in the template page each page names. The import draws each layout
+once, in its own grays, into a picture of the page's size placed on the page as the ink is (the
+drawing's box fitted to the Scribe's page with its aspect kept and centred, then scaled to Grimoire's page with the
+ink), so the ink sits on its lines. Each page is on its layout's picture as on a template (FORMAT.md, Image papers):
+a page added after it gets it too, and the notebook's own paper is the layout a page that names none is on. A page
+the Scribe left plain is blank. Each picture is drawn from the notebook's own copy of its layout: Grimoire ships
+nothing of the Scribe's templates. A layout that holds anything but filled and stroked paths, is past the import's
+bounds on its size or on what drawing it costs, or is named but not in the notebook leaves its pages blank, and the
+notebook still imports. A layout is drawn once for each page canvas it is on (a notebook of the Scribe's own has one
+or two); an import makes at most 16 such drawings, all of them within one budget, and the pages past either are
+blank.
 
 Only `nbk` is read: the folder's other files (the Scribe's `.kfx`, say) are ignored, and the notebook folder
 moves to `import/done/` when it is done, as a picture folder does. The original folder under `.notebooks/` is
-never changed. An `nbk` is up to 256 MB and a notebook up to 2000 pages. A file that does not read as a
-Kindle notebook is refused: `import: <id>: <why>; nothing imported` (its folder stays in `import/` until its
-files change, as a refused picture folder does). The import's other lines are `import: <id>: N page(s) of a
-Kindle notebook, for WxH pages` and `import: notebook <id> made of N page(s), N stroke(s) of a Kindle
-notebook`. No file name, title or page content is logged.
+never changed. An `nbk` is up to 256 MB and a notebook up to 2000 pages. The import holds the file once (its
+fingerprint records are taken out in place) and reads and writes one page at a time: a 98 MB notebook of 185
+pages takes about 1.3 times its size, well inside the import child's address-space margin of 512 MiB (DESIGN.md
+4; before 2.4.0-beta.1 such a notebook took over five times its size, about 370 MB on the Kindle, and the
+kernel's out-of-memory killer ended its import, #467). A file that does not
+read as a Kindle notebook is refused: `import: <id>: <why>; nothing imported` (its folder stays in `import/`
+until its files change, as a refused picture folder does). So is one that would cost more to read than a bounded
+multiple of its size: the reader's table walk visits each page once, an Ion value nests at most 64 deep, and a
+page's story walk has a budget (`its pages refer to their ink too many times`). The import's other lines are `import: <id>: N
+page(s) of a Kindle notebook, for WxH pages`, `import: <id>: N page(s) keep their layout, N layout(s) drawn` (the
+layouts, however many canvases each was drawn for), and for the pages left blank `import: <id>: N page(s) left
+blank: layout <name> does not read (<why>)` or `... layout <name> is not drawn (<why>)` (`<name>` the notebook's
+own name for the layout, letters, digits and underscores only, its size cut off; not drawn: `its drawing is past a
+bound`, or `the notebook's layouts cost more to draw than an import allows`), `import: <id>: N page(s) left blank:
+their layout is not in the notebook` or `import: <id>: N page(s) left blank: past the 16 layout drawings an import
+makes`; last, `import: notebook <id> made of N page(s), N stroke(s) of a Kindle notebook`. When an import child ends without a line of its own, bgjob's line says how it ended: `bg:
+import pid N FAILED (signal 9)` (the kernel's out-of-memory killer, which `dmesg` names), `(signal 6)` (an
+allocation over the margin aborts it) or `(exit E)`. That counts as one of
+the folder's three tries, after which it waits until its `nbk` changes (`import/.attempts`). No file name,
+title or page content is logged.
 
 The container and fragment format were worked out from real notebooks, the open `kfxlib` sources and
 Walnut356's `de_scribe` reader (format reference only: no code is taken from it); docs/BACKLOG.md had the
@@ -748,7 +776,11 @@ deleting `grimoire/fonts/.cache/` has every font checked again.
 ## Files: rename, trash, restore and copy (2.2, the storage layer)
 
 Grimoire can rename, trash, restore and copy files inside its own `import/`, `templates/`, `photos/` and
-`fonts/` folders (docs/DESIGN.md, Files' storage writes). Files' cards rename and delete, and its Trash place
+`fonts/` folders (docs/DESIGN.md, Files' storage writes), and since 2.4 (issue #484) rename, trash and restore
+what is inside the Kindle's `documents` folder, never `documents` itself nor its `dictionaries` and `Downloads`.
+A book there goes to Grimoire's trash with its sidecar (`Name.sdr`, where the Kindle's reader and KOReader keep its
+place and highlights) and comes back with it. The Kindle's own library may still list a book deleted in Files
+until the Kindle next refreshes its library: Grimoire does not change the Kindle's catalog. Files' cards rename and delete, and its Trash place
 restores and shows the trash's size (docs/DESIGN.md, Files: rename, delete and restore); the copy is a picture's
 Use as template and Use as photo in Files, and the Templates and Photos sheets' From a file... tile
 (docs/DESIGN.md, From a file... and Use as template). grimoire.log says (never a file's name: the folder, sizes,
@@ -770,6 +802,29 @@ timings, reasons):
   the next number free), to rename by hand. A crash in the middle of one leaves it the same way.
 - `files: a trash entry that held nothing was removed`: Restore on an entry a trash cut off by a crash left (its
   record alone, or an empty folder); the item never left its folder.
+- A book's sidecar (2.4): `files: a book's sidecar went to the trash with it`, `... went back with it`, `... took
+  its new name`, and `files: a book's sidecar went back to <folder>` (its own restore, below). `files: a book took
+  its new name: its sidecar follows`: a rename of a book with a sidecar, the book done; when no line about the
+  sidecar follows it (a crash), the sidecar still has the book's old stem beside it: rename it by hand, with
+  Grimoire closed. `files: a book's sidecar stayed where it was: <why>`: the book went to the trash, its sidecar did
+  not follow (Restore of the book puts it back beside it all the same); `it changed on the way` means something
+  else was put at the sidecar's name while it moved, and was put back. `files: a book's sidecar kept its name: its
+  new name is taken` (or `it changed on the way`, or a system error's words): the book was renamed and a sidecar of
+  the new name was there already; nothing was replaced. `files: a book's sidecar stayed in the trash: <why>`: the
+  book went back, and another writer took its sidecar's name meanwhile (or `it changed on the way`); the Trash
+  place lists the entry by the sidecar's name, under the stem the book came back with, and its Restore puts the
+  sidecar back beside that book once the name is free. `files: a book's sidecar in the trash could not be recorded
+  under its book's new name` or `could not take its book's new name: it stays, and restores nothing`: such an entry
+  restores nothing; Empty trash or Delete for good removes it. `files: a trash entry kept its record: it holds more
+  than the item put back`: something the record does not name was in the entry, which stays listed. `files: what
+  was swapped in at a book's sidecar could not go back where it was`: something put at the sidecar's name while it
+  moved is where the sidecar was going. `files: a sidecar another entry shares stayed where it was`: two books of
+  one stem (`Name.pdf` and `Name.txt`) share one sidecar, which stays with the book left. `files: a book's sidecar
+  was left at a hidden temporary name: its own, with a dot before it`: a rename that changed only the case stopped
+  half way; over USB the sidecar is `.New.sdr` beside the book: take the dot away by hand.
+- `files: a folder that holds a mount point stayed where it was`: Delete on a folder that is a mount point or holds
+  one (another file system, or a bind mount, mounted inside it) is refused; Empty trash passes over a mount point
+  inside the trash the same way. Where the mount points cannot be read, only the device checks apply.
 - `files: the trash holds N entries, N files, N KB (read in T ms)`: Files' root or its Trash place read the
   trash's size (once a session, and again after a delete or a restore), a slice at a time; T is the time of the
   slices added up. `files: notebook <id> is back, its notebook.ini did not read`: a restored notebook whose own
@@ -938,7 +993,7 @@ lists acceptance targets and decision rules; synthetic fixtures cannot satisfy t
 6. Tap the clock corner: its clock still toggles. Start a deliberate shape there: it can fire.
 7. Hold a row to clear. Reset restores built-ins and confirms when shapes exist. Cancel a
    recording and try an unwritable gesture file: neither should change live bindings.
-8. Shortcuts > Buttons has seven groups. Try light, invert, rotation lock, theme, language,
+8. Shortcuts > Buttons has nine groups (Selection and Pens, 2.4, last). Try light, invert, rotation lock, theme, language,
    sleep after, sleep screen (all four modes, including KOReader wallpaper) and Whole page
    sideways on keys and on gestures/shapes. Enable shortcuts and Bluetooth controller must
    be learnable by touch, shapes or pen, never keys/pads. Check the toasts for changes with no visible effect.

@@ -1182,6 +1182,8 @@ fn penset_events(p: &mut Probe) {
 // of six, the Custom music sheet's presets and 8-line tab. The C tree keeps the old pickers.)
 // (#361: Polish Gothic's labels line again, from this build: on grid 4's 192 px tiles a selected "Szeroka, bez
 // marginesu" was cut short in its bold, "bez margin...", and now takes its gap, whole.)
+// (#394: every labels line again, from this build: the pickers offer the rules with a margin first, then those
+// without, so the tiles' labels come in another order.)
 // (2.3's redesign, #209, draws some of these screens other than the C build does, and their lines were
 // recorded from this build, in sheets_probe_c.txt and in the two files of reviewed pixels below. Classic's
 // corners are rounder and its sheets have no rule under the title: Classic's Custom music sheets and its

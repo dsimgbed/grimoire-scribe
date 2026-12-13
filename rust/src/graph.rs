@@ -23,7 +23,9 @@
 //! links to the Index would make it a hub pulling the whole map into a hairball.
 //!
 //! The layout is Navi's: a seed of BFS shells around each component's best linked page, then
-//! about 300 Barnes-Hut steps of springs and repulsion, then the components packed side by side.
+//! about 300 Barnes-Hut steps of springs and repulsion, then the components packed side by side (in
+//! the Graph of all notebooks the view arranges the groups for the screen from where they are kept:
+//! graph_groups, and mapview.rs arrange).
 //! Floats come out differently on arm64 and armv7 (fused multiply-adds, libm), so the result is
 //! kept in graph.ini and laid out again only when the graph changed a lot; a new page is placed
 //! beside its neighbours and only its neighbourhood moves, and a new link between two far pages
@@ -1501,6 +1503,53 @@ pub fn graph_islands(g: &GraphModel) -> Vec<GraphIsland> {
         if sums[b].2 > 0 {
             out.push(GraphIsland { book: b as u16, x: (sums[b].0 / sums[b].2 as f64) as f32, y: (sums[b].1 / sums[b].2 as f64) as f32, r: reach[b] });
         }
+    }
+    out
+}
+
+/// A group of the Graph of all notebooks (a component: pages linked together) as placed now, for the view, which
+/// arranges the groups for the screen (mapview.rs, `arrange`): its home notebook (the one most of its pages are in,
+/// ties to the lower id, as the islands have it), how many placed pages it has, the box its placed dots cover (left,
+/// top, right, bottom: centres less and plus radii, world units), and its oldest page there: the lowest page id
+/// among its home notebook's pages in it (u32::MAX for none), what orders a notebook's groups, so a group that
+/// grows keeps its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphGroup {
+    pub book: u16,
+    pub nodes: u32,
+    pub bx: [f32; 4],
+    pub first: u32,
+}
+
+/// The groups of the Graph of all notebooks, by component (GraphNode.comp): empty for one notebook's model, and when
+/// there is no memory for them. One pass over the nodes, after comp_homes' sort of each component's notebooks.
+pub fn graph_groups(g: &GraphModel) -> Vec<GraphGroup> {
+    let mut out = Vec::new();
+    if !graph_is_all(g) {
+        return out;
+    }
+    let Some(cs) = comps_of(g) else { return out };
+    let Some(homes) = comp_homes(g, &cs) else { return out };
+    let nc = cs.hub.len();
+    if out.try_reserve_exact(nc).is_err() {
+        return out;
+    }
+    for c in 0..nc {
+        let mut grp = GraphGroup { book: homes[c], nodes: 0, bx: [f32::MAX, f32::MAX, f32::MIN, f32::MIN], first: u32::MAX };
+        for &v in cs.members(c) {
+            let nd = &g.nodes[v as usize];
+            if nd.book == grp.book {
+                grp.first = grp.first.min(nd.pid);
+            }
+            if nd.placed {
+                grp.nodes += 1;
+                grp.bx = [grp.bx[0].min(nd.x - nd.r), grp.bx[1].min(nd.y - nd.r), grp.bx[2].max(nd.x + nd.r), grp.bx[3].max(nd.y + nd.r)];
+            }
+        }
+        if grp.nodes == 0 {
+            grp.bx = [0.0; 4];
+        }
+        out.push(grp);
     }
     out
 }

@@ -26,7 +26,7 @@ expect files.tiles has l
 tap library files.item.IMG_0001.jpg
 wait 300
 expect files.card is picture
-expect files.card.rows is Use as template|Use as photo|Cancel
+expect files.card.rows is Use as template|Use as photo|Rename|Delete|Select|Cancel
 waitfor files.making is 0
 wait 2500
 shot 01-card-over-the-tiles

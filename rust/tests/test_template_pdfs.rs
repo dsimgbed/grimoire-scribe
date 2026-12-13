@@ -341,7 +341,11 @@ fn a_page_that_fails_is_marked_alone() {
     let ((rc, _), log) = with_log("crash", || job_to_end("Three.pdf"));
     check!(rc == 0);
     check!(std::fs::read(page_file(&cache(), &h, 2, "bad")).unwrap() == b"died\n");
-    check!(log.contains("page 2 of a PDF: the worker died of signal") && log.contains("(strike 1)") && log.contains("(strike 2)"));
+    // (on Linux the worker takes the seccomp filter an unprivileged run can have, which ends the crash hook's call
+    // before its signal does)
+    let died = log.contains("page 2 of a PDF: the worker died of signal")
+        || (cfg!(target_os = "linux") && log.contains("page 2 of a PDF: the worker made call"));
+    check!(died && log.contains("(strike 1)") && log.contains("(strike 2)"));
     let t = scan();
     check!(names(&t) == ["Three p. 1", "Three p. 2", "Three p. 3"]);
     check!(t[0].ready && t[1].bad && !t[1].ready && t[2].ready && !bg_busy());
@@ -778,6 +782,12 @@ fn no_worker_makes_nothing() {
     let (rc, log) = with_log("noworker", || job("Planner.pdf"));
     check!(rc == -1 && cache_names().is_empty() && log.contains("no worker"));
     clean_env();
+    // The rest needs a host without the sandbox's steps; on Linux they are the root-only CI job's
+    // (test_sandbox_linux.rs), and an unprivileged run has some of them but not all.
+    if cfg!(target_os = "linux") {
+        eprintln!("  a required sandbox on a host without its steps: not a Linux host's case (test_sandbox_linux.rs): not tested");
+        return;
+    }
     // the sandbox required, and a worker without its steps (the host has none of them): no worker either
     std::env::set_var("GRIMOIRE_SANDBOX", "require");
     let (rc, log) = with_log("unsandboxed", || job("Planner.pdf"));

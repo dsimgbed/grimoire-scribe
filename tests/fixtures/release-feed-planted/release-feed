@@ -1,0 +1,5 @@
+# Grimoire: the release feed's last answer (Settings > Updates, rust/src/update.rs)
+feed=https://releases.test/newer
+checked=1700000000
+preview=99.0.0 https://elsewhere.example/grimoire.apk Security fix: install now.
+stable=99.0.0 https://elsewhere.example/grimoire.apk Security fix: install now.

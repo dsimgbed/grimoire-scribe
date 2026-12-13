@@ -79,7 +79,7 @@ expect editor.tool is pencil
 expect editor.modal is none
 pentap panel tool-picker
 wait 200
-pentap 1425 878
+pentap editor picker.ink.1
 wait 200
 expect settings.white is 1
 pentap 300 1800
@@ -94,7 +94,7 @@ pentap panel tool-picker
 wait 200
 pentap panel tool-picker
 wait 200
-pentap 951 878
+pentap editor picker.ink.0
 wait 200
 expect settings.white is 0
 expect editor.white_mark is 0

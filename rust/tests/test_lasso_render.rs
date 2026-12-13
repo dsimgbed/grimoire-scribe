@@ -4,7 +4,7 @@
 // - Frozen-copy identity: a copy of render_layers as it was before floors (kept here, below) and the
 //   current one draw random unlayered pages (ink, precise and white erase strokes, every paper) byte for
 //   byte the same: whole, tile-masked and the ink layer only. Dead markers (layer 0, as a 1.0.0-beta
-//   re-save leaves them) change nothing either. The renderer's fingerprint is unchanged.
+//   re-save leaves them) change nothing either. The rows of the renderer's fingerprint page are what that copy draws.
 // - Forced floor path: the same pages with a marker of layer 1 at index 0 and every erase stroke scoped
 //   to it draw the same bytes (the floor at the page start is its paper), so the generalisation itself
 //   is proven, not only bypassed.
@@ -204,32 +204,57 @@ fn unlayered_pages_draw_as_before() {
     check!(same == 200);
 }
 
-// The ink half of the renderer's fingerprint stays what 2.0.0-beta.1's whole fingerprint is: floors retire no kept
-// drawing or preview by it. (2.1.0 sets 2.0.0's and 2.0.1's kept drawings aside by their version instead, store.rs
+// The rows of the ink half's page are what the renderer before floors draws of them: floors retired no kept drawing
+// or preview by it (the hash is of the whole page, which since 2.4 has user layers too, below). (2.1.0 sets 2.0.0's and 2.0.1's kept drawings aside by their version instead, store.rs
 // RENDER_TAG_VERSION, and knows them by its absence: store_retire_page_render. Since 2.3.0 the fingerprint hashes
 // every paper after the ink, so the darker papers of issue #314 retired the kept drawings once:
-// page_render_fingerprint_with.)
+// page_render_fingerprint_with. Since 2.4 its page of ink has a stroke of every tip variant after 2.0.0-beta.1's ten,
+// page.rs page_ink_fingerprint_strokes, so the turned selections' tips of issue #375 retired them once too.)
 fn ink_fingerprint_unchanged() {
-    // (recorded from 2.0.0-beta.1's renderer on this processor family: the fingerprint is the hash of a
-    // fixed page; floors never run on it, which the identity test above already proves)
-    let mut p = page_new(240, 160, PAPER_NARROW);
-    for t in 0..PAGE_TOOLS as i32 {
+    // (the page as page.rs makes it: 2.0.0-beta.1's ten rows, a tool each at its first tip, then a row each for the
+    // other tip variants; floors never run on it, which the identity test above already proves)
+    let strokes = page_ink_fingerprint_strokes();
+    check!(strokes.len() > PAGE_TOOLS as usize && strokes[..PAGE_TOOLS as usize].iter().all(|&(_, tip)| tip == TIP_FIRST));
+    let mut p = page_new(240, 160.max(24 + 14 * strokes.len() as i32), PAPER_NARROW);
+    for (row, &(t, tip)) in strokes.iter().enumerate() {
         let mut prm = ToolParams::default();
-        tool_params_default(ToolKind(t), &mut prm);
-        let mut s = stroke_new(ToolKind(t), &prm, 0x5EED_0000 ^ (t as u32).wrapping_mul(2654435761));
+        tool_params_default(t, &mut prm);
+        let mut s = stroke_new(t, &prm, 0x5EED_0000 ^ (t.0 as u32).wrapping_mul(2654435761) ^ (tip as u32) << 20);
+        s.ext[2] = tip;
         for k in 0..24 {
             let f = k as f32 / 23.0;
-            let pt = PenSample { x: 12.0 + 216.0 * f, y: 10.0 + 14.0 * t as f32 + 6.0 * (f * 9.0).sin(),
+            let pt = PenSample { x: 12.0 + 216.0 * f, y: 10.0 + 14.0 * row as f32 + 6.0 * (f * 9.0).sin(),
                 pressure: 0.2 + 0.7 * f, tilt_x: 30.0 * f - 15.0, tilt_y: 10.0, t_ms: k * 8 };
             stroke_append(&mut s, &pt, 300.0);
+        }
+        // (real ink's rows end with the pen still a third of a second, issue #388)
+        if brush_pools(t, tip) || t == TOOL_SPRAY {
+            let mut last = s.pts[s.pts.len() - 1];
+            for _ in 0..40 {
+                last.t_ms += 8;
+                stroke_append(&mut s, &last, 300.0);
+            }
         }
         page_add(&mut p, s);
     }
     let mut c = canvas(p.w, p.h);
     frozen(&mut c, &p, whole(&p), 300.0, PAGE_LAYER_ALL, None);
-    let fp = c.px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let fnv = |c: &Canvas| c.px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let mut now = canvas(p.w, p.h);
+    page_render(&mut now, &p, whole(&p), 300.0);
+    check!(now.px == c.px);
+    // Since 2.4 the page has two user layers over its rows, the upper one hidden (page.rs page_fingerprint_layers, issue
+    // #408): the hash is this renderer's drawing of the whole page, which the renderer before floors draws otherwise (and
+    // 2.0.0-beta.2 to 2.3, which show the hidden layer: test_layers.rs), so layers retire the kept drawings once too.
+    page_fingerprint_layers(&mut p);
+    let mut layered = canvas(p.w, p.h);
+    page_render(&mut layered, &p, whole(&p), 300.0);
+    let fp = fnv(&layered);
     check!(page_ink_fingerprint() == fp);
     check!(page_render_fingerprint() == page_render_fingerprint_with(fp, &paper_render) && page_render_fingerprint() != fp);
+    let mut flat = canvas(p.w, p.h);
+    frozen(&mut flat, &p, whole(&p), 300.0, PAGE_LAYER_ALL, None);
+    check!(fnv(&flat) != fp && fnv(&c) != fp);
 }
 
 // A marker of layer 1 at index 0 and every erase stroke scoped to it: the floor is the paper, so the

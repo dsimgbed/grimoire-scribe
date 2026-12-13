@@ -290,11 +290,11 @@ for w in "lipc-wait-event -s 0 $EVENTS" "lipc-wait-event -m -s 0 $EVENTS"; do
     check "restore()'s pkill pattern matches '$w'" sh -c 'printf "%s\n" "$2" | grep -qE -- "$1"' sh "$PAT" "$w"
 done
 
-# The size guard (the owner's decision D23, raised by the owner for 2.1.0-beta.2, for 2.2, and on main after 2.2
-# for the Kindle binary, #253): the Kindle binary stays under 14 MB and the zip under 7 MB (the binary is on the
-# Kindle twice: in documents/Grimoire.sh's archive and as app/grimoire). The Zotero bridge fork allows the zip 7.5 MB
-# (raised for the 2.3.1 merge: upstream's 2.3 growth plus the bridge's code put it at 7.09 MB), and 8.5 MB with
-# the binary under 16 MB once Ask came in (its Noto Naskh Arabic font and rustybuzz: 15.08 MB and 7.71 MB).
+# The size guard (the owner's decision D23, raised by the owner for 2.1.0-beta.2, for 2.2, on main after 2.2 for the
+# Kindle binary, #253, and for 2.4, #421, the 2.4 wave having taken the zip to 7.08 MB and the binary to 13.8 MB):
+# the Kindle binary stays under 16 MB and the zip under 8 MB (the binary is on the Kindle twice: in
+# documents/Grimoire.sh's archive and as app/grimoire). The fork allows the zip 8.5 MB (Ask's Noto Naskh Arabic font
+# and rustybuzz, the Zotero, Send, digest, vocab and EPUB code; 7.71 MB at 2.3.1).
 BIN_SIZE=$(wc -c <"$B/app/grimoire" | tr -d ' ')
 ZIP_SIZE=$(wc -c <"$ZIP" | tr -d ' ')
 check "the Kindle binary is under 16 MB ($BIN_SIZE bytes)" [ "$BIN_SIZE" -lt 16000000 ]

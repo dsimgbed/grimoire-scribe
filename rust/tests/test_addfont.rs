@@ -154,8 +154,8 @@ fn probe(b: &Browser, k: &str) -> String {
 fn tap(b: &mut Browser, a: &mut App, name: &str) -> BrowserResult {
     let (x, y) = b.point(name).unwrap_or_else(|| panic!("no {name} to tap"));
     let ev = InEvent { x, y, t_ms: now_ms(), ..Default::default() };
-    b.pointer(a, 0, &ev);
-    b.pointer(a, 2, &ev)
+    b.pointer(a, 0, &ev, true);
+    b.pointer(a, 2, &ev, true)
 }
 
 /// The font pick as the Font sheet's Add a font... opens it, in `folder`, drawn.

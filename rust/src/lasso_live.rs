@@ -83,7 +83,8 @@ impl LassoLive {
     /// The preview of a lasso starting at page point p0 on page p, whose links are `links` (page px).
     pub fn new(p: &Page, links: &[NavLink], dpi: f32, p0: (f32, f32)) -> LassoLive {
         let n = p.strokes.len();
-        let ink: Vec<usize> = (0..n).filter(|&i| stroke_is_ink(&p.strokes[i]) && !p.strokes[i].pts.is_empty()).collect();
+        // (ink and pixel art's white runs: what lasso_enclosed judges)
+        let ink: Vec<usize> = (0..n).filter(|&i| stroke_is_content(&p.strokes[i]) && !p.strokes[i].pts.is_empty()).collect();
         // the grid over the ink's boxes (a point off the page is still on its stroke's box)
         let mut u = RECT_EMPTY;
         for &i in &ink {
@@ -461,7 +462,7 @@ impl LassoLive {
     fn answer_from_table(&mut self, p: &Page, pts: &[(f32, f32)], flips: &mut Vec<usize>) {
         let l = Lasso::new(pts);
         for i in 0..self.tracks.len() {
-            let reach = l.as_ref().is_some_and(|l| stroke_is_ink(&p.strokes[i]) && !p.strokes[i].pts.is_empty() && rect_overlaps(p.strokes[i].bbox, l.bounds));
+            let reach = l.as_ref().is_some_and(|l| stroke_is_content(&p.strokes[i]) && !p.strokes[i].pts.is_empty() && rect_overlaps(p.strokes[i].bbox, l.bounds));
             if reach {
                 self.track(p, i);
             }

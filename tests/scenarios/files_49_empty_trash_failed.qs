@@ -33,5 +33,5 @@ shot 01-not-emptied
 tap library files.row.1
 wait 300
 expect files.card is trashed
-expect files.card.rows is Restore|Cancel
+expect files.card.rows is Restore|Select|Cancel
 quit

@@ -19,7 +19,9 @@ expect editor.panel_rect is 900 220 128 1734
 pentap panel tool-picker
 wait 200
 expect editor.modal is tools
-expect editor.tools_rect is 734 220 1116 768
+# (998 tall with no saved pen since 2.4: the nine pens in three rows and the inks, 768, then the Symmetry row, #401,
+# and the Saved pens header, #397)
+expect editor.tools_rect is 734 220 1116 998
 expect editor.shapes_menu is 0
 expect settings.shapes is 1
 expect settings.shape_hold_ms is 550
@@ -36,7 +38,7 @@ pentap editor picker.pin-mode
 wait 200
 expect editor.pin_mode is 0
 # White: the picker stays, over the panel, which shows the white mark under it
-pentap 1591 878
+pentap editor picker.ink.1
 wait 200
 expect settings.white is 1
 expect editor.modal is tools
@@ -65,7 +67,7 @@ wait 300
 pentap panel tool-picker
 wait 200
 expect editor.modal is tools
-expect editor.tools_rect is 826 126 1116 768
+expect editor.tools_rect is 826 126 1116 998
 pentap 300 1700
 wait 200
 expect editor.modal is none

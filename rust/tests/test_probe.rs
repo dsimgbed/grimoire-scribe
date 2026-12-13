@@ -69,7 +69,8 @@ fn gesture_keys_follow_the_older_ones() {
         .replace("highlighter.size_max_mm=3.0000", "highlighter.size_max_mm=5.6000")
         // 2.1's quick sizes: settings_version 4, the pens' widths on the pen-width series; 2.3's small status bar
         // (#329): settings_version 5; the Ink pen (#350): settings_version 6, the default tool, its pen feel after the
-        // calligraphy pen's
+        // calligraphy pen's; the Spray (2.4, #388): its pen feel after the Ink pen's; the Shader (2.4, #400): its pen
+        // feel after the Spray's
         .replace("settings_version=3", "settings_version=6")
         .replace("current_tool=0\ndraw_tool=0\n", "current_tool=10\ndraw_tool=10\n")
         .replace("calligraphy.smoothing=0.5000\n", concat!(
@@ -77,7 +78,15 @@ fn gesture_keys_follow_the_older_ones() {
             "inkpen.size_min_mm=0.1500\ninkpen.size_max_mm=0.5500\ninkpen.opacity_min=1.0000\ninkpen.opacity_max=1.0000\n",
             "inkpen.pressure_floor=0.0000\ninkpen.pressure_ceiling=1.0000\ninkpen.pressure_gamma=1.3000\n",
             "inkpen.tilt_min_deg=0.0000\ninkpen.tilt_max_deg=90.0000\ninkpen.tilt_size=0.0000\ninkpen.tilt_opacity=0.0000\n",
-            "inkpen.grain=0.0000\ninkpen.smoothing=0.5000\n"))
+            "inkpen.grain=0.0000\ninkpen.smoothing=0.5000\n",
+            "spray.size_min_mm=4.0000\nspray.size_max_mm=8.5000\nspray.opacity_min=0.5500\nspray.opacity_max=1.0000\n",
+            "spray.pressure_floor=0.0000\nspray.pressure_ceiling=1.0000\nspray.pressure_gamma=1.0000\n",
+            "spray.tilt_min_deg=0.0000\nspray.tilt_max_deg=90.0000\nspray.tilt_size=0.0000\nspray.tilt_opacity=0.0000\n",
+            "spray.grain=0.0000\nspray.smoothing=0.3000\n",
+            "shader.size_min_mm=4.0000\nshader.size_max_mm=5.6000\nshader.opacity_min=0.2400\nshader.opacity_max=0.3200\n",
+            "shader.pressure_floor=0.0000\nshader.pressure_ceiling=1.0000\nshader.pressure_gamma=1.0000\n",
+            "shader.tilt_min_deg=40.0000\nshader.tilt_max_deg=75.0000\nshader.tilt_size=0.5000\nshader.tilt_opacity=0.0000\n",
+            "shader.grain=0.0000\nshader.smoothing=0.3000\n"))
         .replace("pencil.size_min_mm=0.1200", "pencil.size_min_mm=0.1300")
         .replace("pencil.size_max_mm=0.3200", "pencil.size_max_mm=0.3500")
         .replace("ballpoint.size_min_mm=0.3000", "ballpoint.size_min_mm=0.3100")
@@ -91,6 +100,12 @@ fn gesture_keys_follow_the_older_ones() {
         .replace("calligraphy.size_min_mm=1.7500", "calligraphy.size_min_mm=2.0000")
         .replace("calligraphy.size_max_mm=1.7500", "calligraphy.size_max_mm=2.0000")
         .replace("highlighter.opacity_min=0.5000", "highlighter.opacity_min=0.2500")
+        // (real ink's marker, issue #388: its solid line since the owner's rulings of 2026-12-08, no grain)
+        .replace("marker.size_min_mm=1.0000", "marker.size_min_mm=0.9000")
+        .replace("marker.size_max_mm=1.0000", "marker.size_max_mm=1.2000")
+        .replace("marker.opacity_min=0.9100", "marker.opacity_min=0.9000")
+        .replace("marker.opacity_max=1.0000", "marker.opacity_max=0.9800")
+        .replace("marker.grain=0.1500", "marker.grain=0.0000")
         .replace("fountain.size_min_mm=0.2800", "fountain.size_min_mm=0.2500")
         .replace("fountain.size_max_mm=0.8000", "fountain.size_max_mm=1.0000")
         .replace("music_layout=1157628049", "music_layout=1124075809"); // (rc.9: treble, bass and tab)

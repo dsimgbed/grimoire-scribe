@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: ink_edges=smooth
+# settings: gray_ink=smooth
+# (Gray ink at Smooth too, 2.4, #418: every stroke as 2.2 drew it)
 # Ink edges at Smooth (2.3, #320; named in settings.ini, Solid being the default since #329): the same ballpoint word
 # as z_ink_edges_2_settle_solid. Its live frames leave the grays of its rim dithered (display.stale over the word),
 # and the pause after writing refreshes them in grays as every version did: one ui refresh, then the panel shows the

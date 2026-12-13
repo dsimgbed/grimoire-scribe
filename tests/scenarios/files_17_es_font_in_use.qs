@@ -19,7 +19,7 @@ tap library files.item.Fonts
 wait 300
 tap library files.item.GrimoireTest-Regular.ttf
 wait 300
-expect files.card.rows is Renombrar|Borrar|Cancelar
+expect files.card.rows is Renombrar|Borrar|Seleccionar|Cancelar
 tap library files.card.trash
 wait 300
 expect toast is Fuente en uso.

@@ -68,7 +68,7 @@ fn paths_are_checked() {
 }
 
 // The zones: the system's folders, dot-entries and *.sdr refused; Grimoire's own refused (PDFs and trash to a
-// pick), its import, templates, photos and fonts writable, the rest read-only; names in any case.
+// pick), its import, templates, photos, fonts and notes writable, the rest read-only; names in any case.
 fn zones_by_name_in_any_case() {
     let (root, g) = tree();
     let st = FsStorage::open(&root, &g).unwrap();
@@ -95,6 +95,9 @@ fn zones_by_name_in_any_case() {
         (b"grimoire/import/Planner", true, FsZone::Writable),
         (b"GRIMOIRE/Fonts", false, FsZone::Writable),
         (b"grimoire/photos", false, FsZone::Writable),
+        // (the text notes New text note makes, #405)
+        (b"grimoire/notes/Note.md", false, FsZone::Writable),
+        (b"grimoire/Notes", true, FsZone::Writable),
     ] {
         let got = st.zone(&sp(p), pick);
         if got != z {

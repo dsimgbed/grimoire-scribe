@@ -2,7 +2,7 @@
 # Pen feel with white ink on (white=1, as the tool picker's ink row sets it) and its Eraser row.
 # A drawing tool's tab has a black swatch on its test pad, and the pen draws white there with the
 # tool's look (penset.pad_white: white went through the swatch); Clear lays it again. The eraser's
-# tab has TEST and a block, and its row, Whole strokes | Precise, sets settings.eraser_mode: with Precise
+# tab has TEST and a block, and its row, Whole strokes | Precise | Area, sets settings.eraser_mode: with Precise
 # the pen's eraser end on the pad takes away only what it touches (of the swatch here, the pad's
 # own lines kept), with Whole strokes it clears the pad (and draws nothing).
 # settings: white=1
@@ -44,10 +44,20 @@ tap 1723 289
 wait 200
 expect penset.pad_white is
 shot 04-eraser-row-whole
-tap 1559 1440
+tap 1299 1440
 wait 200
 expect settings.eraser_mode is 1
 shot 05-eraser-row-precise
+# The row's third choice, Area (2.4): the eraser's loop takes what it goes around; the pad takes whole strokes
+expect penset.ui_at.1639.1440 is eraser.2
+tap 1639 1440
+wait 200
+expect settings.eraser_mode is 2
+expect penset.clash is
+shot 05-eraser-row-area
+tap 1299 1440
+wait 200
+expect settings.eraser_mode is 1
 # Back on the pencil's tab, the precise eraser end through the swatch: it goes there, the pad's
 # lines and the rest of the swatch stay
 tap 130 289
@@ -72,16 +82,21 @@ expect penset.pad_white is 1
 eraser line 1000 600 1060 860 12
 wait 300
 expect penset.pad_white is 0
-# Sideways: the eraser's row, Precise, then Whole strokes
+# Sideways: the eraser's row, Precise, Area, then Whole strokes
 rotate 1
 wait 300
 tap 2312 289
 wait 200
 shot 07-eraser-row-landscape
-expect penset.ui_at.2232.680 is eraser.1
-tap 2232 680
+expect penset.ui_at.2034.680 is eraser.1
+tap 2034 680
 wait 200
 expect settings.eraser_mode is 1
+expect penset.ui_at.2298.680 is eraser.2
+tap 2298 680
+wait 200
+expect settings.eraser_mode is 2
+expect penset.clash is
 expect penset.ui_at.1837.680 is eraser.0
 tap 1837 680
 wait 200

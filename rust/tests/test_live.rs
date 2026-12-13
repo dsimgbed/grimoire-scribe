@@ -183,18 +183,18 @@ fn close(fd: i32) {
 fn a_reconnect_reclaims_an_ended_viewer_without_a_poll_tick() {
     check!(live_start(64, 64) == 0);
     let first = socket_pair();
-    check!(live_take_viewer(first[0]));
+    check!(live_take_viewer(first[0], None));
     close(first[0]);
     check!(skip_head(first[1]));
     let second = socket_pair();
-    check!(live_take_viewer(second[0]));
+    check!(live_take_viewer(second[0], None));
     close(second[0]);
     check!(skip_head(second[1]));
     check!(live_viewers() == 2);
     close(first[1]);
     sleep_ms(100); // let the closed socket end its worker; deliberately no live_poll
     let reconnect = socket_pair();
-    check!(live_take_viewer(reconnect[0]));
+    check!(live_take_viewer(reconnect[0], None));
     close(reconnect[0]);
     // A failed take owns no socket: do not block reading it in the regression's failing case.
     check!(!quiet(reconnect[1], 1000));
@@ -215,7 +215,7 @@ fn a_viewer_sends_the_screen_then_what_changed() {
     check!(live_start(w, h) == 0 && live_on());
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(live_viewers() == 1);
     check!(skip_head(sv[1]));
@@ -273,7 +273,7 @@ fn nothing_is_sent_while_the_pairing_card_is_up() {
     check!(live_start(w, h) == 0);
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut seen = vec![0u8; (w * h) as usize];
@@ -330,7 +330,7 @@ fn the_browser_is_told_when_the_colors_invert() {
     live_push(&c, Rect { x: 0, y: 0, w, h });
     live_set_invert(true); // inverted before the browser came: its first frame says so
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut st = [0u8; 3];
@@ -367,7 +367,7 @@ fn the_browser_is_told_the_front_light_warmth() {
     live_push(&c, Rect { x: 0, y: 0, w, h });
     live_set_warmth(10); // set before the browser came: its first frame says so
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut st = [0u8; 3];
@@ -451,7 +451,7 @@ fn a_viewer_sends_the_pen_after_the_tiles_and_only_its_newest_place() {
     check!(live_start(w, h) == 0);
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut st = [0u8; 3];
@@ -532,7 +532,7 @@ fn the_pen_is_never_sent_asleep_and_a_turn_takes_it_away() {
     live_push(&c, Rect { x: 0, y: 0, w, h });
     live_pen(LIVE_PEN_HOVER, 5.0, 6.0); // in range as the browser comes: told after its first batch
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut pen = [0u32; 3];
@@ -626,7 +626,7 @@ fn next_samples(fd: i32, n: usize, frames: &mut Vec<Vec<u8>>) -> Vec<(u32, [u8; 
 fn fast_samples_arrive_in_order_without_a_present() {
     check!(live_start(300, 200) == 0);
     let sv = socket_pair();
-    check!(live_take_pen_viewer(sv[0]));
+    check!(live_take_pen_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let hello = next_kind(sv[1], LIVE_HELLO);
@@ -706,7 +706,7 @@ fn fast_samples_arrive_in_order_without_a_present() {
 fn a_ring_overrun_is_explicit_and_keeps_the_newest_samples() {
     check!(live_start(300, 200) == 0);
     let sv = socket_pair();
-    check!(live_take_pen_viewer(sv[0]));
+    check!(live_take_pen_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     check!(next_kind(sv[1], LIVE_SAMPLES).is_some());
@@ -746,7 +746,7 @@ fn batch_acknowledges_only_presented_input_even_with_newer_samples() {
     e.k_us = 7001;
     check!(live_sample(&e, &style) == rendered + 1); // pumped ahead, not dispatched to the editor
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let b = next_kind(sv[1], LIVE_BATCH);
@@ -782,11 +782,11 @@ fn a_reset_moves_the_ink_epoch_and_sends_no_tiles() {
     check!(live_start(w, h) == 0);
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let pv = socket_pair();
-    check!(live_take_pen_viewer(pv[0]));
+    check!(live_take_pen_viewer(pv[0], None));
     close(pv[0]);
     check!(skip_head(pv[1]));
     let b = next_kind(pv[1], LIVE_HELLO);
@@ -839,7 +839,7 @@ fn a_pen_viewer_joining_mid_stroke_gets_no_pen_down() {
     let down = InEvent { type_: InType::PenDown, x: 50.0, y: 50.0, pressure: 0.5, k_us: 90_000, ..Default::default() };
     let seq = live_sample(&down, &style);
     let sv = socket_pair();
-    check!(live_take_pen_viewer(sv[0]));
+    check!(live_take_pen_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let mut frames = Vec::new();
@@ -874,7 +874,7 @@ fn a_batch_cut_short_acknowledges_nothing() {
     let s = live_sample(&e, &style);
     live_presented(s, 77);
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let (mut tiles, mut batch, mut paired) = (0, None, false);
@@ -1144,7 +1144,7 @@ fn a_pen_viewer_reads_the_raw_node_itself() {
     live_set_capture(&LiveCapture { ok: true, editor: true, handled: 0, styles: [[style; 4]; 2] });
     live_set_raw_map(Some(&raw_map(&path)));
     let sv = socket_pair();
-    check!(live_take_pen_viewer(sv[0]));
+    check!(live_take_pen_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     check!(next_kind(sv[1], LIVE_HELLO).is_some());
@@ -1174,7 +1174,7 @@ fn a_pen_viewer_reads_the_raw_node_itself() {
     check!(s == id(34000));
     live_presented(s, 9);
     let tv = socket_pair();
-    check!(live_take_viewer(tv[0]));
+    check!(live_take_viewer(tv[0], None));
     close(tv[0]);
     check!(skip_head(tv[1]));
     let b = next_kind(tv[1], LIVE_BATCH);
@@ -1244,7 +1244,7 @@ fn a_layer_comes_with_the_tiles_and_goes() {
     live_push(&c, Rect { x: 0, y: 0, w: 128, h: 128 });
     live_layer(LIVE_LAYER_PANEL, &c, Rect { x: 100, y: 10, w: 20, h: 30 });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     let b = next_kind(sv[1], LIVE_LAYER);
@@ -1383,7 +1383,7 @@ fn the_toast_layer_comes_moves_and_goes_only_while_awake() {
     check!(farthest(&over(&px, &vec![255; (toast.w * toast.h) as usize]), &alone.px) <= 1);
     canvas_free(&mut alone);
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     // The first batch: the tiles, then the layers in the order of their ids, the toast's last and whole.
@@ -1590,7 +1590,7 @@ fn a_wide_redraw_sends_only_the_tiles_that_changed() {
     check!(live_start(w, h) == 0);
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let sv = socket_pair();
-    check!(live_take_viewer(sv[0]));
+    check!(live_take_viewer(sv[0], None));
     close(sv[0]);
     check!(skip_head(sv[1]));
     check!(batch_tiles(sv[1]).is_some_and(|t| !t.is_empty())); // the screen
@@ -1666,10 +1666,10 @@ fn a_slow_browser_gets_the_newest_tiles_and_the_pen_never_waits() {
     check!(live_start(w, h) == 0);
     live_push(&c, Rect { x: 0, y: 0, w, h });
     let tv = tcp_pair(8 * 1024);
-    check!(live_take_viewer(tv[0]));
+    check!(live_take_viewer(tv[0], None));
     close(tv[0]);
     let pv = socket_pair();
-    check!(live_take_pen_viewer(pv[0]));
+    check!(live_take_pen_viewer(pv[0], None));
     close(pv[0]);
     check!(skip_head(tv[1]) && skip_head(pv[1]));
     check!(next_kind(pv[1], LIVE_SAMPLES).is_some()); // (the pen stream's start)

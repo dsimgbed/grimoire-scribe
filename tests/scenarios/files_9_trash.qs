@@ -24,7 +24,7 @@ expect files.order is Other|Trip|beach.jpg
 tap library files.item.beach.jpg
 wait 300
 expect files.card is picture
-expect files.card.rows is Use as template|Rename|Delete|Cancel
+expect files.card.rows is Use as template|Rename|Delete|Select|Cancel
 tap library files.card.trash
 wait 500
 expect files.card is delete
@@ -85,7 +85,7 @@ tap library files.row.1
 wait 300
 expect files.card is trashed
 expect files.card.details has beach.jpg, 3 KB,
-expect files.card.rows is Restore|Cancel
+expect files.card.rows is Restore|Select|Cancel
 shot 04-card
 tap library files.card.restore
 wait 300

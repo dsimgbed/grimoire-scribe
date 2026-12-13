@@ -5,11 +5,14 @@
 # Graph is up. Before, the Library's touch view left zoom_ok off, so touchgest never classed a spread as a
 # zoom: one finger still and the other spreading away on a diagonal was refused as a crooked swipe and the
 # map did not move.
+# (2.4.0, issue #381: the first view of the Graph of all notebooks zooms in no further than 1x, and names every notebook;
+# the spread of 4 takes it to 4x, short of ZOOM_MAX)
 wait 300
 swipe 2 930 900 0 400
 expect library.map is graph
 wait 2500
-expect library.map.zoom is 3.11
+expect library.map.zoom is 1.00
+expect library.map.captions.missing is
 finger 1 down 900 1000
 finger 2 down 1100 1200
 frame 20
@@ -28,9 +31,15 @@ frame 160
 finger 1 move 900 1000
 finger 2 move 1500 1600
 frame 160
+finger 1 move 900 1000
+finger 2 move 1600 1700
+frame 160
+finger 1 move 900 1000
+finger 2 move 1700 1800
+frame 160
 finger 1 up 900 1000
 frame 10
-finger 2 up 1500 1600
+finger 2 up 1700 1800
 frame
 expect library.map is graph
-expect library.map.zoom is 6.00
+expect library.map.zoom is 4.00

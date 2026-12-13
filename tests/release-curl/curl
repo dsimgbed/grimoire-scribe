@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stands in for curl in the scenarios of Settings > Updates on a platform with a release feed (rust/src/update.rs,
+# the release feed; tests/scenarios/u_update_5_feed.qs and the ones after it, whose PATH has this folder first and
+# whose GRIMOIRE_SIM_RELEASE_FEED names https://releases.test/NAME). "curl -q -fsSL -g --proto =https --proto-redir
+# =https --max-redirs 5 https://releases.test/NAME", the one form Grimoire runs (rust/src/widgetpkg.rs, fetch_args),
+# answers with this folder's NAME.json after a short wait, as a download takes one; a query after NAME is not part
+# of it. Nothing leaves the machine. Another form, another host, a NAME of anything but lower-case letters, digits
+# and dashes, or a file that is not here fails with curl's status for a failed request, 22, as an answer of 403 or
+# 404 does.
+[ $# -eq 10 ] || exit 22
+[ "$1" = -q ] && [ "$2" = -fsSL ] && [ "$3" = -g ] || exit 22
+[ "$4" = --proto ] && [ "$5" = =https ] && [ "$6" = --proto-redir ] && [ "$7" = =https ] || exit 22
+[ "$8" = --max-redirs ] && [ "$9" = 5 ] || exit 22
+url="${10}"
+name="${url#https://releases.test/}"
+[ "$name" != "$url" ] || exit 22
+name="${name%%\?*}"
+case "$name" in '' | *[!a-z0-9-]*) exit 22 ;; esac
+f="$(dirname "$0")/$name.json"
+[ -f "$f" ] || exit 22
+sleep 0.3
+exec cat "$f"

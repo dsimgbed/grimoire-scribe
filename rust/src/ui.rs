@@ -116,10 +116,14 @@ pub enum IconKind {
     Wifi = 76,
     Bluetooth = 77,
     Keyboard = 78,
+    /// The Spray tool (2.4, Rust only, issue #388)
+    Spray = 79,
+    /// The Shader tool (2.4, Rust only, issue #400)
+    Shader = 80,
 }
 impl IconKind {
     /// ICON_COUNT
-    pub const COUNT: usize = 79;
+    pub const COUNT: usize = 81;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -324,7 +328,7 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
     k[IconKind::Brightness as usize] = 0xF00DF; // md-brightness_6
     k[IconKind::Invert as usize] = 0xF0301; // md-invert_colors
     k[IconKind::Fountain as usize] = 0xF0D12; // md-fountain_pen (the whole pen)
-    k[IconKind::InkPen as usize] = 0xF0F49; // md-draw
+    k[IconKind::InkPen as usize] = 0xF06D3; // md-feather (a quill: the owner, 2026-12-05, issue #388)
     k[IconKind::Marker as usize] = 0xF0648; // md-grease_pencil
     k[IconKind::Up as usize] = 0xF0143; // md-chevron_up
     k[IconKind::Down as usize] = 0xF0140; // md-chevron_down
@@ -367,12 +371,14 @@ const K_ICON_CP: [u32; IconKind::COUNT] = {
     k[IconKind::Wifi as usize] = 0xF05A9; // md-wifi
     k[IconKind::Bluetooth as usize] = 0xF0339; // md-link_variant (the closest glyph in the subset)
     k[IconKind::Keyboard as usize] = 0xF0570; // md-view_grid (the subset has no keyboard glyph)
+    k[IconKind::Spray as usize] = 0xF0665; // md-spray (a spray can and its mist)
+    k[IconKind::Shader as usize] = 0xF1813; // md-brush_variant (a broad flat brush, for the wash)
     k
 };
 
 /// The icon for a drawing tool (ToolKind value).
 pub fn ui_tool_icon(tool: i32) -> IconKind {
-    const K: [IconKind; 11] = [
+    const K: [IconKind; 13] = [
         IconKind::Pencil,
         IconKind::MechPencil,
         IconKind::Ballpoint,
@@ -384,6 +390,8 @@ pub fn ui_tool_icon(tool: i32) -> IconKind {
         IconKind::Charcoal,
         IconKind::Calligraphy,
         IconKind::InkPen,
+        IconKind::Spray,
+        IconKind::Shader,
     ];
     const _: () = assert!(K.len() == TOOL_COUNT, "an icon for every tool");
     if tool >= 0 && (tool as usize) < K.len() {
@@ -591,6 +599,19 @@ pub fn ui_button_need_w(h: i32, icon: IconKind, label: &str, st: ButtonStyle) ->
     let in_h = h - 2 * ui_px(8.0);
     let ts = if icon != IconKind::None { icon_label_px(in_h) } else { text_label_px(in_h) };
     font_measure(FontFace::Caps, ts, label) + 2 * label_inset(carved(ui_px(90.0), h), st)
+}
+/// The width a button h px tall (and at least 90 px wide) needs to show its label alone whole at the small size, on
+/// the two lines a label too long for its button takes (ui_text): the label on one line, or broken at the space that
+/// leaves the longer line shortest, with the label's insets. For a row that shares its width by what its labels need
+/// (the selection's bar's second row, select.rs), so that a translation that goes on two lines cuts no word.
+pub fn ui_button_two_line_w(h: i32, label: &str, st: ButtonStyle) -> i32 {
+    if label.is_empty() {
+        return 0;
+    }
+    let px = text_label_px(h - 2 * ui_px(8.0)).min(ui_small_size());
+    let m = |t: &str| font_measure(FontFace::Caps, px, t.trim());
+    let best = label.match_indices(' ').map(|(i, _)| m(&label[..i]).max(m(&label[i + 1..]))).fold(m(label), i32::min);
+    best + 2 * label_inset(carved(ui_px(90.0), h), st)
 }
 
 // ---- rows and lists: the one Settings row design ----
@@ -1219,7 +1240,7 @@ pub const TAP_SLOP_MM: f32 = 5.0;
 /// How long a finger (or the nib) is held still on a control before the hold offers that control's choices
 /// (DESIGN.md, One hold): a link's card, the finger lasso and a paste, the toolbar's and the Pages view's +
 /// (the count pad), a tile's card, a Links bar row's card, a Buttons or Gestures row, a package's PRESS (kithost.rs
-/// KitPointer). Every touch hold reads this one constant, so none can drift from the others (rust/tests/test_ui.rs
+/// KitPointer), a saved pen in the tool picker (its Rename and Delete, 2.4). Every touch hold reads this one constant, so none can drift from the others (rust/tests/test_ui.rs
 /// checks the sites). Not a touch hold, so not this: the pen dwell for shapes (a setting), the pen button's 1200
 /// ms, the power key's 4 s and the keyboard's repeat.
 pub const HOLD_MS: u32 = 600;
@@ -1254,6 +1275,66 @@ pub fn press_move(p: &mut Press, x: f32, y: f32) {
 /// never a tap)
 pub fn press_is_tap(p: &Press, r: Rect) -> bool {
     rect_contains(r, p.x0 as i32, p.y0 as i32) && rect_contains(r, p.x as i32, p.y as i32)
+}
+
+/// One finger swiped across a paged list, as a notebook's page reads it (2.4, issue #440: the Library's cards and
+/// Files' rows). The stroke is fingershape.rs's (fs_begin at the landing, fs_add per move, fs_finish at the lift), so
+/// a swipe here passes the notebook's own gates: FS_GATES' swipe_mm10 (30 mm from landing to lift), swipe_ms (within
+/// 600 ms) and swipe_tan_x10000 (within 30 degrees of the axis), after its frame count, size and straightness
+/// checks. A tap, a hold or a slow drag never becomes one. Only a finger arms it: a pen contact, a palm-sized contact
+/// (TOUCH_F_BROAD) and the off-screen cancel (a second finger came, or the pen) end it with nothing. Screens keep one
+/// beside their Press and ask it at every contact event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PageSwipe {
+    fs: FsStroke,
+    on: bool,
+}
+
+impl PageSwipe {
+    /// A contact came down: the swipe starts when `armed` (the screen's list is under it, and swipes act there) and
+    /// the contact is a finger; anything else leaves it off until the next landing.
+    pub fn down(&mut self, ev: &InEvent, dpi: f32, armed: bool) {
+        self.on = armed && ev.type_ == InType::TouchDown;
+        if !self.on {
+            fs_abort(&mut self.fs);
+            return;
+        }
+        let px100 = (dpi / 25.4 * 100.0).round() as i32;
+        fs_begin(&mut self.fs, ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32, in_sample_ms(ev), px100);
+        if ev.value & TOUCH_F_BROAD != 0 {
+            fs_kill(&mut self.fs, FsReason::Broad);
+        }
+    }
+
+    /// A contact moved or lifted: the direction a finger swiped, at its lift, when the stroke was a swipe. A pen
+    /// event or the off-screen cancel ends the stroke with nothing.
+    pub fn track(&mut self, ev: &InEvent) -> Option<FsSwipe> {
+        if !self.on {
+            return None;
+        }
+        if touch_cancelled(ev) || !matches!(ev.type_, InType::TouchMove | InType::TouchUp) {
+            self.cancel();
+            return None;
+        }
+        let t = in_sample_ms(ev);
+        if ev.type_ == InType::TouchMove {
+            fs_add(&mut self.fs, ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32, t, ev.value & TOUCH_F_BROAD != 0);
+            return None;
+        }
+        // (the lift repeats the last move's place, touchgest.rs: like the notebook's, the stroke ends there unadded)
+        self.on = false;
+        let mut sample = FsSample::default();
+        match fs_finish(&mut self.fs, t, FsMode::Runtime, &mut sample) {
+            FsLift::Swipe(dir) => Some(dir),
+            _ => None,
+        }
+    }
+
+    /// The screen under the finger changed (or took the contact for itself): the stroke ends with nothing.
+    pub fn cancel(&mut self) {
+        self.on = false;
+        fs_abort(&mut self.fs);
+    }
 }
 
 /// Hit regions registered while drawing; screens dispatch taps through them.
@@ -1330,7 +1411,9 @@ mod tests {
         assert_eq!(ui_tool_icon(3), IconKind::Eraser);
         assert_eq!(ui_tool_icon(9), IconKind::Calligraphy);
         assert_eq!(ui_tool_icon(10), IconKind::InkPen);
-        assert_eq!(ui_tool_icon(11), IconKind::Pencil);
+        assert_eq!(ui_tool_icon(11), IconKind::Spray);
+        assert_eq!(ui_tool_icon(12), IconKind::Shader);
+        assert_eq!(ui_tool_icon(13), IconKind::Pencil);
         assert_eq!(ui_tool_icon(-1), IconKind::Pencil);
         assert_eq!(K_ICON_CP[IconKind::None as usize], 0);
         assert!(K_ICON_CP[1..].iter().all(|&cp| cp != 0));

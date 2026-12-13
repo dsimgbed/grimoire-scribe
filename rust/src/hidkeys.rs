@@ -49,9 +49,18 @@ fn set(bytes: &mut [u8], code: i32, value: bool) {
 fn power(code: i32) -> bool {
     code == 116 || code == 142 || code == 143
 }
-/// BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOOL_FINGER, BTN_TOUCH or ABS_MT_POSITION_X.
+/// ABS_MT_POSITION_X as a touch panel has it. Older Linux (the Scribe runs 4.9) numbers the values of a
+/// HID device's vendor-defined usages, which it has no meaning for, from ABS_MISC up, each one the code
+/// after the last taken: a keyboard with a vendor report of 64 values takes every code from ABS_MISC to
+/// ABS_MAX, the multitouch ones among them, and reads as a touch panel. That numbering takes ABS_MISC + 1
+/// first, a code no driver gives (0x29..0x2d have no name): with it, the multitouch codes are that
+/// numbering's, not a panel's.
+pub fn hidkeys_mt_position(axes: &[u8]) -> bool {
+    bit(axes, 53) && !bit(axes, 0x29)
+}
+/// BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOOL_FINGER, BTN_TOUCH or a touch panel's ABS_MT_POSITION_X.
 fn digitizer(keys: &[u8], axes: &[u8]) -> bool {
-    bit(keys, 320) || bit(keys, 321) || bit(keys, 325) || bit(keys, 330) || bit(axes, 53)
+    bit(keys, 320) || bit(keys, 321) || bit(keys, 325) || bit(keys, 330) || hidkeys_mt_position(axes)
 }
 pub fn hidkeys_kind(keys: &[u8; HID_KEY_BYTES], axes: &[u8; HID_ABS_BYTES]) -> HidKind {
     // Reject pen/touch interfaces before inspecting their buttons. An accelerometer's ABS_X/Y

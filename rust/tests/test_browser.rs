@@ -456,7 +456,7 @@ fn covers_leaving_takes_the_queued_previews_back() {
 fn covers_reads_a_tile_that_comes_back_from_the_cache_in_slices() {
     use grimoire::bgwork_previews::*;
     let root = covers_tree("back", 21);
-    std::fs::write(format!("{root}/documents/Many/notes.txt"), b"no preview").unwrap();
+    std::fs::write(format!("{root}/documents/Many/notes.bin"), b"no preview").unwrap();
     let st = FsStorage::open(&root, &format!("{root}/grimoire")).unwrap();
     let file = |i: usize| {
         let p = sp(&format!("documents/Many/p{i:02}.png"));
@@ -513,8 +513,8 @@ fn covers_reads_a_tile_that_comes_back_from_the_cache_in_slices() {
     let mut chip = |b: &mut Browser, name: &str| {
         let (x, y) = b.point(name).unwrap_or_else(|| panic!("{name}"));
         let ev = InEvent { x, y, t_ms: now_ms(), ..Default::default() };
-        b.pointer(&mut a, 0, &ev);
-        b.pointer(&mut a, 2, &ev);
+        b.pointer(&mut a, 0, &ev, true);
+        b.pointer(&mut a, 2, &ev, true);
         b.list_now();
         covers_settle(b);
     };
@@ -532,8 +532,8 @@ fn covers_reads_a_tile_that_comes_back_from_the_cache_in_slices() {
     assert_eq!((files_probe(&b, "row.1").as_str(), made, files_probe(&b, "asked").as_str()), ("p00.png", 21, "21"));
     chip(&mut b, "show");
     assert_eq!(files_probe(&b, "rows"), "22");
-    // (the text file sorts first: its tile is its icon, the pictures' are their previews)
-    assert_eq!((files_probe(&b, "row.1").as_str(), files_probe(&b, "covers").as_str()), ("notes.txt", "ipppppppp"));
+    // (the other file sorts first: its tile is its icon, the pictures' are their previews)
+    assert_eq!((files_probe(&b, "row.1").as_str(), files_probe(&b, "covers").as_str()), ("notes.bin", "ipppppppp"));
     chip(&mut b, "show");
     assert_eq!(files_probe(&b, "rows"), "21");
     assert_eq!((files_probe(&b, "covers").as_str(), cache_infos(&root)), ("ppppppppp", made));
@@ -644,8 +644,8 @@ fn covers_tiles_under_a_card_and_under_a_press_come_right() {
     let at = |b: &Browser, name: &str| b.point(&format!("item.{name}")).unwrap_or_else(|| panic!("{name}"));
     let tap = |b: &mut Browser, a: &mut App, x: f32, y: f32| {
         let ev = InEvent { x, y, t_ms: now_ms(), ..Default::default() };
-        b.pointer(a, 0, &ev);
-        b.pointer(a, 2, &ev);
+        b.pointer(a, 0, &ev, true);
+        b.pointer(a, 2, &ev, true);
     };
     let (x, y) = at(&b, "p00.png");
     tap(&mut b, &mut a, x, y);
@@ -674,7 +674,9 @@ fn covers_tiles_under_a_card_and_under_a_press_come_right() {
     b.tick(&mut a, t + 10_000);
     assert!(rect_is_empty(a.dirty) && b.tiles_due(t + 20_000).is_none());
     b.close();
-    // a press on a tile whose preview lands under it, then a slide off: the tile is plain when the finger lifts
+    // a press on a tile whose preview lands under it, then a slide off: the tile is plain when the finger lifts. (The
+    // pressed look a row or tile keeps under a redraw is shown with a host that has no swipe, `false`: the Library's
+    // Files swipes its rows, and there a tile shows no look at all, issue #469, as the end of this test checks.)
     let _root = covers_tree("press", 3);
     std::env::set_var("GRIMOIRE_BG_DELAY_MS", "200");
     let mut b = covers_open();
@@ -686,7 +688,7 @@ fn covers_tiles_under_a_card_and_under_a_press_come_right() {
     // (a pixel of the tile beside its preview's box: white, and black while the tile is pressed)
     let beside = |a: &App| a.screen.px[(y as i32 * a.screen.stride + x as i32 - 250) as usize];
     assert_eq!(beside(&a), 255);
-    b.pointer(&mut a, 0, &InEvent { x, y, t_ms: now_ms(), ..Default::default() });
+    b.pointer(&mut a, 0, &InEvent { x, y, t_ms: now_ms(), ..Default::default() }, false);
     assert_eq!(beside(&a), 0, "pressed");
     // (the app's clock held at the press: no hold opens the card, and the tiles are drawn when their set is complete)
     let t = now_ms();
@@ -701,10 +703,16 @@ fn covers_tiles_under_a_card_and_under_a_press_come_right() {
     assert_eq!(files_probe(&b, "card"), "");
     assert_eq!(beside(&a), 0, "the tile drawn again under the press keeps its pressed look");
     // the finger slides off and lifts over nothing: no tap, and the tile is plain
-    b.pointer(&mut a, 1, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() });
-    b.pointer(&mut a, 2, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() });
+    b.pointer(&mut a, 1, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() }, false);
+    b.pointer(&mut a, 2, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() }, false);
     assert_eq!(files_probe(&b, "card"), "");
     assert_eq!(beside(&a), 255, "not left inverted");
+    // where the host swipes across the tiles (the Library's Files, issue #469): no look at the press, none at the lift
+    b.pointer(&mut a, 0, &InEvent { x, y, t_ms: now_ms(), ..Default::default() }, true);
+    assert_eq!(beside(&a), 255, "a tile shows no pressed look where a swipe can start");
+    b.pointer(&mut a, 1, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() }, true);
+    b.pointer(&mut a, 2, &InEvent { x: 5.0, y: 5.0, t_ms: now_ms(), ..Default::default() }, true);
+    assert_eq!((files_probe(&b, "card").as_str(), beside(&a)), ("", 255));
     std::env::remove_var("GRIMOIRE_BG_DELAY_MS");
     b.close();
     canvas_free(&mut a.screen);
@@ -723,8 +731,8 @@ fn covers_a_card_closed_by_its_copy_refreshes_the_tiles_under_it() {
     let at = |b: &Browser, name: &str| b.point(name).unwrap_or_else(|| panic!("{name}"));
     let tap = |b: &mut Browser, a: &mut App, x: f32, y: f32| {
         let ev = InEvent { x, y, t_ms: now_ms(), ..Default::default() };
-        b.pointer(a, 0, &ev);
-        b.pointer(a, 2, &ev)
+        b.pointer(a, 0, &ev, true);
+        b.pointer(a, 2, &ev, true)
     };
     for refused in [false, true] {
         // (each round makes its previews again, held back so that they land under the card)
@@ -739,7 +747,7 @@ fn covers_a_card_closed_by_its_copy_refreshes_the_tiles_under_it() {
         let (x, y) = at(&b, "item.p00.png");
         tap(&mut b, &mut a, x, y);
         assert_eq!(files_probe(&b, "card"), "picture");
-        assert_eq!(files_probe(&b, "card.rows"), "Use as template|Use as photo|Cancel");
+        assert_eq!(files_probe(&b, "card.rows"), "Use as template|Use as photo|Rename|Delete|Select|Cancel");
         app_flush(&mut a);
         let real0 = grimoire::util::real_now_ms();
         let mut t = 10_000u32;

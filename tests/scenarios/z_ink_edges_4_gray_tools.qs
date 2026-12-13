@@ -1,5 +1,8 @@
 # settings: status_mode=1
 # settings: ink_edges=solid
+# settings: gray_ink=smooth
+# (Gray ink at Smooth, 2.4, #418: the other tools in grays, as Ink edges leaves them; at Dots they are dots,
+# tests/scenarios/z_gray_ink_1_dots_settle.qs)
 # Ink edges at Solid (2.3, #320) leaves the other tools as they were: a pencil line and a highlight stay gray while they
 # are drawn and settle in grays after (the pause sends a refresh: editor.settles_sent), and a highlight and a pencil
 # line across a solid ballpoint word leave every black pixel of it black (display.dark over the word, the same before

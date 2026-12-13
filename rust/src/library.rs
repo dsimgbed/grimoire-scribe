@@ -70,6 +70,9 @@ enum Modal {
     /// Settings > Pen > Ink edges (2.3, #320, Rust only; a number of its own, beside Darker lines'): Smooth or Solid, as
     /// the eraser's list
     InkEdges = 386,
+    /// Settings > Pen > Gray ink (2.4, #418, Rust only; a number of its own, beside Ink edges'): Smooth or Dots, as Ink
+    /// edges' list
+    GrayInk = 387,
     /// The home's All apps page (2.3, issue #209, Rust only; numbered past the C's sheets as Exit's)
     Apps = 301,
     /// The home's + slide-up (2.3, issue #209): New notebook, New folder, Import over Wi-Fi
@@ -282,6 +285,18 @@ const H_DARKER_BACK: i32 = 252;
 const H_SET_INK: i32 = 320;
 const H_INK_PICK: i32 = 321;
 const H_INK_BACK: i32 = 322;
+// Settings > Pen's Gray ink row (2.4, #418), its list's choices (arg: GrayInk's index, 0 Smooth, 1 Dots) and its
+// Back. (Numbered at the issue's number, as Ink edges'.)
+const H_SET_GRAY: i32 = 418;
+const H_GRAY_PICK: i32 = 419;
+const H_GRAY_BACK: i32 = 420;
+/// New notebook's Landscape: the notebook's pages wider than tall (issue #357)
+const H_NEW_LANDSCAPE: i32 = 323;
+/// Settings' Link to Napture row (2.4): keeps the server up for a paired computer (link.rs).
+const H_SET_LINK: i32 = 324;
+/// Its two rows (2.4): Pair a computer (the card) and Paired computers (the list), both linkui.rs's sheets.
+const H_SET_LINK_PAIR: i32 = 325;
+const H_SET_LINK_PEERS: i32 = 326;
 // Settings > General's Import Kindle notebooks (2.3, issue #196): copies the Kindle's own notebooks from
 // .notebooks/ into import/ and queues them (bgwork_template.rs).
 const H_SET_KINDLE: i32 = 283;
@@ -348,6 +363,17 @@ struct Item {
     /// notebooks inside (folders)
     count: i32,
     has_children: bool,
+}
+
+/// A release feed's Grimoire button as it was drawn (draw_updates; H_UPD_NOW acts on it).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum UpdButton {
+    #[default]
+    None,
+    /// Open, with the drawn release's page
+    Open(String),
+    /// Check or Retry: ask the feed now
+    Ask,
 }
 
 /// The screen's state (library.c's, which app.h keeps opaque): library_init makes it, in a.lib.
@@ -562,6 +588,13 @@ pub struct LibraryState {
     wifi: WifiSheet,
     /// The Wi-Fi submenu was opened from Share's bottom button: Back or X returns to Share.
     share_wifi_return: bool,
+    /// What's new or About, or a tile (Files, Share, the Package Store, an installed app), was opened from the All apps
+    /// page (2.4, the owner on 2.4.0-beta.1: "Apps --> About ... Press back from this menu and -- it instantly takes
+    /// you "back" to the SETTINGS menu when the previous menu was actually the apps menu"; and "yes apps tiles should
+    /// return to apps"): its Back (the button, Esc, the device's Back) returns to that page; an X or a close button
+    /// still closes everything. Opened any other way (the home row, Settings > System, a shortcut or a gesture, the
+    /// first start), Back goes where it went before. Every way in sets or clears it; a Back takes it.
+    apps_return: bool,
     // The Updates sheet: its check (UPD_*), the newest version it found, why it failed, and the
     // page of package updates it shows.
     upd: i32,
@@ -570,6 +603,14 @@ pub struct LibraryState {
     /// at most 15 bytes
     upd_why: String,
     upd_pkg_page: i32,
+    /// A release feed's card (update.rs): the QR code it drew last (its symbol, quiet zone included), else
+    /// empty; and whether the system refused to open the release's page since Updates was opened (the
+    /// card then shows the address and its code in place of Open, until the page is opened again).
+    upd_qr: Rect,
+    upd_link_failed: bool,
+    /// What a release feed's Grimoire button said when the page was last drawn: a tap does that, whatever
+    /// moved since (the branch, by the Update channel action).
+    upd_button: UpdButton,
     modal: Modal,
     kbp: KbPurpose,
     kb: Keyboard,
@@ -580,16 +621,24 @@ pub struct LibraryState {
     /// item index for MORE / MOVE / DELETE
     target: i32,
     new_paper: PaperKind,
+    /// New notebook's Landscape is on: the notebook is made with its pages wider than tall
+    /// (store_create_oriented); off again each time the sheet opens, as the paper goes back to its first
+    new_landscape: bool,
     new_name: FixedStr<STORE_NAME_LEN>,
     #[allow(dead_code)] // (the C keeps it and reads it nowhere)
     move_page: i32,
 
     hits: HitList,
     press: Press,
-    /// The hit the finger went down on (the C's pressed, which points at its pressed_copy).
+    /// The hit the finger went down on (the C's pressed, which points at its pressed_copy), shown pressed until the
+    /// lift unless it is a card's cover (press_shows).
     pressed: Option<Hit>,
     /// when the finger went down on it (a Buttons row held HOLD_MS: forget_row)
     pressed_at: u32,
+    /// A finger swiped across the cards, and across Files' rows (2.4, issue #440: library_swipe, files_swipe), each
+    /// started by its own landing.
+    swipe: PageSwipe,
+    files_swipe: PageSwipe,
     /// The Graph as a place of its own (2.0.0-beta.2, the owner's ruling of 2026-11-03): opened from the
     /// Library (two fingers down, the index-map key) on every notebook, with no notebook
     /// open. Its notebooks' browser (past the caps); what it keeps while a notebook it opened is in front; and whether
@@ -598,6 +647,8 @@ pub struct LibraryState {
     map_picker: NotebookPicker,
     map_keep: Option<MapKeep>,
     map_return: bool,
+    /// Back from a text note Files opened (#405): Files again at this folder as the Library enters (None: the root)
+    text_return: Option<Option<StoragePath>>,
     /// Home (2.2, issue #160; home.rs). The main menu has not been used yet in this run: while that is so it
     /// opens at home as it comes in front (library_enter), and the first contact, gesture or action on it ends
     /// that. A home inside Files that waited as Grimoire started: for What's new (open over the Library at the
@@ -731,6 +782,13 @@ fn hair_rule_y() -> i32 {
 /// The foot rule's top: placed from the + button, so 40 px of paper stay between the rule and the button.
 fn foot_rule_y(aw: i32, ah: i32) -> i32 {
     fab_rect(aw, ah).y - ui_px(40.0) - gui_title_rule_h()
+}
+/// Where the cards are, from screen edge to screen edge between the light rule and the foot rule: a finger that lands
+/// here may swipe the page (library_swipe, 2.4, issue #440); one on the header, the app row, the chips, the pager or
+/// the + button never does.
+fn cards_area(aw: i32, ah: i32) -> Rect {
+    let top = hair_rule_y();
+    Rect::new(0, top, aw, foot_rule_y(aw, ah) - top)
 }
 fn card_label_h() -> i32 {
     ui_px(150.0)
@@ -1262,6 +1320,22 @@ fn folder_icon_def(name: &str) -> &'static FolderIcon {
 /// as the folder glyph of Files and the menus is.
 fn draw_folder_art(c: &mut Canvas, name: &str, r: Rect) {
     (folder_icon_def(name).art)(c, r);
+}
+
+/// A folder's icon for a paired computer (link.rs/httpd.rs): the card's white paper with the icon the
+/// Kindle's folder-looks.ini names, centered in its square of three fifths of the width, as the card
+/// draws a folder with no picture. None when the canvas cannot be made.
+pub fn folder_icon_canvas(icon: &str, w: i32, h: i32) -> Option<Canvas> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut c = Canvas::default();
+    if canvas_init(&mut c, w, h) != 0 {
+        return None;
+    }
+    let side = (w * 3 / 5).min(h);
+    draw_folder_art(&mut c, icon, Rect { x: (w - side) / 2, y: (h - side) / 2, w: side, h: side });
+    Some(c)
 }
 
 // The folder icons' rules (#331, #339), in units of the 24-unit box. A silhouette is centered in the box and spans 18
@@ -2974,18 +3048,21 @@ fn draw_new(a: &mut App) {
             k.0 as i32,
         );
     }
-    // Under the tiles: the name with Rename at its right, the folder under them. Beside the tiles: the name, Rename
-    // under it, then the folder, down the column's left edge, the name and the folder on two lines where one does not
-    // hold them.
-    let (name_r, rn, in_y, in_w) = match side {
+    // Under the tiles: the name with Rename at its right, the folder under them with Landscape at its right. Beside
+    // the tiles: the name, Rename under it, then the folder and Landscape under it, down the column's left edge, the
+    // name and the folder on two lines where one does not hold them.
+    let (name_r, rn, in_y, in_w, land) = match side {
         None => {
             let y = ty + g.rows * g.cell_h + ui_px(20.0);
             let rn = Rect::new(in_.x + in_.w - ui_px(300.0), y, ui_px(300.0), ui_px(120.0));
-            (Rect::new(in_.x, y, in_.w - ui_px(330.0), ui_px(120.0)), rn, y + ui_px(140.0), in_.w)
+            let land = Rect::new(rn.x, y + ui_px(140.0), rn.w, rn.h);
+            (Rect::new(in_.x, y, in_.w - ui_px(330.0), ui_px(120.0)), rn, y + ui_px(140.0), in_.w - ui_px(330.0), land)
         }
         Some(sd) => {
             let rn = Rect::new(sd.x, sd.y + ui_px(140.0), ui_px(300.0), ui_px(120.0));
-            (Rect::new(sd.x, sd.y, sd.w, ui_px(120.0)), rn, rn.y + ui_px(140.0), sd.w)
+            let in_y = rn.y + ui_px(140.0);
+            let land = Rect::new(sd.x, in_y + ui_px(140.0), rn.w, rn.h);
+            (Rect::new(sd.x, sd.y, sd.w, ui_px(120.0)), rn, in_y, sd.w, land)
         }
     };
     let in_x = name_r.x;
@@ -3029,6 +3106,19 @@ fn draw_new(a: &mut App) {
             60,
         );
     }
+    // Landscape (issue #357): the notebook's pages wider than tall, its long side across; selected while it is on, as
+    // More layouts... is while a template is chosen. A notebook keeps the size it was made with (FORMAT.md, Page size).
+    // It is Rename's size where there is room, else as tall as leaves 20 px above the buttons' row (the 420 px under
+    // the tiles hold the name, the folder and the buttons, sideways at 1860 x 2480 about 100 px for it).
+    let land_bottom = match side {
+        None => in_.y + in_.h - ui_px(140.0) - ui_px(20.0),
+        Some(sd) => sd.y + sd.h,
+    };
+    let land = Rect::new(land.x, land.y, land.w, land.h.min(land_bottom - land.y).max(ui_px(80.0)));
+    // TRANSLATORS: New notebook's button (268 px at 29 px, as Rename's): selected, the new notebook's pages are wider
+    // than tall, for writing with the Kindle held sideways (a board for Live view, say); unselected they are upright.
+    ui_button(c, land, IconKind::None, tr("Landscape"), if s.new_landscape { ButtonStyle::Selected } else { ButtonStyle::Plain });
+    hits_add(&mut s.hits, land, H_NEW_LANDSCAPE, 0);
     // The four buttons along the bottom, 380 px each. Where the row has not that room (upright at 1404 x 1872, #361:
     // Create was drawn under From a file...) they share it, as the record card's four do, every label at the size the
     // one that needs it most takes in them (ui_button's smaller size, then two lines of it).
@@ -4559,6 +4649,15 @@ fn bt_send(s: &mut LibraryState) {
     if !bt_request(&path) {
         return;
     }
+    if what == ASK_PAIR {
+        // (Which kind of address was asked for: the helper connects to a BLE device by it, and a public one
+        // asked for without its "/P" is never answered.)
+        qlog!(
+            "bluetooth: pairing (%s, %s address)",
+            if path.ends_with("classic") { "classic" } else { "ble" },
+            if s.pair_addr.as_str().ends_with("/P") { "public" } else { "random" }
+        );
+    }
     s.bt_asked = what;
     s.bt_next = ASK_NONE;
 }
@@ -4632,6 +4731,7 @@ pub fn library_bt(a: &mut App, event: BtEvent, reply: &BtReply) {
                 bt_ask(s, ASK_PAIR_STATUS, 1000);
             } else {
                 s.pairing = false;
+                qlog!("bluetooth: pairing not started (%s)", if r.error.is_empty() { "no answer" } else { r.error.as_str() });
                 app_toast(a, tr("Couldn't pair controller"), 3000);
             }
         }
@@ -4640,6 +4740,13 @@ pub fn library_bt(a: &mut App, event: BtEvent, reply: &BtReply) {
                 bt_ask(s, ASK_PAIR_STATUS, 1000);
             } else {
                 s.pairing = false;
+                if ok && !r.pairing {
+                    qlog!("bluetooth: paired");
+                } else if ok {
+                    qlog!("bluetooth: pairing gave up (no result in %d s)", (PAIR_MS / 1000) as i32);
+                } else {
+                    qlog!("bluetooth: pairing failed (%s)", if r.error.is_empty() { "no answer" } else { r.error.as_str() });
+                }
                 // TRANSLATORS: toasts as pairing a controller ends (Settings > Pair > Pair a controller).
                 app_toast(
                     a,
@@ -4704,7 +4811,67 @@ fn upd_poll(a: &mut App) {
     } else {
         UPD_FAILED
     };
-    if s.modal == Modal::Updates {
+    upd_sync_feed(a);
+    if lib(a).modal == Modal::Updates {
+        redraw(a, RefreshMode::Ui);
+    }
+}
+
+// A release feed's answer holds both branches: the version the page goes by is the newest of the branch
+// the switch is on now, also when it moved while the fetch ran, or by the Update channel action while the
+// page is open; none when that release's page is not one of the feed's (update_release). Before the card
+// is drawn, when the answer comes, and in the "update" probe; a tap acts on the button as it was drawn
+// (upd_feed_button). (KPM's check is of one branch: left as it is.)
+fn upd_sync_feed(a: &mut App) {
+    if lib(a).upd != UPD_DONE || update_feed().is_none() {
+        return;
+    }
+    let preview = upd_preview(a);
+    lib(a).upd_latest = update_release(preview).map(|r| r.version).unwrap_or_default();
+}
+
+// A release feed's check that started with its answer at hand (update_open: one under a day old), or
+// that asks nothing (the Wi-Fi is off), is taken at once, so the page never shows Checking for it.
+// (KPM's child is left to the tick, as ever.)
+fn upd_poll_feed(a: &mut App) {
+    if update_feed().is_some() {
+        upd_poll(a);
+    }
+}
+
+// A release feed's Grimoire button, as it was drawn: Open hands the drawn release's page to the system
+// (one of the feed's own release pages, asked again here); Check and Retry ask the feed now.
+fn upd_feed_button(a: &mut App) {
+    match lib(a).upd_button.clone() {
+        UpdButton::Open(page) => {
+            if !update_page_allowed(&page) {
+                qlog!("update: Open has no page of the feed's to hand on");
+            } else if sys_open_link(&page) {
+                qlog!("update: the system opens %s", &page);
+                return;
+            } else {
+                qlog!("update: the system did not open %s: the card shows its address and code", &page);
+                lib(a).upd_link_failed = true;
+            }
+            redraw(a, RefreshMode::Ui);
+        }
+        UpdButton::Ask => {
+            if update_check(upd_preview(a)) {
+                lib(a).upd = UPD_CHECKING;
+                upd_poll_feed(a);
+            }
+            redraw(a, RefreshMode::Ui);
+        }
+        UpdButton::None => {}
+    }
+}
+
+/// The Update channel action moved the branch (app.rs) while a release feed's Updates page may be open:
+/// the page is drawn again at once, with the branch's newest from the answer at hand (it holds both), so
+/// its button says what a tap does. KPM's page is left as it was.
+pub fn updates_branch_moved(a: &mut App) {
+    let shown = a.scr == ScreenId::Library || library_settings_active(a);
+    if shown && a.lib.as_ref().is_some_and(|s| s.modal == Modal::Updates) && update_feed().is_some() {
         redraw(a, RefreshMode::Ui);
     }
 }
@@ -4779,10 +4946,78 @@ fn draw_package_update_row(c: &mut Canvas, store: &PackageStoreUi, r: Rect, u: &
     br
 }
 
+/// Settings > Updates' Grimoire card when the platform's release feed offers a newer version (update.rs,
+/// the release feed): the version, the first lines of its notes, and the way to get it. Where the system
+/// opens links (`opens`), Open hands it the release's page; elsewhere the card shows the page's address
+/// and its QR code, for a phone's camera. Drawn from top's y across its width; returns its height, the
+/// code's symbol (empty without one) and Open's rect.
+fn draw_release_card(c: &mut Canvas, top: Rect, r: &Release, opens: bool) -> (i32, Rect, Option<Rect>) {
+    // (Open and the address with its code are only ever for one of the feed's own release pages, asked
+    // again here: without one, the card has the version and the notes alone)
+    let shown = update_page_allowed(&r.page);
+    let opens = opens && shown;
+    let pad = ui_px(24.0);
+    let isz = ui_px(96.0);
+    // (the KPM card's height: the icon, the title and Open sit as they do there)
+    let base_h = ui_px(154.0);
+    let small = ui_small_size();
+    let lh = (font_ascent(FontFace::Regular, small) + font_descent(FontFace::Regular, small)).max(1);
+    let (bw, bh) = (ui_px(250.0), ui_px(76.0));
+    let side = ui_px(380.0);
+    let tx = top.x + pad + isz + ui_px(20.0);
+    let tw = (top.x + top.w - pad - if opens { bw } else { side } - ui_px(18.0) - tx).max(0);
+    let detail_h = ui_px(48.0);
+    // (the notes as the font draws them: a character no face has is a box, a control nothing)
+    let mut notes = String::new();
+    font_drawable_copy(&r.notes, &mut notes, RELEASE_NOTES_MAX + 1);
+    let notes_n = if notes.is_empty() { 0 } else { font_wrap_lines(FontFace::Regular, small, &notes, tw, None).clamp(1, 3) };
+    let notes_y = top.y + ui_px(66.0) + detail_h;
+    let addr_y = notes_y + notes_n * lh + ui_px(8.0);
+    let qr = shown && !opens;
+    let addr_n = if qr { font_wrap_lines(FontFace::Regular, small, &r.page, tw, None).clamp(1, 2) } else { 0 };
+    // (without Open: the address, and below it the words that say what the code is for)
+    let scan = tr("Scan with a phone's camera");
+    let scan_y = addr_y + addr_n * lh + ui_px(8.0);
+    let scan_n = if qr { font_wrap_lines(FontFace::Regular, small, scan, tw, None).clamp(1, 2) } else { 0 };
+    let text_bottom = if qr { scan_y + scan_n * lh } else { notes_y + notes_n * lh };
+    let mut h = (text_bottom + pad - top.y).max(base_h);
+    if qr {
+        h = h.max(side + 2 * pad);
+    }
+    let card = Rect::new(top.x, top.y, top.w, h);
+    ui_card(c, card, ButtonStyle::Plain);
+    let icon_r = Rect::new(card.x + pad, card.y + (base_h - isz) / 2, isz, isz);
+    ui_frame(c, icon_r, gui_radius(), 255, true, 0);
+    ui_frame(c, icon_r, gui_radius(), 0, false, ui_px(2.0));
+    ui_icon(c, IconKind::Castle, rect_inflate(icon_r, -ui_px(16.0)), 0);
+    font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(tx, card.y + ui_px(20.0), tw, ui_px(42.0)), tr("Grimoire"), 0);
+    let mut line = String::new();
+    // TRANSLATORS: Settings > Updates, where the system has no updater: a newer version is out (%s, as
+    // "2.4.0"), with its notes below and Open (its page in the browser) or its address and QR code.
+    csnprintf!(&mut line, 300, tr("Grimoire %s is available."), &r.version);
+    ui_text(c, FontFace::Regular, small, small, Rect::new(tx, card.y + ui_px(66.0), tw, detail_h), &line, 1, false, 0);
+    if notes_n > 0 {
+        font_draw_wrapped_name(c, FontFace::Regular, small, Rect::new(tx, notes_y, tw, notes_n * lh), &notes, notes_n, 90);
+    }
+    if opens {
+        let br = Rect::new(card.x + card.w - pad - bw, card.y + (base_h - bh) / 2, bw, bh);
+        gui_button(c, br, IconKind::Download, tr("Open"), ButtonStyle::Primary);
+        return (h, RECT_EMPTY, Some(br));
+    }
+    if !qr {
+        return (h, RECT_EMPTY, None);
+    }
+    font_draw_wrapped_name(c, FontFace::Regular, small, Rect::new(tx, addr_y, tw, addr_n * lh), &r.page, addr_n, 0);
+    ui_text(c, FontFace::Regular, small, small, Rect::new(tx, scan_y, tw, scan_n * lh), scan, scan_n, false, 90);
+    let sym = crate::qr::ui_qr(c, Rect::new(card.x + card.w - pad - side, card.y + pad, side, side), &r.page, false);
+    (h, sym, None)
+}
+
 /// Settings > Updates, in the shape of a system updater: Grimoire under System Updates (with the
 /// Update branch below it), then one row per package the Store has a newer version of. Both checks
 /// start as the page opens; the Store catalog is cached, so the package list survives offline.
 fn draw_updates(a: &mut App) {
+    upd_sync_feed(a);
     let (aw, ah) = (a.w, a.h);
     let preview = upd_preview(a);
     let App { screen: c, lib, store, .. } = a;
@@ -4797,68 +5032,92 @@ fn draw_updates(a: &mut App) {
     let pkg_head_h = ui_px(54.0);
     let status_h = ui_px(72.0);
     let pad = ui_px(24.0);
-    let avail = update_available();
+    // (KPM's updater, or the platform's release feed: update.rs)
+    let feed = update_feed().is_some();
+    let avail = update_available() || feed;
     let newer = upd_newer(s);
     let (upd, latest, why) = (s.upd, s.upd_latest.clone(), s.upd_why.clone());
+    s.upd_qr = RECT_EMPTY;
+    s.upd_button = UpdButton::None;
 
     // ---- System Updates ----
     let mut y = in_.y;
     font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(in_.x, y, in_.w, section_h), tr("System Updates"), 0);
     y += section_h;
-    let sys_h = ui_px(154.0);
-    let sys_r = Rect::new(in_.x, y, in_.w, sys_h);
-    ui_card(c, sys_r, ButtonStyle::Plain);
-    let isz = ui_px(96.0);
-    let icon_r = Rect::new(sys_r.x + pad, sys_r.y + (sys_h - isz) / 2, isz, isz);
-    ui_frame(c, icon_r, gui_radius(), 255, true, 0);
-    ui_frame(c, icon_r, gui_radius(), 0, false, ui_px(2.0));
-    ui_icon(c, IconKind::Castle, rect_inflate(icon_r, -ui_px(16.0)), 0);
-    let bw = ui_px(250.0);
-    let bh = ui_px(76.0);
-    let br = Rect::new(sys_r.x + sys_r.w - pad - bw, sys_r.y + (sys_h - bh) / 2, bw, bh);
-    let mut detail = String::new();
-    let mut action = "";
-    let mut action_icon = IconKind::Update;
-    let mut action_style = ButtonStyle::Plain;
-    if !avail || (upd == UPD_FAILED && why == "no-kpm") {
-        detail = tr("System updates use KPM, which isn't installed.").to_string();
-    } else if upd == UPD_CHECKING {
-        detail = tr("Checking for system updates...").to_string();
-        action = tr("Checking...");
-        action_style = ButtonStyle::Disabled;
-    } else if upd == UPD_DONE && newer {
-        // TRANSLATORS: Settings > Updates, the system update's version change (%s is the version
-        // installed, %s the one the update branch offers). No arrow: Atkinson Hyperlegible Next and
-        // Noto Sans have none, and every character of a text must be in every face (test_i18n).
-        csnprintf!(&mut detail, 300, tr("Version %s to %s"), GRIMOIRE_VERSION, &latest);
-        action = tr("Update");
-        action_icon = IconKind::Download;
-        action_style = ButtonStyle::Primary;
-    } else if upd == UPD_DONE {
-        // TRANSLATORS: Settings > Updates, when the system update branch has nothing newer (%s is
-        // the Grimoire version in use).
-        csnprintf!(&mut detail, 300, tr("Grimoire %s is up to date."), GRIMOIRE_VERSION);
-    } else if upd == UPD_FAILED && why == "network" {
-        detail = tr("Couldn't check for system updates. Is Wi-Fi on?").to_string();
-        action = tr("Retry");
-    } else if upd == UPD_FAILED {
-        detail = tr("Couldn't check for system updates.").to_string();
-        action = tr("Retry");
-    } else {
-        detail = tr("System update not checked yet.").to_string();
-        action = tr("Check");
-    }
-    let tx = icon_r.x + icon_r.w + ui_px(20.0);
-    let tw = (br.x - ui_px(18.0) - tx).max(0);
-    font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(tx, sys_r.y + ui_px(20.0), tw, ui_px(42.0)), tr("Grimoire"), 0);
-    ui_text(c, FontFace::Regular, ui_small_size(), ui_small_size(), Rect::new(tx, sys_r.y + ui_px(66.0), tw, sys_h - ui_px(80.0)), &detail, 2, false, 90);
-    if !action.is_empty() {
-        gui_button(c, br, action_icon, action, action_style);
-        if action_style != ButtonStyle::Disabled {
-            hits_add(&mut s.hits, br, H_UPD_NOW, 0);
+    let release = if feed && upd == UPD_DONE && newer { update_release(preview) } else { None };
+    if let Some(r) = release {
+        let opens = sys_opens_links() && !s.upd_link_failed;
+        let (h, qr, open) = draw_release_card(c, Rect::new(in_.x, y, in_.w, 0), &r, opens);
+        s.upd_qr = qr;
+        if let Some(b) = open {
+            hits_add(&mut s.hits, b, H_UPD_NOW, 0);
+            s.upd_button = UpdButton::Open(r.page.clone());
         }
+        y += h + gap;
+    } else {
+        let sys_h = ui_px(154.0);
+        let sys_r = Rect::new(in_.x, y, in_.w, sys_h);
+        ui_card(c, sys_r, ButtonStyle::Plain);
+        let isz = ui_px(96.0);
+        let icon_r = Rect::new(sys_r.x + pad, sys_r.y + (sys_h - isz) / 2, isz, isz);
+        ui_frame(c, icon_r, gui_radius(), 255, true, 0);
+        ui_frame(c, icon_r, gui_radius(), 0, false, ui_px(2.0));
+        ui_icon(c, IconKind::Castle, rect_inflate(icon_r, -ui_px(16.0)), 0);
+        let bw = ui_px(250.0);
+        let bh = ui_px(76.0);
+        let br = Rect::new(sys_r.x + sys_r.w - pad - bw, sys_r.y + (sys_h - bh) / 2, bw, bh);
+        let mut detail = String::new();
+        let mut action = "";
+        let mut action_icon = IconKind::Update;
+        let mut action_style = ButtonStyle::Plain;
+        if !avail || (upd == UPD_FAILED && why == "no-kpm") {
+            detail = tr("System updates use KPM, which isn't installed.").to_string();
+        } else if upd == UPD_CHECKING {
+            detail = tr("Checking for system updates...").to_string();
+            action = tr("Checking...");
+            action_style = ButtonStyle::Disabled;
+        } else if upd == UPD_DONE && newer {
+            // TRANSLATORS: Settings > Updates, the system update's version change (%s is the version
+            // installed, %s the one the update branch offers). No arrow: Atkinson Hyperlegible Next and
+            // Noto Sans have none, and every character of a text must be in every face (test_i18n).
+            csnprintf!(&mut detail, 300, tr("Version %s to %s"), GRIMOIRE_VERSION, &latest);
+            action = tr("Update");
+            action_icon = IconKind::Download;
+            action_style = ButtonStyle::Primary;
+        } else if upd == UPD_DONE {
+            // TRANSLATORS: Settings > Updates, when the system update branch has nothing newer (%s is
+            // the Grimoire version in use).
+            csnprintf!(&mut detail, 300, tr("Grimoire %s is up to date."), GRIMOIRE_VERSION);
+            if feed {
+                // (a release feed's answer may be up to a day old: Check asks it now)
+                action = tr("Check");
+            }
+        } else if upd == UPD_FAILED && why == "network" {
+            detail = tr("Couldn't check for system updates. Is Wi-Fi on?").to_string();
+            action = tr("Retry");
+        } else if upd == UPD_FAILED {
+            detail = tr("Couldn't check for system updates.").to_string();
+            action = tr("Retry");
+        } else {
+            detail = tr("System update not checked yet.").to_string();
+            action = tr("Check");
+        }
+        let tx = icon_r.x + icon_r.w + ui_px(20.0);
+        let tw = (br.x - ui_px(18.0) - tx).max(0);
+        font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(tx, sys_r.y + ui_px(20.0), tw, ui_px(42.0)), tr("Grimoire"), 0);
+        ui_text(c, FontFace::Regular, ui_small_size(), ui_small_size(), Rect::new(tx, sys_r.y + ui_px(66.0), tw, sys_h - ui_px(80.0)), &detail, 2, false, 90);
+        if !action.is_empty() {
+            gui_button(c, br, action_icon, action, action_style);
+            if action_style != ButtonStyle::Disabled {
+                hits_add(&mut s.hits, br, H_UPD_NOW, 0);
+                // (a release feed's card here says Check or Retry: a tap asks the feed)
+                if feed {
+                    s.upd_button = UpdButton::Ask;
+                }
+            }
+        }
+        y = sys_r.y + sys_h + gap;
     }
-    y = sys_r.y + sys_h + gap;
 
     // ---- Update branch ----
     let row = Rect::new(in_.x, y, in_.w, branch_h);
@@ -6790,6 +7049,12 @@ fn settings_cat_of(id: settingsmenu::SettingId) -> i32 {
     settingsmenu::CATEGORIES.iter().position(|c| c.items.iter().any(|it| it.id == id)).unwrap_or(0) as i32
 }
 
+/// Whether Settings shows a row: its platform keeps what it does, and the link's rows only where the link can keep
+/// its keys (link::link_available).
+fn settings_item_shown(it: &settingsmenu::Item, classic: bool, services: Services) -> bool {
+    it.show.visible(classic, services) && (!matches!(it.show, settingsmenu::Show::Link) || crate::link::link_available() || cfg!(test))
+}
+
 /// Maps a settings row to the hit id its action already handles: adding a row in settingsmenu.rs
 /// is one line here (and its handler in act if it is new) and the page layout picks it up.
 fn setting_hit(id: settingsmenu::SettingId) -> i32 {
@@ -6819,6 +7084,10 @@ fn setting_hit(id: settingsmenu::SettingId) -> i32 {
         AboutDevice => H_SET_DEVICE,
         DarkerLines => H_SET_DARKER,
         InkEdges => H_SET_INK,
+        GrayInk => H_SET_GRAY,
+        Link => H_SET_LINK,
+        LinkPair => H_SET_LINK_PAIR,
+        LinkPeers => H_SET_LINK_PEERS,
     }
 }
 
@@ -6900,7 +7169,7 @@ fn draw_settings(a: &mut App) {
     let shown: Vec<&settingsmenu::Item> = cat
         .items
         .iter()
-        .filter(|it| it.show.visible(classic, services))
+        .filter(|it| settings_item_shown(it, classic, services))
         .collect();
     let list_area = Rect::new(content_x, list_top, content_w, content_bottom - list_top - ui_px(20.0));
     let list = ui_row_page(list_area, shown.len(), s.settings_rows_page, gui_row_h(), gui_row_min_h());
@@ -6971,7 +7240,7 @@ fn draw_settings(a: &mut App) {
                     &mut label_buf,
                     160,
                     tr("Eraser: %s"),
-                    tr(settingsmenu::ERASER_NAMES[clampi(settings.eraser_mode, 0, 1) as usize])
+                    tr(settingsmenu::ERASER_NAMES[clampi(settings.eraser_mode, 0, 2) as usize])
                 );
                 &label_buf
             }
@@ -6999,6 +7268,35 @@ fn draw_settings(a: &mut App) {
                     c_(settingsmenu::INK_EDGES_CTX, settingsmenu::INK_EDGES_NAMES[clampi(settings.ink_edges, 0, 1) as usize])
                 );
                 &label_buf
+            }
+            settingsmenu::Label::GrayInk => {
+                label_buf.clear();
+                csnprintf!(
+                    &mut label_buf,
+                    160,
+                    // TRANSLATORS: Settings' Pen category row that opens the Gray ink choices, with the one in use
+                    // ("Gray ink: Dots"): how the pencils and the other gray strokes are drawn on the screen. About
+                    // 1000 px at 44 px with the longest choice.
+                    tr("Gray ink: %s"),
+                    c_(settingsmenu::GRAY_INK_CTX, settingsmenu::GRAY_INK_NAMES[clampi(settings.gray_ink, 0, 1) as usize])
+                );
+                &label_buf
+            }
+            settingsmenu::Label::Link => {
+                if crate::link::old_pairings_dropped() {
+                    label_buf.clear();
+                    // TRANSLATORS: Settings' General category row with a switch (Link to Napture; Napture is a desktop
+                    // app, its name is not translated), once after the update that changed how computers pair: each
+                    // computer paired before has to pair again. Goes once the row or Pair a computer is used. About
+                    // 1100 px at 44 px.
+                    csnprintf!(&mut label_buf, 200, "%s", tr("Link to Napture: pair computers again"));
+                    &label_buf
+                } else {
+                    // TRANSLATORS: Settings' General category row with a switch: keeps the share server up for the
+                    // computers paired through Napture (a desktop app; the name is not translated), without the Share
+                    // screen.
+                    tr("Link to Napture")
+                }
             }
             settingsmenu::Label::Mirror => {
                 label_buf.clear();
@@ -7507,6 +7805,8 @@ pub(crate) fn library_app_used(a: &mut App, app: i32) {
 /// rest installed app packages. What's new and About are the All apps page's links at the foot, not
 /// app tiles.
 fn home_app(a: &mut App, app: i32) {
+    // (a tile of the All apps page, not the home row's: its Back comes back to the page, apps_return)
+    let from_apps = lib(a).modal == Modal::Apps;
     if app >= H_APP_PKG_BASE {
         let i = (app - H_APP_PKG_BASE) as usize;
         let Some(it) = crate::apppkg::app_package_list().get(i).cloned() else { return };
@@ -7514,17 +7814,20 @@ fn home_app(a: &mut App, app: i32) {
         if settings_package_app_used(&mut a.settings, &it.id) {
             settings_save(&a.settings);
         }
-        crate::apphost::apphost_launch(a, &it.id);
+        let launched = crate::apphost::apphost_launch(a, &it.id);
+        lib(a).apps_return = from_apps && launched;
         return;
     }
     match app {
         0 => {
             lib(a).modal = Modal::None;
             files_open_place(a);
+            lib(a).apps_return = from_apps && files_shown(a);
         }
         1 => {
             lib(a).modal = Modal::None;
             share_open(a);
+            lib(a).apps_return = from_apps;
         }
         APP_ZOTERO => {
             // The bridge's Zotero library browser, a modal of its own over the Library (as the Package Store).
@@ -7540,17 +7843,21 @@ fn home_app(a: &mut App, app: i32) {
             library_app_used(a, 3);
             lib(a).modal = Modal::Store;
             crate::packagestore::store_open(a);
+            lib(a).apps_return = from_apps;
             crate::library::store_redraw(a);
         }
         6 => {
             lib(a).modal = Modal::None;
             about_open(lib(a));
+            lib(a).apps_return = true;
             open_modal(a, Modal::About);
         }
         7 => {
-            // The About page of Settings' System category, directly; its Back returns there.
+            // The About page of Settings' System category, directly: its Back returns to the All apps page (apps_return),
+            // its X closes it as Settings' does.
             let s = lib(a);
             s.modal = Modal::None;
+            s.apps_return = true;
             s.settings_cat = settings_cat_of(settingsmenu::SettingId::AboutDevice);
             s.settings_cat_shown = -1;
             s.settings_rows_page = 0;
@@ -7757,7 +8064,7 @@ fn draw_modal(a: &mut App) {
                     if !d.name.is_empty() {
                         d.name.as_str()
                     } else {
-                        d.address.as_str()
+                        btapi_address_digits(d.address.as_str())
                     }
                 );
                 let chosen = s.pairing && d.address == s.pair_addr;
@@ -7783,7 +8090,7 @@ fn draw_modal(a: &mut App) {
                     if !p.name.is_empty() {
                         p.name.as_str()
                     } else {
-                        p.address.as_str()
+                        btapi_address_digits(p.address.as_str())
                     }
                 );
                 rows.push(menu_row(
@@ -8343,7 +8650,7 @@ fn draw_modal(a: &mut App) {
             draw_pick_sheet(a, tr("Pen button"), &rows, H_SIDE_PICK, H_SIDE_BACK);
         }
         Modal::EraserMode => {
-            let cur = clampi(a.settings.eraser_mode, 0, 1);
+            let cur = clampi(a.settings.eraser_mode, 0, 2);
             let rows: Vec<(String, i32, bool)> = settingsmenu::ERASER_LABELS
                 .iter()
                 .enumerate()
@@ -8374,6 +8681,17 @@ fn draw_modal(a: &mut App) {
                 .collect();
             // TRANSLATORS: the title of the list of how the pens' strokes are drawn (Settings > Pen): Smooth or Solid.
             draw_pick_sheet(a, tr("Ink edges"), &rows, H_INK_PICK, H_INK_BACK);
+        }
+        Modal::GrayInk => {
+            let cur = clampi(a.settings.gray_ink, 0, 1);
+            let rows: Vec<(String, i32, bool)> = settingsmenu::GRAY_INK_LABELS
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (tr(label).to_string(), i as i32, i as i32 == cur))
+                .collect();
+            // TRANSLATORS: the title of the list of how the pencils and the other gray strokes are drawn (Settings >
+            // Pen): Smooth or Dots.
+            draw_pick_sheet(a, tr("Gray ink"), &rows, H_GRAY_PICK, H_GRAY_BACK);
         }
         Modal::DeviceInfo => draw_device(a),
         Modal::LinkQr => draw_link(a),
@@ -8554,7 +8872,7 @@ fn draw_front(a: &mut App) {
 /// The device's name for About: the Kindle's own model (its device tree, else /proc/usid's model
 /// code, its first 6 characters: never the serial number), or the platform's device name, or this
 /// computer's.
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     // (the reads are here for the Kindle build and are type-checked by every build; a computer has
     // neither file)
     if cfg!(feature = "kindle") {
@@ -8761,6 +9079,16 @@ fn about_open(s: &mut LibraryState) {
     s.about_area = RECT_EMPTY;
 }
 
+/// What's new's Back (Esc, the device's Back): the All apps page when it was opened from there (apps_return), else closed
+/// as its X closes it (home after the first start's, close_modal).
+fn about_back(a: &mut App) {
+    if std::mem::take(&mut lib(a).apps_return) {
+        open_modal(a, Modal::Apps);
+    } else {
+        close_modal(a);
+    }
+}
+
 /// What's new after a step on it (another version, a page, Esc): the screen drawn again. The sidebar
 /// and reader together fill it, so there is no smaller place to refresh.
 fn about_step(a: &mut App) {
@@ -8806,6 +9134,7 @@ fn close_modal(a: &mut App) {
 /// The X on any Settings page, or on a screen Settings opened: the whole of Settings closes, back
 /// to the Library—or to the editor it was opened over. Back still goes one step back.
 fn close_settings(a: &mut App, mode: RefreshMode) {
+    lib(a).apps_return = false;
     if lib(a).modal == Modal::Updates {
         crate::packagestore::updates_close(a);
     }
@@ -8878,6 +9207,7 @@ fn settings_sheet(m: Modal) -> bool {
             | Modal::EraserMode
             | Modal::DarkerLines
             | Modal::InkEdges
+            | Modal::GrayInk
             | Modal::DeviceInfo
             | Modal::LinkQr
             | Modal::Updates
@@ -8947,10 +9277,11 @@ fn start_on_template(nb: &mut NotebookInfo, path: &str) -> bool {
 fn create_notebook(a: &mut App) {
     let mut nb = Box::<NotebookInfo>::default();
     let s = lib(a);
-    if store_create(
+    if store_create_oriented(
         s.new_name.as_str(),
         s.cur_folder.as_str(),
         s.new_paper,
+        s.new_landscape,
         &mut nb,
     ) == 0
     {
@@ -9288,6 +9619,7 @@ fn act(a: &mut App, h: &Hit) {
             s.new_name = new_name;
             s.new_name_typed = false;
             s.new_paper = PAPER_NARROW_NM;
+            s.new_landscape = false;
             s.new_tpl.clear();
             s.new_tpl_page = None;
             canvas_free(&mut s.tpl_prev);
@@ -9384,7 +9716,10 @@ fn act(a: &mut App, h: &Hit) {
             a.running = false;
         }
         H_EXIT_NO => close_modal(a),
-        H_ABOUT_CLOSE => close_modal(a),
+        H_ABOUT_CLOSE => {
+            lib(a).apps_return = false;
+            close_modal(a);
+        }
         H_ABOUT_PREV | H_ABOUT_NEXT => {
             // (the reader's neighbour, when there is one: a greyed arrow does nothing)
             let s = lib(a);
@@ -9484,6 +9819,11 @@ fn act(a: &mut App, h: &Hit) {
             );
         }
         H_NEW_CREATE => create_notebook(a),
+        H_NEW_LANDSCAPE => {
+            let s = lib(a);
+            s.new_landscape = !s.new_landscape;
+            redraw(a, RefreshMode::Ui);
+        }
         H_NEW_FILE => files_open(a),
         H_CANCEL => close_modal(a),
         H_SETTINGS_CLOSE => close_settings(a, RefreshMode::Ui),
@@ -9636,13 +9976,16 @@ fn act(a: &mut App, h: &Hit) {
         }
         H_UPDATES => {
             // Opening the page starts both checks: KPM for Grimoire (one already under way finishes
-            // first), and the Store catalog for package updates.
+            // first), or the platform's release feed, and the Store catalog for package updates.
             lib(a).upd_pkg_page = 0;
+            // (a refused Open of an earlier visit is forgotten: the system may have a browser again)
+            lib(a).upd_link_failed = false;
             crate::packagestore::updates_open(a);
             if lib(a).upd != UPD_CHECKING {
                 lib(a).upd = UPD_IDLE;
-                if update_check(upd_preview(a)) {
+                if update_open(upd_preview(a)) {
                     lib(a).upd = UPD_CHECKING;
+                    upd_poll_feed(a);
                 }
             }
             open_modal(a, Modal::Updates);
@@ -9652,16 +9995,21 @@ fn act(a: &mut App, h: &Hit) {
             a.settings.updates = if preview { 2 } else { 1 };
             settings_save(&a.settings);
             // What the last check found was the other branch's: ask this one now (a check already
-            // under way is left to finish).
+            // under way is left to finish; a release feed's answer under a day old has both).
             if !update_checking() {
                 lib(a).upd = UPD_IDLE;
-                if update_check(preview) {
+                if update_open(preview) {
                     lib(a).upd = UPD_CHECKING;
+                    upd_poll_feed(a);
                 }
             }
             redraw(a, RefreshMode::Ui);
         }
         H_UPD_NOW => {
+            if update_feed().is_some() {
+                upd_feed_button(a);
+                return;
+            }
             if upd_newer(lib(a)) {
                 if update_request(upd_preview(a)) != 0 {
                     // TRANSLATORS: a toast: the update could not be asked for (the storage is full, say).
@@ -9803,6 +10151,23 @@ fn act(a: &mut App, h: &Hit) {
             settings_save(&a.settings);
             redraw(a, RefreshMode::Full);
         }
+        // Link to Napture: the server stays up for paired computers while the row is on (app.rs's link_tick does the
+        // work). Off ends every session, the pairing card and any question at once; the pairings stay.
+        H_SET_LINK => {
+            a.settings.link_on = !a.settings.link_on;
+            settings_save(&a.settings);
+            crate::linkui::repair_note_seen(a);
+            if !a.settings.link_on {
+                crate::link::link_set_enabled(false);
+                crate::linkui::link_off(a);
+                crate::linkfind::set_enabled(false, a.settings.http_port);
+            }
+            redraw(a, RefreshMode::Full);
+        }
+        // Pair a computer and Paired computers: sheets of the app's over Settings (linkui.rs). Paired computers opens
+        // with the link off too, so a computer can be forgotten without turning the link on.
+        H_SET_LINK_PAIR => crate::linkui::card_open(a),
+        H_SET_LINK_PEERS => crate::linkui::peers_open(a),
         H_SET_DISPLAY => {
             let mut dm = std::mem::take(&mut lib(a).dm);
             dispmenu_open(&mut dm, a);
@@ -9849,10 +10214,10 @@ fn act(a: &mut App, h: &Hit) {
             lib(a).modal = Modal::Settings;
             redraw(a, RefreshMode::Ui);
         }
-        // What the eraser does: whole strokes, or precise (settings.ini eraser_mode).
+        // What the eraser does: whole strokes, precise, or Area (settings.ini eraser_mode).
         H_SET_ERASER => open_modal(a, Modal::EraserMode),
         H_ERASER_PICK => {
-            let pick = clampi(h.arg, 0, 1);
+            let pick = clampi(h.arg, 0, 2);
             if a.settings.eraser_mode != pick {
                 a.settings.eraser_mode = pick;
                 settings_save(&a.settings);
@@ -9901,13 +10266,34 @@ fn act(a: &mut App, h: &Hit) {
             lib(a).modal = Modal::Settings;
             redraw(a, RefreshMode::Ui);
         }
+        // Gray ink (settings.ini gray_ink, 2.4, #418): as Ink edges, for the gray strokes.
+        H_SET_GRAY => open_modal(a, Modal::GrayInk),
+        H_GRAY_PICK => {
+            let pick = clampi(h.arg, 0, 1);
+            if a.settings.gray_ink != pick {
+                a.settings.gray_ink = pick;
+                settings_save(&a.settings);
+                gray_ink_set(GrayInk::from_index(pick));
+                let _ = page_render_fingerprint_screen();
+                crate::editor::editor_ink_edges_changed(a);
+            }
+            lib(a).modal = Modal::Settings;
+            redraw(a, RefreshMode::Ui);
+        }
+        H_GRAY_BACK => {
+            lib(a).modal = Modal::Settings;
+            redraw(a, RefreshMode::Ui);
+        }
         // About: what this Kindle is, the storage used, and its links (their QR pages back to About).
         H_SET_DEVICE => {
             lib(a).device_links_page = 0;
+            lib(a).apps_return = false;
             open_modal(a, Modal::DeviceInfo);
         },
+        // (back to Settings > System, or to the All apps page it was opened from: apps_return)
         H_DEVICE_BACK => {
-            lib(a).modal = Modal::Settings;
+            let s = lib(a);
+            s.modal = if std::mem::take(&mut s.apps_return) { Modal::Apps } else { Modal::Settings };
             redraw(a, RefreshMode::Ui);
         }
         H_LINK => {
@@ -10483,6 +10869,19 @@ fn with_files<R>(a: &mut App, f: impl FnOnce(&mut Browser, &mut App) -> R) -> R 
     r
 }
 
+/// Files is about to be left (each of the host's ways out of it): a batch on the items selected still at work goes
+/// on for a second at most and stops, and ends with the App's part (2.4, issue #481: `Browser::batch_leave`: its
+/// staying notice gone, home where it is now, its toast). True when it put a notebook back (the Library is read
+/// again where it is shown next).
+fn files_batch_leave(a: &mut App) -> bool {
+    if !a.lib.as_deref().is_some_and(|s| s.files.batch_running()) {
+        return false;
+    }
+    let r = with_files(a, |b, a| b.batch_leave(a));
+    lib(a).files.done = None;
+    matches!(r, BrowserResult::NotebookBack(_))
+}
+
 /// What the browser is handed of the settings for Files.
 fn files_prefs(a: &App) -> FilesPrefs {
     FilesPrefs { card: a.settings.files_card, sort: a.settings.files_sort, show: a.settings.files_show }
@@ -10516,6 +10915,7 @@ fn files_open_font(a: &mut App) {
 /// Files, the place (2.2): from the Files card, its menu's Open, and the `files` action (whether or not the card is
 /// in the Library), over the Library as it is.
 fn files_open_place(a: &mut App) {
+    lib(a).apps_return = false; // (the All apps page's tile sets it again: home_app)
     library_app_used(a, 0);
     let ok = files_place(a);
     files_opened(a, ok);
@@ -10550,17 +10950,21 @@ fn files_opened(a: &mut App, ok: bool) {
 }
 
 /// The picker closed: back to New notebook's sheet (a cancel) or the Library (an import started). Files (place
-/// mode) always goes back to the Library.
+/// mode) goes back to the Library, or on its Back to the All apps page it was opened from (apps_return).
 fn files_close(a: &mut App, to_library: bool) {
     let s = lib(a);
+    let to_apps = s.files.mode == BrowseMode::Place && std::mem::take(&mut s.apps_return) && !to_library;
     let to_library = to_library || s.files.mode == BrowseMode::Place;
+    files_batch_leave(a);
+    let s = lib(a);
     s.files.close();
     if to_library {
-        s.modal = Modal::None;
+        s.modal = if to_apps { Modal::Apps } else { Modal::None };
     }
     app_notice_clear(a, NoticeKey::Loading);
     app_notice_clear(a, NoticeKey::Previews);
     app_notice_clear(a, NoticeKey::Trash);
+    app_notice_clear(a, NoticeKey::Batch);
     if to_library {
         reload(a);
     }
@@ -10671,6 +11075,24 @@ fn files_result(a: &mut App, r: BrowserResult) {
             redraw(a, RefreshMode::Ui);
             app_toast_dismiss(a);
         }
+        // A text file's tap or its card's Open (#405): read through the walk, opened as a text note; Files closes as
+        // the Library leaves, and its Back opens Files again at this folder (library_files_return)
+        BrowserResult::OpenText(p, writable) => {
+            let folder = lib(a).files.folder();
+            match lib(a).files.read_text(&p, crate::textedit::TEXT_MAX) {
+                Some((path, bytes)) => {
+                    crate::textnote::textnote_open(a, &path, folder, &bytes, writable, false);
+                }
+                // TRANSLATORS: a toast when a text file tapped in Files could not be read (gone since it was listed, or a
+                // link). One line of about 1000 px at 44 px.
+                None => app_toast(a, tr("Couldn't open file."), 3000),
+            }
+        }
+        // Files' New text note (#405): an empty note made in grimoire/notes and opened; its Back comes to Files in
+        // that folder, the new note listed
+        BrowserResult::NewText(notes) => {
+            crate::textnote::textnote_new(a, notes);
+        }
         BrowserResult::LookAgain => {
             import_scan(a.dpi);
             with_files(a, |b, a| {
@@ -10696,7 +11118,10 @@ fn files_event(a: &mut App, ev: &InEvent) {
     if ph < 0 {
         return;
     }
-    let r = with_files(a, |b, a| b.pointer(a, ph, ev));
+    if files_swipe(a, ph, ev) {
+        return;
+    }
+    let r = with_files(a, |b, a| b.pointer(a, ph, ev, true));
     files_result(a, r);
 }
 
@@ -10705,6 +11130,11 @@ fn files_event(a: &mut App, ev: &InEvent) {
 /// top; a home folder that no longer opens (gone over USB while it was shown) is left upward as any folder that is
 /// gone (`Browser::at_home_root`). Always taken.
 fn files_back(a: &mut App) -> bool {
+    // (opened from the All apps page, Back at the home goes back there, not to Exit Grimoire?)
+    if lib(a).files.at_home_root() && lib(a).apps_return {
+        files_close(a, false);
+        return true;
+    }
     if lib(a).files.at_home_root() {
         lib(a).exit_no = false;
         open_modal(a, Modal::Exit);
@@ -10718,6 +11148,11 @@ fn files_back(a: &mut App) -> bool {
 
 fn files_tick(a: &mut App, now: u32) {
     with_files(a, |b, a| b.tick(a, now));
+    // (a batch on the items selected that ended in this tick, 2.4, issue #481: a notebook it put back has the Library
+    // read again, as one Restore does)
+    if let Some(r) = lib(a).files.done.take() {
+        files_result(a, r);
+    }
 }
 
 /// Files' Empty trash ended (2.3, issue #330: app.rs's poll_jobs, at its last run, done or failed): its toast wherever
@@ -10746,7 +11181,12 @@ fn library_gesture(a: &mut App, ev: &InEvent) {
         return;
     }
     let Some(key) = gesturemap_key_of_id(ev.value) else { return };
-    match gesturemap_action(&a.gestures, key) {
+    library_gesture_action(a, gesturemap_action(&a.gestures, key));
+}
+
+/// A gesture's action over the cards: what library_gesture does with it, and with a finger's swipe bound to it.
+fn library_gesture_action(a: &mut App, action: i32) {
+    match action {
         SHORTCUT_INDEX_MAP => {
             graph_open(a, None);
         }
@@ -10755,6 +11195,99 @@ fn library_gesture(a: &mut App, ev: &InEvent) {
         SHORTCUT_HOME => library_home(a),
         _ => {}
     }
+}
+
+// ---- one finger swiped across the cards or Files' rows (2.4, issue #440) ----
+//
+// The owner: "why not use normal swipe navigation for the main menu? And the files menu for that matter?" One finger
+// swiped left across the cards (or Files' rows) is the next page, swiped right the previous one, as in a notebook and
+// as the arrows turn it. It is the notebook's swipe in every way: the same stroke and gates (ui.rs PageSwipe over
+// fingershape.rs), and the same binding, gestures.ini's touch.1.left and touch.1.right (Next page and Previous page
+// unless the user changed them) under the same Gestures setting. So a swipe a user rebound does what it does in a
+// notebook where the place has that action (the Library: the Graph, Files, home; Files: Files and home, as their
+// gestures do), and nothing where it has not; a swipe bound to nothing is no swipe here either, and its lift is the
+// tap or the nothing it always was. A swipe that was taken lets go of the card or row it began on, untapped.
+//
+// A cover, and a row in Files (browser.rs, Browser::pointer's `swipes`), shows no pressed look at its touch (2.4, issue
+// #469). The owner: "I do not think there should be a visible press highlight - it's visually disruptive and
+// frustrating to activate if you intend to swipe after your tap - it can just be silent there like it is when one
+// finger pressing in pages view for example." The look comes at the touch, before anyone knows whether the finger taps
+// or swipes, so every swipe flashed the cover it began on. The cover is quiet instead, for the pen as for a finger, as
+// a page's tile in the Pages view is (pagesview.rs): its tap opens it and its hold opens its menu, each drawing what
+// follows. The card's "...", the arrows, the chips and the + button keep their look.
+
+/// Whether a press on `h` shows the pressed look (app_press_feedback) from its touch to its lift: all but a card's
+/// cover (issue #469, above).
+fn press_shows(h: &Hit) -> bool {
+    h.id != H_CARD
+}
+
+/// The action a finger's swipe has on a paged list: gestures.ini's for one finger that way, as in a notebook (whose
+/// built-ins are Next page to the left and Previous page to the right). SHORTCUT_NONE with gestures off, for a swipe
+/// up or down (no list turns that way), and for a swipe bound to nothing.
+fn swipe_action(a: &App, dir: FsSwipe) -> i32 {
+    let kind = match dir {
+        FsSwipe::Left => TouchKind::Left,
+        FsSwipe::Right => TouchKind::Right,
+        FsSwipe::Up | FsSwipe::Down => return SHORTCUT_NONE,
+    };
+    if !a.settings.gestures {
+        return SHORTCUT_NONE;
+    }
+    gesturemap_action(&a.gestures, GestureKey::Touch { fingers: 1, kind })
+}
+
+/// The cards' contacts, before their tap handling (the Library in front with nothing over it): a finger landing in
+/// the cards' area starts a swipe, and at its lift a swipe that has an action does it (Next page and Previous page as
+/// the arrows, nothing at either end: no page drawn, no flash). True when the lift was taken.
+fn library_swipe(a: &mut App, ph: i32, ev: &InEvent) -> bool {
+    if ph == 0 {
+        let armed = a.settings.gestures && rect_contains(cards_area(a.w, a.h), ev.x as i32, ev.y as i32);
+        let dpi = a.dpi;
+        lib(a).swipe.down(ev, dpi, armed);
+        return false;
+    }
+    let Some(dir) = lib(a).swipe.track(ev) else { return false };
+    let action = swipe_action(a, dir);
+    if action == SHORTCUT_NONE {
+        return false;
+    }
+    // (the card it began on is let go, as a lift away from it is; its cover showed no pressed look, but a press on
+    // a card's "..." did)
+    if let Some(h) = lib(a).pressed.take().filter(press_shows) {
+        canvas_invert(&mut a.screen, h.r);
+        app_invalidate(a, h.r, RefreshMode::Ui);
+    }
+    if matches!(action, SHORTCUT_PREV_PAGE | SHORTCUT_NEXT_PAGE) {
+        library_shortcut(a, action);
+    } else {
+        library_gesture_action(a, action);
+    }
+    true
+}
+
+/// Files' contacts, before the browser's (Files in front): a finger landing on its rows (or Covers tiles), with no
+/// card or keyboard over them, starts a swipe, and at its lift a swipe that has an action does it: Next page and
+/// Previous page turn the rows as the pager's arrows do (nothing at either end), files and home as Files' gestures
+/// do. True when the lift was taken.
+fn files_swipe(a: &mut App, ph: i32, ev: &InEvent) -> bool {
+    if ph == 0 {
+        let armed = a.settings.gestures && lib(a).files.swipe_area().is_some_and(|r| rect_contains(r, ev.x as i32, ev.y as i32));
+        let dpi = a.dpi;
+        lib(a).files_swipe.down(ev, dpi, armed);
+        return false;
+    }
+    let Some(dir) = lib(a).files_swipe.track(ev) else { return false };
+    let action = swipe_action(a, dir);
+    // (a card the row's hold opened meanwhile takes its own lift)
+    if action == SHORTCUT_NONE || lib(a).files.swipe_area().is_none() {
+        return false;
+    }
+    with_files(a, |b, a| b.let_go(a));
+    if matches!(action, SHORTCUT_PREV_PAGE | SHORTCUT_NEXT_PAGE | SHORTCUT_FILES | SHORTCUT_HOME) {
+        library_shortcut(a, action);
+    }
+    true
 }
 
 /// A key's or a controller's action on the Library (app.rs, before the global actions): index-map opens the
@@ -10771,6 +11304,11 @@ pub fn library_shortcut(a: &mut App, action: i32) -> bool {
         return true;
     }
     if files_in_front(a) {
+        // (a batch on the items selected at work, 2.4, issue #481: no key leaves Files or turns its screens, home,
+        // new-note and files among them; Back waits too, and only the light's steps act, as anywhere)
+        if lib(a).files.batch_running() && !matches!(action, SHORTCUT_LIGHT_DOWN | SHORTCUT_LIGHT_UP | SHORTCUT_WARMTH_DOWN | SHORTCUT_WARMTH_UP) {
+            return true;
+        }
         match action {
             SHORTCUT_BACK | SHORTCUT_GO_BACK | SHORTCUT_CLOSE_MENU => return files_back(a),
             SHORTCUT_PREV_PAGE | SHORTCUT_NEXT_PAGE => {
@@ -10786,6 +11324,7 @@ pub fn library_shortcut(a: &mut App, action: i32) -> bool {
                 library_home(a);
                 return true;
             }
+            SHORTCUT_NEW_NOTE => return library_new_note(a),
             _ => return false,
         }
     }
@@ -10848,6 +11387,8 @@ pub fn library_shortcut(a: &mut App, action: i32) -> bool {
         // Files' two (2.2, no default key): Files, whether or not its card is in the Library; home, the home folder
         SHORTCUT_FILES => files_open_place(a),
         SHORTCUT_HOME => library_home(a),
+        // (2.4, no default key: Files' New text note, from the Library too)
+        SHORTCUT_NEW_NOTE => return library_new_note(a),
         // Left and Right: the list's previous and next screen, as its arrows (while there is one).
         SHORTCUT_PREV_PAGE | SHORTCUT_NEXT_PAGE => {
             let want = if action == SHORTCUT_NEXT_PAGE { H_NEXT } else { H_PREV };
@@ -10856,6 +11397,26 @@ pub fn library_shortcut(a: &mut App, action: i32) -> bool {
             }
         }
         _ => return false,
+    }
+    true
+}
+
+/// The new-note action (2.4): a new text note, as Files' New text note makes one (textnote.rs textnote_new), from
+/// Files or from the Library, where Files opens first (unseen: the note comes in front at once), so that Back from the
+/// note goes to Files at the Notes folder, where it is listed, as Back from one Files made does. Not over a picker
+/// (Files in pick mode); with no storage to browse, Files' own toast. False when it does not act.
+fn library_new_note(a: &mut App) -> bool {
+    if files_in_front(a) {
+        if lib(a).files.mode != BrowseMode::Place {
+            return false;
+        }
+    } else if !files_place(a) {
+        files_opened(a, false);
+        return true;
+    }
+    let notes = lib(a).files.notes_path();
+    if !crate::textnote::textnote_new(a, notes) {
+        files_opened(a, true); // (Files shown, under the toast that says why)
     }
     true
 }
@@ -10931,6 +11492,7 @@ pub fn library_handover_tried(a: &mut App, opening: bool) {
 /// that Grimoire does not enter, is `home_lost`. A Library folder is a name in the Library's own list, just read;
 /// a folder inside Files is checked through fsview's walk before Files is opened at it (`home_files`).
 fn home_go(a: &mut App) {
+    lib(a).apps_return = false;
     let refused = std::mem::take(&mut a.settings.home_refused);
     let home = (!refused).then(|| home_of(a));
     let s = lib(a);
@@ -10968,6 +11530,10 @@ fn home_files(a: &mut App, p: &StoragePath) -> Result<(), FsErr> {
     if !(up || files_place(a)) {
         return Err(FsErr::Io(libc::ENODEV));
     }
+    // (Files leaves the folder it shows: a batch at work there ends first; no key brings this about while one is)
+    if files_batch_leave(a) {
+        reload(a);
+    }
     if !with_files(a, |b, _| b.enter_home(p)) {
         return Err(FsErr::Io(libc::EIO));
     }
@@ -10986,13 +11552,16 @@ fn home_files(a: &mut App, p: &StoragePath) -> Result<(), FsErr> {
 /// (`FsErr::Io`), not because the folder is gone or refused, keeps the setting: the Library's top for this run (the
 /// main menu no longer opens at home in it), the same toast, and the error in the log.
 fn home_lost(a: &mut App, why: FsErr) {
+    let mut back = false;
     if lib(a).files.open && lib(a).files.mode == BrowseMode::Place {
+        back = files_batch_leave(a);
         lib(a).files.close();
         app_notice_clear(a, NoticeKey::Loading);
         app_notice_clear(a, NoticeKey::Previews);
+        app_notice_clear(a, NoticeKey::Batch);
     }
     let s = lib(a);
-    let moved = !s.cur_folder.is_empty();
+    let moved = !s.cur_folder.is_empty() || back;
     s.cur_folder.clear();
     s.page = 0;
     if let FsErr::Io(e) = why {
@@ -11102,8 +11671,10 @@ pub fn library_back(a: &mut App) -> bool {
         // The folder look's two sheets (2.3, issue #230): one step back, then the Library.
         Modal::FolderPicture => tap(a, H_LOOK_BACK),
         Modal::FolderLook => tap(a, H_LOOK_DONE),
+        Modal::DeviceInfo => tap(a, H_DEVICE_BACK),
+        Modal::About => about_back(a),
         Modal::Language | Modal::Koreader | Modal::Shortcuts | Modal::PairMenu | Modal::Updates | Modal::Wifi
-        | Modal::SideButton | Modal::EraserMode | Modal::DarkerLines | Modal::InkEdges | Modal::DeviceInfo => {
+        | Modal::SideButton | Modal::EraserMode | Modal::DarkerLines | Modal::InkEdges | Modal::GrayInk => {
             if modal == Modal::Updates {
                 crate::packagestore::updates_close(a);
             }
@@ -11127,8 +11698,9 @@ pub fn library_back(a: &mut App) -> bool {
         Modal::Zotero => close_modal(a),
         Modal::Send => close_modal(a), // fork: Send to GitHub
         Modal::Vocab => close_modal(a), // fork: Vocab
+        Modal::Store => crate::packagestore::store_back(a),
         Modal::New | Modal::Settings | Modal::More | Modal::FolderMore | Modal::Move | Modal::Delete
-        | Modal::About | Modal::Exit | Modal::Merge | Modal::FilesMore | Modal::Apps | Modal::Add | Modal::Sort | Modal::Store => close_modal(a),
+        | Modal::Exit | Modal::Merge | Modal::FilesMore | Modal::Apps | Modal::Add | Modal::Sort => close_modal(a),
     }
     true
 }
@@ -11170,11 +11742,17 @@ pub fn library_modal_key(a: &mut App, code: i32) -> bool {
         }
         Modal::Store => {
             if code == 1 {
-                close_modal(a);
+                crate::packagestore::store_back(a);
             }
             true
         }
-        Modal::Apps | Modal::Add | Modal::Sort | Modal::About => {
+        Modal::About => {
+            if code == 1 {
+                about_back(a);
+            }
+            true
+        }
+        Modal::Apps | Modal::Add | Modal::Sort => {
             if code == 1 {
                 close_modal(a);
             }
@@ -11308,6 +11886,7 @@ pub fn library_enter(a: &mut App) {
         settings_save(&a.settings);
         let s = lib(a);
         about_open(s);
+        s.apps_return = false;
         s.modal = Modal::About;
     }
     // Home (2.2, issue #160): while the main menu has not been used in this run, it opens at home as it comes in
@@ -11331,8 +11910,26 @@ pub fn library_enter(a: &mut App) {
             graph_open(a, Some(keep));
         }
     }
+    // (Back from a text note Files opened, #405: Files again, at the folder it was opened from)
+    if let Some(folder) = lib(a).text_return.take().filter(|_| !relayout) {
+        // (a folder gone since stays at Files' root, its toast said)
+        if files_place(a) {
+            if let Some(f) = folder {
+                with_files(a, |b, _| b.reopen_at(f));
+            }
+            lib(a).pressed = None;
+            a.toast_floor = 0;
+        }
+    }
     input_touch_context(library_touch_view(a));
     redraw(a, RefreshMode::Full);
+}
+
+/// A text note going back (#405): the Library opens Files at `folder` (None: Files' root) as it next enters.
+pub fn library_files_return(a: &mut App, folder: Option<StoragePath>) {
+    if let Some(s) = a.lib.as_deref_mut() {
+        s.text_return = Some(folder);
+    }
 }
 
 pub fn library_leave(a: &mut App) {
@@ -11346,8 +11943,12 @@ pub fn library_leave(a: &mut App) {
         crate::packagestore::updates_close(a);
     }
     if !a.relayout && a.lib.as_deref().is_some_and(|s| s.files.open) {
+        // (a batch at work ends first, a second at most: the Library reads its notebooks again as it next comes in
+        // front, a notebook it put back among them)
+        files_batch_leave(a);
         lib(a).files.close();
         app_notice_clear(a, NoticeKey::Loading);
+        app_notice_clear(a, NoticeKey::Batch);
     }
     if !a.relayout && a.lib.as_deref().is_some_and(|s| s.map.open || s.map_picker.open) {
         // (the Graph saves its layout as it closes; a notebook it opened has kept what Back needs)
@@ -11646,6 +12247,15 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
         close_modal(a);
         return;
     }
+    // (a finger swiped across the cards: only over the Library itself, never under a sheet, or over Settings opened
+    // from a notebook)
+    if modal == Modal::None && a.scr == ScreenId::Library {
+        if library_swipe(a, ph, ev) {
+            return;
+        }
+    } else {
+        lib(a).swipe.cancel();
+    }
     if ph == 0 {
         // The question before a notebook is deleted takes its Delete once it has been shown, never before
         // (app_asked_seen): a contact that came down on that row sooner answers nothing, down to its lift. Keep it
@@ -11658,14 +12268,18 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
         s.pressed = None;
         if let Some(h) = h {
             s.pressed = Some(h);
-            app_press_feedback(a, h.r);
+            if press_shows(&h) {
+                app_press_feedback(a, h.r);
+            }
         }
     } else if ph == 1 {
         press_move(&mut lib(a).press, ev.x, ev.y);
     } else if let Some(h) = lib(a).pressed {
         lib(a).pressed = None;
-        canvas_invert(&mut a.screen, h.r); // undo the pressed look
-        app_invalidate(a, h.r, RefreshMode::Ui);
+        if press_shows(&h) {
+            canvas_invert(&mut a.screen, h.r); // undo the pressed look
+            app_invalidate(a, h.r, RefreshMode::Ui);
+        }
         let s = lib(a);
         press_move(&mut s.press, ev.x, ev.y);
         if press_is_tap(&s.press, h.r) || rect_contains(h.r, ev.x as i32, ev.y as i32) {
@@ -11880,7 +12494,7 @@ pub fn library_tick(a: &mut App, now: u32) {
         }
     }
     // A card held still (HOLD_MS, 2.2): its menu, as its "..." opens it; the lift after it does nothing (nothing is
-    // pressed any more, and the menu's drawing took the pressed look away).
+    // pressed any more, and the cover showed no pressed look: press_shows).
     let on_library = a.scr == ScreenId::Library;
     let s = lib(a);
     if on_library
@@ -12153,6 +12767,10 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
     if a.lib.is_none() {
         return -1;
     }
+    if key == "update" {
+        // (a release feed's version, as the page would draw it now)
+        upd_sync_feed(a);
+    }
     // The last screen title drawn (gui_page_title): whole or cut, and its size in whole px.
     if key == "title" || key == "title.px" {
         let (whole, px) = crate::globalui::gui_title_drawn();
@@ -12396,6 +13014,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "darker-lines");
     } else if key == "sheet" && s.modal == Modal::InkEdges {
         csnprintf!(out, cap, "ink-edges");
+    } else if key == "sheet" && s.modal == Modal::GrayInk {
+        csnprintf!(out, cap, "gray-ink");
     } else if key == "sheet" && s.modal == Modal::DeviceInfo {
         csnprintf!(out, cap, "about-device");
     } else if key == "device.name" {
@@ -12557,6 +13177,9 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_UPD_PKG_PAGE => if hit.arg < 0 { "updates.pkg.prev" } else { "updates.pkg.next" },
                 H_UPD_PKG_REFRESH => "updates.pkg.refresh",
                 H_SET_DARK => "dark",
+                H_SET_LINK => "link",
+                H_SET_LINK_PAIR => "link.pair",
+                H_SET_LINK_PEERS => "link.peers",
                 H_SET_ROTATE => "rotate", H_SHORTCUT_ENABLE => "shortcuts.enable", H_BT_TOGGLE => "bluetooth",
                 H_PAIR => "pair", H_BUTTONS => "buttons",
                 H_GESTURES_RESET => "gestures.reset", H_GESTURES_DONE => "done",
@@ -12571,7 +13194,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                     (true, true) => "buttons.page.prev", (true, false) => "buttons.page.next",
                     (false, true) => "gestures.page.prev", (false, false) => "gestures.page.next",
                 },
-                H_PAPER => "paper.", H_PAPER_CUSTOM => "paper.custom", H_PAPER_MORE => "paper.more", H_NEW_RENAME => "new.rename", H_NEW_FILE => "new.file",
+                H_PAPER => "paper.", H_PAPER_CUSTOM => "paper.custom", H_PAPER_MORE => "paper.more", H_NEW_RENAME => "new.rename", H_NEW_LANDSCAPE => "new.landscape", H_NEW_FILE => "new.file",
                 H_EXIT_YES => "exit.yes", H_EXIT_NO => "exit.no",
                 H_MERGE_INTO => "merge.into", H_MERGE_BOTH => "merge.both",
                 H_FILES_OPEN => "files-card.open", H_FILES_HIDE => "files-card.hide",
@@ -12607,6 +13230,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_SET_ERASER => "eraser-mode", H_ERASER_PICK => "eraser-mode.", H_ERASER_BACK => "eraser-mode.back",
                 H_SET_DARKER => "darker-lines", H_DARKER_PICK => "darker-lines.", H_DARKER_BACK => "darker-lines.back",
                 H_SET_INK => "ink-edges", H_INK_PICK => "ink-edges.", H_INK_BACK => "ink-edges.back",
+                H_SET_GRAY => "gray-ink", H_GRAY_PICK => "gray-ink.", H_GRAY_BACK => "gray-ink.back",
                 H_SET_KINDLE => "kindle-notebooks",
                 H_SET_PINCH => "pinch", H_SET_MIRROR => "mirror",
                 H_SET_DEVICE => "about-device", H_DEVICE_BACK => "about-device.back",
@@ -12615,7 +13239,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             if hit.id == H_LANG_PICK {
                 name.push_str(i18n_language_code(hit.arg).unwrap_or("auto"));
             }
-            if matches!(hit.id, H_SIDE_PICK | H_ERASER_PICK | H_DARKER_PICK | H_INK_PICK) { name.push_str(&hit.arg.to_string()); }
+            if matches!(hit.id, H_SIDE_PICK | H_ERASER_PICK | H_DARKER_PICK | H_INK_PICK | H_GRAY_PICK) { name.push_str(&hit.arg.to_string()); }
             // A folder look's tiles by name (2.3, issue #230): the icon's, or the picture's file name.
             if hit.id == H_LOOK_ICON {
                 name.push_str(FOLDER_ICONS.get(hit.arg as usize).map_or("", |def| def.name));
@@ -12698,7 +13322,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         );
     } else if key == "update" {
         // The Updates sheet's check: "idle", "checking", "newer <version>", "newest <version>" or
-        // "failed <why>".
+        // "failed <why>". (A release feed's version is the branch's the switch is on now: upd_sync_feed.)
         if s.upd == UPD_CHECKING {
             csnprintf!(out, cap, "checking");
         } else if s.upd == UPD_DONE {
@@ -12714,6 +13338,17 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         } else {
             csnprintf!(out, cap, "idle");
         }
+    } else if key == "update.page" || key == "update.notes" {
+        // A release feed's newest release for the branch (update.rs): its page, or the first lines of its
+        // notes; empty without one.
+        let r = update_release(upd_preview(a)).unwrap_or_default();
+        csnprintf!(out, cap, "%s", if key == "update.page" { &r.page } else { &r.notes });
+    } else if key == "update.qr" {
+        // The release card's QR code: 1 when it holds the page's address module for module, 0 when it
+        // does not, empty when the card shows none.
+        let qr = a.lib.as_ref().map_or(RECT_EMPTY, |s| s.upd_qr);
+        let page = update_release(upd_preview(a)).unwrap_or_default().page;
+        csnprintf!(out, cap, "%s", if rect_is_empty(qr) { "" } else if crate::qr::ui_qr_matches(&a.screen, qr, &page, false) { "1" } else { "0" });
     } else if key == "pair" {
         // The Pair sheet: "scanning", "pairing" or "idle", then the controllers found and paired.
         csnprintf!(
@@ -12795,6 +13430,9 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "%d", s.cards_redrawn); // after background jobs that changed a card
     } else if key == "picker" {
         csnprintf!(out, cap, "%d", s.tpl_picker.open as i32); // the Templates sheet's From a notebook... pick
+    } else if key == "landscape" {
+        // New notebook's Landscape: 1 while on (the notebook will be made wider than tall, issue #357)
+        csnprintf!(out, cap, "%d", if s.new_landscape { 1 } else { 0 });
     } else if key == "paper" {
         if s.new_tpl_page.is_some() {
             csnprintf!(out, cap, "notebook");
@@ -13626,6 +14264,129 @@ mod tests {
         crate::globalui::gui_status_style(1, false);
     }
 
+    // One finger swiped across the cards turns their page (2.4, issue #440): left the next page, right the previous,
+    // as the arrows turn it (the same frame, the same refresh) and as in a notebook (fingershape.rs's swipe through
+    // gestures.ini's touch.1.left and right). At either end nothing is drawn at all. A short, slow or diagonal stroke,
+    // the pen, a palm and a second finger turn nothing; a swipe that ends on the card it began on does not open it, and
+    // a tap still does. Bound to nothing, or with gestures off, a swipe is no swipe here (its lift is as before); bound
+    // to an action the Library has not, it does nothing.
+    #[test]
+    fn a_finger_swiped_across_the_cards_turns_their_page() {
+        let root = std::env::temp_dir().join(format!("grimoire-home-swipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(store_add_folder("Shelf"), 0);
+        for i in 0..20 {
+            let mut nb = NotebookInfo::default();
+            assert_eq!(store_create(&format!("N{i:02}"), "", PAPER_BLANK, &mut nb), 0);
+        }
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        assert!(a.settings.gestures);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        redraw(&mut a, RefreshMode::Ui);
+        let (w, h) = (a.w, a.h);
+        let pages = (lib(&mut a).items.len() as i32 + per_page(&a) - 1) / per_page(&a);
+        assert_eq!(pages, 3, "21 cards, 8 a page");
+        let ev = |type_: InType, x: i32, y: i32, t_ms: u32, value: i32| InEvent { type_, x: x as f32, y: y as f32, t_ms, value, ..Default::default() };
+        let clock = std::cell::Cell::new(10_000u32);
+        // a straight path of a finger (or the pen) over `ms`, a move every 13 ms, 2 s after the last
+        let stroke = |a: &mut App, (down, mv, up): (InType, InType, InType), (x0, y0): (i32, i32), (x1, y1): (i32, i32), ms: u32, value: i32| {
+            let t = clock.get() + 2000;
+            clock.set(t + ms);
+            library_event(a, &ev(down, x0, y0, t, value));
+            let n = (ms / 13).max(1);
+            for i in 1..=n {
+                let (x, y) = (x0 + (x1 - x0) * i as i32 / n as i32, y0 + (y1 - y0) * i as i32 / n as i32);
+                library_event(a, &ev(mv, x, y, t + ms * i / n, value));
+            }
+            library_event(a, &ev(up, x1, y1, t + ms, 0));
+        };
+        let finger = (InType::TouchDown, InType::TouchMove, InType::TouchUp);
+        let pen = (InType::PenDown, InType::PenMove, InType::PenUp);
+        let c0 = card_rect(w, h, 0);
+        let cy = c0.y + c0.h / 3;
+        let page = |a: &mut App| lib(a).page;
+        // left: the next page, as the arrow draws it, the whole screen refreshed as the arrow refreshes it
+        a.dirty = RECT_EMPTY;
+        stroke(&mut a, finger, (1500, cy), (600, cy + 20), 200, 0);
+        assert_eq!(page(&mut a), 1);
+        assert_eq!((a.dirty, a.dirty_mode), (Rect::new(0, 0, w, h), RefreshMode::Ui));
+        assert_eq!(a.scr, ScreenId::Library);
+        let swiped = a.screen.px.clone();
+        act(&mut a, &Hit { id: H_PREV, ..Default::default() });
+        act(&mut a, &Hit { id: H_NEXT, ..Default::default() });
+        assert!(a.screen.px == swiped, "the arrow's page 2 is the swipe's");
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, 0);
+        assert_eq!(page(&mut a), 2, "the last page");
+        // past the last page: nothing turns and nothing is drawn (it began where the last page has no card)
+        let empty = card_rect(w, h, 7);
+        assert!(!lib(&mut a).hits.h.iter().any(|h| h.id == H_CARD && rect_contains(h.r, empty.x + empty.w - 20, empty.y + 100)));
+        a.dirty = RECT_EMPTY;
+        stroke(&mut a, finger, (empty.x + empty.w - 20, empty.y + 100), (empty.x + empty.w - 920, empty.y + 100), 200, 0);
+        assert_eq!(page(&mut a), 2);
+        assert!(rect_is_empty(a.dirty), "nothing drawn at the end: {:?}", a.dirty);
+        // right, beginning and ending on one card: the previous page, the card not opened
+        let gate = fs_mm_px(FS_GATES.swipe_mm10, (a.dpi / 25.4 * 100.0).round() as i32);
+        assert!(c0.w - 30 > gate, "a card is wider than a swipe: {} px, {gate}", c0.w);
+        stroke(&mut a, finger, (c0.x + 10, cy), (c0.x + c0.w - 20, cy), 150, 0);
+        assert_eq!(page(&mut a), 1);
+        assert!(lib(&mut a).pressed.is_none());
+        assert_eq!((a.scr, probe(&mut a, "folder")), (ScreenId::Library, String::new()), "no card opened");
+        // too short, too slow, diagonal, up, the pen, a palm: nothing turns
+        stroke(&mut a, finger, (1000, cy), (700, cy), 150, 0);
+        stroke(&mut a, finger, (1500, cy), (600, cy), 1200, 0);
+        stroke(&mut a, finger, (1400, cy), (900, cy + 500), 200, 0);
+        stroke(&mut a, finger, (1000, cy + 600), (1000, cy), 200, 0);
+        stroke(&mut a, pen, (1500, cy), (600, cy), 200, 0);
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, TOUCH_F_BROAD);
+        assert_eq!(page(&mut a), 1);
+        // a second finger came: the first finger's stream ends off the screen, and nothing turns
+        let t = clock.get() + 2000;
+        clock.set(t + 200);
+        library_event(&mut a, &ev(InType::TouchDown, 1500, cy, t, 0));
+        for i in 1..=12 {
+            library_event(&mut a, &ev(InType::TouchMove, 1500 - 70 * i, cy, t + 13 * i as u32, 0));
+        }
+        library_event(&mut a, &ev(InType::TouchUp, -10000, -10000, t + 170, TOUCH_F_CANCEL));
+        assert_eq!(page(&mut a), 1);
+        // on the arrows, the + button or the chips a swipe is not the cards'
+        let (pr, ..) = pager_rects(w, h);
+        stroke(&mut a, finger, (pr.x + 900, pr.y + pr.h / 2), (pr.x + 20, pr.y + pr.h / 2), 200, 0);
+        assert_eq!(page(&mut a), 1);
+        // touch.1.left bound to nothing: no swipe here either; to Zoom in: nothing (the Library has no zoom); gestures off:
+        // no swipe
+        let left = GestureKey::Touch { fingers: 1, kind: TouchKind::Left };
+        gesturemap_set(&mut a.gestures, left, SHORTCUT_NONE);
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, 0);
+        assert_eq!(page(&mut a), 1);
+        gesturemap_set(&mut a.gestures, left, SHORTCUT_ZOOM_IN);
+        assert_eq!(swipe_action(&a, FsSwipe::Left), SHORTCUT_ZOOM_IN);
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, 0);
+        assert_eq!((page(&mut a), lib(&mut a).modal, a.scr), (1, Modal::None, ScreenId::Library));
+        gesturemap_defaults(&mut a.gestures);
+        a.settings.gestures = false;
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, 0);
+        assert_eq!(page(&mut a), 1);
+        a.settings.gestures = true;
+        stroke(&mut a, finger, (1500, cy), (600, cy), 200, 0);
+        assert_eq!(page(&mut a), 2, "on again");
+        stroke(&mut a, finger, (600, cy), (1500, cy), 200, 0);
+        assert_eq!(page(&mut a), 1);
+        // a tap still opens a card: the folder's
+        let at = lib(&mut a).items.iter().position(|it| it.is_folder).expect("the folder's card") as i32;
+        lib(&mut a).page = at / per_page(&a);
+        redraw(&mut a, RefreshMode::Ui);
+        let r = card_rect(w, h, at % per_page(&a));
+        stroke(&mut a, finger, (r.x + r.w / 2, r.y + r.h / 3), (r.x + r.w / 2 + 6, r.y + r.h / 3 + 4), 80, 0);
+        assert_eq!(probe(&mut a, "folder"), "Shelf", "tapped open");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // The page arrows and "Page N of M" stand on the + button's centre line (#332; they were 27 px under it), upright
     // and sideways at every status bar size, in the layout and in what the home drew, whose hits are those rects.
     #[test]
@@ -14240,9 +15001,260 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // A card's cover shows no pressed look at its touch (2.4, issue #469): a finger that lands on it may yet swipe the
+    // page, and the look flashed the cover every swipe began on. Nothing is drawn at the down, for a finger or the pen,
+    // nor at a lift away from it; held still, its menu opens; tapped, it opens. The card's "..." keeps its look.
+    #[test]
+    fn a_cover_shows_no_pressed_look_at_its_touch() {
+        let root = std::env::temp_dir().join(format!("grimoire-cover-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        for (name, folder) in [("A", ""), ("B", "School")] {
+            let mut nb = NotebookInfo::default();
+            assert_eq!(store_create(name, folder, PAPER_BLANK, &mut nb), 0);
+        }
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        redraw(&mut a, RefreshMode::Ui);
+        let rest = a.screen.px.clone();
+        let hit = |a: &mut App, id: i32, idx: i32| lib(a).hits.h.iter().find(|h| h.id == id && h.arg == idx).map(|h| h.r).expect("drawn");
+        let mid = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+        let ev = |type_: InType, (x, y): (i32, i32), t_ms: u32| InEvent { type_, x: x as f32, y: y as f32, t_ms, ..Default::default() };
+        let folder = lib(&mut a).items.iter().position(|it| it.is_folder).expect("the folder's card") as i32;
+        let book = lib(&mut a).items.iter().position(|it| !it.is_folder && !it.is_files).expect("A's card") as i32;
+        // a finger on A's cover, lifted away from it: nothing drawn at either end, nothing opened
+        a.dirty = RECT_EMPTY;
+        let cover = hit(&mut a, H_CARD, book);
+        library_event(&mut a, &ev(InType::TouchDown, mid(cover), 1000));
+        assert!(lib(&mut a).pressed.is_some_and(|h| h.id == H_CARD), "the cover is pressed");
+        assert!(a.screen.px == rest && rect_is_empty(a.dirty), "no look at the touch: {:?}", a.dirty);
+        library_event(&mut a, &ev(InType::TouchMove, (900, 60), 1100));
+        library_event(&mut a, &ev(InType::TouchUp, (900, 60), 1150));
+        assert!(a.screen.px == rest && rect_is_empty(a.dirty), "nothing to take off at the lift: {:?}", a.dirty);
+        assert_eq!((a.scr, lib(&mut a).modal), (ScreenId::Library, Modal::None));
+        // the pen: the same
+        library_event(&mut a, &ev(InType::PenDown, mid(cover), 3000));
+        assert!(lib(&mut a).pressed.is_some() && a.screen.px == rest && rect_is_empty(a.dirty), "the pen's touch");
+        library_event(&mut a, &ev(InType::PenMove, (900, 60), 3100));
+        library_event(&mut a, &ev(InType::PenUp, (900, 60), 3150));
+        assert!(a.screen.px == rest && rect_is_empty(a.dirty));
+        // held still: its menu, as before
+        library_event(&mut a, &ev(InType::TouchDown, mid(cover), 5000));
+        assert!(a.screen.px == rest);
+        let at = lib(&mut a).pressed_at;
+        library_tick(&mut a, at.wrapping_add(HOLD_MS + 5));
+        assert_eq!((lib(&mut a).modal, lib(&mut a).target), (Modal::More, book), "held: its menu");
+        library_event(&mut a, &ev(InType::TouchUp, mid(cover), 5700));
+        assert_eq!(lib(&mut a).modal, Modal::More, "the lift after the hold does nothing");
+        lib(&mut a).modal = Modal::None;
+        redraw(&mut a, RefreshMode::Ui);
+        assert!(a.screen.px == rest);
+        // the card's "...": pressed, it shows the look, and the lift away takes it off
+        a.dirty = RECT_EMPTY;
+        let more = hit(&mut a, H_CARD_MORE, book);
+        library_event(&mut a, &ev(InType::TouchDown, mid(more), 7000));
+        assert!(a.screen.px != rest, "the \"...\" keeps its look");
+        library_event(&mut a, &ev(InType::TouchMove, (900, 60), 7100));
+        library_event(&mut a, &ev(InType::TouchUp, (900, 60), 7150));
+        assert!(a.screen.px == rest && a.dirty == more, "taken off at the lift: {:?}", a.dirty);
+        // tapped: the folder's cover opens it
+        a.dirty = RECT_EMPTY;
+        let cover = hit(&mut a, H_CARD, folder);
+        library_event(&mut a, &ev(InType::TouchDown, mid(cover), 9000));
+        assert!(a.screen.px == rest && rect_is_empty(a.dirty));
+        library_event(&mut a, &ev(InType::TouchUp, mid(cover), 9080));
+        assert_eq!(probe(&mut a, "folder"), "School", "tapped open");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // A gesture bound to files or home (gestures.ini) acts while Files is up, as its key does: home leaves Files for
     // the Library's top, files goes to Files' root. And the Files card is no menu's notebook: a menu's target that
     // lands on it reads as none.
+    // The new-note action (2.4, no default key): from the Library, Files not up, a new text note in Grimoire's notes
+    // folder, open in front, as Files' New text note makes one; Back from it goes to Files at that folder, where such
+    // notes are listed (an empty one is let go of as it closes). From Files, the same. Under a sheet, nothing.
+    #[test]
+    fn new_note_makes_a_note_from_the_library_and_from_files() {
+        let root = std::env::temp_dir().join(format!("grimoire-new-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("documents")).unwrap();
+        std::env::set_var("GRIMOIRE_STORAGE", &root);
+        assert_eq!(store_init(root.join("grimoire").to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        crate::textnote::textnote_init(&mut a);
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let notes = || std::fs::read_dir(root.join("grimoire/notes")).map(|d| d.count()).unwrap_or(0);
+        assert!(!files_shown(&a));
+        assert!(library_shortcut(&mut a, SHORTCUT_NEW_NOTE));
+        assert_eq!((a.scr, notes()), (ScreenId::Text, 1));
+        crate::textnote::textnote_back(&mut a);
+        assert_eq!((a.scr, notes()), (ScreenId::Library, 0), "the empty note let go of");
+        assert!(files_shown(&a), "Back: Files");
+        let (mut out, h) = (String::new(), a.h);
+        assert!(lib(&mut a).files.probe(h, "place", &mut out) && out == "grimoire/notes", "{out}");
+        // from Files
+        assert!(library_shortcut(&mut a, SHORTCUT_NEW_NOTE));
+        assert_eq!((a.scr, notes()), (ScreenId::Text, 1));
+        crate::textnote::textnote_back(&mut a);
+        assert!(files_shown(&a));
+        files_close(&mut a, true);
+        // under a sheet: nothing
+        lib(&mut a).modal = Modal::Settings;
+        assert!(!library_shortcut(&mut a, SHORTCUT_NEW_NOTE));
+        assert_eq!((a.scr, notes()), (ScreenId::Library, 0));
+        crate::textnote::textnote_free(&mut a);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        std::env::remove_var("GRIMOIRE_STORAGE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A batch on the items selected at work in Files (2.4, issue #481, the review's): no key leaves Files or turns its
+    // screens (home, new-note, files, Back, the page keys), each taken and nothing done. The Library left meanwhile
+    // (as Grimoire quits) ends it within a second or so: the folder it reached first, home, is Notebooks in
+    // settings.ini, the items not reached stay, its staying notice is gone, and Files is closed.
+    #[test]
+    fn a_files_batch_holds_the_keys_and_ends_as_the_library_is_left() {
+        let root = std::env::temp_dir().join(format!("grimoire-files-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("documents")).unwrap();
+        std::fs::create_dir_all(root.join("grimoire/photos/Trip")).unwrap();
+        for k in 1..=12 {
+            std::fs::write(root.join(format!("grimoire/photos/q{k:02}.jpg")), b"jpg").unwrap();
+        }
+        std::env::set_var("GRIMOIRE_STORAGE", &root);
+        assert_eq!(store_init(root.join("grimoire").to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        assert!(files_place(&mut a));
+        let home = Home::Files(StoragePath::new(b"grimoire/photos/Trip").unwrap());
+        a.settings.home.set(&home.value());
+        assert!(with_files(&mut a, |b, _| {
+            b.set_home(home.clone());
+            b.go(StoragePath::new(b"grimoire/photos").unwrap()) && {
+                b.select_begin(None);
+                b.select_all_or_none();
+                b.selected_count() == 13 && b.test_trash_selected(200)
+            }
+        }));
+        for k in [SHORTCUT_HOME, SHORTCUT_NEW_NOTE, SHORTCUT_FILES, SHORTCUT_BACK, SHORTCUT_NEXT_PAGE] {
+            assert!(library_shortcut(&mut a, k), "{k}");
+            assert!(files_shown(&a) && lib(&mut a).files.batch_running(), "{k}");
+        }
+        assert_eq!(a.scr, ScreenId::Library);
+        app_notice(&mut a, NoticeKey::Batch, "Moving to the trash: 1 of 13...");
+        // the Library left, as Grimoire quits
+        let t0 = real_now_ms();
+        library_leave(&mut a);
+        assert!(real_now_ms().wrapping_sub(t0) < 1800, "a second or so");
+        assert!(!lib(&mut a).files.open && !lib(&mut a).files.batch_running());
+        assert_eq!(app_notice_asked(&a, NoticeKey::Batch), "");
+        assert_eq!(a.settings.home.as_str(), "", "home followed Trip to the trash");
+        assert!(!root.join("grimoire/photos/Trip").exists());
+        let left = std::fs::read_dir(root.join("grimoire/photos")).unwrap().count();
+        assert!((1..13).contains(&left), "the items not reached stay: {left}");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        std::env::remove_var("GRIMOIRE_STORAGE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The All apps page's tiles go back to it (the owner on 2.4.0-beta.1: "yes apps tiles should return to apps"):
+    // Files opened from the page comes back to it on Back at its root (after a folder, one Back a level), and the
+    // Package Store on its Back (the library's Back, Esc, its list's Back) while its X closes it to the Library. Opened
+    // from the home row or the files action, Files' and the Store's Back go to the Library as before, also after a
+    // tile of the page was left by the home action. (Share and an installed app: z_apps_back.)
+    #[test]
+    fn apps_tiles_go_back_to_the_apps_page() {
+        let root = std::env::temp_dir().join(format!("grimoire-apps-tiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("documents")).unwrap();
+        std::env::set_var("GRIMOIRE_STORAGE", &root);
+        std::env::set_var("GRIMOIRE_PACKAGE_STORE_OFFLINE", "1");
+        assert_eq!(store_init(root.join("grimoire").to_str().unwrap()), 0);
+        let mut a = pen_record_app();
+        a.scr = ScreenId::Library;
+        settings_default(&mut a.settings);
+        lib(&mut a).modal = Modal::None;
+        reload(&mut a);
+        let tap = |a: &mut App, id: i32, arg: i32| act(a, &Hit { id, arg, ..Default::default() });
+        let modal = |a: &mut App| lib(a).modal;
+        // Files, from the page and from the home row
+        for from_apps in [true, false] {
+            lib(&mut a).modal = Modal::None;
+            if from_apps {
+                tap(&mut a, H_APPS, 0);
+            }
+            tap(&mut a, H_APP, 0);
+            assert!(files_shown(&a) && modal(&mut a) == Modal::None, "{from_apps}");
+            // (in a folder: Back walks up to Files' root first, Files staying)
+            assert!(lib(&mut a).files.go(crate::fsview::StoragePath::new(b"documents").unwrap()));
+            assert!(library_back(&mut a));
+            assert!(files_shown(&a) && modal(&mut a) == Modal::None, "{from_apps}: a folder's Back stays in Files");
+            for _ in 0..4 {
+                if !files_shown(&a) {
+                    break;
+                }
+                assert_eq!(modal(&mut a), Modal::None);
+                assert!(library_back(&mut a));
+            }
+            assert!(!files_shown(&a));
+            assert_eq!(modal(&mut a), if from_apps { Modal::Apps } else { Modal::None }, "Files' Back ({from_apps})");
+        }
+        // Files from the page left by the home action; then from the files action: Back is the Library
+        lib(&mut a).modal = Modal::None;
+        tap(&mut a, H_APPS, 0);
+        tap(&mut a, H_APP, 0);
+        assert!(files_shown(&a));
+        assert!(library_shortcut(&mut a, SHORTCUT_HOME) && !files_shown(&a));
+        assert!(library_shortcut(&mut a, SHORTCUT_FILES) && files_shown(&a));
+        assert!(library_back(&mut a) && !files_shown(&a));
+        assert_eq!(modal(&mut a), Modal::None, "the files action's Files: Back is the Library");
+        // the Package Store from the page: each Back comes back to it, its X closes it
+        for way in ["back", "esc", "list-back", "x"] {
+            lib(&mut a).modal = Modal::None;
+            tap(&mut a, H_APPS, 0);
+            tap(&mut a, H_APP, 3);
+            assert!(modal(&mut a) == Modal::Store && a.store.open, "{way}");
+            match way {
+                "back" => assert!(library_back(&mut a)),
+                "esc" => assert!(library_modal_key(&mut a, 1)),
+                "list-back" => crate::packagestore::store_back(&mut a),
+                _ => {
+                    redraw(&mut a, RefreshMode::Ui);
+                    let (x, y) = crate::packagestore::store_control_point(&a.store, "close").expect("the Store's X");
+                    for (ph, type_) in [(0, InType::TouchDown), (2, InType::TouchUp)] {
+                        crate::packagestore::store_pointer(&mut a, ph, &InEvent { type_, x, y, ..Default::default() });
+                    }
+                }
+            }
+            assert!(!a.store.open, "{way}");
+            assert_eq!(modal(&mut a), if way == "x" { Modal::None } else { Modal::Apps }, "the Store's {way}");
+        }
+        // the Package Store from the home row: Back is the Library
+        lib(&mut a).modal = Modal::None;
+        tap(&mut a, H_APP, 3);
+        assert_eq!(modal(&mut a), Modal::Store);
+        assert!(library_back(&mut a));
+        assert_eq!(modal(&mut a), Modal::None, "the home row's Store: Back is the Library");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        std::env::remove_var("GRIMOIRE_PACKAGE_STORE_OFFLINE");
+        std::env::remove_var("GRIMOIRE_STORAGE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn files_gestures_act_in_files_and_the_card_is_no_target() {
         let root = std::env::temp_dir().join(format!("grimoire-files-gestures-{}", std::process::id()));
@@ -14969,8 +15981,8 @@ mod tests {
         assert_eq!(text, "no gesture");
         assert!(binding_row_index(GESTURES, 0, SHORTCUT_HOLD_ERASER).is_some());
         for action in [SHORTCUT_PEN_PAN, SHORTCUT_PEN_ZOOM] {
-            assert!(binding_row_index(GESTURES, 2, action).is_some());
-            assert!(binding_row_index(BUTTONS, 2, action).is_none());
+            assert!(binding_row_index(GESTURES, GROUP_PAGES, action).is_some());
+            assert!(binding_row_index(BUTTONS, GROUP_PAGES, action).is_none());
         }
     }
 
@@ -15105,7 +16117,7 @@ mod tests {
         assert!(lib(&mut a).gestures_reset_confirm);
         act(&mut a, &Hit { id: H_GESTURES_RESET_CANCEL, ..Default::default() });
         assert!(!lib(&mut a).gestures_reset_confirm);
-        lib(&mut a).gestures_group = 2;
+        lib(&mut a).gestures_group = GROUP_PAGES as i32;
         act(&mut a, &Hit { id: H_GESTURE_ROW, arg: 2, ..Default::default() });
         assert_eq!(lib(&mut a).record_action, SHORTCUT_ZOOM_OUT);
         assert_eq!(lib(&mut a).record_next_action, SHORTCUT_ZOOM_IN);
@@ -15291,37 +16303,56 @@ mod tests {
 
     #[test]
     fn the_buttons_groups_rows() {
-        assert_eq!(N_GROUPS, 7);
-        assert_eq!(group_row_count(0), 11); // (Select, 2.0.0-beta.2)
+        assert_eq!(N_GROUPS, 9); // (Selection and Pens, 2.4: the newer features' controls)
+        assert_eq!(group_row_count(GROUP_EDITING), 12); // (Select, 2.0.0-beta.2; Symmetry, 2.4)
+        // The selection's bar (2.4): Rotate left / right, the flips, Apply pen, Save sticker.
+        assert_eq!((GROUP_SELECTION, group_row_count(GROUP_SELECTION)), (7, 5)); // (after System: the groups before keep their places)
+        assert_eq!(ACTION_GROUPS[GROUP_SELECTION].probe, "selection");
+        let turn = learn_row_at(GROUP_SELECTION, 0).unwrap();
+        assert_eq!((turn.label, turn.act), (Some("Rotate left / right"), [SHORTCUT_ROTATE_LEFT, SHORTCUT_ROTATE_RIGHT]));
+        assert_eq!(learn_row_at(GROUP_SELECTION, 4).unwrap().act, [SHORTCUT_SAVE_STICKER, 0]);
+        assert_eq!((binding_row_count(BUTTONS, GROUP_SELECTION), binding_row_count(GESTURES, GROUP_SELECTION)), (5, 5));
         // the nine pens, Previous / next tool and in the picker, Smaller / larger size (2.2: the size keys)
-        assert_eq!(group_row_count(1), TOOL_PENS as usize + 3);
-        assert_eq!(group_row_count(1), GROUP_ROWS_MAX);
-        let size = learn_row_at(1, TOOL_PENS as usize + 2).unwrap();
+        assert_eq!(group_row_count(GROUP_TOOLS), TOOL_PENS as usize + 3);
+        assert_eq!(group_row_count(GROUP_TOOLS), GROUP_ROWS_MAX);
+        let size = learn_row_at(GROUP_TOOLS, TOOL_PENS as usize + 2).unwrap();
         assert_eq!((size.label, size.act), (Some("Smaller / larger size"), [SHORTCUT_SIZE_SMALLER, SHORTCUT_SIZE_LARGER]));
-        assert_eq!((binding_row_count(BUTTONS, 1), binding_row_count(GESTURES, 1)), (12, 12));
-        assert_eq!(binding_row_index(BUTTONS, 1, SHORTCUT_SIZE_LARGER), Some(11));
-        assert_eq!(binding_row_index(GESTURES, 1, SHORTCUT_SIZE_SMALLER), Some(11));
-        // (quick-size has no row: it is bound by name)
-        assert!((0..N_GROUPS).all(|g| binding_row_index(BUTTONS, g, SHORTCUT_QUICK_SIZE).is_none()));
+        assert_eq!((binding_row_count(BUTTONS, GROUP_TOOLS), binding_row_count(GESTURES, GROUP_TOOLS)), (12, 12));
+        assert_eq!(binding_row_index(BUTTONS, GROUP_TOOLS, SHORTCUT_SIZE_LARGER), Some(11));
+        assert_eq!(binding_row_index(GESTURES, GROUP_TOOLS, SHORTCUT_SIZE_SMALLER), Some(11));
+        // The pens' newer controls (2.4): the Shader (tool:shader, the Highlighter with that tip: Tools is full), the
+        // Spray's pattern, Previous / next saved pen, Save pen, Gray ink.
+        assert_eq!((GROUP_PENS, group_row_count(GROUP_PENS)), (8, 5));
+        assert_eq!(ACTION_GROUPS[GROUP_PENS].probe, "pens");
+        assert_eq!(binding_row_index(BUTTONS, GROUP_PENS, SHORTCUT_TOOL_BASE + TOOL_SHADER.0), Some(0));
+        assert_eq!(learn_row_at(GROUP_PENS, 2).unwrap().act, [SHORTCUT_SAVED_PEN_PREV, SHORTCUT_SAVED_PEN_NEXT]);
+        assert_eq!(learn_row_at(GROUP_PENS, 4).unwrap().act, [SHORTCUT_GRAY_INK, 0]);
+        // (quick-size has no row: it is bound by name; nor new-note, the Library's, as files and home)
+        for id in [SHORTCUT_QUICK_SIZE, SHORTCUT_NEW_NOTE, SHORTCUT_FILES, SHORTCUT_HOME] {
+            assert!((0..N_GROUPS).all(|g| binding_row_index(BUTTONS, g, id).is_none()));
+        }
         // Zoom and scrolling are Pages rows; Index owns links and naming.
-        assert_eq!(group_row_count(2), 11);
-        assert_eq!(binding_row_count(BUTTONS, 2), 9);
-        assert_eq!(binding_row_count(GESTURES, 2), 11);
-        assert_eq!(learn_row_at(2, 2).unwrap().act, [SHORTCUT_ZOOM_OUT, SHORTCUT_ZOOM_IN]);
-        assert_eq!(learn_row_at(2, 7).unwrap().act, [SHORTCUT_LANDSCAPE_FIT, 0]);
-        assert_eq!(learn_row_at(2, 8).unwrap().act, [SHORTCUT_GESTURE_NEW_PAGE, 0]);
-        assert_eq!(group_row_count(3), 7);
-        assert_eq!(ACTION_GROUPS[3].probe, "index");
-        assert_eq!(learn_row_at(3, 6).unwrap().act, [SHORTCUT_LINK_AREAS, 0]);
-        assert_eq!(group_row_count(4), 9);
-        assert!(learn_row_at(4, 9).is_none());
-        assert_eq!(group_row_count(5), 10);
-        assert_eq!(group_row_count(6), 6);
-        assert_eq!(binding_row_count(BUTTONS, 6), 4);
-        assert_eq!(binding_row_count(GESTURES, 0), 11); // Hold eraser is pen-only here; Select is there.
-        assert_eq!(binding_row_at(BUTTONS, 6, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
-        assert_eq!(learn_row_at(1, 0).unwrap().act, [SHORTCUT_TOOL_BASE + TOOL_ORDER[0].0, 0]);
-        assert_eq!(learn_row_at(1, TOOL_PENS as usize).unwrap().act, [SHORTCUT_PREV_TOOL, SHORTCUT_NEXT_TOOL]);
+        assert_eq!(group_row_count(GROUP_PAGES), 11);
+        assert_eq!(binding_row_count(BUTTONS, GROUP_PAGES), 9);
+        assert_eq!(binding_row_count(GESTURES, GROUP_PAGES), 11);
+        assert_eq!(learn_row_at(GROUP_PAGES, 2).unwrap().act, [SHORTCUT_ZOOM_OUT, SHORTCUT_ZOOM_IN]);
+        assert_eq!(learn_row_at(GROUP_PAGES, 7).unwrap().act, [SHORTCUT_LANDSCAPE_FIT, 0]);
+        assert_eq!(learn_row_at(GROUP_PAGES, 8).unwrap().act, [SHORTCUT_GESTURE_NEW_PAGE, 0]);
+        assert_eq!(group_row_count(GROUP_INDEX), 7);
+        assert_eq!(ACTION_GROUPS[GROUP_INDEX].probe, "index");
+        assert_eq!(learn_row_at(GROUP_INDEX, 6).unwrap().act, [SHORTCUT_LINK_AREAS, 0]);
+        // (Menus: Pixel art's row, issue #406, then Stickers', 2.4)
+        assert_eq!(group_row_count(GROUP_MENUS), 11);
+        assert_eq!(learn_row_at(GROUP_MENUS, 9).unwrap().act, [SHORTCUT_PIXEL, 0]);
+        assert_eq!(learn_row_at(GROUP_MENUS, 10).unwrap().act, [SHORTCUT_STICKERS, 0]);
+        assert!(learn_row_at(GROUP_MENUS, 11).is_none());
+        assert_eq!(group_row_count(GROUP_SCREEN), 10);
+        assert_eq!(group_row_count(GROUP_SYSTEM), 6);
+        assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 4);
+        assert_eq!(binding_row_count(GESTURES, GROUP_EDITING), 12); // Hold eraser is pen-only here; Select and Symmetry are there.
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!(learn_row_at(GROUP_TOOLS, 0).unwrap().act, [SHORTCUT_TOOL_BASE + TOOL_ORDER[0].0, 0]);
+        assert_eq!(learn_row_at(GROUP_TOOLS, TOOL_PENS as usize).unwrap().act, [SHORTCUT_PREV_TOOL, SHORTCUT_NEXT_TOOL]);
         for g in 0..N_GROUPS {
             for i in 0..group_row_count(g) {
                 let r = learn_row_at(g, i).unwrap();
@@ -15542,7 +16573,7 @@ mod tests {
                     let want: Vec<i32> = cat
                         .items
                         .iter()
-                        .filter(|it| it.show.visible(theme == UiTheme::Classic, sys_services()))
+                        .filter(|it| settings_item_shown(it, theme == UiTheme::Classic, sys_services()))
                         .map(|it| setting_hit(it.id))
                         .collect();
                     let mut got: Vec<i32> = Vec::new();
@@ -15818,7 +16849,7 @@ mod tests {
             dm.open = false;
             lib(&mut a).dm = dm;
             let pen = rows(&mut a, settings_cat_of(settingsmenu::SettingId::InkEdges));
-            assert!(pen.contains(&H_SET_INK) && pen.contains(&H_SET_PENS), "without sleep {without}: Pen's rows");
+            assert!(pen.contains(&H_SET_INK) && pen.contains(&H_SET_GRAY) && pen.contains(&H_SET_PENS), "without sleep {without}: Pen's rows");
         }
         test_services(None);
         library_free(&mut a);
@@ -15907,22 +16938,22 @@ mod tests {
         let lit = light_available(); // (the simulator has a front light, the host's build none)
         let hidden = [SHORTCUT_SLEEP_SCREEN, SHORTCUT_SLEEP, SHORTCUT_SLEEP_AFTER, SHORTCUT_BLUETOOTH_CONTROLLER, SHORTCUT_UPDATE_CHANNEL];
         let light_rows = if lit { 0 } else { 2 };
-        assert_eq!(binding_row_count(GESTURES, 5), 10 - light_rows);
+        assert_eq!(binding_row_count(GESTURES, GROUP_SCREEN), 10 - light_rows);
         if lit {
             // A light read without warmth keeps Warmth down / up (and a binding made there in sight).
             test_light_cached(10, -1);
-            assert_eq!(binding_row_count(GESTURES, 5), 10);
-            assert!(binding_row_index(GESTURES, 5, SHORTCUT_WARMTH_UP).is_some());
+            assert_eq!(binding_row_count(GESTURES, GROUP_SCREEN), 10);
+            assert!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_WARMTH_UP).is_some());
             test_light_cached(-1, -1);
         }
-        assert_eq!((binding_row_count(GESTURES, 6), binding_row_count(BUTTONS, 6)), (6, 4));
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (6, 4));
         test_services(Some(Services::without("sleep,pairing,updates")));
         // Screen: no Sleep screen, no Sleep now. System: Gestures, Shortcuts and Language for gestures;
         // Gestures and Language for buttons.
-        assert_eq!(binding_row_count(GESTURES, 5), 8 - light_rows);
-        assert_eq!(binding_row_count(BUTTONS, 5), 8 - light_rows);
-        assert_eq!((binding_row_count(GESTURES, 6), binding_row_count(BUTTONS, 6)), (3, 2));
-        assert_eq!(binding_row_at(BUTTONS, 6, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!(binding_row_count(GESTURES, GROUP_SCREEN), 8 - light_rows);
+        assert_eq!(binding_row_count(BUTTONS, GROUP_SCREEN), 8 - light_rows);
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (3, 2));
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
         for kind in [BUTTONS, GESTURES] {
             for g in 0..N_GROUPS {
                 let n = binding_row_count(kind, g);
@@ -15937,10 +16968,10 @@ mod tests {
                 assert!((0..N_GROUPS).all(|g| binding_row_index(kind, g, id).is_none()));
             }
         }
-        assert_eq!(binding_row_index(GESTURES, 5, SHORTCUT_LIGHT_UP).is_some(), lit);
-        assert_eq!(binding_row_index(GESTURES, 5, SHORTCUT_MIRROR_PDF), Some(7 - light_rows));
+        assert_eq!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_LIGHT_UP).is_some(), lit);
+        assert_eq!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_MIRROR_PDF), Some(7 - light_rows));
         test_services(None);
-        assert_eq!(binding_row_index(GESTURES, 5, SHORTCUT_SLEEP), Some(9 - light_rows));
+        assert_eq!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_SLEEP), Some(9 - light_rows));
     }
 
     // Settings > Pen (2.1): the pen button's choices and the eraser's, each opening its own list as
@@ -15993,6 +17024,15 @@ mod tests {
         );
         act(&mut a, &Hit { r: RECT_EMPTY, id: H_ERASER_PICK, arg: 1 });
         assert_eq!(a.settings.eraser_mode, 1);
+        assert_eq!(lib(&mut a).modal, Modal::Settings);
+        // the third choice, Area (2.4, issue #399): listed, picked, and named on the row
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_ERASER, arg: 0 });
+        assert!(
+            a.lib.as_ref().unwrap().hits.h.iter().any(|h| h.id == H_ERASER_PICK && h.arg == 2),
+            "the eraser's Area choice"
+        );
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_ERASER_PICK, arg: 2 });
+        assert_eq!(a.settings.eraser_mode, 2);
         assert_eq!(lib(&mut a).modal, Modal::Settings);
         library_free(&mut a);
         canvas_free(&mut a.screen);
@@ -16105,6 +17145,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // Settings > Pen > Gray ink (2.4, #418): the row after Ink edges shows the setting in use ("Gray ink: Dots") and
+    // opens its list as Ink edges' does; a pick is saved, is what every brush begun from then on follows, and comes back
+    // to Settings. Back changes nothing; Dots, the default, leaves no line in settings.ini, Smooth is gray_ink=smooth.
+    #[test]
+    fn gray_ink_row_opens_its_list_and_a_pick_is_kept() {
+        let root = std::env::temp_dir().join(format!("grimoire-gray-ink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        library_init(&mut a);
+        gray_ink_set(GrayInk::Smooth);
+        lib(&mut a).modal = Modal::Settings;
+        lib(&mut a).settings_cat = settings_cat_of(settingsmenu::SettingId::GrayInk);
+        assert_eq!(lib(&mut a).settings_cat, 3, "the Pen category");
+        hits_clear(&mut lib(&mut a).hits);
+        draw_settings(&mut a);
+        let ids: Vec<i32> = a.lib.as_ref().unwrap().hits.h.iter().map(|h| h.id).collect();
+        let (ink, gray) = (ids.iter().position(|&i| i == H_SET_INK), ids.iter().position(|&i| i == H_SET_GRAY));
+        assert!(ink.is_some() && gray.is_some() && ink < gray, "the Pen row, after Ink edges: {ids:?}");
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_GRAY, arg: 0 });
+        assert_eq!(lib(&mut a).modal, Modal::GrayInk);
+        for g in 0..2 {
+            assert!(a.lib.as_ref().unwrap().hits.h.iter().any(|h| h.id == H_GRAY_PICK && h.arg == g), "choice {g}");
+        }
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_GRAY_BACK, arg: 0 });
+        assert_eq!((a.settings.gray_ink, lib(&mut a).modal, gray_ink()), (0, Modal::Settings, GrayInk::Smooth));
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_GRAY, arg: 0 });
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_GRAY_PICK, arg: 1 });
+        assert_eq!((a.settings.gray_ink, lib(&mut a).modal, gray_ink()), (1, Modal::Settings, GrayInk::Dots));
+        let ini = std::fs::read_to_string(root.join("settings.ini")).unwrap_or_default();
+        assert!(ini.lines().any(|l| l.starts_with("settings_version=")) && !ini.contains("gray_ink"), "saved when picked, no line:\n{ini}");
+        // Smooth again: its line
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_SET_GRAY, arg: 0 });
+        act(&mut a, &Hit { r: RECT_EMPTY, id: H_GRAY_PICK, arg: 0 });
+        assert_eq!((a.settings.gray_ink, gray_ink()), (0, GrayInk::Smooth));
+        let ini = std::fs::read_to_string(root.join("settings.ini")).unwrap_or_default();
+        assert!(ini.lines().any(|l| l == "gray_ink=smooth"), "saved when picked:\n{ini}");
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        gray_ink_set(GrayInk::Smooth);
+        i18n_set("en");
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // Settings > System > About: the device's page with its screen, version and storage bar, Back
     // returning to Settings.
     #[test]
@@ -16178,6 +17269,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // Back from a page opened in two places returns to the one it came from (the owner on 2.4.0-beta.1: "Apps -->
+    // About ... Press back from this menu and -- it instantly takes you "back" to the SETTINGS menu when the previous
+    // menu was actually the apps menu"): Apps > About's Back (its button, Esc or the device's Back, through a link's QR
+    // page and back too) is the All apps page; Settings > System > About's is Settings, as before, also after an About
+    // from Apps closed by its X. Apps > What's new's Back and Esc are the All apps page too, its X closes it; the What's
+    // new of the first start after an update closes to the Library.
+    #[test]
+    fn about_and_whats_new_go_back_where_they_were_opened() {
+        let root = std::env::temp_dir().join(format!("grimoire-about-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        a.scr = ScreenId::Library;
+        library_init(&mut a);
+        let tap = |a: &mut App, id: i32, arg: i32| act(a, &Hit { r: RECT_EMPTY, id, arg });
+        let modal = |a: &mut App| lib(a).modal;
+        // Apps > About: each Back is the All apps page
+        for way in ["button", "back", "link"] {
+            lib(&mut a).modal = Modal::None;
+            tap(&mut a, H_APPS, 0);
+            tap(&mut a, H_APP, 7);
+            assert_eq!(modal(&mut a), Modal::DeviceInfo, "{way}");
+            match way {
+                "button" => tap(&mut a, H_DEVICE_BACK, 0),
+                "back" => assert!(library_back(&mut a)),
+                _ => {
+                    tap(&mut a, H_LINK, 1);
+                    assert!(library_back(&mut a));
+                    assert_eq!(modal(&mut a), Modal::DeviceInfo, "the QR page's Back is About");
+                    tap(&mut a, H_DEVICE_BACK, 0);
+                }
+            }
+            assert_eq!(modal(&mut a), Modal::Apps, "Apps > About > Back ({way})");
+            close_modal(&mut a);
+        }
+        // its X closes it all; then Settings > System > About's Back is Settings
+        tap(&mut a, H_APPS, 0);
+        tap(&mut a, H_APP, 7);
+        tap(&mut a, H_SETTINGS_CLOSE, 0);
+        assert_eq!(modal(&mut a), Modal::None);
+        lib(&mut a).modal = Modal::Settings;
+        lib(&mut a).settings_cat = settings_cat_of(settingsmenu::SettingId::AboutDevice);
+        tap(&mut a, H_SET_DEVICE, 0);
+        assert!(library_back(&mut a));
+        assert_eq!(modal(&mut a), Modal::Settings, "Settings > System > About > Back");
+        // and after an About from Apps left by its Back, Settings' About still returns to Settings
+        tap(&mut a, H_SET_DEVICE, 0);
+        tap(&mut a, H_DEVICE_BACK, 0);
+        assert_eq!(modal(&mut a), Modal::Settings);
+        close_settings(&mut a, RefreshMode::Ui);
+        // Apps > What's new: Back and Esc are the All apps page, the X closes it
+        for way in ["back", "esc", "x"] {
+            tap(&mut a, H_APPS, 0);
+            tap(&mut a, H_APP, 6);
+            assert_eq!(modal(&mut a), Modal::About, "{way}");
+            match way {
+                "back" => assert!(library_back(&mut a)),
+                "esc" => assert!(library_modal_key(&mut a, 1)),
+                _ => tap(&mut a, H_ABOUT_CLOSE, 0),
+            }
+            let want = if way == "x" { Modal::None } else { Modal::Apps };
+            assert_eq!(modal(&mut a), want, "Apps > What's new > {way}");
+            lib(&mut a).modal = Modal::None;
+        }
+        // the first start's What's new (no Apps page before it): Esc closes it to the Library
+        {
+            let s = lib(&mut a);
+            about_open(s);
+            s.apps_return = false;
+            s.modal = Modal::About;
+        }
+        assert!(library_modal_key(&mut a, 1));
+        assert_eq!(modal(&mut a), Modal::None);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // About's title off the Kindle: a platform's own device name as it is, and this computer's line
     // where the platform says Kindle (the host, the simulator) or says nothing.
     #[test]
@@ -16230,6 +17404,135 @@ mod tests {
         i18n_set("en");
         ui_init(300.0);
         ui_set_theme(UiTheme::Gothic);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Settings > Updates' release card (update.rs, the release feed): Open and the QR code are only ever for
+    // one of the feed's own release pages; any other page (a cached answer someone else wrote) gets neither.
+    #[test]
+    fn the_release_card_opens_and_shows_only_the_feeds_own_pages() {
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1860, 2480), 0);
+        const PAGES: &str = "https://forge.example/example/grimoire/releases/";
+        crate::light::test_release_feed(Some(Some(ReleaseFeed { url: "https://releases.example/list", pages: &[PAGES] })));
+        update_init(None, None);
+        let ours = Release { version: "9.0.0".into(), page: format!("{PAGES}tag/v9.0.0"), notes: "Notes.".into() };
+        let theirs = Release { page: "https://elsewhere.example/grimoire.apk".into(), ..ours.clone() };
+        let top = Rect::new(60, 300, 1740, 0);
+        let (_, qr, open) = draw_release_card(&mut c, top, &ours, false);
+        assert!(!rect_is_empty(qr) && open.is_none(), "the feed's page: its code");
+        assert!(crate::qr::ui_qr_matches(&c, qr, &ours.page, false));
+        let (_, qr, open) = draw_release_card(&mut c, top, &ours, true);
+        assert!(rect_is_empty(qr) && open.is_some(), "the feed's page: Open");
+        for opens in [false, true] {
+            let (_, qr, open) = draw_release_card(&mut c, top, &theirs, opens);
+            assert!(rect_is_empty(qr) && open.is_none(), "another page: no code and no Open (opens {opens})");
+        }
+        crate::light::test_release_feed(None);
+        canvas_free(&mut c);
+    }
+
+    // A release feed's answer holds both branches: the version the Updates page goes by is the branch's the
+    // switch is on when it draws, also after the Update channel action moved it with the page open; a branch
+    // the answer has nothing on is up to date (no card, no Update that would do nothing).
+    #[test]
+    fn a_feeds_version_follows_the_branch_while_the_page_is_open() {
+        let root = std::env::temp_dir().join(format!("grimoire-feed-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        const PAGES: &str = "https://forge.example/example/grimoire/releases/";
+        crate::light::test_release_feed(Some(Some(ReleaseFeed { url: "https://releases.example/list", pages: &[PAGES] })));
+        update_init(None, None);
+        let at = |v: &str| Release { version: v.into(), page: format!("{PAGES}tag/v{v}"), notes: String::new() };
+        crate::update::test_feed_answer(Some(FeedAnswer { preview: Some(at("99.1.0-beta.1")), stable: Some(at("99.0.0")) }));
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        library_init(&mut a);
+        lib(&mut a).modal = Modal::Updates;
+        lib(&mut a).upd = UPD_DONE;
+        lib(&mut a).upd_latest = "99.1.0-beta.1".into();
+        a.settings.updates = 1;
+        hits_clear(&mut lib(&mut a).hits);
+        draw_updates(&mut a);
+        assert_eq!(lib(&mut a).upd_latest, "99.0.0", "the stable branch's newest, as the switch says now");
+        crate::update::test_feed_answer(Some(FeedAnswer { preview: Some(at("99.1.0-beta.1")), stable: None }));
+        hits_clear(&mut lib(&mut a).hits);
+        draw_updates(&mut a);
+        assert!(!upd_newer(lib(&mut a)), "nothing on the stable branch: up to date");
+        a.settings.updates = 2;
+        assert!(probe(&mut a, "update").starts_with("newer 99.1.0-beta.1"));
+        crate::update::test_feed_answer(None);
+        crate::light::test_release_feed(None);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A release feed's Grimoire button does what it said when it was drawn, though the branch moved since
+    // without a draw: a Check asks the feed (never opens the other branch's release), an Open opens the
+    // release it showed (never asks instead).
+    #[test]
+    fn a_feeds_button_does_what_it_said_when_drawn() {
+        let root = std::env::temp_dir().join(format!("grimoire-feed-button-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        assert_eq!(font_init(), 0);
+        ui_init(300.0);
+        ui_set_theme(UiTheme::Gothic);
+        i18n_set("en");
+        const PAGES: &str = "https://forge.example/example/grimoire/releases/";
+        crate::light::test_release_feed(Some(Some(ReleaseFeed { url: "https://releases.example/list", pages: &[PAGES] })));
+        // (the Wi-Fi off: a check asks nothing of the network, and fails at once)
+        crate::light::test_status(Some(crate::status::SystemStatus { wifi: Some(false), ..Default::default() }));
+        update_init(None, None);
+        let at = |v: &str| Release { version: v.into(), page: format!("{PAGES}tag/v{v}"), notes: String::new() };
+        crate::update::test_feed_answer(Some(FeedAnswer { preview: Some(at("99.1.0-beta.1")), stable: None }));
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, input_drained: true, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        library_init(&mut a);
+        lib(&mut a).modal = Modal::Updates;
+        let press = |a: &mut App| act(a, &Hit { r: RECT_EMPTY, id: H_UPD_NOW, arg: 0 });
+        // Stable: up to date, with Check. The branch moves to Preview with no draw; the tap still checks.
+        lib(&mut a).upd = UPD_DONE;
+        a.settings.updates = 1;
+        hits_clear(&mut lib(&mut a).hits);
+        draw_updates(&mut a);
+        assert_eq!(lib(&mut a).upd_button, UpdButton::Ask);
+        a.settings.updates = 2;
+        press(&mut a);
+        assert!(!lib(&mut a).upd_link_failed, "no Open was tried");
+        assert_eq!((lib(&mut a).upd, lib(&mut a).upd_why.as_str()), (UPD_FAILED, "network"), "the feed was asked");
+        // Preview: the beta, with Open (no browser here: NoPlatform refuses). The branch moves back to
+        // Stable with no draw; the tap still opens the drawn page, and asks nothing.
+        lib(&mut a).upd = UPD_DONE;
+        a.settings.updates = 2;
+        crate::update::test_feed_answer(Some(FeedAnswer { preview: Some(at("99.1.0-beta.1")), stable: None }));
+        hits_clear(&mut lib(&mut a).hits);
+        draw_updates(&mut a);
+        assert_eq!(lib(&mut a).upd_button, UpdButton::None, "no browser: the code, and no button");
+        lib(&mut a).upd_button = UpdButton::Open(at("99.1.0-beta.1").page);
+        a.settings.updates = 1;
+        press(&mut a);
+        assert_eq!(lib(&mut a).upd, UPD_DONE, "nothing was asked");
+        assert!(lib(&mut a).upd_link_failed, "the drawn page was handed on (and refused here)");
+        // An Open whose page is no longer one of the feed's hands nothing on.
+        lib(&mut a).upd_link_failed = false;
+        lib(&mut a).upd_button = UpdButton::Open("https://elsewhere.example/grimoire.apk".into());
+        press(&mut a);
+        assert!(!lib(&mut a).upd_link_failed && lib(&mut a).upd == UPD_DONE);
+        crate::update::test_feed_answer(None);
+        crate::light::test_status(None);
+        crate::light::test_release_feed(None);
+        library_free(&mut a);
+        canvas_free(&mut a.screen);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -16558,6 +17861,10 @@ esac
 
 /// Resolve a runner tap through the same hit names used by ui_at probes.
 pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
+    // Link to Napture's sheets are the app's, over any screen: linkui.cancel, linkui.import, linkui.forget.N, ...
+    if let Some(n) = name.strip_prefix("linkui.") {
+        return crate::linkui::control_point(a, n);
+    }
     if a.app_view.open {
         if let Some(p) = crate::apphost::apphost_control_point(a, name) { return Some(p); }
     }
@@ -16795,8 +18102,33 @@ pub(crate) fn packages_closed(a:&mut App) {
 /// The Package Store draws itself whole, over the Library: its own redraw and close.
 pub(crate) fn store_redraw(a:&mut App) {redraw(a,RefreshMode::Ui);}
 pub(crate) fn store_closed(a:&mut App) {
-    if let Some(s)=a.lib.as_deref_mut() { s.modal=Modal::None; s.pressed=None; }
+    if let Some(s)=a.lib.as_deref_mut() { s.modal=Modal::None; s.pressed=None; s.apps_return=false; }
     redraw(a,RefreshMode::Ui);
+}
+/// The Package Store closed by a Back (packagestore.rs store_back): back to the All apps page when it was opened from
+/// there (apps_return), else as its X closes it.
+pub(crate) fn store_backed(a: &mut App) {
+    let to_apps = a.lib.as_deref_mut().is_some_and(|s| std::mem::take(&mut s.apps_return));
+    store_closed(a);
+    if to_apps {
+        open_modal(a, Modal::Apps);
+    }
+}
+
+/// Another screen's Back (Share's, an installed app's) returned to the Library: the All apps page again when that
+/// screen was opened from it (`to_apps`: library_take_apps_return before it left).
+pub(crate) fn library_back_to_apps(a: &mut App, to_apps: bool) {
+    if to_apps && a.scr == ScreenId::Library && a.lib.is_some() {
+        lib(a).modal = Modal::Apps;
+        redraw(a, RefreshMode::Full);
+        input_touch_context(library_touch_view(a));
+    }
+}
+
+/// apps_return taken (a Back about to leave a screen the All apps page opened), or cleared (any other way out, or a
+/// way in from elsewhere: Share opened from the home or Live view, an app closed by Home or by itself).
+pub(crate) fn library_take_apps_return(a: &mut App) -> bool {
+    a.lib.as_deref_mut().is_some_and(|s| std::mem::take(&mut s.apps_return))
 }
 
 /// The app was just made the whole screen: no Library sheet is in front of it.
@@ -16812,6 +18144,7 @@ pub(crate) fn library_app_launched(a: &mut App) {
 pub(crate) fn library_app_closed(a: &mut App) {
     if let Some(s) = a.lib.as_deref_mut() {
         s.pressed = None;
+        s.apps_return = false; // (a Back that returns to the All apps page took it first: app.rs)
     }
     redraw(a, RefreshMode::Full);
 }

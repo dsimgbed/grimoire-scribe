@@ -55,6 +55,10 @@ else
     echo "skip shellcheck (not installed)"
 fi
 
+# The firewall hole for Link to Napture's discovery is the port the app listens on.
+check "the launcher's LINK_PORT is linkwire.rs's DISCOVERY_PORT" sh -c \
+    'grep -qx "LINK_PORT=47823" kindle/app/grimoire.sh && grep -qx "pub const DISCOVERY_PORT: u16 = 47823;" rust/src/linkwire.rs'
+
 if ! unzip -p "$ZIP" documents/Grimoire.sh >"$W/Grimoire.sh" 2>/dev/null ||
     ! unzip -p "$ZIP" "documents/Grimoire - reset pen calibration.sh" >"$W/reset.sh" 2>/dev/null; then
     echo "FAIL cannot read $ZIP (make package)"
@@ -261,6 +265,8 @@ suite() {
         "lipc-set-prop com.lab126.powerd preventScreenSaver 0"
     check "$s firewall hole opened, then closed" in_order "iptables -A INPUT -i wlan0 -p tcp --dport 8765 -j ACCEPT" \
         "$STARTED" "iptables -D INPUT -i wlan0 -p tcp --dport 8765 -j ACCEPT"
+    check "$s link discovery hole opened, then closed" in_order "iptables -A INPUT -i wlan0 -p udp --dport 47823 -j ACCEPT" \
+        "$STARTED" "iptables -D INPUT -i wlan0 -p udp --dport 47823 -j ACCEPT"
     check "$s volumd stopped, then continued" in_order "killall -STOP volumd" "$STARTED" "killall -CONT volumd"
     check "$s the home booklet started after pillow" in_order "$PILLOW_ON" "$HOME_UP"
     check "$s the saved screen is put back" is "$(content "$T/sys/dev/fb0")" KINDLE
@@ -601,6 +607,8 @@ suite() {
         'grep -qxF "stop chromebar" "$1" && ! grep -qF "start chromebar" "$1"' sh "$SHIM_LOG"
     check "$l: firewall hole opened, then closed" in_order "iptables -A INPUT -i wlan0 -p tcp --dport 8765 -j ACCEPT" \
         "$STARTED" "iptables -D INPUT -i wlan0 -p tcp --dport 8765 -j ACCEPT"
+    check "$l: link discovery hole opened, then closed" in_order "iptables -A INPUT -i wlan0 -p udp --dport 47823 -j ACCEPT" \
+        "$STARTED" "iptables -D INPUT -i wlan0 -p udp --dport 47823 -j ACCEPT"
     check "$l: preventScreenSaver read, then on" in_order "lipc-get-prop -i com.lab126.powerd preventScreenSaver" \
         "lipc-set-prop com.lab126.powerd preventScreenSaver 1" "$STARTED"
     check "$l: KOReader's preventScreenSaver (1) put back" after_start "lipc-set-prop com.lab126.powerd preventScreenSaver 1"

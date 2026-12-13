@@ -56,8 +56,20 @@ const SYSTEM: [&[u8]; 9] =
 const OWN_REFUSED: [&[u8]; 4] = [b"app", b"notebooks", b"bluetooth", b".cache"];
 /// Grimoire's folders a pick never offers from (a mirror PDF, a trashed notebook).
 const OWN_NOT_PICKED: [&[u8]; 2] = [b"PDFs", b"trash"];
-/// Grimoire's folders that hold the user's files (writes go only to what is inside them).
-const OWN_WRITABLE: [&[u8]; 4] = [b"import", b"templates", b"photos", b"fonts"];
+/// Grimoire's folders that hold the user's files (writes go only to what is inside them). The sticker library (2.4,
+/// issue #403): Files renames its stickers and moves them to the trash, and Restore puts them back. `notes` holds the
+/// text notes New text note makes (#405).
+const OWN_WRITABLE: [&[u8]; 6] = [b"import", b"templates", b"photos", b"fonts", b"stickers", b"notes"];
+/// The Kindle's documents folder at the storage root (2.4, issue #484): what is inside it, at any depth, is renamed and
+/// moved to the trash as what is inside Grimoire's folders for the user's files is (`FsStorage::write_zone`); never the
+/// folder itself, nor the folders the Kindle keeps in it (`KINDLE_KEPT`).
+const DOCUMENTS: &[u8] = b"documents";
+/// The folders the Kindle keeps directly in documents, by name in any case: what is inside them is the user's, the
+/// folders are the Kindle's.
+const KINDLE_KEPT: [&[u8]; 2] = [b"dictionaries", b"Downloads"];
+/// The ending of a book's sidecar folder: `Name.sdr` beside `Name.epub`, where the Kindle's reader and KOReader keep
+/// its reading data (positions, notes; for some Kindle books part of the book itself).
+const SIDECAR: &[u8] = b".sdr";
 
 /// The storage root for the browser: /mnt/us on the Kindle when Grimoire's own folder is inside it; elsewhere
 /// GRIMOIRE_STORAGE (an absolute path, not "/"), the simulator's and the tests' hook, compiled out of the Kindle
@@ -93,6 +105,22 @@ pub fn fsview_place_folder(var: &str, kindle: &str) -> Option<StoragePath> {
             Some(v) => StoragePath::root().join(v.as_bytes()),
             None => StoragePath::root().join(kindle.as_bytes()),
         }
+    }
+}
+
+/// Whether the storage has the Kindle's documents folder for Files to write in (2.4, issue #484): the Kindle's build
+/// always; off the Kindle while GRIMOIRE_PLACE_DOCUMENTS is unset, as `fsview_place_folder` then names the Kindle's
+/// `documents` too. A port that names its own Documents place (a platform whose storage holds a `Documents` of its
+/// system's) has no documents zone and no Kindle folders: Files stays read only there until the port decides. Read
+/// once, when the storage opens (`FsStorage::open`).
+fn kindle_documents() -> bool {
+    #[cfg(feature = "kindle")]
+    {
+        true
+    }
+    #[cfg(not(feature = "kindle"))]
+    {
+        std::env::var_os("GRIMOIRE_PLACE_DOCUMENTS").is_none()
     }
 }
 
@@ -254,6 +282,18 @@ impl FsStat {
     pub fn same(&self, o: &FsStat) -> bool {
         (self.dev, self.ino, self.size, self.mtime, self.mtime_nsec) == (o.dev, o.ino, o.size, o.mtime, o.mtime_nsec)
     }
+
+    /// The same item as when it was listed, as a write acts on it (Files' Rename and Delete): a file by `same`, a folder
+    /// by its device and inode alone, since its size and time change with what is put in it or taken out (issue #476:
+    /// a folder whose contents changed after it was listed was refused with "File changed. Try again."). A folder and a
+    /// file are never the same item.
+    pub fn same_item(&self, o: &FsStat) -> bool {
+        let dir = |s: &FsStat| s.kind() == FsKind::Dir;
+        if dir(self) || dir(o) {
+            return dir(self) && dir(o) && (self.dev, self.ino) == (o.dev, o.ino);
+        }
+        self.same(o)
+    }
 }
 
 /// A listed entry: its name's bytes, its kind, and its stat once asked for (rows on screen only).
@@ -272,14 +312,37 @@ fn eq_nocase(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Whether the zones refuse a path with the name n in it, whatever folder it is in: a dot-name, a name that ends in a
+/// dot or a space, and a KOReader sidecar (`.sdr`). The sticker library lists no such name either (stickers.rs).
+pub(crate) fn part_refused(n: &[u8]) -> bool {
+    n.first() == Some(&b'.') || matches!(n.last(), Some(b'.' | b' ')) || (n.len() >= 4 && eq_nocase(&n[n.len() - 4..], b".sdr"))
+}
+
+/// Whether `p` is documents itself or a folder the Kindle keeps in it (`KINDLE_KEPT`), by name in any case: the
+/// names a Files card says the Kindle uses (2.4, issue #484; `FsStorage::kindle_folder`, for the Kindle's layout).
+fn kindle_folder_path(p: &StoragePath) -> bool {
+    let comps: Vec<&[u8]> = p.components().collect();
+    match comps.as_slice() {
+        [d] => eq_nocase(d, DOCUMENTS),
+        [d, k] => eq_nocase(d, DOCUMENTS) && KINDLE_KEPT.iter().any(|n| eq_nocase(k, n)),
+        _ => false,
+    }
+}
+
+/// A book's sidecar name, as the Kindle's reader and KOReader name it: the name before its last dot, then `.sdr`
+/// (`Name.sdr` for `Name.epub`, `Name.azw3`, `Name.pdf`, `Name.txt`). None for a name with no extension.
+pub(crate) fn sidecar_name(book: &[u8]) -> Option<Vec<u8>> {
+    let ext = extension(book)?;
+    Some([&book[..book.len() - ext.len() - 1], SIDECAR].concat())
+}
+
 /// The zone of a path, given where Grimoire's own folder is (relative to the root). Names compare without
 /// regard to ASCII case, as a case-insensitive storage finds them. A part that ends in a dot or a space is
 /// refused: no name on the Kindle's storage ends so (vfat drops both), and such a part would name another entry.
 /// (The system's folders and Grimoire's own are refused by identity too: `FsStorage::open_dir`.)
 fn zone_of(grimoire: Option<&StoragePath>, p: &StoragePath, pick: bool) -> FsZone {
     let comps: Vec<&[u8]> = p.components().collect();
-    let odd_end = |n: &[u8]| matches!(n.last(), Some(b'.' | b' '));
-    if comps.iter().any(|n| n.first() == Some(&b'.') || odd_end(n) || (n.len() >= 4 && eq_nocase(&n[n.len() - 4..], b".sdr"))) {
+    if comps.iter().any(|n| part_refused(n)) {
         return FsZone::Refused;
     }
     if comps.first().is_some_and(|n| is_system(n)) {
@@ -319,6 +382,18 @@ pub struct FsStorage {
     /// and GRIMOIRE_STORAGE_SYSTEM's) and Grimoire's own (OWN_REFUSED). The walk refuses them by identity as well as by name, so no other spelling
     /// of a name that the storage takes for one of them reaches it.
     refused: Vec<(u64, u64)>,
+    /// (dev, ino) of Grimoire's folder itself, its notebooks, PDFs and trash: a write in documents (2.4, issue #484)
+    /// never walks through one nor acts on one, whatever path reaches it (a bind mount is on the same device)
+    own: Vec<(u64, u64)>,
+    /// (dev, ino) of each folder Grimoire's folder is inside, below the root: a write in documents never acts on one
+    /// (renamed or trashed, it would take Grimoire's folder along), whatever path reaches it
+    above: Vec<(u64, u64)>,
+    /// Whether the storage has the Kindle's documents folder (`kindle_documents`, read once here): else no documents
+    /// zone and no Kindle folders
+    kindle_docs: bool,
+    /// The root's path and the trash's, as given (for the mount points under them: `mounts_under`)
+    root_path: Vec<u8>,
+    trash_path: Vec<u8>,
 }
 
 fn open_dir_at(dirfd: i32, name: &[u8]) -> Result<OwnedFd, FsErr> {
@@ -393,6 +468,14 @@ impl FsStorage {
             grimoire: rel.and_then(|r| StoragePath::new(r.as_bytes())),
             notebooks: identity(&format!("{g}/notebooks")),
             not_picked: [identity(&format!("{g}/PDFs")), trash].into_iter().flatten().collect(),
+            own: [identity(g), identity(&format!("{g}/notebooks")), identity(&format!("{g}/PDFs")), trash].into_iter().flatten().collect(),
+            above: rel.map_or_else(Vec::new, |r| {
+                let parts: Vec<&str> = r.split('/').collect();
+                (1..parts.len()).filter_map(|k| identity(&format!("{base}/{}", parts[..k].join("/")))).collect()
+            }),
+            kindle_docs: kindle_documents(),
+            root_path: base.as_bytes().to_vec(),
+            trash_path: format!("{g}/trash").into_bytes(),
             trash,
             refused,
         })
@@ -412,6 +495,12 @@ impl FsStorage {
     /// root's device and none of Grimoire's own folders; a refused zone is not entered, and a refused folder is
     /// known by its identity as well as by its name (`refused`).
     pub fn open_dir(&self, p: &StoragePath, pick: bool) -> Result<OwnedFd, FsErr> {
+        self.walk(p, pick, false)
+    }
+
+    /// The walk of `open_dir`; `own`: Grimoire's own folders (`own`, by identity) are refused on the way too, as a
+    /// write in documents walks.
+    fn walk(&self, p: &StoragePath, pick: bool, own: bool) -> Result<OwnedFd, FsErr> {
         if self.zone(p, pick) == FsZone::Refused {
             return Err(FsErr::Refused);
         }
@@ -424,6 +513,9 @@ impl FsStorage {
             }
             let id = Some((st.dev, st.ino));
             if id == self.notebooks || self.refused.iter().any(|&o| Some(o) == id) || (pick && self.not_picked.iter().any(|&o| Some(o) == id)) {
+                return Err(FsErr::Refused);
+            }
+            if own && self.own.iter().any(|&o| Some(o) == id) {
                 return Err(FsErr::Refused);
             }
             fd = next;
@@ -736,6 +828,8 @@ impl FsListing {
 
 /// The record beside a trashed file or folder: `trash/files-<YYYYMMDD-HHMMSS>-<4 hex>/.grimoire-trash`.
 pub const TRASH_RECORD: &str = ".grimoire-trash";
+/// A trash entry's record written anew goes here first (`rewrite_record`), then over the record.
+const TRASH_RECORD_NEW: &str = ".grimoire-trash-new";
 /// The folder inside the trash where Empty trash (issue #330) moves an entry before it deletes it: a dot-name, so no
 /// listing shows it and nothing is ever restored from it (`FsStorage::empty_trash`).
 pub const TRASH_EMPTYING: &str = ".grimoire-emptying";
@@ -957,28 +1051,36 @@ pub fn fsview_trash_entries(entries: &[FsEntry]) -> Vec<TrashEntry> {
     v
 }
 
-/// A trashed file's or folder's record: where it was (a storage path) and when it went (unix seconds).
+/// A trashed file's or folder's record: where it was (a storage path) and when it went (unix seconds); and for a book
+/// whose sidecar went with it (2.4, issue #484), the sidecar's name in the entry (`with=`, its `sidecar_name`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashRecord {
     pub from: StoragePath,
     pub time: i64,
+    pub with: Option<Vec<u8>>,
 }
 
-fn trash_record_text(from: &StoragePath, time: i64) -> Vec<u8> {
+fn trash_record_text(from: &StoragePath, time: i64, with: Option<&[u8]>) -> Vec<u8> {
     let mut t = b"# Grimoire: where this went from, for Restore (docs/FORMAT.md, The trash)\nfrom=".to_vec();
     t.extend_from_slice(from.as_bytes());
     t.extend_from_slice(format!("\ntime={time}\n").as_bytes());
+    if let Some(w) = with {
+        t.extend_from_slice(b"with=");
+        t.extend_from_slice(w);
+        t.push(b'\n');
+    }
     t
 }
 
 /// A record read strictly: at most TRASH_RECORD_MAX bytes, every line ended by a line feed (no carriage return),
 /// a line that begins with '#' passed over, `from=` (a storage path, not the root) and `time=` (digits) once each,
-/// and no other line. None for anything else.
+/// `with=` at most once (exactly the `sidecar_name` of `from`'s last part, in any case: one name, nothing else), and
+/// no other line. None for anything else.
 fn trash_record_parse(t: &[u8]) -> Option<TrashRecord> {
     if t.len() > TRASH_RECORD_MAX || t.last() != Some(&b'\n') || t.contains(&b'\r') || t.contains(&0) {
         return None;
     }
-    let (mut from, mut time) = (None, None);
+    let (mut from, mut time, mut with) = (None, None, None);
     for line in t[..t.len() - 1].split(|&c| c == b'\n') {
         if line.first() == Some(&b'#') {
             continue;
@@ -993,11 +1095,23 @@ fn trash_record_parse(t: &[u8]) -> Option<TrashRecord> {
                 return None;
             }
             time = Some(std::str::from_utf8(v).ok()?.parse::<i64>().ok()?);
+        } else if let Some(v) = line.strip_prefix(b"with=") {
+            if with.is_some() {
+                return None;
+            }
+            with = Some(v.to_vec());
         } else {
             return None;
         }
     }
-    Some(TrashRecord { from: from?, time: time? })
+    let from: StoragePath = from?;
+    if let Some(w) = with.as_ref() {
+        let side = from.split_last().and_then(|(_, n)| sidecar_name(n))?;
+        if !eq_nocase(w, &side) || w.contains(&b'/') {
+            return None;
+        }
+    }
+    Some(TrashRecord { from, time: time?, with })
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -1326,11 +1440,12 @@ impl Budget<'_> {
 
 /// Removes everything inside the folder open at `dfd` (`depth` folders down from the trash), never through a link: each
 /// name looked at with no link followed, a folder entered by its descriptor (O_DIRECTORY|O_NOFOLLOW, on `dev` only, at
-/// most EMPTY_DEPTH down) and removed once empty, anything else (a file, a link, a pipe) unlinked as itself. The bytes
+/// most EMPTY_DEPTH down, never one of `mounts`: a mount point, `trash_mounts`) and removed once empty, anything else (a
+/// file, a link, a pipe) unlinked as itself. The bytes
 /// of the regular files removed go into `bytes`, but for the record of a `files-...` entry (`record`: the folder is
 /// that entry's own), which the trash's size walk leaves out too, so the toast frees what the question said. The time
 /// is looked at after each name (each run removes something).
-fn clear_dir(dfd: i32, depth: usize, dev: u64, record: bool, bytes: &mut u64, budget: &mut Budget) -> Cleared {
+fn clear_dir(dfd: i32, depth: usize, dev: u64, mounts: &[(u64, u64)], record: bool, bytes: &mut u64, budget: &mut Budget) -> Cleared {
     let Some(names) = names_in(dfd) else { return Cleared::Left };
     let mut left = false;
     for (i, n) in names.into_iter().enumerate() {
@@ -1346,12 +1461,13 @@ fn clear_dir(dfd: i32, depth: usize, dev: u64, record: bool, bytes: &mut u64, bu
             Err(FsErr::NotFound) => {}
             Err(_) => left = true,
             Ok(st) if st.kind() == FsKind::Dir => {
-                if st.dev != dev || depth >= EMPTY_DEPTH {
+                // (another file system, or a mount point of this one, such as a bind mount: never reached into)
+                if st.dev != dev || mounts.contains(&(st.dev, st.ino)) || depth >= EMPTY_DEPTH {
                     left = true;
                     continue;
                 }
                 match open_sub(dfd, &c) {
-                    Ok(sub) if fstat_fd(sub.as_raw_fd()).is_ok_and(|s| s.dev == dev) => match clear_dir(sub.as_raw_fd(), depth + 1, dev, false, bytes, budget) {
+                    Ok(sub) if fstat_fd(sub.as_raw_fd()).is_ok_and(|s| s.dev == dev && !mounts.contains(&(s.dev, s.ino))) => match clear_dir(sub.as_raw_fd(), depth + 1, dev, mounts, false, bytes, budget) {
                         Cleared::Done => left |= !unlinked(dfd, &c, libc::AT_REMOVEDIR),
                         Cleared::Left => left = true,
                         Cleared::OutOfTime => return Cleared::OutOfTime,
@@ -1401,8 +1517,13 @@ fn empty_name_ok(n: &[u8]) -> bool {
 /// Writes a trashed item's record into the new folder open at `wfd`: created there (O_CREAT|O_EXCL|O_NOFOLLOW, the
 /// descriptor form of create_fresh_nofollow: the folder is new, so nothing stands at the name), written whole and
 /// synced, or removed again.
-fn write_record(wfd: i32, from: &StoragePath, time: i64) -> Result<(), i32> {
-    let c = CString::new(TRASH_RECORD).map_err(|_| libc::EINVAL)?;
+fn write_record(wfd: i32, from: &StoragePath, time: i64, with: Option<&[u8]>) -> Result<(), i32> {
+    write_record_at(wfd, TRASH_RECORD, from, time, with)
+}
+
+/// The record written at `name` in the folder open at `wfd` (`write_record`'s body).
+fn write_record_at(wfd: i32, name: &str, from: &StoragePath, time: i64, with: Option<&[u8]>) -> Result<(), i32> {
+    let c = CString::new(name).map_err(|_| libc::EINVAL)?;
     // SAFETY: openat on our descriptor and a NUL-terminated name; the descriptor is closed below.
     let fd = unsafe { libc::openat(wfd, c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644 as libc::c_uint) };
     if fd < 0 {
@@ -1411,13 +1532,132 @@ fn write_record(wfd: i32, from: &StoragePath, time: i64) -> Result<(), i32> {
     // SAFETY: fd was just opened and is owned by no one else; the File closes it.
     let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
     use std::io::Write;
-    let r = f.write_all(&trash_record_text(from, time)).and_then(|_| f.sync_all());
+    let r = f.write_all(&trash_record_text(from, time, with)).and_then(|_| f.sync_all());
     drop(f);
     crate::util::work_pump();
     r.map_err(|e| {
         unlink_at(wfd, &c, 0);
         e.raw_os_error().unwrap_or(libc::EIO)
     })
+}
+
+/// A trash entry's record written anew (2.4, issue #484: a book back under a numbered name whose sidecar stayed in
+/// the entry is recorded under the book's new name): the new text at a dot-name of the entry's own
+/// (`TRASH_RECORD_NEW`, a leftover of a crash removed first), synced, then renamed over the record, so the entry
+/// has the old record or the new one whole. The entry is Grimoire's, held by its lock: the one rename here that
+/// replaces.
+fn rewrite_record(wfd: i32, from: &StoragePath, time: i64, with: Option<&[u8]>) -> Result<(), i32> {
+    let (cn, cr) = (CString::new(TRASH_RECORD_NEW).map_err(|_| libc::EINVAL)?, CString::new(TRASH_RECORD).map_err(|_| libc::EINVAL)?);
+    unlink_at(wfd, &cn, 0);
+    write_record_at(wfd, TRASH_RECORD_NEW, from, time, with)?;
+    // SAFETY: renameat on our descriptor and two NUL-terminated names.
+    if unsafe { libc::renameat(wfd, cn.as_ptr(), wfd, cr.as_ptr()) } != 0 {
+        let e = errno();
+        unlink_at(wfd, &cn, 0);
+        return Err(e);
+    }
+    sync_dir(wfd);
+    Ok(())
+}
+
+/// Whether the trash entry open at `wfd` holds nothing but its record (or nothing at all): only then do the record
+/// and the entry go after a restore. False when it cannot be read.
+fn left_only_record(wfd: i32) -> bool {
+    names_in(wfd).is_some_and(|names| names.iter().all(|n| n == TRASH_RECORD.as_bytes()))
+}
+
+/// What a test runs once, just before a book's sidecar is moved (fsview_sidecar_seam): another writer swapping
+/// something in at its name, or taking the name it goes to.
+#[cfg(any(test, feature = "sim"))]
+static SIDECAR_SEAM: std::sync::Mutex<Option<RenameSeam>> = std::sync::Mutex::new(None);
+
+/// Tests (never the Kindle's build): `f` runs once, just before the next move of a book's sidecar (into the trash, back
+/// from it, or to a renamed book's stem).
+#[cfg(any(test, feature = "sim"))]
+pub fn fsview_sidecar_seam(f: Option<RenameSeam>) {
+    *SIDECAR_SEAM.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+fn sidecar_seam() {
+    #[cfg(any(test, feature = "sim"))]
+    {
+        let f = SIDECAR_SEAM.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+/// Moves a book's sidecar `old` (in the folder open at `ofd`) to `new` (in `nfd`) while it is the folder `id` (dev,
+/// ino) that was checked: renamed, never over an entry (`new_entry`: into the trash's own new folder, where the name
+/// is only looked for, as the item's own move does), then looked at where it went. Anything swapped in at its name
+/// meanwhile (a link, another folder) goes back where it was. Err(ESTALE) for such a swap, else the rename's errno.
+fn move_sidecar(ofd: i32, old: &[u8], nfd: i32, new: &[u8], id: (u64, u64), new_entry: bool) -> Result<(), i32> {
+    let (Ok(co), Ok(cn)) = (cname(old), cname(new)) else { return Err(libc::EINVAL) };
+    sidecar_seam();
+    rename_at(ofd, &co, nfd, &cn, !new_entry)?;
+    if stat_at(nfd, &cn).is_ok_and(|s| s.kind() == FsKind::Dir && (s.dev, s.ino) == id) {
+        return Ok(());
+    }
+    if rename_noreplace(nfd, &cn, ofd, &co).is_err() {
+        qlog!("files: what was swapped in at a book's sidecar could not go back where it was");
+    }
+    Err(libc::ESTALE)
+}
+
+/// The most of /proc/self/mountinfo read (a Kindle has a few dozen mounts, a few KB).
+const MOUNTINFO_MAX: u64 = 1 << 20;
+
+/// The mount points a /proc/self/mountinfo text lists (its fifth field, with the kernel's octal escapes undone:
+/// `\040` a space, `\011` a tab, `\012` a line feed, `\134` a backslash). Complete lines only.
+fn mountinfo_points(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for line in text.split(|&c| c == b'\n') {
+        let Some(field) = line.split(|&c| c == b' ').nth(4) else { continue };
+        let mut p = Vec::with_capacity(field.len());
+        let mut i = 0;
+        while i < field.len() {
+            let oct = field.get(i + 1..i + 4).filter(|o| field[i] == b'\\' && o.iter().all(|c| (b'0'..=b'7').contains(c)));
+            match oct {
+                Some(o) => {
+                    let v = (u32::from(o[0] - b'0') << 6) | (u32::from(o[1] - b'0') << 3) | u32::from(o[2] - b'0');
+                    p.push(v as u8);
+                    i += 4;
+                }
+                None => {
+                    p.push(field[i]);
+                    i += 1;
+                }
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Of `points`, the ones at `under` or inside it (an absolute path; names compared without regard to ASCII case, as
+/// a case-insensitive storage finds them).
+fn points_under(points: Vec<Vec<u8>>, under: &[u8]) -> Vec<Vec<u8>> {
+    let under = under.strip_suffix(b"/").unwrap_or(under);
+    points.into_iter().filter(|m| m.len() >= under.len() && eq_nocase(&m[..under.len()], under) && (m.len() == under.len() || m[under.len()] == b'/')).collect()
+}
+
+/// The mount points at `under` or inside it, from /proc/self/mountinfo (read once a call, at most MOUNTINFO_MAX
+/// bytes, complete lines only). Empty where it cannot be read (no /proc: the Mac), where a check by mount points is
+/// not made: the device checks remain.
+fn mounts_under(under: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    let Ok(f) = std::fs::File::open("/proc/self/mountinfo") else { return Vec::new() };
+    if f.take(MOUNTINFO_MAX).read_to_end(&mut text).is_err() {
+        return Vec::new();
+    }
+    if text.len() as u64 >= MOUNTINFO_MAX {
+        // (cut short: the last line may be half of one)
+        let end = text.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        text.truncate(end);
+    }
+    points_under(mountinfo_points(&text), under)
 }
 
 /// Reads the record in the folder open at `wfd`: a plain file at the name (O_NOFOLLOW, and O_NONBLOCK so nothing
@@ -1452,6 +1692,42 @@ pub enum Restored {
     /// nothing: the entry held nothing but its record (a trash cut off before its item moved, so the item never
     /// left its folder) or nothing at all, and is gone from the trash
     Nothing,
+    /// a book, at this storage path now, whose sidecar could not follow (its name taken there since the name was
+    /// chosen, or a failure): the entry stays in the trash with the sidecar and a record naming the book as it went
+    /// back, listed as the sidecar's (2.4, issue #484). Also a file or folder put back from an entry that still holds
+    /// anything else (what its record does not name): the entry keeps its record
+    Parted(StoragePath),
+}
+
+/// Where the sidecar alone in the trash entry open at `wfd` goes back (`from`'s folder, at the sidecar's name), when
+/// the entry holds it and not its book (the book went back while the sidecar could not follow). None otherwise.
+fn sidecar_alone(wfd: i32, rec: &TrashRecord) -> Option<StoragePath> {
+    let with = rec.with.as_deref()?;
+    let (folder, name) = rec.from.split_last()?;
+    let here = |n: &[u8]| cname(n).ok().and_then(|c| stat_at(wfd, &c).ok());
+    if here(name).is_some() || !here(with).is_some_and(|s| s.kind() == FsKind::Dir) {
+        return None;
+    }
+    folder.join(with)
+}
+
+/// A sidecar that could not follow its book back stays in the entry open at `wfd` for that book as it went back
+/// (`to`, its sidecar name `want`): renamed there to `want` when the book came back numbered, then the record
+/// rewritten to name the book's new path. Never left to go back at the original stem, beside a book that is not its
+/// own: when its rename in the entry fails, the record is written without `with=` (the entry then restores nothing,
+/// and Empty trash or Delete for good removes it); when the record cannot be written anew, the record's `with=` names
+/// nothing in the entry, with the same end. Logged, no names.
+fn park_sidecar(wfd: i32, rec: &TrashRecord, side: &[u8], to: &StoragePath, want: &[u8]) {
+    if to == &rec.from && side == want {
+        return;
+    }
+    let renamed = side == want || (cname(side).ok()).zip(cname(want).ok()).is_some_and(|(cs, cw)| rename_noreplace(wfd, &cs, wfd, &cw).is_ok());
+    let with = renamed.then_some(want);
+    if let Err(e) = rewrite_record(wfd, to, rec.time, with) {
+        qlog!("files: a book's sidecar in the trash could not be recorded under its book's new name: %s", &strerror(e));
+    } else if !renamed {
+        qlog!("files: a book's sidecar in the trash could not take its book's new name: it stays, and restores nothing");
+    }
 }
 
 /// Whether the folder open at `wfd` holds nothing but a trash record (or nothing at all). False at any other entry,
@@ -1506,10 +1782,17 @@ fn log_failed(what: &str, e: FsWriteErr) -> FsWriteErr {
 }
 
 impl FsStorage {
-    /// Which of Grimoire's folders for the user's files `p` is inside ("import", "templates", "photos", "fonts"),
-    /// None when it may not be written: the allow-list. Only what is inside one of them, never the folder itself,
-    /// nor `import/done` (where imports file their originals), nor a dot-name or anything else the zones refuse.
+    /// Which of Grimoire's folders for the user's files `p` is inside ("import", "templates", "photos", "fonts",
+    /// "stickers", "notes"), None when it may not be written: the allow-list. Only what is inside one of them, never the
+    /// folder itself, nor `import/done` (where imports file their originals), nor a dot-name or anything else the zones
+    /// refuse.
+    /// Since 2.4 (issue #484) also what is inside the Kindle's documents folder (`documents_zone`).
     fn write_zone(&self, p: &StoragePath) -> Option<&'static str> {
+        self.own_zone(p).or_else(|| self.documents_zone(p))
+    }
+
+    /// The allow-list's part in Grimoire's folders for the user's files (`write_zone`).
+    fn own_zone(&self, p: &StoragePath) -> Option<&'static str> {
         let g = self.grimoire.as_ref()?;
         if zone_of(Some(g), p, false) != FsZone::Writable {
             return None;
@@ -1519,13 +1802,118 @@ impl FsStorage {
         if comps.len() < gl + 2 || (comps.len() == gl + 2 && eq_nocase(comps[gl], b"import") && eq_nocase(comps[gl + 1], b"done")) {
             return None;
         }
-        ["import", "templates", "photos", "fonts"].into_iter().find(|w| eq_nocase(comps[gl], w.as_bytes()))
+        ["import", "templates", "photos", "fonts", "stickers", "notes"].into_iter().find(|w| eq_nocase(comps[gl], w.as_bytes()))
+    }
+
+    /// The allow-list's part in the Kindle's documents folder (2.4, issue #484): what is inside `documents` at the
+    /// storage root, at any depth, by the zones' rules (no dot-name, no sidecar, no name ending in a dot or a space);
+    /// never `documents` itself, nor `dictionaries` or `Downloads` directly in it (in any case), though what is inside
+    /// those is; and never Grimoire's own folder, what is in it (which keeps its own rules) or a folder it is inside
+    /// (`related`). Only for the Kindle's layout (`kindle_docs`). A write here walks with Grimoire's own folders
+    /// refused by identity too (`write_dir`), and never acts on one nor on a folder Grimoire's is inside (`own_item`).
+    fn documents_zone(&self, p: &StoragePath) -> Option<&'static str> {
+        if !self.kindle_docs || zone_of(self.grimoire.as_ref(), p, false) == FsZone::Refused {
+            return None;
+        }
+        let comps: Vec<&[u8]> = p.components().collect();
+        if comps.len() < 2 || !eq_nocase(comps[0], DOCUMENTS) || (comps.len() == 2 && KINDLE_KEPT.iter().any(|k| eq_nocase(comps[1], k))) {
+            return None;
+        }
+        if self.grimoire.as_ref().is_some_and(|g| !g.as_bytes().is_empty() && related(p.as_bytes(), g.as_bytes())) {
+            return None;
+        }
+        Some("documents")
+    }
+
+    /// The folder a write in `zone` acts in, by the walk: in documents with Grimoire's own folders refused by identity
+    /// on the way as well (`own`).
+    fn write_dir(&self, folder: &StoragePath, zone: &str) -> Result<OwnedFd, FsErr> {
+        self.walk(folder, false, zone == "documents")
+    }
+
+    /// Whether the item a write in `zone` would act on is one of Grimoire's own folders or a folder Grimoire's folder
+    /// is inside (by identity: in documents, what a bind mount or another spelling of the name would show there).
+    fn own_item(&self, zone: &str, st: &FsStat) -> bool {
+        zone == "documents" && (self.own.contains(&(st.dev, st.ino)) || self.above.contains(&(st.dev, st.ino)))
+    }
+
+    /// Whether a Files card says of `p` that the Kindle uses it: documents itself, or its dictionaries or Downloads
+    /// (by name in any case), on the Kindle's layout only (`kindle_docs`).
+    pub fn kindle_folder(&self, p: &StoragePath) -> bool {
+        self.kindle_docs && kindle_folder_path(p)
+    }
+
+    /// The sidecar of the book `name` (a file) in the folder open at `d`, when it goes with the book (2.4, issue #484):
+    /// a folder at `sidecar_name` (no link), on the storage's device, none of Grimoire's own, that no other entry of the
+    /// folder shares. Another entry of the same stem (`Name.pdf` beside `Name.epub`) may keep its data there too
+    /// (KOReader keeps one `Name.sdr` for both), so the sidecar then stays with it, as it does when the folder cannot
+    /// be read. None when there is no such folder. With its identity (dev, ino), which each move checks again
+    /// (`move_sidecar`).
+    fn sidecar_of(&self, d: i32, name: &[u8]) -> Option<(Vec<u8>, (u64, u64))> {
+        let side = sidecar_name(name)?;
+        let st = stat_at(d, &cname(&side).ok()?).ok()?;
+        if st.kind() != FsKind::Dir || st.dev != self.dev || self.own.contains(&(st.dev, st.ino)) {
+            return None;
+        }
+        let stem = &side[..side.len() - SIDECAR.len()];
+        let shares = |n: &Vec<u8>| !eq_nocase(n, name) && !eq_nocase(n, &side) && extension(n).is_some_and(|e| eq_nocase(&n[..n.len() - e.len() - 1], stem));
+        match names_in(d) {
+            Some(names) if !names.iter().any(shares) => Some((side, (st.dev, st.ino))),
+            Some(_) => {
+                qlog!("files: a sidecar another entry shares stayed where it was");
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// After a book's rename in the folder open at `d`, its sidecar `old` (the folder `id`) takes the book's new stem
+    /// (`new_book`'s `sidecar_name`), never over an entry: when that name is taken (`New.sdr` there already), the
+    /// sidecar keeps its name and the log says so. A change of case only, on a storage that folds case, goes through
+    /// a temporary dot-name of the sidecar's (`.New.sdr`), which no listing shows and the Kindle's reader passes over;
+    /// put back when the second step fails. Not one step with the book's: the log says the book went first, so that a
+    /// sidecar a crash left at the old stem is known by the line that does not follow.
+    fn sidecar_rename(&self, d: i32, old: &[u8], id: (u64, u64), new_book: &[u8]) {
+        let Some(new) = sidecar_name(new_book) else { return };
+        if new == old {
+            return;
+        }
+        qlog!("files: a book took its new name: its sidecar follows");
+        match move_sidecar(d, old, d, &new, id, false) {
+            Ok(()) => qlog!("files: a book's sidecar took its new name"),
+            Err(libc::EEXIST) if cname(&new).ok().and_then(|cn| stat_at(d, &cn).ok()).is_some_and(|a| (a.dev, a.ino) == id) => {
+                // (the same folder: a storage that folds case. Through a temporary dot-name, put back when the second
+                // step fails)
+                let tmp = [&b"."[..], &new].concat();
+                if move_sidecar(d, old, d, &tmp, id, false).is_err() {
+                    qlog!("files: a book's sidecar kept its name");
+                    return;
+                }
+                let (Ok(ct), Ok(cn), Ok(co)) = (cname(&tmp), cname(&new), cname(old)) else { return };
+                if rename_noreplace(d, &ct, d, &cn).is_ok() {
+                    qlog!("files: a book's sidecar took its new name");
+                } else if rename_noreplace(d, &ct, d, &co).is_ok() {
+                    qlog!("files: a book's sidecar kept its name");
+                } else {
+                    qlog!("files: a book's sidecar was left at a hidden temporary name: its own, with a dot before it");
+                }
+            }
+            Err(libc::EEXIST) => qlog!("files: a book's sidecar kept its name: its new name is taken"),
+            Err(libc::ESTALE) => qlog!("files: a book's sidecar kept its name: it changed on the way"),
+            Err(e) => qlog!("files: a book's sidecar kept its name: %s", &strerror(e)),
+        }
     }
 
     /// Whether rename and trash may act on `p` (the allow-list, `write_zone`): what Files' cards offer Rename and
     /// Delete on.
     pub fn can_write(&self, p: &StoragePath) -> bool {
         self.write_zone(p).is_some()
+    }
+
+    /// Whether a text note may write what is in the file at `p` (#405): inside Grimoire's folders for the user's files
+    /// only. Not in documents (2.4, issue #484), where Files renames and deletes but never changes what a file holds.
+    pub fn can_edit(&self, p: &StoragePath) -> bool {
+        self.own_zone(p).is_some()
     }
 
     /// Whether an import holds `p` (browser.md 8.14, "Importing now."): a PDF import or a picture import queued or
@@ -1603,7 +1991,7 @@ impl FsStorage {
 
     /// Renames the file or folder at `p` (as listed: `listed`) to `new_name` in the same folder, never over an
     /// entry: inside Grimoire's folders for the user's files only, not while an import holds it, only while it is
-    /// the item listed, and only to a name the rules allow (`fsview_name_check`). A rename that changes only the
+    /// the item listed (`FsStat::same_item`: a folder by its identity), and only to a name the rules allow (`fsview_name_check`). A rename that changes only the
     /// case, or that the storage says would land on the item itself (a storage that folds case), goes through a
     /// temporary name in the same folder, the new name numbered (" 2"; TooLong when that passes 255 bytes), and is
     /// undone when its second step fails. Its new path.
@@ -1613,12 +2001,15 @@ impl FsStorage {
         if self.busy(p) {
             return Err(FsWriteErr::Busy);
         }
-        let dir = self.open_dir(&folder, false).map_err(FsWriteErr::Walk)?;
+        let dir = self.write_dir(&folder, zone).map_err(FsWriteErr::Walk)?;
         let d = dir.as_raw_fd();
         let c_old = cname(old)?;
         let now = stat_at(d, &c_old).map_err(|e| if e == FsErr::NotFound { FsWriteErr::Changed } else { FsWriteErr::Walk(e) })?;
-        if !now.same(listed) {
+        if !now.same_item(listed) {
             return Err(FsWriteErr::Changed);
+        }
+        if self.own_item(zone, &now) {
+            return Err(FsWriteErr::Refused);
         }
         let dir_item = match now.kind() {
             FsKind::Dir => true,
@@ -1633,6 +2024,8 @@ impl FsStorage {
         if new_name == old {
             return Ok(to);
         }
+        // (a book's sidecar takes its new stem once the book has its new name: `sidecar_rename`)
+        let side = if dir_item { None } else { self.sidecar_of(d, old) };
         let c_new = cname(new_name)?;
         let folded = new_name.eq_ignore_ascii_case(old);
         let direct = if folded { Err(libc::EEXIST) } else { rename_noreplace(d, &c_old, d, &c_new) };
@@ -1671,6 +2064,9 @@ impl FsStorage {
             }
             Err(e) => return Err(log_failed("a rename", rename_err(e))),
         }
+        if let Some((side, id)) = side {
+            self.sidecar_rename(d, &side, id, new_name);
+        }
         sync_dir(d);
         qlog!("files: an item of %s was renamed", zone);
         Ok(to)
@@ -1679,9 +2075,9 @@ impl FsStorage {
     /// Moves the file or folder at `p` (as listed: `listed`) to the trash, never deleting it: one rename into a new
     /// folder `trash/files-<YYYYMMDD-HHMMSS>-<4 hex>/`, beside its record (`.grimoire-trash`: where it was and
     /// when), written and synced first. Inside Grimoire's folders for the user's files only, not while an import
-    /// holds it, only while it is the item listed. Nothing is left behind when it fails. Cut off between its record
-    /// and its rename (a crash), the item never left: the trash lists the entry, and Restore removes it
-    /// (`Restored::Nothing`). The new entry's name in the trash.
+    /// holds it, only while it is the item listed (`FsStat::same_item`: a folder by its identity). Nothing is left
+    /// behind when it fails. Cut off between its record and its rename (a crash), the item never left: the trash lists
+    /// the entry, and Restore removes it (`Restored::Nothing`). The new entry's name in the trash.
     pub fn trash(&self, p: &StoragePath, listed: &FsStat) -> Result<Vec<u8>, FsWriteErr> {
         let zone = self.write_zone(p).ok_or(FsWriteErr::Refused)?;
         let (folder, name) = p.split_last().ok_or(FsWriteErr::Refused)?;
@@ -1692,15 +2088,23 @@ impl FsStorage {
         if self.busy(p) {
             return Err(FsWriteErr::Busy);
         }
-        let dir = self.open_dir(&folder, false).map_err(FsWriteErr::Walk)?;
+        let dir = self.write_dir(&folder, zone).map_err(FsWriteErr::Walk)?;
         let c = cname(name)?;
         let now = stat_at(dir.as_raw_fd(), &c).map_err(|e| if e == FsErr::NotFound { FsWriteErr::Changed } else { FsWriteErr::Walk(e) })?;
-        if !now.same(listed) {
+        if !now.same_item(listed) {
             return Err(FsWriteErr::Changed);
         }
-        if !matches!(now.kind(), FsKind::File | FsKind::Dir) || now.dev != self.dev {
+        if !matches!(now.kind(), FsKind::File | FsKind::Dir) || now.dev != self.dev || self.own_item(zone, &now) {
             return Err(FsWriteErr::Refused);
         }
+        // (a folder that holds a mount point, or is one, stays: the trash would take another file system along, and
+        // Empty trash would reach into it. Where the mount points cannot be read, the device checks remain)
+        if now.kind() == FsKind::Dir && !mounts_under(&[&self.root_path[..], b"/", p.as_bytes()].concat()).is_empty() {
+            qlog!("files: a folder that holds a mount point stayed where it was");
+            return Err(FsWriteErr::Refused);
+        }
+        // (a book's sidecar goes with it, into the same entry, named in its record: `with=`)
+        let side = if now.kind() == FsKind::File { self.sidecar_of(dir.as_raw_fd(), name) } else { None };
         let trash = self.trash_fd()?;
         let t = trash.as_raw_fd();
         // a folder of its own, at a name nothing has
@@ -1748,7 +2152,7 @@ impl FsStorage {
             undo(None);
             return Err(FsWriteErr::Io(libc::EWOULDBLOCK));
         }
-        if let Err(e) = write_record(wfd, p, wall_time()) {
+        if let Err(e) = write_record(wfd, p, wall_time(), side.as_ref().map(|s| s.0.as_slice())) {
             undo(None);
             return Err(log_failed("the trash's record", FsWriteErr::Io(e)));
         }
@@ -1760,6 +2164,15 @@ impl FsStorage {
             undo(Some(wfd));
             return Err(log_failed("the trash", rename_err(e)));
         }
+        // then its sidecar: one that cannot follow stays beside where the book was (the book went all the same, and
+        // its Restore finds the sidecar there), and the log counts it
+        if let Some((side, id)) = side {
+            match move_sidecar(dir.as_raw_fd(), &side, wfd, &side, id, true) {
+                Ok(()) => qlog!("files: a book's sidecar went to the trash with it"),
+                Err(libc::ESTALE) => qlog!("files: a book's sidecar stayed where it was: it changed on the way"),
+                Err(e) => qlog!("files: a book's sidecar stayed where it was: %s", &strerror(e)),
+            }
+        }
         sync_dir(wfd);
         sync_dir(dir.as_raw_fd());
         sync_dir(t);
@@ -1768,14 +2181,20 @@ impl FsStorage {
     }
 
     /// The record of the trash entry `entry` (a file's or folder's, `files-...`), for a row on screen: where it
-    /// came from and when. BadRecord when there is none, or it does not read strictly.
+    /// came from and when. An entry that holds a book's sidecar alone (its book put back while the sidecar could not
+    /// follow, `Restored::Parted`) is told as the sidecar's: `from` is where the sidecar goes back, beside the book.
+    /// BadRecord when there is none, or it does not read strictly.
     pub fn trash_record(&self, entry: &[u8]) -> Result<TrashRecord, FsWriteErr> {
         if trash_parse(entry).kind != TrashKind::File {
             return Err(FsWriteErr::Refused);
         }
         let trash = self.trash_fd()?;
         let w = open_sub(trash.as_raw_fd(), &cname(entry)?).map_err(|_| FsWriteErr::BadRecord)?;
-        read_record(w.as_raw_fd()).ok_or(FsWriteErr::BadRecord)
+        let rec = read_record(w.as_raw_fd()).ok_or(FsWriteErr::BadRecord)?;
+        Ok(match sidecar_alone(w.as_raw_fd(), &rec) {
+            Some(at) => TrashRecord { from: at, time: rec.time, with: None },
+            None => rec,
+        })
     }
 
     /// Puts the trash entry `entry` back. A file or folder (`files-...`) goes back where its record says it was,
@@ -1830,11 +2249,40 @@ impl FsStorage {
                 }
                 let rec = read_record(wfd).ok_or(FsWriteErr::BadRecord)?;
                 let (folder, name) = rec.from.split_last().ok_or(FsWriteErr::BadRecord)?;
-                // where it goes first: a notebook's folder, or inside Grimoire's folders for the user's files
+                // where it goes first: a notebook's folder, or inside Grimoire's folders for the user's files or the
+                // Kindle's documents (the allow-list)
                 let zone = match self.is_notebook_path(&rec.from) {
                     true => None,
                     false => Some(self.write_zone(&rec.from).ok_or(FsWriteErr::Refused)?),
                 };
+                // a book's sidecar left alone in its entry (its book went back before, `Restored::Parted`, and the record
+                // names the book as it went back): it goes back beside the book, at the stem of the book's name, or not
+                // at all (a numbered sidecar belongs to no book); while that name is taken it stays, as an entry Empty
+                // trash and Delete for good remove
+                if let (Some(zone), Some(at)) = (zone, sidecar_alone(wfd, &rec)) {
+                    if self.busy(&rec.from) {
+                        return Err(FsWriteErr::Busy);
+                    }
+                    let dest = match self.write_dir(&folder, zone) {
+                        Ok(fd) => fd,
+                        Err(FsErr::NotFound | FsErr::NotDir) => return Err(FsWriteErr::FolderGone),
+                        Err(e) => return Err(FsWriteErr::Walk(e)),
+                    };
+                    let with = rec.with.as_deref().unwrap_or_default();
+                    let id = stat_at(wfd, &cname(with)?).map(|s| (s.dev, s.ino)).map_err(|_| FsWriteErr::BadRecord)?;
+                    move_sidecar(wfd, with, dest.as_raw_fd(), with, id, false).map_err(|e| log_failed("a sidecar's restore", rename_err(e)))?;
+                    sync_dir(dest.as_raw_fd());
+                    qlog!("files: a book's sidecar went back to %s", zone);
+                    if !left_only_record(wfd) {
+                        qlog!("files: a trash entry kept its record: it holds more than the item put back");
+                        return Ok(Restored::Parted(at));
+                    }
+                    unlink_at(wfd, &cname(TRASH_RECORD.as_bytes())?, 0);
+                    drop(w);
+                    unlink_at(t, &ce, libc::AT_REMOVEDIR);
+                    sync_dir(t);
+                    return Ok(Restored::File(at));
+                }
                 // then the item, at the name the record gives it
                 let cn = cname(name)?;
                 let st = stat_at(wfd, &cn).map_err(|_| FsWriteErr::BadRecord)?;
@@ -1843,20 +2291,31 @@ impl FsStorage {
                     FsKind::File => false,
                     _ => return Err(FsWriteErr::Refused),
                 };
+                let mut parted = false;
                 let done = if let Some(zone) = zone {
                     // (never into what an import holds: a picture put back into a folder being imported)
                     if self.busy(&rec.from) {
                         return Err(FsWriteErr::Busy);
                     }
-                    let dest = match self.open_dir(&folder, false) {
+                    let dest = match self.write_dir(&folder, zone) {
                         Ok(fd) => fd,
                         Err(FsErr::NotFound | FsErr::NotDir) => return Err(FsWriteErr::FolderGone),
                         Err(e) => return Err(FsWriteErr::Walk(e)),
                     };
+                    // a book's sidecar in the entry (named in the record, a folder there, no link): the pair goes back
+                    // together, at the first name free for both
+                    let side_in = rec.with.as_deref().filter(|_| !dir_item).and_then(|w| {
+                        let s = stat_at(wfd, &cname(w).ok()?).ok().filter(|s| s.kind() == FsKind::Dir)?;
+                        Some((w.to_vec(), (s.dev, s.ino)))
+                    });
+                    let taken = |n: &[u8]| cname(n).is_ok_and(|c| stat_at(dest.as_raw_fd(), &c).is_ok());
                     let mut back = None;
                     for n in 1..=NUMBERED_MAX {
                         let want = if n == 1 { name.to_vec() } else { numbered(name, n, dir_item) };
                         let to = folder.join(&want).filter(|_| want.len() <= FS_NAME_MAX).ok_or(FsWriteErr::TooLong)?;
+                        if side_in.is_some() && sidecar_name(&want).is_some_and(|w| taken(&w)) {
+                            continue;
+                        }
                         match rename_noreplace(wfd, &cn, dest.as_raw_fd(), &cname(&want)?) {
                             Ok(()) => {
                                 back = Some(to);
@@ -1867,20 +2326,52 @@ impl FsStorage {
                         }
                     }
                     let to = back.ok_or(FsWriteErr::Exists)?;
+                    // then its sidecar, at the stem the book has now ("Name 2.sdr" for "Name 2.epub"), never over an
+                    // entry. One that cannot follow (another writer took the name since, or a failure) stays in the
+                    // entry under that stem, and the record names the book as it went back (`park_sidecar`): the trash
+                    // lists the entry as the sidecar's (`trash_record`), and its Restore puts it beside this book only
+                    if let Some((side, id)) = side_in {
+                        let want = to.split_last().and_then(|(_, n)| sidecar_name(n)).unwrap_or_default();
+                        match move_sidecar(wfd, &side, dest.as_raw_fd(), &want, id, false) {
+                            Ok(()) => qlog!("files: a book's sidecar went back with it"),
+                            Err(e) => {
+                                parted = true;
+                                match e {
+                                    libc::ESTALE => qlog!("files: a book's sidecar stayed in the trash: it changed on the way"),
+                                    _ => qlog!("files: a book's sidecar stayed in the trash: %s", &strerror(e)),
+                                }
+                                park_sidecar(wfd, &rec, &side, &to, &want);
+                            }
+                        }
+                    }
                     sync_dir(dest.as_raw_fd());
                     qlog!("files: an item went back to %s", zone);
-                    Restored::File(to)
+                    if parted {
+                        Restored::Parted(to)
+                    } else {
+                        Restored::File(to)
+                    }
                 } else {
                     let id = std::str::from_utf8(name).ok().filter(|id| dir_item && notebook_id_ok(id)).ok_or(FsWriteErr::Refused)?;
                     self.restore_notebook(wfd, &cn, id)?;
                     Restored::Notebook(id.to_string())
                 };
-                // its folder in the trash, now holding the record alone
-                unlink_at(wfd, &cname(TRASH_RECORD.as_bytes())?, 0);
-                drop(w);
-                unlink_at(t, &ce, libc::AT_REMOVEDIR);
+                // its folder in the trash, now holding the record alone: both go. One that still holds anything (the
+                // sidecar that could not follow, or what the record does not name) keeps its record, so no entry is
+                // ever left without one; a file or folder put back from such an entry is told as Parted
+                if left_only_record(wfd) {
+                    unlink_at(wfd, &cname(TRASH_RECORD.as_bytes())?, 0);
+                    drop(w);
+                    unlink_at(t, &ce, libc::AT_REMOVEDIR);
+                } else if !parted {
+                    qlog!("files: a trash entry kept its record: it holds more than the item put back");
+                    parted = true;
+                }
                 sync_dir(t);
-                Ok(done)
+                Ok(match done {
+                    Restored::File(to) if parted => Restored::Parted(to),
+                    other => other,
+                })
             }
             TrashKind::Page | TrashKind::Other => Err(FsWriteErr::Refused),
         }
@@ -1948,7 +2439,8 @@ impl FsStorage {
         }
         let mut done = Emptied { next: from.min(names.len()), ..Emptied::default() };
         // what a run before left in it (cut short, or out of time inside an entry) goes first
-        if clear_dir(s, 1, self.dev, false, &mut done.bytes, &mut budget) == Cleared::OutOfTime {
+        let mounts = self.trash_mounts();
+        if clear_dir(s, 1, self.dev, &mounts, false, &mut done.bytes, &mut budget) == Cleared::OutOfTime {
             done.more = true;
             sync_dir(s);
             return Ok(done);
@@ -1966,7 +2458,7 @@ impl FsStorage {
                 continue;
             }
             let c = cname(name)?;
-            if self.empty_entry(t, s, &c, &mut staged, &mut done, &mut budget) == Cleared::OutOfTime {
+            if self.empty_entry(t, s, &c, &mounts, &mut staged, &mut done, &mut budget) == Cleared::OutOfTime {
                 done.more = true;
                 break;
             }
@@ -1980,10 +2472,17 @@ impl FsStorage {
         Ok(done)
     }
 
+    /// The identities (dev, ino) of the mount points inside the trash (`mounts_under`): what Empty trash never reaches
+    /// into, whatever its device (a bind mount of the storage's own is on its device). Empty where the mount points
+    /// cannot be read.
+    fn trash_mounts(&self) -> Vec<(u64, u64)> {
+        mounts_under(&self.trash_path).iter().filter_map(|m| std::str::from_utf8(m).ok().and_then(identity)).collect()
+    }
+
     /// One named entry of the trash open at `t`, for `empty_trash` (the staging folder open at `s`, its next free
-    /// name from `next`): Done when it is gone or was not there, Left when it stays, OutOfTime when the run's time
-    /// was up inside it (it is in the staging folder then, out of every listing).
-    fn empty_entry(&self, t: i32, s: i32, c: &CString, next: &mut u32, done: &mut Emptied, budget: &mut Budget) -> Cleared {
+    /// name from `next`; `mounts`, `trash_mounts`): Done when it is gone or was not there, Left when it stays,
+    /// OutOfTime when the run's time was up inside it (it is in the staging folder then, out of every listing).
+    fn empty_entry(&self, t: i32, s: i32, c: &CString, mounts: &[(u64, u64)], next: &mut u32, done: &mut Emptied, budget: &mut Budget) -> Cleared {
         let st = match stat_at(t, c) {
             Ok(st) => st,
             Err(FsErr::NotFound) => return Cleared::Done,
@@ -2054,7 +2553,7 @@ impl FsStorage {
             return Cleared::Left;
         }
         done.entries += 1;
-        match clear_dir(f, 1, self.dev, c.as_bytes().starts_with(TRASH_FILES), &mut done.bytes, budget) {
+        match clear_dir(f, 1, self.dev, mounts, c.as_bytes().starts_with(TRASH_FILES), &mut done.bytes, budget) {
             Cleared::Done if unlinked(s, &to, libc::AT_REMOVEDIR) => Cleared::Done,
             Cleared::OutOfTime => Cleared::OutOfTime,
             _ => {
@@ -2272,9 +2771,14 @@ mod tests {
     #[test]
     fn the_record_reads_strictly() {
         let from = StoragePath::new(b"grimoire/templates/a b.png").unwrap();
-        let t = trash_record_text(&from, 1_763_200_000);
-        assert_eq!(trash_record_parse(&t), Some(TrashRecord { from: from.clone(), time: 1_763_200_000 }));
+        let t = trash_record_text(&from, 1_763_200_000, None);
+        assert_eq!(trash_record_parse(&t), Some(TrashRecord { from: from.clone(), time: 1_763_200_000, with: None }));
         assert_eq!(trash_record_parse(b"time=5\nfrom=grimoire/import/x.pdf\n").map(|r| r.time), Some(5));
+        // a book's sidecar (2.4, issue #484): its name, the book's stem then .sdr, in any case, once
+        let book = StoragePath::new(b"documents/Books/My Book.v2.epub").unwrap();
+        let t = trash_record_text(&book, 7, Some(b"My Book.v2.sdr"));
+        assert_eq!(trash_record_parse(&t), Some(TrashRecord { from: book.clone(), time: 7, with: Some(b"My Book.v2.sdr".to_vec()) }));
+        assert!(trash_record_parse(b"from=documents/a.pdf\ntime=5\nwith=A.SDR\n").is_some());
         for bad in [
             &b""[..],
             b"from=grimoire/import/x.pdf\n",
@@ -2292,11 +2796,60 @@ mod tests {
             b"from=grimoire/import/x.pdf\ntime=5s\n",
             b"from=grimoire/import/x.pdf\ntime=\n",
             b"from=grimoire/im\0port\ntime=5\n",
+            b"from=documents/a.pdf\ntime=5\nwith=b.sdr\n",
+            b"from=documents/a.pdf\ntime=5\nwith=a.sdr\nwith=a.sdr\n",
+            b"from=documents/a.pdf\ntime=5\nwith=../a.sdr\n",
+            b"from=documents/a.pdf\ntime=5\nwith=a\n",
+            b"from=documents/a.pdf\ntime=5\nwith=\n",
+            b"from=documents/Books\ntime=5\nwith=Books.sdr\n",
         ] {
             assert_eq!(trash_record_parse(bad), None, "{:?}", String::from_utf8_lossy(bad));
         }
         let big = [b"# ".to_vec(), vec![b'x'; TRASH_RECORD_MAX], b"\nfrom=a\ntime=1\n".to_vec()].concat();
         assert_eq!(trash_record_parse(&big), None);
+    }
+
+    // The mount points of /proc/self/mountinfo (2.4, issue #484): the fifth field with its octal escapes undone, and
+    // those at a path or inside it, in any ASCII case, never a mere prefix of a name.
+    #[test]
+    fn mount_points_are_read_and_matched() {
+        let text = b"22 1 179:2 / / rw,relatime - ext4 /dev/root rw\n\
+40 22 0:33 / /mnt/us rw - vfat /dev/loop0 rw\n\
+41 40 0:33 /documents /mnt/us/documents/My\\040Books rw - vfat /dev/loop0 rw\n\
+42 40 0:34 / /mnt/us/Documents2 rw - tmpfs none rw\n\
+43 22 0:35 / /mnt/usb rw - tmpfs none rw\n\
+short line\n";
+        let points = mountinfo_points(text);
+        assert_eq!(points.len(), 5);
+        assert_eq!(points[2], b"/mnt/us/documents/My Books");
+        let under = |p: &str| points_under(points.clone(), p.as_bytes());
+        assert_eq!(under("/mnt/us/documents"), [b"/mnt/us/documents/My Books".to_vec()]);
+        assert_eq!(under("/mnt/us/DOCUMENTS/my books/"), [b"/mnt/us/documents/My Books".to_vec()]);
+        assert_eq!(under("/mnt/us").len(), 3);
+        assert!(under("/mnt/us/documents/My").is_empty() && under("/mnt/us/Documents2/x").is_empty());
+        assert_eq!(under("/mnt/us/Documents"), [b"/mnt/us/documents/My Books".to_vec()]);
+        assert_eq!(under("/mnt/usb"), [b"/mnt/usb".to_vec()]);
+        assert!(mountinfo_points(b"").is_empty());
+    }
+
+    // A book's sidecar name (2.4, issue #484): its name before the last dot, then .sdr, as the Kindle's reader and
+    // KOReader name it; none for a name with no extension. And the folders a card says the Kindle uses: documents
+    // itself and its dictionaries and Downloads, by name in any case, and nothing deeper or elsewhere.
+    #[test]
+    fn sidecar_names_and_the_kindles_folders() {
+        assert_eq!(sidecar_name(b"Name.azw3").as_deref(), Some(&b"Name.sdr"[..]));
+        assert_eq!(sidecar_name(b"Name.epub").as_deref(), Some(&b"Name.sdr"[..]));
+        assert_eq!(sidecar_name(b"My Book.v2.pdf").as_deref(), Some(&b"My Book.v2.sdr"[..]));
+        assert_eq!(sidecar_name(b"notes.txt").as_deref(), Some(&b"notes.sdr"[..]));
+        assert_eq!(sidecar_name(b"README"), None);
+        assert_eq!(sidecar_name(b"trailing."), None);
+        let k = |p: &str| kindle_folder_path(&StoragePath::new(p.as_bytes()).unwrap());
+        for p in ["documents", "Documents", "documents/dictionaries", "documents/DICTIONARIES", "documents/Downloads", "DOCUMENTS/downloads"] {
+            assert!(k(p), "{p}");
+        }
+        for p in ["Downloads", "dictionaries", "documents/Books", "documents/dictionaries/x", "documents/Downloads/y", "fonts", "grimoire"] {
+            assert!(!k(p), "{p}");
+        }
     }
 
     // What an import holds: the paths it works on, what is inside them and the folders they are in; any case of

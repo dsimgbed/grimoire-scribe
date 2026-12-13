@@ -8,13 +8,19 @@
 #define TOKENS 512
 
 bool btapi_address_ok(const char *a) {
-    if (!a || strlen(a) != 17) return false;
+    if (!a) return false;
+    size_t n = strlen(a);
+    if (n != 17 && !(n == 19 && !strcmp(a + 17, "/P"))) return false;
     for (int i = 0; i < 17; i++) {
         char c = a[i];
         bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         if (i % 3 == 2 ? c != ':' : !hex) return false;
     }
     return true;
+}
+
+bool btapi_same_address(const char *a, const char *b) {
+    return !strncasecmp(a, b, 17);
 }
 
 // A string field, made printable ASCII (a run of anything else one '?'), trimmed; "" for none.
@@ -85,7 +91,7 @@ int btapi_parse(const char *json, size_t len, BtReply *out) {
         text_of(json, t, n, c, "address", addr, sizeof addr);
         if (!btapi_address_ok(addr) || !flag(json, t, n, c, "hid_ready")) continue;
         int k = 0;
-        while (k < out->ndev && strcasecmp(out->dev[k].address, addr)) k++;
+        while (k < out->ndev && !btapi_same_address(out->dev[k].address, addr)) k++;
         if (k == out->ndev) {
             if (k >= BT_DEVICES) continue;
             BtDevice dv = {0};

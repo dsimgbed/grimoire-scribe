@@ -7,6 +7,9 @@
 # settings: marker.size_min_mm=2.8
 # settings: marker.size_max_mm=2.8
 # settings: ink_edges=smooth
+# settings: gray_ink=smooth
+# (the marker's real ink in grays, as measured here: with Gray ink at Dots it is dots since the owner's ruling of
+# 2026-12-07, #418, and the precise eraser's soft edge takes a dot whole, Solid's mirror rule)
 # rust-only
 # Issue #187: ink erased by several passes of the precise eraser, none of which alone covers the width of the ink.
 # The page shows nothing there, and a selection's halo goes as the page shows ink (lasso.rs stroke_shown_runs),

@@ -46,6 +46,6 @@ waitfor files.row.1 is Beta
 tap library files.row.1
 wait 300
 expect files.card is trashed
-expect files.card.rows is Restore|Cancel
+expect files.card.rows is Restore|Select|Cancel
 shot 02-after-cancel
 quit

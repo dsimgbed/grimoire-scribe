@@ -3,8 +3,9 @@
 # Pairing a Bluetooth controller through the helper's API: tests/bt_check.sh stands a helper in
 # (tests/fake_bthelper.py) and runs this (a helper is needed, so it is not in tests/scenarios). The helper is
 # used as it is (not Grimoire's: it is never stopped), Settings > Pair > Pair a controller... finds two
-# controllers (a name that is not printable shown safely), the second will not pair, the first does, then is
-# forgotten; its Back goes back to Pair; Bluetooth turned off and on again there, and the helper going and
+# controllers (a name that is not printable shown safely), the second will not pair, the first does (a BLE
+# device at a public address, which the stand-in pairs only when asked for with its "/P", as the helper
+# does), then is forgotten; its Back goes back to Pair; Bluetooth turned off and on again there, and the helper going and
 # coming back with shortcuts (Settings > Shortcuts' Enable shortcuts).
 wait 2000
 expect library.bluetooth is external

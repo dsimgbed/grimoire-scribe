@@ -44,11 +44,15 @@ pub struct Services {
     /// settings page has only "Keep the screen on while Grimoire is open", the sleep screen is the
     /// page whatever settings.ini says, and the timer asks nothing.
     pub sleep: bool,
+    /// Settings > Link to Napture (2.4) and its rows: the share server and discovery kept up for a
+    /// paired computer. A platform whose shell does not keep Grimoire's network alive in the
+    /// background (no multicast lock, say) says no, and the rows are left out.
+    pub link: bool,
 }
 
 impl Services {
     pub const ALL: Services =
-        Services { wifi: true, pairing: true, updates: true, koreader: true, calibration: true, sleep: true };
+        Services { wifi: true, pairing: true, updates: true, koreader: true, calibration: true, sleep: true, link: true };
 
     /// ALL but the ones named in `off`: a list of the fields' names with commas between them
     /// ("wifi,updates"); a name that is none of them is passed over.
@@ -62,6 +66,7 @@ impl Services {
                 "koreader" => s.koreader = false,
                 "calibration" => s.calibration = false,
                 "sleep" => s.sleep = false,
+                "link" => s.link = false,
                 _ => {}
             }
         }
@@ -274,6 +279,42 @@ thread_local! {
 pub fn test_services(s: Option<Services>) {
     TEST_SERVICES.set(s);
 }
+/// Where this platform's builds are announced (`ReleaseFeed`, update.rs), for a system without an
+/// updater Grimoire drives; None on the Kindle.
+#[inline]
+pub fn sys_release_feed() -> Option<crate::update::ReleaseFeed> {
+    #[cfg(test)]
+    if let Some(f) = TEST_RELEASE_FEED.get() {
+        return f;
+    }
+    active().sys_release_feed()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A unit test's feed in place of the platform's, on that test's thread alone (`test_release_feed`).
+    static TEST_RELEASE_FEED: Cell<Option<Option<crate::update::ReleaseFeed>>> = const { Cell::new(None) };
+}
+
+/// Unit tests: `sys_release_feed` answers `f` on this thread until it is called again with None (the
+/// platform's answer again), as `test_services` does for `sys_services`.
+#[cfg(test)]
+pub fn test_release_feed(f: Option<Option<crate::update::ReleaseFeed>>) {
+    TEST_RELEASE_FEED.set(f);
+}
+
+/// Whether the system can open an address for Grimoire (a browser): `sys_open_link`.
+#[inline]
+pub fn sys_opens_links() -> bool {
+    active().sys_opens_links()
+}
+
+/// Hands an https address to the system to open (a browser), without waiting; false when it could not.
+#[inline]
+pub fn sys_open_link(url: &str) -> bool {
+    active().sys_open_link(url)
+}
+
 /// What the device is called in Grimoire's text: "Kindle" on the Kindle, as the English and every
 /// translation say. Another name is put in its place wherever a text is looked up (i18n.rs, the
 /// device's name).

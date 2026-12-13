@@ -60,9 +60,11 @@ profiles are read.
 ## Controller buttons
 
 **Settings > Shortcuts > Buttons...** shows what each button does and learns new ones. Its list
-has seven groups: **Editing**, **Tools**, **Pages**, **Index**, **Menus**, **Screen** and
-**System**. Open a group, tap a row, then press the button; Done goes back up. One button per
-action: a button that did something else does this now (a toast says which action lost it), and
+has nine groups: **Editing**, **Tools**, **Pages**, **Index**, **Menus**, **Screen**, **System**,
+**Selection** and **Pens**. Selection (2.4) holds the selection bar's Rotate left / right, Flip horizontal, Flip
+vertical, Apply pen and Save sticker, which act with ink selected; Pens (2.4) holds the Shader, Spray pattern,
+Previous / next saved pen, Save pen and Gray ink. Menus ends with Pixel art and Stickers. Open a group, tap a
+row, then press the button; Done goes back up. One button per action: a button that did something else does this now (a toast says which action lost it), and
 the action's other buttons stop doing it. The previous / next and first / last rows learn two
 presses, the first one's and then the second's. Ten seconds without a press leave the row as it
 was. Hold a row (0.6 s) to take its buttons away; **Reset buttons** deletes `controller.ini`.
@@ -78,8 +80,8 @@ lines always come from `shortcuts.ini`.
 ## shortcuts.ini
 
 The default keyboard maps 1–9 to the nine drawing tools in the tool picker's order (pencil,
-mechanical pencil, charcoal, ballpoint, Ink pen, marker, fountain pen, calligraphy pen,
-highlighter), 0 and E to the eraser, W to white ink, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y to undo and
+mechanical pencil, charcoal, ballpoint, Ink pen, marker, Spray, calligraphy pen,
+highlighter, with its tip in use: its edge or the Shader), 0 and E to the eraser, W to white ink, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y to undo and
 redo, left/right and PageUp/PageDown to pages, [ and ] to tool cycling, and Shift+[ and Shift+] to
 the pen's size.
 
@@ -94,6 +96,18 @@ key.Shift+Left=previous-page
 key.code106=next-page
 key.Ctrl+i=index
 pad.East=tool:eraser
+```
+
+2.4's features have actions with no default key, for a key, a controller's button or a gesture: `symmetry`,
+`pixel` and `stickers` (the pixel editor and the Stickers sheet); with ink selected, `rotate-left`, `rotate-right`,
+`flip-horizontal`, `flip-vertical`, `apply-pen` and `save-sticker`; `save-pen`, `saved-pen-previous`,
+`saved-pen-next`, `spray-pattern`, `gray-ink` and `tool:shader`; and in the Library, `new-note` (a new text note).
+Bind them by name, for example:
+
+```ini
+key.r=rotate-right
+key.k=save-sticker
+pad.North=saved-pen-next
 ```
 
 Older versions refuse the newer action names (`save`, `back`, `two-finger-up`, `new-notebook`,

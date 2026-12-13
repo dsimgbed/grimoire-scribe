@@ -40,12 +40,12 @@ put('fonts/Kindle Serif.ttf', 700, 900)
 put('Downloads/Daily.pdf', 1200, 800)
 os.makedirs(os.path.join(root, 'Notes'), exist_ok=True)  # a top folder that is no place (Go to lists it)
 # Sort: by name Sub, a.pdf, b.pdf, c.png, d.ttf; by newest c.png, b.pdf, d.ttf, a.pdf; by size b.pdf, c.png,
-# a.pdf, d.ttf (folders first in each). Show all adds e.txt (newest and largest of all) and the link f.pdf.
+# a.pdf, d.ttf (folders first in each). Show all adds e.bin (newest and largest of all) and the link f.pdf.
 put('documents/Sorted/a.pdf', 1000, 300)
 put('documents/Sorted/b.pdf', 3000, 100)
 put('documents/Sorted/c.png', 2000, 50)
 put('documents/Sorted/d.ttf', 500, 200)
-put('documents/Sorted/e.txt', 4000, 10)
+put('documents/Sorted/e.bin', 4000, 10)
 put('documents/Sorted/Sub/Deep/inside.pdf', 900, 600)
 os.utime(os.path.join(root, 'documents/Sorted/Sub'), (T - 5, T - 5))
 os.symlink('a.pdf', os.path.join(root, 'documents/Sorted/f.pdf'))

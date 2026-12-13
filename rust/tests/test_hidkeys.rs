@@ -248,6 +248,41 @@ fn power_key_on_firmware_5_20() {
     check!(hidkeys_optional("BT remote", &keys, &axes) == HidKind::Keyboard);
     check!(hidkeys_power("", &keys, &axes) == 5 && hidkeys_optional("", &keys, &axes) == HidKind::Keyboard); // (NULL)
 }
+// A keyboard whose HID report has vendor-defined values (64 of them, a gaming keyboard's lighting channel,
+// besides a mouse and media keys): the Scribe's Linux 4.9 numbers them from ABS_MISC to ABS_MAX, the
+// multitouch codes among them. Still a keyboard, and no touch panel; the Kindle's own panel still is one,
+// and a device with the numbered codes and BTN_TOUCH is still no keyboard (2026-12-09).
+fn vendor_values_numbered_into_the_touch_codes() {
+    let mut keys = [0u8; HID_KEY_BYTES];
+    let mut axes = [0u8; HID_ABS_BYTES];
+    for code in 0x28..=0x3f {
+        add(&mut axes, code); // ABS_MISC and every code after it
+    }
+    for code in [1, 14, 28, 30, 44, 57, 113, 114, 115, 163, 164, 165] {
+        add(&mut keys, code); // Esc, Backspace, Enter, A, Z, Space, and media keys
+    }
+    for code in 272..=279 {
+        add(&mut keys, code); // the mouse's buttons
+    }
+    check!(!hidkeys_mt_position(&axes));
+    check!(hidkeys_kind(&keys, &axes) == HidKind::Keyboard);
+    check!(hidkeys_optional("Gaming keyboard", &keys, &axes) == HidKind::Keyboard);
+    add(&mut keys, 330);
+    check!(hidkeys_kind(&keys, &axes) == HidKind::None); // BTN_TOUCH: a touch device whatever its axes
+    // The Scribe's panel (pt_mt, firmware 5.20): its multitouch codes are a panel's.
+    let (name, key, abs) = K_SCRIBE_520[4];
+    check!(name == "pt_mt");
+    sysfs_bits(key, &mut keys);
+    sysfs_bits(abs, &mut axes);
+    check!(hidkeys_mt_position(&axes) && hidkeys_optional(name, &keys, &axes) == HidKind::None);
+    // A panel's codes alone, and with ABS_MISC (no panel gives ABS_MISC + 1): a panel.
+    axes = [0; HID_ABS_BYTES];
+    add(&mut axes, 53);
+    add(&mut axes, 54);
+    check!(hidkeys_mt_position(&axes));
+    add(&mut axes, 0x28);
+    check!(hidkeys_mt_position(&axes));
+}
 fn held_names_and_rate() {
     check!(hidkeys_held(-1, libc::EBUSY)); // a button mapper's grab
     check!(!hidkeys_held(0, libc::EBUSY) && !hidkeys_held(-1, libc::EINVAL) && !hidkeys_held(-1, libc::ENODEV));
@@ -556,6 +591,7 @@ fn test_hidkeys() {
     run!(hats_drop_and_pin_resync);
     run!(resync_releases_what_went);
     run!(power_key_on_firmware_5_20);
+    run!(vendor_values_numbered_into_the_touch_codes);
     run!(held_names_and_rate);
     run!(switch_layout);
     run!(the_scan_waits_for_the_pen_and_fingers);

@@ -1,7 +1,7 @@
 //! btapi.h: the Bluetooth helper's answers (kindle-hid-passthrough's local API, bluetooth.h), read
 //! into fixed records: /status, /scan-status and /pair-status. Pure, for tests/test_btapi.c. What
 //! comes from the helper (names come over the radio) is kept only as it is safe to show and to put
-//! back in a request: names printable ASCII, addresses six hex pairs.
+//! back in a request: names printable ASCII, addresses six hex pairs (with the helper's "/P" when it gives it).
 
 use crate::prelude::*;
 use std::cell::RefCell;
@@ -9,8 +9,11 @@ use std::cell::RefCell;
 const TOKENS: usize = 512;
 
 pub const BT_NAME_LEN: usize = 41;
-/// "AA:BB:CC:DD:EE:FF" and its end
-pub const BT_ADDR_LEN: usize = 18;
+/// "AA:BB:CC:DD:EE:FF/P" and its end. The helper writes a public address with "/P" after it (its
+/// Bluetooth library's form; a random address has none) and reads the same form back: a BLE device found
+/// at "AA:BB:CC:DD:EE:FF/P" must be asked for with its "/P", or the helper connects to a random address of
+/// the same digits, which nobody answers. Classic pairing does not look at the mark.
+pub const BT_ADDR_LEN: usize = 20;
 pub const BT_DEVICES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -38,14 +41,16 @@ pub struct BtReply {
     pub ndev: i32,
 }
 
-/// True for "AA:BB:CC:DD:EE:FF" (hex digits, either case).
+/// True for "AA:BB:CC:DD:EE:FF" (hex digits, either case), and for it with the helper's "/P" after it.
 pub fn btapi_address_ok(addr: &str) -> bool {
     // (A C string ends at its first NUL.)
     let a = addr.as_bytes();
     let a = &a[..a.iter().position(|&b| b == 0).unwrap_or(a.len())];
-    if a.len() != 17 {
-        return false;
-    }
+    let a = match a.len() {
+        17 => a,
+        19 if &a[17..] == b"/P" => &a[..17],
+        _ => return false,
+    };
     for (i, &c) in a.iter().enumerate() {
         let hex = c.is_ascii_hexdigit();
         if if i % 3 == 2 { c != b':' } else { !hex } {
@@ -53,6 +58,17 @@ pub fn btapi_address_ok(addr: &str) -> bool {
         }
     }
     true
+}
+
+/// The six hex pairs of a sound address, without the helper's "/P" (as a name is shown when there is none).
+pub fn btapi_address_digits(addr: &str) -> &str {
+    addr.get(..17).unwrap_or(addr)
+}
+
+/// Whether two sound addresses are one device: their hex pairs, either case, the "/P" aside (the helper's
+/// paired list and its sessions give the digits alone; a scan gives the public ones with it).
+pub fn btapi_same_address(a: &str, b: &str) -> bool {
+    btapi_address_digits(a).eq_ignore_ascii_case(btapi_address_digits(b))
 }
 
 /// A string field, made printable ASCII (a run of anything else one '?'), trimmed; "" for none.
@@ -154,7 +170,7 @@ pub fn btapi_parse(json: &[u8], out: &mut BtReply) -> i32 {
                     continue;
                 }
                 let mut k = 0usize;
-                while k < out.ndev as usize && !out.dev[k].address.as_bytes().eq_ignore_ascii_case(addr.as_bytes()) {
+                while k < out.ndev as usize && !btapi_same_address(out.dev[k].address.as_str(), addr.as_str()) {
                     k += 1;
                 }
                 if k == out.ndev as usize {

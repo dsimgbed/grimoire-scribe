@@ -77,12 +77,17 @@ expect penset.pad_strokes not 32
 tap 657 942
 wait 100
 expect penset.pad_strokes is 32
-expect penset.ui_at.1675.718 is eraser.1
-tap 1675 718
+expect penset.ui_at.1529.718 is eraser.1
+tap 1529 718
 wait 100
 expect settings.eraser_mode is 1
 expect penset.clash is
 shot 04-eraser-precise
+expect penset.ui_at.1724.718 is eraser.2
+tap 1724 718
+wait 100
+expect settings.eraser_mode is 2
+expect penset.clash is
 tap 1383 718
 wait 100
 expect settings.eraser_mode is 0

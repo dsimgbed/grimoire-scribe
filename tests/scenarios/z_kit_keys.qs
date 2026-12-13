@@ -40,7 +40,8 @@ wait 300
 expect library.app.open is 0
 expect screen is library
 shot 01-home-left
-# Escape is bound to back: it leaves the app too, and goes no further (the Library's top would ask to exit).
+# Escape is bound to back: it leaves the app too, to the All apps page it was opened from (2.4, #445), and goes no
+# further (the Library's top would ask to exit); a second Escape closes the page.
 tap library apps
 wait 300
 tap library app.test.kit.input
@@ -50,6 +51,10 @@ key 1
 keyup 1
 wait 300
 expect library.app.open is 0
+expect library.sheet is 301
+key 1
+keyup 1
+wait 300
 expect library.sheet is none
 # With no app open, the shortcuts are as they were: F opens Files.
 key 33

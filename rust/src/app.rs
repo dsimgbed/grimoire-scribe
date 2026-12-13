@@ -11,10 +11,11 @@ pub enum ScreenId {
     Penset = 2,  // SCR_PENSET
     Calib = 3,  // SCR_CALIB
     Share = 4,  // SCR_SHARE
+    Text = 5,  // a text note (textnote.rs, Rust only, #405)
 }
 impl ScreenId {
     /// SCR_COUNT
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 }
 
 /// Screen modules keep their own state; each allocates it in its *_init (library.rs, editor.rs,
@@ -24,6 +25,7 @@ pub use crate::editor::EditorState;
 pub use crate::library::LibraryState;
 pub use crate::pensettings::PenSetState;
 pub use crate::share::ShareState;
+pub use crate::textnote::TextNoteState;
 
 /// The one App of a process (mainloop.rs owns it, boxed). There is no global pointer to it: what the
 /// C reaches through one (app_probe's g_probe_app, live_hover's g_live_app) is passed or mirrored
@@ -45,6 +47,9 @@ pub struct App {
     pub settings: Settings,
     /// The quick settings panel (quick.rs): the app's, so its pull works on every screen, app included.
     pub quick: crate::quick::Quick,
+    /// Link to Napture's sheets (linkui.rs): the pairing card, the paired computers, and the link's questions, the
+    /// app's as the quick panel is, over every screen.
+    pub linkui: crate::linkui::LinkUi,
     /// the default shortcuts: shortcuts.ini and controller.ini, which every keyboard and controller uses
     /// but one with shortcuts of its own
     pub shortcuts: Shortcuts,
@@ -159,6 +164,8 @@ pub struct App {
     pub ps: Option<Box<PenSetState>>,
     pub cal: Option<Box<CalibState>>,
     pub share: Option<Box<ShareState>>,
+    /// a text note (textnote.rs)
+    pub tn: Option<Box<TextNoteState>>,
     /// The power button press being followed (its release decides which fallback it needs).
     /// 0 none
     pub power_down_at: u32,
@@ -255,6 +262,7 @@ pub use crate::pensettings::{
     pensettings_enter, pensettings_event, pensettings_free, pensettings_init, pensettings_leave, pensettings_tick,
 };
 pub use crate::share::{share_enter, share_event, share_free, share_init, share_leave, share_tick};
+pub use crate::textnote::{textnote_enter, textnote_event, textnote_free, textnote_init, textnote_leave, textnote_tick};
 
 // Cross-screen entry points: the screens' (documented at their definitions), and app.c's own.
 pub use crate::calibrate::calibrate_open;
@@ -417,6 +425,8 @@ static K_SCREENS: [ScreenOps; ScreenId::COUNT] = [
     // SCR_SHARE
     ScreenOps { init: share_init, free_: share_free, enter: share_enter, leave: share_leave, event: share_event, tick: share_tick ,
     },
+    // a text note (Rust only)
+    ScreenOps { init: textnote_init, free_: textnote_free, enter: textnote_enter, leave: textnote_leave, event: textnote_event, tick: textnote_tick },
 ];
 
 fn ops(s: ScreenId) -> &'static ScreenOps {
@@ -754,11 +764,18 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     store_set_device(dpi, w, h);
     // The lasso's clipboard lasts one session: an earlier one's goes before anything can paste it.
     clipboard_clear_at_start();
+    // The stickers that come with Grimoire go into the sticker library the first time a version that has them starts
+    // on this data root, never again (2.4, issue #470): one the user deletes stays deleted. A failure is logged, and
+    // the start goes on.
+    crate::stickers::sticker_defaults_at_start();
     settings_load(&mut a.settings);
     // (darker lines in imported PDFs: the imports this process queues are drawn at the setting, 2.2)
     crate::pdfimport::set_darker(crate::pdfwork::Gamma::from_index(a.settings.pdf_gamma));
     // (Ink edges: how every brush this thread begins draws the solid pens, 2.3)
     ink_edges_set(InkEdges::from_index(a.settings.ink_edges));
+    // (Gray ink: how it draws the gray strokes, 2.4, #418)
+    gray_ink_set(GrayInk::from_index(a.settings.gray_ink));
+    brush_spray_pattern_set(a.settings.spray_pattern);
     let mut shortcuts_path = String::new();
     csnprintf!(&mut shortcuts_path, 600, "%s/shortcuts.ini", &store_root());
     // A starter map nobody edited becomes this build's (grimoire.log says so; no toast); edited files stay.
@@ -842,8 +859,8 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     // renderer drew are drawn again, #314), and after the fonts just loaded and the panel's density, which its papers
     // draw Cornell's headings, the clefs and Seyes with. It writes nothing and reads no notebook.
     let _ = page_render_fingerprint();
-    // (and the one of the Ink edges setting in force, which the screen's pictures are stamped with: page.rs
-    // page_render_fingerprint_screen)
+    // (and the one of the Ink edges and Gray ink settings in force, which the screen's pictures are stamped with:
+    // page.rs page_render_fingerprint_screen)
     let _ = page_render_fingerprint_screen();
     for op in K_SCREENS.iter() {
         (op.init)(a);
@@ -911,6 +928,9 @@ pub fn app_shutdown(a: &mut App) {
     if a.ed.is_some() {
         editor_save_now(a);
     }
+    if a.scr == ScreenId::Text {
+        crate::textnote::textnote_save_now(a);
+    }
     (ops(a.scr).leave)(a);
     settings_save(&a.settings);
     // The viewers stop before anything else is freed, and before bg_detach_rest: a detached export
@@ -924,6 +944,7 @@ pub fn app_shutdown(a: &mut App) {
     bg_detach_rest();
     canvas_free(&mut a.koreader_wallpaper);
     crate::quick::quick_free(a);
+    crate::linkui::linkui_free(a);
     canvas_free(&mut a.toast_under);
     canvas_free(&mut a.chip_under);
     canvas_free(&mut a.screen);
@@ -1020,6 +1041,7 @@ pub fn app_keyboard_area(a: &App) -> Option<Rect> {
     match a.scr {
         ScreenId::Library => crate::library::library_keyboard_area(a),
         ScreenId::Editor => crate::editor::editor_keyboard_area(a),
+        ScreenId::Text => crate::textnote::textnote_keyboard_area(a),
         _ => None,
     }
 }
@@ -1073,7 +1095,11 @@ fn app_shortcut_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
         if !APP_LEAVE_ACTIONS.contains(&action) {
             return false;
         }
+        // Back returns to the All apps page when the app was launched from there (2.4, the owner: "yes apps tiles
+        // should return to apps"; library.rs apps_return); Home goes home.
+        let to_apps = action == SHORTCUT_BACK && crate::library::library_take_apps_return(a);
         crate::apphost::apphost_close(a);
+        crate::library::library_back_to_apps(a, to_apps);
         return true;
     }
     if action == SHORTCUT_STATUS {
@@ -1096,6 +1122,14 @@ fn app_shortcut_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
         // (only Esc acts there: back to where Share was opened from)
         return action == SHORTCUT_BACK && crate::share::share_back(a);
     }
+    if a.scr == ScreenId::Text {
+        // (a text note: Back leaves it, as its Esc does; no other shortcut acts over the note)
+        if action == SHORTCUT_BACK {
+            crate::textnote::textnote_back(a);
+            return true;
+        }
+        return false;
+    }
     if a.scr == ScreenId::Library {
         // (the Graph as a place of its own: index-map opens it from the Library, go-back closes it)
         if crate::library::library_shortcut(a, action) { return true; }
@@ -1114,8 +1148,10 @@ fn live_keys_tick(a: &mut App) {
         };
         if !key.down {
             a.live_holds.retain(|h| h.code != key.code || h.cookie != key.cookie);
-        } else if !a.asleep && live_on() && crate::pdfimport::fill_busy().is_none() {
-            // (while a PDF fill's pages go into their notebook a key does nothing, as on the Kindle: app_event_screens)
+        } else if !a.asleep && live_on() && crate::pdfimport::fill_busy().is_none() && !crate::linkui::is_open(a) {
+            // (while a PDF fill's pages go into their notebook a key does nothing, as on the Kindle: app_event_screens;
+            // nor while a sheet of the link is up: its question is answered by a tap on the Kindle, and the screen
+            // under it does not turn its page meanwhile)
             let action = httpd_live_key_action(&key, app_place(a));
             note_input(a);
             if app_shortcut_action(a, action, ActionSrc::Key) && action == SHORTCUT_HOLD_ERASER {
@@ -1152,6 +1188,12 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         return;
     }
     if ev.type_ == InType::Key {
+        // A sheet of Link to Napture's (linkui.rs) takes every key and button first: Esc and Back its Cancel or Not
+        // now, the rest nothing (never Allow or Import), so no key reaches the screen under it.
+        if crate::linkui::linkui_key(a, ev) {
+            note_input(a);
+            return;
+        }
         // While a PDF fill's pages go into their notebook (2.2, a few ticks), a key or a controller button does
         // nothing, as pen and touch do nothing then (below): no shortcut, sheet or dialog comes between the commit's
         // steps. (A key's release still ends Erase while held.)
@@ -1160,6 +1202,13 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         }
         // A pad that types (the Pages view's count pad) takes a keyboard's keys first, shortcuts on or off.
         if !a.asleep && !ev.gamepad && editor_modal_key(a, ev) {
+            note_input(a);
+            return;
+        }
+        // A text note in front types a paired keyboard's keys into the note (textnote.rs), its on-screen keyboard up
+        // or not, before any keyboard or shortcut: the characters, Enter a line break, Tab, the arrows by character
+        // and line, Page Up and Page Down, Delete, and its Ctrl keys. Any other key goes on to the shortcuts.
+        if !a.asleep && !ev.gamepad && !a.quick.open && crate::textnote::textnote_key(a, ev) {
             note_input(a);
             return;
         }
@@ -1227,6 +1276,10 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
             a.hold_code = 0;
             editor_hold_eraser(a, !a.live_holds.is_empty());
         }
+        // (a text note's held key repeats until its release)
+        if a.scr == ScreenId::Text {
+            crate::textnote::textnote_key_up(a, ev);
+        }
         // (an open app is told a key was let go, as it is told one was pressed)
         if !a.asleep && crate::apphost::apphost_open(a) {
             crate::apphost::apphost_key(a, ev.value, ev.key_mods as i32, false);
@@ -1255,6 +1308,9 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         qlog!("power button: saving");
         if a.scr == ScreenId::Editor {
             editor_save_now(a);
+        }
+        if a.scr == ScreenId::Text {
+            crate::textnote::textnote_suspend(a);
         }
         // It replaces the press before it: a fallback that one left waiting must not go off while
         // this key is down (a sleep request in the middle of a hold: press, see nothing, then hold).
@@ -1317,6 +1373,9 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
             if a.scr == ScreenId::Editor && !editor_suspend(a) {
                 qlog!("wake: could not save the interrupted page; keeping it in memory");
             }
+            if a.scr == ScreenId::Text && !crate::textnote::textnote_suspend(a) {
+                qlog!("wake: could not save the open text note; keeping it in memory");
+            }
         }
         app_wake(a);
         return;
@@ -1363,6 +1422,12 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
     // The system quick settings panel is over every screen: its pull and its contacts come before
     // the screen's own, and it is drawn again by app_flush.
     if crate::quick::quick_event(a, ev) {
+        live_block(false);
+        return;
+    }
+    // So are Link to Napture's sheets (the pairing card, a paired computer's question): while one is up its contacts
+    // are its own; and every contact is noted, so a question never comes up under one.
+    if crate::linkui::linkui_event(a, ev) {
         live_block(false);
         return;
     }
@@ -1512,17 +1577,20 @@ pub enum NoticeKey {
     Import,
     /// Files' Empty trash at work (2.3, issue #330), while Files is up
     Trash,
+    /// Files moving the items selected to the trash, or putting them back (2.4, issue #481), while Files is up
+    Batch,
 }
 
 impl NoticeKey {
-    const ALL: [NoticeKey; 7] = [
+    const ALL: [NoticeKey; 8] = [
         NoticeKey::FontCheck,
         NoticeKey::Loading,
         NoticeKey::Previews,
-        NoticeKey::Zotero,
+        NoticeKey::Zotero, // fork: Zotero
         NoticeKey::Book,
         NoticeKey::Import,
         NoticeKey::Trash,
+        NoticeKey::Batch,
     ];
 
     /// its name for the runner's notice.key
@@ -1535,6 +1603,7 @@ impl NoticeKey {
             NoticeKey::Book => "book",
             NoticeKey::Import => "import",
             NoticeKey::Trash => "trash",
+            NoticeKey::Batch => "batch",
         }
     }
 }
@@ -1546,7 +1615,7 @@ pub const NOTICE_EVERY_MS: u32 = 2000;
 /// panel shows of it. Drawn like a toast: overlaid for its presents, never stored in App.screen.
 #[derive(Default)]
 pub struct Notice {
-    asked: [(FixedStr<256>, ScreenId); 7],
+    asked: [(FixedStr<256>, ScreenId); NoticeKey::ALL.len()],
     /// the key and text on the panel, and where (empty: nothing of it is on the panel)
     shown: Option<NoticeKey>,
     shown_text: FixedStr<256>,
@@ -1574,6 +1643,11 @@ pub fn app_notice_clear(a: &mut App, key: NoticeKey) {
     a.notice.asked[key as usize].0.clear();
 }
 
+/// What the notice for `key` is asked to say now (empty: nothing), whether or not it is on the panel.
+pub fn app_notice_asked(a: &App, key: NoticeKey) -> &str {
+    a.notice.asked[key as usize].0.as_str()
+}
+
 /// The key whose notice shows now: none while a toast is up.
 fn notice_pick(a: &App) -> Option<NoticeKey> {
     if a.toast_visible {
@@ -1583,7 +1657,7 @@ fn notice_pick(a: &App) -> Option<NoticeKey> {
         let (text, asker) = &a.notice.asked[k as usize];
         !text.is_empty()
             && match k {
-                NoticeKey::FontCheck | NoticeKey::Loading | NoticeKey::Previews | NoticeKey::Zotero | NoticeKey::Trash => a.scr == *asker,
+                NoticeKey::FontCheck | NoticeKey::Loading | NoticeKey::Previews | NoticeKey::Zotero | NoticeKey::Trash | NoticeKey::Batch => a.scr == *asker,
                 NoticeKey::Book => true,
                 NoticeKey::Import => a.scr == ScreenId::Library && !crate::library::library_import_place_up(a),
             }
@@ -1706,7 +1780,7 @@ fn notice_live(a: &App) {
 pub fn app_overlay_rect(a: &App) -> Rect {
     let toast = if a.toast_visible { a.toast_rect } else { RECT_EMPTY };
     let quick = if a.quick.open { a.quick.rect } else { RECT_EMPTY };
-    rect_union(rect_union(toast, a.notice.rect), quick)
+    rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a))
 }
 
 /// Same, with the refresh to use (waking uses a no-flash refresh: faster to get back to work).
@@ -1865,42 +1939,57 @@ fn live_push_screen(a: &mut App, r: Rect) {
 /// while it is on); live_view_stop turns it off (say: with a toast). app_watch_server keeps
 /// input_poll watching the share server while it runs and the Kindle is awake.
 pub fn live_view_open(a: &mut App) {
-    if !live_on() {
-        let mut ok = live_start(a.w, a.h) == 0;
-        if ok && httpd_acquire(HTTPD_LIVE, a.settings.http_port, a.dpi, ui_theme() == UiTheme::Gothic,
-            ) != 0 {
-            live_stop();
-            ok = false;
-        }
-        if !ok {
-            // TRANSLATORS: a toast: Live view could not start (no memory for its copy of the screen,
-            // or the server's port is taken).
-            app_toast(a, tr("Couldn't start Live view"), 3000);
-            return;
-        }
-        with(|s| {
-            s.live_viewers = 0;
-            s.live_panel = RECT_EMPTY; // (the new frame has no layer yet)
-        });
-        httpd_live_keys_load(&format!("{}/live-keys.ini", store_root()));
-        live_set_invert(a.settings.invert);
-        let (mut intensity, mut warmth) = (0, 0);
-        light_get(&mut intensity, &mut warmth); // (once: then light_warmth has it, as the Display sheet sets it)
-        live_set_warmth(warmth);
-        G_LIVE_APP.store(true, Ordering::Relaxed);
-        live_hover_sync(a);
-        a.live_processed = 0;
-        a.live_processed_ms = 0;
-        LIVE_UI_PENDING.with(|p| p.set(0));
-        live_cap_sync(a);
-        live_raw_sync();
-        status_live(a); // (the clock and battery corner's layer, if it is up)
-        input_sample_hook(Some(live_capture), Some(live_wake_samples));
-        input_hover_hook(Some(live_hover));
-        live_chip_sync(a);
-        qlog!("live: on");
+    // (Share's Live view from here on, even when a paired computer turned the streams on: the link no longer stops it)
+    crate::link::live_shared();
+    crate::httpd::httpd_live_for_link(false);
+    if !live_on() && !live_stream_start(a) {
+        // TRANSLATORS: a toast: Live view could not start (no memory for its copy of the screen,
+        // or the server's port is taken).
+        app_toast(a, tr("Couldn't start Live view"), 3000);
+        return;
     }
     share_open_live(a);
+}
+
+/// Turns the live streams on without the Share screen: the link to a paired computer asks for them
+/// (`/link/live`), so its Live view needs no code and no card here. True when they run now (they may
+/// have been on already).
+fn live_stream_start(a: &mut App) -> bool {
+    if live_on() {
+        return true;
+    }
+    let mut ok = live_start(a.w, a.h) == 0;
+    if ok
+        && httpd_acquire(HTTPD_LIVE, a.settings.http_port, a.dpi, ui_theme() == UiTheme::Gothic) != 0
+    {
+        live_stop();
+        ok = false;
+    }
+    if !ok {
+        return false;
+    }
+    with(|s| {
+        s.live_viewers = 0;
+        s.live_panel = RECT_EMPTY; // (the new frame has no layer yet)
+    });
+    httpd_live_keys_load(&format!("{}/live-keys.ini", store_root()));
+    live_set_invert(a.settings.invert);
+    let (mut intensity, mut warmth) = (0, 0);
+    light_get(&mut intensity, &mut warmth); // (once: then light_warmth has it, as the Display sheet sets it)
+    live_set_warmth(warmth);
+    G_LIVE_APP.store(true, Ordering::Relaxed);
+    live_hover_sync(a);
+    a.live_processed = 0;
+    a.live_processed_ms = 0;
+    LIVE_UI_PENDING.with(|p| p.set(0));
+    live_cap_sync(a);
+    live_raw_sync();
+    status_live(a); // (the clock and battery corner's layer, if it is up)
+    input_sample_hook(Some(live_capture), Some(live_wake_samples));
+    input_hover_hook(Some(live_hover));
+    live_chip_sync(a);
+    qlog!("live: on");
+    true
 }
 
 pub fn live_view_stop(a: &mut App, say: bool) {
@@ -1968,9 +2057,15 @@ fn app_sleep(a: &mut App) {
     a.wake_redraw_at = 0;
     a.wake_fallback_at = 0;
     live_set_state(LIVE_ASLEEP); // (the sleep screen is never streamed: it is never pushed)
+    crate::linkui::linkui_sleep(a); // (the pairing card closes; a question comes up again after the wake)
+    crate::link::link_on_sleep(); // (every session, question and transfer of the link ends; the keys stay)
+    crate::httpd::httpd_link_live_end(); // (a paired computer watches no sleeping Kindle; Share's Live view is its own)
     app_watch_server(a);
     if a.scr == ScreenId::Editor && !editor_suspend(a) {
         qlog!("sleep: could not save the open page; keeping it in memory");
+    }
+    if a.scr == ScreenId::Text && !crate::textnote::textnote_suspend(a) {
+        qlog!("sleep: could not save the open text note; keeping it in memory");
     }
     if a.scr == ScreenId::Share {
         share_sleep(a);
@@ -2059,6 +2154,7 @@ fn app_wake(a: &mut App) {
     }
     display_wake();
     a.asleep = false;
+    crate::link::link_on_wake();
     live_hover_sync(a);
     status_reset();
     a.wake_fallback_at = 0;
@@ -2089,7 +2185,11 @@ fn app_wake(a: &mut App) {
 // the Kindle needs its pen and touch back) it leaves at once, and the log says what was lost.
 fn app_leave(a: &mut App) {
     a.power_down_at = 0; // the press is spent: its release, if it is read at all, asks for nothing
-    let saved = a.scr != ScreenId::Editor || editor_save_now(a);
+    let saved = match a.scr {
+        ScreenId::Editor => editor_save_now(a),
+        ScreenId::Text => crate::textnote::textnote_save_now(a),
+        _ => true,
+    };
     let now = now_ms();
     if !saved {
         qlog!("leaving: the open page could not be saved");
@@ -2304,10 +2404,12 @@ fn pdf_import_said(a: &mut App, id: &str, fin: crate::pdfimport::Finished, alway
 }
 
 // The Library's rescan of import/ (a PDF copied in while Grimoire runs): when the Library comes in front, at most
-// every 10 s, and again after 5 s while a file waits to hold still. No timer runs while the editor is in front.
+// every 10 s, and again after 5 s while a file waits to hold still. No timer runs while the editor is in front,
+// but a PDF a paired computer sent is taken wherever the Kindle is: nobody is at it to bring the Library in front.
 pub fn app_import_rescan(a: &mut App, entering: bool) {
     let now = now_ms();
-    if a.asleep || a.scr != ScreenId::Library || crate::pdfimport::fill_busy().is_some() || !crate::pdfimport::scan_due(now, entering) {
+    let anywhere = crate::pdfimport::scan_anywhere();
+    if a.asleep || (!anywhere && a.scr != ScreenId::Library) || crate::pdfimport::fill_busy().is_some() || !crate::pdfimport::scan_due(now, entering) {
         return;
     }
     crate::pdfimport::scan_noted(now);
@@ -2842,9 +2944,8 @@ fn pdf_import_tick(a: &mut App, now: u32) {
     } else {
         pdf_import_told(a, "", fin);
     }
-    if a.scr == ScreenId::Library {
-        app_import_rescan(a, false);
-    }
+    // (the Library's rescan; a PDF the link took is taken even when the Library is not in front)
+    app_import_rescan(a, false);
 }
 
 // A background job that finished: an import says how it went (the Library shows its new notebook),
@@ -3005,12 +3106,84 @@ fn sleep_minute_ms() -> i32 {
     }
 }
 
+/// Whether Live view's viewers let the Kindle sleep: none watch, or only computers watching through the link do and
+/// no local input came for link::LIVE_AWAKE_MS (a link viewer never keeps the Kindle awake longer than that).
+fn link_viewers_let_sleep(a: &App, now: u32) -> bool {
+    let all = live_viewers();
+    all == 0 || (all == crate::live::live_link_viewers() && now.wrapping_sub(a.last_input) >= crate::link::LIVE_AWAKE_MS)
+}
+
 /// timers: autosave, toast, long press, httpd
 pub fn app_tick(a: &mut App, now: u32) {
     a.frames = a.frames.wrapping_add(1);
     app_tick_screens(a, now);
+    link_tick(a, now);
     live_keys_tick(a);
     live_cap_sync(a);
+}
+
+// The link to a paired computer (link.rs, grimoire-link/2). Its server owner is taken only while the row is on and
+// the Kindle is awake: sleep ends every session (link::link_on_sleep), and a sleeping Kindle answers nothing, which
+// the computer sees as offline. Discovery is open under the same condition (link::udp_wanted).
+fn link_tick(a: &mut App, now: u32) {
+    // A PDF coming in from the computer is the Kindle being used, by someone who is not at it: the idle timer is fed
+    // so the Kindle does not doze half way through the body (section 9.6 bounds it in time). A PDF that waits for an
+    // answer feeds no idle timer: its question comes up only at a quiet moment (linkui.rs).
+    if crate::httpd::httpd_link_receiving() {
+        a.last_input = now;
+    }
+    crate::link::link_set_enabled(a.settings.link_on);
+    let active = crate::link::link_enabled() && !a.asleep;
+    crate::linkfind::set_enabled(crate::link::udp_wanted(), a.settings.http_port);
+
+    // Live view for the link: started once the user allowed it, stopped with the link, after its last viewer left,
+    // or by the computer's stop (link::live_tick decides; Share's own Live view is never stopped by it).
+    match crate::link::live_tick(live_on(), crate::live::live_link_viewers(), now) {
+        crate::link::LiveAsk::Start => {
+            let fresh = !live_on();
+            if !fresh || live_stream_start(a) {
+                if fresh {
+                    // (for the paired computer alone: only its token, from its address, reaches the server's pages)
+                    crate::httpd::httpd_live_for_link(true);
+                }
+                // The frame starts empty: the screen is drawn once so the first viewer sees it, not black. (Share's
+                // own start needs none: the Share screen redraws under its card.)
+                app_invalidate_all(a, RefreshMode::Ui);
+                qlog!("link: live view on for a paired computer");
+            }
+        }
+        crate::link::LiveAsk::Stop => {
+            crate::httpd::httpd_link_live_end();
+            if live_on() {
+                live_view_stop(a, false);
+                qlog!("link: live view off");
+            }
+        }
+        crate::link::LiveAsk::Nothing => {}
+    }
+
+    if active {
+        if httpd_owners() & HTTPD_LINK == 0 && crate::link::server_due(now) {
+            if httpd_acquire(HTTPD_LINK, a.settings.http_port, a.dpi, ui_theme() == UiTheme::Gothic) == 0 {
+                app_watch_server(a);
+                qlog!("link: server up on port %d", a.settings.http_port);
+            }
+        }
+        // Share's tick polls it there, Live view's on its screen; everywhere else it is ours, Live
+        // view or not: the answer to the ask that turned it on goes out before that tick's first
+        // full-screen paint, which is not a short one.
+        if a.scr != ScreenId::Share {
+            httpd_poll();
+        }
+    } else if httpd_owners() & HTTPD_LINK != 0 {
+        httpd_release(HTTPD_LINK);
+        app_watch_server(a);
+        qlog!("link: server released");
+    }
+
+    // The pairing card, the paired computers and the link's questions (linkui.rs). The pairing number is drawn on the
+    // card only: never in a toast. A computer watching through the link shows as Live view's chip does for a browser.
+    crate::linkui::linkui_tick(a, now);
 }
 
 fn app_tick_screens(a: &mut App, now: u32) {
@@ -3106,7 +3279,7 @@ fn app_tick_screens(a: &mut App, now: u32) {
         && now.wrapping_sub(a.last_input) as i32 >= a.settings.sleep_minutes.wrapping_mul(sleep_minute_ms())
         && !(a.scr == ScreenId::Editor && editor_busy(a))
         && a.scr != ScreenId::Share
-        && live_viewers() == 0
+        && link_viewers_let_sleep(a, now)
     {
         a.sleep_requested = true;
         request_sleep(a);
@@ -3250,6 +3423,17 @@ fn app_flush_in(a: &mut App) {
     }
     live_push_screen(a, a.dirty); // (before the toast, the chip and the corner: none is streamed)
     live_presented(a.live_processed, a.live_processed_ms);
+    // Link to Napture's sheet, overlaid like the quick panel but after Live view's copy: nothing of it is streamed (the
+    // pairing card's code above all). Its pixels are put back after the present.
+    let link_covered = {
+        let mut d = a.dirty;
+        let covered = crate::linkui::linkui_cover(a, &mut d);
+        a.dirty = d;
+        covered
+    };
+    if link_covered && m.strength() < RefreshMode::Ui.strength() {
+        m = RefreshMode::Ui;
+    }
     // The chip over what it covers, put back after the present, as the toast is.
     let chip = a.chip_at;
     let mut chipped = !rect_is_empty(chip) && rect_overlaps(a.dirty, chip);
@@ -3307,6 +3491,9 @@ fn app_flush_in(a: &mut App) {
         canvas_blit(&mut a.screen, &a.chip_under, Rect { x: 0, y: 0, w: chip.w, h: chip.h ,
             }, chip.x, chip.y,
         );
+    }
+    if link_covered {
+        crate::linkui::linkui_uncover(a);
     }
     if quick_covered {
         crate::quick::quick_uncover(a);
@@ -3585,24 +3772,31 @@ fn append_cut(out: &mut String, cap: usize, piece: &str) {
 }
 
 /// The headless runner's `expect` checks read the app's state through this (tests only; cheap).
-/// Keys: "screen" (library|editor|penset|calib|share), "toast" and "toast.rect" (the visible toast
+/// Keys: "screen" (library|editor|penset|calib|share|text), "toast" and "toast.rect" (the visible toast
 /// and its rect, "" if none), "notice" and "notice.key" (the staying notice's text and key on the panel), "asleep" (0|1), "asleep.mode", "host", "rotation" (0..3), "size"
 /// (WxH), "language", "bg.busy", "bg.children", "settings.<settings.ini key>" for a few and for
 /// every tool's pen feel ("settings.ballpoint.size_max_mm"), "light.intensity", "light.warmth",
-/// and "editor.*", "library.*", "penset.*" (below), "annotate.*" (app.c) and "templates.*" (the
-/// open Templates sheet: New notebook's on the Library, else the editor's); docs/SIM.md has them
+/// and "editor.*", "library.*", "penset.*" (below), "annotate.*" (app.c), "templates.*" (the
+/// open Templates sheet: New notebook's on the Library, else the editor's) and "stickers.*" (the sticker
+/// library and the editor's Stickers sheet, issue #403); docs/SIM.md has them
 /// all. 0 and the value in out, -1 for an unknown key. (The C finds the App through g_probe_app; the
 /// runner passes it here: sim_sdl.rs's probe point is handed the App by mainloop.rs.)
 pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
-    const K_NAMES: [&str; ScreenId::COUNT] = ["library", "editor", "penset", "calib", "share"];
+    const K_NAMES: [&str; ScreenId::COUNT] = ["library", "editor", "penset", "calib", "share", "text"];
     if cap == 0 {
         return -1;
     }
     if key == "quick" || key.starts_with("quick.") {
         return crate::quick::quick_probe(a, key, out, cap);
     }
+    if let Some(k) = key.strip_prefix("linkui.") {
+        return crate::linkui::linkui_probe(a, k, out, cap);
+    }
     if let Some(k) = key.strip_prefix("annotate.") {
         return annotate_app_probe(a, k, out, cap);
+    }
+    if let Some(k) = key.strip_prefix("textnote.") {
+        return crate::textnote::textnote_probe(a, k, out, cap);
     }
     if let Some(k) = key.strip_prefix("status.") {
         return status_probe(a, k, out, cap);
@@ -3651,13 +3845,32 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if let Some(k) = key.strip_prefix("penset.") {
         return pensettings_probe(a, k, out, cap);
     }
+    // The sticker library (issue #403): stickers.count from the folder on any screen, the Stickers sheet's keys from
+    // the editor's.
+    if let Some(k) = key.strip_prefix("stickers.") {
+        if k == "count" || a.ed.is_none() {
+            let Some(v) = (if k == "count" { Some(stickers_list().len().to_string()) } else { stickersheet_probe(&StickerSheet::default(), k) }) else { return -1 };
+            csnprintf!(out, cap, "%s", &v);
+            return 0;
+        }
+        return editor_probe(a, key, out, cap);
+    }
+    // The pixel editor (issue #406): pixel.*, the editor's, or its keys as a closed editor answers them.
+    if let Some(k) = key.strip_prefix("pixel.") {
+        if a.ed.is_none() {
+            let Some(v) = pixel_probe(&PixelEd::default(), k) else { return -1 };
+            csnprintf!(out, cap, "%s", &v);
+            return 0;
+        }
+        return editor_probe(a, key, out, cap);
+    }
     // The Templates sheet (tplsheet.h): New notebook's on the Library, else the editor's.
     if key.starts_with("templates.") {
         return if a.scr == ScreenId::Library { library_probe(a, key, out, cap) } else { editor_probe(a, key, out, cap) };
     }
     // Settings, under their settings.ini names.
     let st = &a.settings;
-    let nums: [(&str, i32); 40] = [
+    let nums: [(&str, i32); 41] = [
         ("settings.invert", st.invert as i32),
         ("settings.mirror_pdf", st.mirror_pdf as i32),
         ("settings.follow_rotation", st.follow_rotation as i32),
@@ -3692,6 +3905,7 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
         ("settings.gesture_new_page", st.gesture_new_page as i32),
         ("settings.hints", st.hints),
         ("settings.link_areas", st.link_areas as i32),
+        ("settings.symmetry", st.symmetry),
         ("shortcuts.code", a.last_shortcut_code),
         ("native_pin", a.native_pin as i32),
         ("input.yielded", a.input_yielded as i32),
@@ -3706,6 +3920,16 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
             return 0;
         }
     }
+    // The Spray's pattern (#389), by its settings.ini name.
+    if key == "settings.spray_pattern" {
+        csnprintf!(out, cap, "%s", SPRAY_PATTERN_NAMES.get(st.spray_pattern as usize).copied().unwrap_or(""));
+        return 0;
+    }
+    // The Highlighter's tip (#400), by its settings.ini name.
+    if key == "settings.highlighter_tip" {
+        csnprintf!(out, cap, "%s", HIGHLIGHTER_TIP_NAMES.get(st.highlighter_tip as usize).copied().unwrap_or(""));
+        return 0;
+    }
     if key == "light.intensity" || key == "light.warmth" || key == "light.auto" {
         if key == "light.auto" {
             csnprintf!(out, cap, "%d", light_auto());
@@ -3714,6 +3938,19 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
         let (mut li, mut lw) = (0, 0);
         light_get(&mut li, &mut lw);
         csnprintf!(out, cap, "%d", if key == "light.intensity" { li } else { lw });
+        return 0;
+    }
+    // A saved pen's field as settings.ini writes it (2.4, #397): "settings.saved_pen.1.name", "settings.saved_pen.1.tool",
+    // "settings.saved_pen.1.size_max_mm" (empty for no such pen or field); and the pinned ones' line,
+    // "settings.panel_saved_pens".
+    if let Some(rest) = key.strip_prefix("settings.saved_pen.") {
+        let (n, f) = rest.split_once('.').unwrap_or((rest, ""));
+        let v = n.parse::<i32>().ok().and_then(|n| settings_saved_value(&a.settings, n, f));
+        csnprintf!(out, cap, "%s", v.as_deref().unwrap_or(""));
+        return 0;
+    }
+    if key == "settings.panel_saved_pens" {
+        csnprintf!(out, cap, "%s", &settings_saved_pins_text(&a.settings));
         return 0;
     }
     // A tool's pen feel, as settings.ini writes it: "settings.ballpoint.size_max_mm".
@@ -3915,6 +4152,12 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     } else if key == "ink_edges" {
         // the setting the brushes follow now (brush.rs ink_edges): smooth or solid
         csnprintf!(out, cap, "%s", ink_edges().name());
+    } else if key == "settings.gray_ink" {
+        // Gray ink as settings.ini says it (2.4, #418): smooth or dots
+        csnprintf!(out, cap, "%s", GrayInk::from_index(st.gray_ink).name());
+    } else if key == "gray_ink" {
+        // the setting the brushes follow now (brush.rs gray_ink): smooth or dots
+        csnprintf!(out, cap, "%s", gray_ink().name());
     } else if key == "settings.home" {
         // the home folder as settings.ini keeps it (2.2): empty for Notebooks, notebooks/<folder>, files/<path>
         csnprintf!(out, cap, "%s", st.home.as_str());
@@ -3995,7 +4238,7 @@ pub fn app_probe_music(m: Option<&MusicLayout>, out: &mut String, cap: usize) {
 pub fn app_probe_tool(t: ToolKind) -> Option<&'static str> {
     const K: [&str; TOOL_COUNT] =
         ["pencil", "mech", "ballpoint", "eraser", "highlighter", "fountain", "fineliner", "marker", "charcoal", "calligraphy",
-         "inkpen",
+         "inkpen", "spray", "shader",
     ];
     if t.0 >= 0 && (t.0 as usize) < TOOL_COUNT {
         Some(K[t.0 as usize])
@@ -4538,6 +4781,27 @@ mod tests {
         NOTICE_CLOCK.with(|c| c.set(None));
     }
 
+    /// A key from Live view's browser (a phone on Share's Live view) does nothing while a sheet of the link is up: it
+    /// is taken off the queue and dropped, as the Kindle's own keys are (linkui_key), and acts once the sheet is gone.
+    #[test]
+    fn a_browsers_live_view_key_does_nothing_under_a_link_sheet() {
+        let mut a = App::default();
+        crate::live::live_stop();
+        assert_eq!(crate::live::live_start(64, 64), 0);
+        crate::linkui::test_sheet_up(&mut a, true);
+        a.last_input = 1;
+        assert_eq!(crate::httpd::test_live_key_press(2), 200);
+        live_keys_tick(&mut a);
+        assert_eq!(a.last_input, 1, "the key did not reach the screen under the sheet");
+        assert!(crate::httpd::httpd_live_key_pop().is_none(), "dropped, not kept for after the sheet");
+        crate::linkui::test_sheet_up(&mut a, false);
+        assert_eq!(crate::httpd::test_live_key_press(3), 200);
+        live_keys_tick(&mut a);
+        assert_ne!(a.last_input, 1, "with no sheet up the key acts");
+        crate::live::live_stop();
+        crate::pair::pair_reset();
+    }
+
     // ---- the actions a device does not offer (actions.rs, action_offered) ----
 
     /// Where the device's system owns sleep the sleep screen is the page, whatever settings.ini says (a mode 2
@@ -4781,6 +5045,8 @@ pub fn app_global_action(a: &mut App, action: i32, src: ActionSrc) -> bool {
             const CHANNELS: [&str; 3] = [n_("Automatic"), n_("Stable"), n_("Preview")];
             // TRANSLATORS: selected update channel, %s is its name; toast, 1700 px at 44 px bold.
             msg = cformat!(tr("Update channel: %s"), tr(CHANNELS[a.settings.updates as usize]));
+            // (a release feed's Updates page, if it is open, shows the branch now: library.rs)
+            crate::library::updates_branch_moved(a);
         }
         _ => return false,
     }

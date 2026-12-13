@@ -1,5 +1,273 @@
 # Changelog
 
+## 2.4.0 (2026-12-12)
+
+- The first stable release of 2.4: 2.4.0-beta.1, now on the stable channel too (KPM 2.4.9999; a preview
+  subscriber is offered it as well). A 2.3.1 install gets everything in the 2.4.0-beta.1 section with it. Fixes come
+  as 2.4.1, 2.4.2 and so on, new features as 2.5.
+- What's new for 2.4.0 is written for a 2.3.1 install: 2.4.0-beta.1's list, with thanks to nebuff and badruk.
+- Polish and Japanese still show some of the newest texts in English (most of them 2.4's new texts and the Package
+  Store's newest steps); they come in a later update.
+
+## 2.4.0-beta.1 (2026-12-10)
+
+- **Link to Napture** (#448 by nebuff, #449, #458): a computer running Napture, nebuff's desktop app, pairs with the
+  Kindle once, then shows your notebooks and pages without the Share screen, sends PDFs and watches Live view.
+  Settings > General has Link to Napture (off by default), Pair a computer (a card that shows a number: when Napture
+  shows the same one, Confirm on both pairs them; a computer can pair only while the card is open) and Paired
+  computers (each with Forget, then Forget all, with the link on or off). After pairing, everything the computer and
+  the Kindle send each other is encrypted, and what a computer started ends when it is forgotten, when the link is
+  turned off and when the Kindle sleeps. A PDF from a paired computer is imported only after you choose Import on the
+  Kindle (Decline deletes it), and each time a computer asks to watch the screen the Kindle asks first. It can only
+  watch; Live view's icon shows it as for a browser, and Stop on Live view's card (Library > Share) ends it at once.
+  The Kindle announces itself on the network only while the pairing card is open. A computer with an older Napture is
+  told to update it. New texts in Spanish; Polish and Japanese show them in English until their translator's text
+  comes.
+- **Gray ink** (#418): Settings > Pen has a Gray ink row after Ink edges, Dots or Smooth. With Dots, the default for a
+  new install and after the update, every stroke Ink edges does not draw solid shows as black dots fixed to the page:
+  the pencils, charcoal, the Highlighter, the Shader and pens turned light or given grain or tilt shading. They go on
+  the screen as they will stay, and the pause after writing redraws nothing. The dots are as dense as the stroke's
+  gray: a light stroke is sparse dots, a firm one dense; over a ruled line they darken it no more than the soft gray
+  would. Strokes build up darker where they cross, as the soft grays do: each stroke has its dots in a pattern of its
+  own, one of seven. The Marker stays a solid line, as Ink edges draws the other pens; the wet Ink pen and the Spray
+  keep their look, as do pixel art's cells.
+  Erasing over dots leaves dots or the paper. Smooth draws every stroke in soft grays as before. Exports (PDF, PNG,
+  Share) draw the soft grays under either value. Previews, cards and kept drawings are drawn again once after the
+  update. New texts: Gray ink, Gray ink: %s, Smooth, Dots and the list's two lines, in Spanish Tinta gris, Suave and
+  Puntos; Polish and Japanese show them in English until their translator's text comes.
+- Share over Wi-Fi: the page in the browser shows the folders as cards (the newest notebook's thumbnail, the
+  folder's name, how many notebooks, its zip), and a tap opens the folder's own page with its notebooks and a way
+  back, instead of every notebook on one long page. Notebooks in no folder stay on the first page (#386).
+- **The Shader** (#400): a new tip of the Highlighter for shading and tone. Hold the Highlighter's button: its sizes
+  card has a second row with its two tips, its own edge and the Shader. The tool picker stays nine pens in three rows;
+  with the Shader chosen, the picker's Highlighter, key 9, next and previous tool and a pen button set to the
+  Highlighter draw with the Shader until the edge is chosen again. The Shader keeps its own sizes and Pen feel, apart
+  from the Highlighter's. It lays a broad, soft, see-through gray wash, 4 to 5.6 mm with the pressure (five sizes from
+  2.8 to 11 mm on its card), a little wider on its side. One pass is a light gray, about a quarter to a third of the
+  way to black; passes of separate strokes build up where they overlap, but a stroke never darkens itself where it
+  doubles back, and writing under it stays black. It lands on the screen's grays without bands, and Ink edges' Solid
+  leaves it gray. With white ink it erases as the Highlighter's white does. tool:shader, bound by name, picks the
+  Highlighter with the Shader tip. Older versions show its strokes as Highlighter strokes. Previews, cards and kept
+  drawings are drawn again once after the update. New text: Shader, in Spanish Sombreador; Polish and Japanese show it
+  in English until their translator's text comes.
+- **Pencil grades** (#393). The Pencil's sizes are pencil grades: 2H, HB, 2B, 4B and 6B. Each writes the lead's
+  width, darkness and grain together (2H fine, light and grainy; 6B broad, dark and filled), and the sizes card and
+  the size keys' toast say the grade. HB is the Pencil as it was, so an untouched pencil draws as before; a pencil
+  tuned in Pen feel to no grade shows its width. The mechanical pencil keeps lead widths.
+- Papers (#394): New notebook and the paper sheet list the ruled papers with a margin first, then those without.
+  Seyes rule's margin shrinks to fit whole squares, so the last column on the right is no longer cut off (on a
+  Kindle page, 16 whole squares and a 29.5 mm margin, where it was 30 mm).
+- **Saved pens** (#397). The tool picker's Save pen keeps the pen in use (its tool, pen feel and ink) under a name,
+  up to 12; a tap on one picks it again, a hold renames or deletes it, and Pin mode pins it to the toolbar beside
+  the pinned tools (three places in all). A saved Spray brings back its pattern and a saved Shader its tip. On a
+  screen too short for every row of saved pens, the rows that fit show and a drag over them scrolls the others into
+  view. Kept in settings.ini only; older versions keep the lines as they are.
+- Pixel art: New pixel art in the Stickers sheet's header (and the bindable action `pixel`) opens a pixel editor
+  over the page: a grid of 16, 32 or 64 cells, or Custom (width and height apart, 8 to 128), the panel's 16 grays
+  and white, a pencil, an eraser that empties cells (what lies under the piece shows through), fill and a picker,
+  Undo and Redo, Clear. Only the pen paints: a finger or a palm on the grid changes no cell (fingers still tap the
+  editor's buttons, but none while the pen is in range or for 0.7 s after it, so the palm lifting off the last stroke
+  presses nothing; a finger's Place, Close and Clear also need a tap that does not slide; the pen taps any button at
+  any time). Nothing the editor holds is lost: the piece is kept in grimoire/pixel-draft.txt, written whenever the
+  editor closes and while it is up, and the editor opens on it every time, after Place, Save sticker, Close or a
+  restart; only Clear (an undo step) starts an empty grid. Save sticker keeps the piece in the sticker library under the name typed on its keyboard,
+  which opens at once on "Pixel art N" (Done keeps that name, Cancel saves nothing); Place puts it in the
+  middle of the view, fitted to it, selected, in one undo step. A piece is ordinary ink that draws cell for cell
+  wherever it is moved: its painted cells cover what lies under them, each gray exact and white solid white even on
+  lined paper, while erased cells let it show. A lasso around a placed piece takes all of it, its white cells too,
+  so a move leaves no white behind, and the stroke eraser takes white cells as it takes gray ones, leaving what
+  the piece covered. A resize steps in whole cells, and Apply pen changes its gray alone.
+  Older versions draw it as lines with round ends. The renderer's fingerprint changes again, so Pages previews, cards and kept
+  drawings are drawn again once after the update (#406).
+- Stickers: Save sticker under a selection (its bar's second row) keeps the selected ink in a sticker library without
+  changing the page. A keyboard opens at once to name it, on the name it would take ("Sticker 3") selected, so typing
+  replaces it and Done keeps it; a paired keyboard types there too, and Cancel (or Esc) saves nothing, the selection
+  staying. The tool picker's Stickers shows the library as tiles with previews; a tap places that sticker in the
+  middle of the view, selected to move, resize or turn, in one undo step. A placed sticker is ordinary ink (links are
+  not saved with it). The sheet's header counts the stickers, and its Edit renames them or moves them to Grimoire's
+  trash, where Files' Trash can restore them. Up to 500 stickers of up to 4 MB each (#403). Five pixel art stickers
+  come with Grimoire, Apple, Eye, Flower Pot, Fountain Pen and Guitar: they are put in the library once, at the first
+  start, so one deleted does not come back (#470). New text: Name the sticker; Spanish, Polish and Japanese show it in
+  English until their translator's text comes.
+- **The 2.4 features from keys and buttons**. Every new control can be bound to a key, a controller's button or a
+  gesture, none by default: the selection bar's `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`,
+  `apply-pen` and `save-sticker` (each with ink selected), `stickers` (the Stickers sheet, closed again by the same
+  key), `save-pen`, `saved-pen-previous` and `saved-pen-next` (the saved pen before or after the one in use, its
+  name in a toast), `spray-pattern` (the Spray's next pattern, "Spray: Rings"), `gray-ink` (Dots or Smooth, "Gray
+  ink: Smooth") and, in the Library or Files, `new-note` (a new text note). `tool:shader`, `symmetry`, `pixel`,
+  `eraser-mode` (with Area) and the size keys (with the pencil grades) were bindable already. Settings > Shortcuts >
+  Buttons and Gestures list them in two new groups at the end, Selection and Pens, and Stickers at the end of Menus;
+  `new-note` is bound by name, as `files` and `home`. New texts: Selection..., Selection, Pens..., Pens, Rotate left /
+  right, Previous / next saved pen, Previous saved pen, Next saved pen, Spray pattern, New text note, Spray: %s and
+  No saved pens yet. Save one in the tool picker.; Spanish, Polish and Japanese show them in English until their
+  translator's text comes.
+- Lasso: Apply pen under a selection (the first button of its bar's second row) redraws the selected ink with the
+  pen in use: its tool, tip, width, darkness and grain, every stroke keeping its shape and place, in one undo step.
+  Erasing is left as it is, a resized selection takes the pen's own width, and the button is greyed while the pen
+  would change nothing (#398).
+- **The eraser's Area mode** (#399). A third way the eraser works, beside Whole strokes and Precise: drawn with the
+  eraser, a loop takes away what it goes around when the pen lifts, as a lasso and Delete do, in one undo step. A
+  word the loop crosses is cut along it, the part outside kept. It works wherever the eraser does: the eraser's
+  button, the pen's eraser end, the pen's button set to erase and Erase while held. Pick it on the eraser's sizes
+  card (hold the eraser), in Pen feel's Eraser row or in Settings; the eraser-mode button now goes round all three.
+  Older versions read Area as Precise.
+- **Symmetry** (#401). Strokes drawn mirrored left-right, top-bottom or four ways: the tool picker's new row under
+  the inks ("Symmetry: Off") steps through the modes, and so does the `symmetry` action from a key, a button or a
+  gesture, with a toast ("Symmetry: Four ways"). Each stroke of ink or white ink is kept with its mirrored copies,
+  ordinary strokes of the same pen (the fountain pen's nib and the calligraphy pen's lean mirrored too), drawn as
+  the pen lifts so the stroke itself is never slowed; one undo takes the stroke and its copies. A smart shape is
+  mirrored as it snapped, and Shape the last stroke snaps the copies with it. The erasers, the lasso and links are
+  not mirrored. A light dashed guide shows each centre line on the screen only, never in the page or an export.
+  The mode is kept for every notebook (settings.ini `symmetry`); older versions keep the line and draw no copies.
+- **Text notes**. Files opens `.md` and `.txt` files as notes to read and type, and its new plus button makes a
+  note in Grimoire's own Notes folder. A paired keyboard types straight in (arrows, Page Up and Down, word moves,
+  Shift to select, copy and paste, held keys repeat), and the on-screen keyboard adds a line at a time. A tap puts
+  the caret there, the pen selects, a swipe turns a screen. Headings, lists, bold and task boxes show as you type,
+  the markdown kept as it is, and a tap on a box checks it. A note is saved a moment after you stop typing and
+  whenever you leave it; only the changed lines refresh. Files outside Grimoire's folders open read only (#405).
+- Text notes: undo and redo. Ctrl+Z undoes and Ctrl+Shift+Z or Ctrl+Y redo (Cmd as Ctrl), giving back the text,
+  the caret and the selection. Typing is undone a word at a time; a paste, a cut, Enter, a word deleted and a box
+  checked by a tap are a step each, and undo back to the saved text writes nothing. The history lasts while the note
+  is open (at most 1 MiB). Alt with Left and Right moves by word and Alt with Backspace and Delete deletes a word, as
+  Ctrl does; Meta (Cmd, or a PC's Windows key) with Left and Right goes to the line's start and end, and with Up and
+  Down to the note's, Shift selecting. Ctrl with Alt (AltGr) stays none of these.
+- Text notes: markdown basics. Inline `code` and fenced code blocks show in the fixed face, and nothing inside a
+  fence is read as markdown (a `#` line there is no heading, and Enter carries no list marker). `---` and `* * *`
+  draw as a rule instead of a list item. Tab and Shift+Tab indent and outdent a list item, or every selected line;
+  Ctrl+B and Ctrl+I put `**` or `*` around the selection or take them off. Ctrl+F finds in the note as you type,
+  case ignored; Enter, F3 or Ctrl+G go to the next match, with Shift to the one before, and Esc closes it. Each
+  edit is one undo step (#453).
+- **User layers in the page format** (#408). The page format and the renderer learn user layers, with no tool to
+  make one yet: a layer is a run of a page's strokes opened by a marked floor marker, and the safe chunk `layr` holds
+  which layers are hidden and their names. A hidden layer is left out of every drawing and export, and a layer's
+  eraser takes away only that layer's ink while white ink paints over the layers below. Older versions keep every
+  byte (2.0.0-beta.2 to 2.3 draw every layer, hidden ones too), a page drawn with 16 layers takes the memory and time
+  of the same strokes in one, and every page without layers stays byte for byte as it was.
+- **Notebook names in the Graph** (#381). Every notebook's name shows at first sight, in a framed tag over its
+  pages (the theme's button frame), upright and sideways at every screen size; a notebook whose linked pages all
+  sit in another notebook's group is named by those pages. The Graph of all notebooks arranges itself for the
+  screen: each notebook's groups side by side under its one name, the notebooks row by row in the order they were
+  made, so a notebook that grows does not move the others. Every map looks different once after the update (nothing
+  is rewritten: the kept layout is unchanged), and a turn may arrange the rows anew. The first view no longer zooms
+  in (at most 1x), so small maps open with smaller dots. A tap on a name shows that notebook's pages, a second tap
+  the whole map. Page labels no longer cover a link line where there is room elsewhere, and each stays nearer its
+  own dot than any other.
+- Lasso: Rotate left, Rotate right, Flip horizontal and Flip vertical under a selection (a second row of its bar),
+  one undo step each; four quarter turns give back the very ink, and the fountain, calligraphy and highlighter nibs
+  turn with it. The renderer's fingerprint now covers every pen tip, so Pages previews, cards and kept drawings are
+  drawn again once after the update (#375).
+- Settings > Updates on a platform without an updater: Grimoire checks the platform's release feed when the page
+  opens and says when a newer version is out, with the first lines of its notes, and Open (the release's page in the
+  browser) or its address and QR code (#376).
+- **Landscape notebooks** (#357, badruk). New notebook has a Landscape button: the notebook's pages are wider than tall
+  (2480x1860 on the 2022 and 2024 Scribes), so held sideways the page fills the screen, and its paper, the Pages view,
+  its exports and Live view are landscape, for a projector or a classroom board. A notebook keeps the shape it was
+  made with.
+- **Real ink** (#388, #432). The marker draws a solid black line, 0.9 to 1.2 mm with the pressure, its sizes 0.5 to
+  3.5 mm (0.5, 0.8, 1.2, 2 and 3.5 on its card). Where the pen rests or the hand slows it pools slightly, a small
+  spot that stops growing after about a third of a second. Ink edges draws it solid as it does the other pens, and
+  Gray ink never turns it into dots; with Ink edges at Smooth and in exports its edge is a soft gray. The Ink pen
+  pools where the pen slows or stands still: the ink builds up with time, darker and a little wider, to near black at
+  a still tap. A marker still at the old defaults moves to these (one you changed keeps yours). The Spray lays its
+  spray along the path as you draw, building up where the pen holds still. Strokes already in your notebooks keep
+  their look: real ink is a new tip, which older versions draw as a plain marker or ink line. Previews, cards and kept
+  drawings are drawn again once after the update.
+- **Spray patterns** (#389). Hold the Spray's button: under its sizes is a row of five patterns, each shown as a
+  short spray. Blots (the soft round dots), Mist (a fine haze of tiny dots), Splatter (ink splats, now and then with
+  a drip), Rings (hollow circles) and Flecks (short dashes along the way you draw). Every pattern pops in as you
+  draw and builds up where the pen holds still. Mist is the default; a pick is kept for new Spray strokes, and each stroke keeps the
+  pattern it was drawn with. New text: the five names, in Spanish Manchas, Bruma, Salpicado, Anillos and Rayitas;
+  Polish and Japanese show them in English until their translator's text comes.
+- **The Spray** (#388): a new pen in the tool picker, in the Fountain pen's place (and on key 7 of the starter
+  keyboard map, as tool:spray). The Fountain pen is offered nowhere since: its strokes in your notebooks draw exactly
+  as before, and a Fountain pen you had picked or pinned is the Calligraphy pen after the update (as is a key, button
+  or gesture set to tool:fountain). The Ink pen's icon is a quill. New text "Spray": Spanish "Aerosol"; Polish and
+  Japanese show it in English until their translator's text comes.
+- A pen held still no longer darkens and spreads: charcoal, the pencils and every pen but the Marker, the Ink pen and
+  the Spray add nothing after their first touch however long the pen stands, and a later pass over the spot still
+  builds up. In notebooks you already have, a spot where the pen stood draws as one pass (#432).
+- A Highlighter stroke no longer darkens itself where it crosses, loops or goes back over itself, in Smooth, in Dots
+  and in exports, as the Shader never does: one stroke is one even tone, and separate strokes still build up where
+  they overlap. In notebooks you already have, a Highlighter stroke is lighter where it crossed or went back over
+  itself, the inside of a sharp turn among them; everywhere else it draws as before (#432).
+- The Spray builds up by degrees where the pen holds still, every pattern alike, so a held spray pools gradually
+  rather than at once (#432).
+- **Spanish**. Every text is in Spanish: 2.4's new ones (saved pens, the eraser's Area, Symmetry, stickers, pixel art,
+  text notes and the rest) too, 1,435 of 1,435.
+- Polish and Japanese show 212 and 211 of the 1,435 texts in English: most of the Package Store's newest steps and of
+  2.4's new texts, until their translator's text comes.
+- Share over Wi-Fi reads a request's address once: that one decoded path decides whether a render child answers it,
+  what the log shows and what is answered, and a request that spells a route's own words with %-escapes is refused
+  (#415).
+- The desk around a page that does not fill the screen (a landscape page held upright, an upright page sideways or
+  zoomed out) no longer keeps a lighter strip above and below the toolbar, nor where a menu, card or toast stood. The
+  desk is a fine even pattern of black and white dots now, a light gray much like before, which the screen draws the
+  same way however it is refreshed, so nothing can leave a strip on it and nothing flashes for it (#430).
+- Back from what the Apps page opens returns to the Apps page (Back, Esc or the device's Back): About and What's new,
+  where About's Back went to Settings and What's new's Esc to the Library, and the tiles, Files (its Back at its top
+  folder), Share, the Package Store and installed apps, which went back to the Library. Opened from the home row, a
+  shortcut or Settings, each goes back where it did; Settings > System > About's Back is still Settings. An X still
+  closes completely, and an app's Home or the two-finger swipe still goes home.
+- **Swipe the Library and Files** (#440): one finger swiped left across the Library's covers turns to the next page,
+  swiped right to the previous one, as the arrows under them do; Files turns across its list the same way, upright
+  and sideways. Past the last page or before the first, nothing happens. These are the swipes that turn a notebook's
+  pages, so Settings > Gestures sets them: set to nothing, they turn nothing here either. A tap on a cover or a row,
+  and a finger held on one, work as before; the pen, a palm and two fingers turn nothing. A cover or a row shows no
+  pressed look when touched, so a swipe does not flash the one it began on (#469).
+- **Bluetooth keyboards** (#459, #461). A BLE keyboard or controller at a public address pairs: Grimoire asked the
+  Bluetooth helper for it by its digits alone, which the helper takes for a random address, so pairing waited out its
+  30 seconds and failed. A keyboard whose reports carry vendor-defined data besides its keys, as many gaming keyboards'
+  do, was taken for a touch panel on the Kindle and ignored; it types now, and connected before Grimoire starts it is
+  no longer taken for the touch screen. grimoire.log notes each pairing and how it ended, and each input device
+  Grimoire turns down.
+- **Large Kindle notebooks import** (#467). A Kindle notebook of 98 MB and 185 pages failed to import on the Kindle:
+  the import held the file several times over and every page's ink at once, over five times the file, so the Kindle
+  ran out of memory and ended it, without a line in grimoire.log. It now holds the file once and reads and writes
+  one page at a time (about 1.3 times the file for that notebook), with the same pages and ink as before. A
+  background job that fails says how it ended: `bg: import pid N FAILED (signal 9)`, or `(exit 1)`. A notebook that
+  failed this way waits in `grimoire/import/` until its `nbk` changes: delete its folder there and tap Import Kindle
+  notebooks again. Reading a notebook now costs a bounded multiple of its size whatever the file holds: the table
+  walk visits each page once, an Ion value nests at most 64 deep, each fragment is decoded within a budget of its
+  size, and a page's story walk has a budget. A file past any of them is refused (`import: <id>: <why>; nothing
+  imported`).
+- **Kindle notebooks keep their layouts** (#480). A notebook imported from the Kindle's own notebook app was on blank
+  paper in Grimoire. Each page is now on the layout the Scribe wrote it on, lines, dots, grids, checklists and
+  planners alike, drawn from the notebook's own copy of it and placed exactly where the ink was written. A page added
+  after one of them gets the same layout. A page the Scribe left plain is blank, and a layout Grimoire cannot draw
+  exactly, or one past the import's bounds on drawing time and memory, leaves its pages blank, with a line in
+  grimoire.log saying how many; the notebook still imports.
+- **Delete in Files** (#476). A folder's Delete and Rename no longer say "File changed. Try again." when something
+  was put in the folder or taken out after Files listed it: Files checks that it is the same folder, as it already did
+  before asking. Where a card offers no Rename and Delete, a line above Cancel says why: "Files deletes only inside
+  Grimoire's folders for your files." (documents, Downloads and the rest of the Kindle, and Grimoire's PDF copies), or
+  "Files does not delete a folder Grimoire uses." (Grimoire's own folder and its folders, such as import, templates
+  and trash, and import/done). Both texts in Spanish; Polish and Japanese show them in English until their
+  translator's text comes.
+- **Select several in Files** (#481). The check mark in Files' header, or Select on a row's card, begins a selection:
+  a tap on a row selects it or lets it go, and a bar in the path bar's place says how many are selected, with Select
+  all (then Select none), Delete and Done. Delete asks once ("Delete 3 items?") and moves them all to the trash; in
+  the Trash, Restore puts the entries selected back and Delete for good asks first, then deletes them. Only what a
+  card would let you rename and delete can be selected (in the Trash, any entry); a tap on another row says why, and
+  pickers never select. The selection is kept as you turn the screens. Items go one after another through the checks
+  one item's Delete or Restore makes, a few at each tick, so the screen never freezes; a long batch shows how far it
+  is, with Stop to end it at once, and keys that would leave Files wait until it ends (stopped, or if Grimoire must
+  quit meanwhile, the items not yet reached stay where they are). An item replaced after it was selected is never
+  taken for it. One toast says how many went and, by count, why any did not: "Moved 3 of 5 items to grimoire/trash. 1
+  is in use by an import. 1 changed since it was listed." Every new text in Spanish; Polish and Japanese show them in
+  English until their translator's text comes.
+- **Files renames and deletes in Documents** (#484). Files and folders inside the Kindle's documents folder, at any
+  depth, now have Rename, Delete and Select on their cards, as Grimoire's own folders do. Delete moves them to
+  Grimoire's trash, where Restore puts them back. A book goes with the folder the Kindle's reader and KOReader keep
+  beside it (`Name.sdr` beside `Name.pdf`, with its place and highlights): Delete and Restore move both, and Rename
+  renames both. Documents itself and the Kindle's dictionaries and Downloads folders in it are never renamed or
+  deleted (their card says "Files does not delete a folder the Kindle uses."); what is inside them can be. Text files
+  in documents still open read only. The Kindle's own library may still list a book deleted in Files until it next
+  refreshes its library. Versions before 2.4 list a book deleted with its folder in the trash but cannot restore it.
+  New text in Spanish; Polish and Japanese show it in English until their translator's text comes.
+- Housekeeping: package-check's size guard is 16 MB for the Kindle binary and 8 MB for the zip (the owner's choice
+  for 2.4); `make test` passes on an x86_64 Linux host, and the Makefile's `RUST_BIN` falls back to rustup's
+  `~/.cargo/bin` off the Mac (#383, badruk).
+
 ## 2.3.1 (2026-12-01)
 
 - **Smaller screens** (#360). Grimoire fits a 1404x1872 screen at 300 dpi, the Supernote Nomad's, upright and

@@ -359,7 +359,8 @@ picture in picture from the rail, then use Firefox's own button on the picture.
 On the Kindle: right after writing, tap toolbar buttons, Library buttons and sheet rows with a
 finger while the pen still hovers; each must answer the first time. Drag the brightness slider and
 bring the pen close mid-drag: the value must stay. Type quickly on the naming keyboard. Drag the
-toolbar to the very top. Open the Graph, add a link and reopen it: the map keeps its shape. In the
+toolbar to the very top. Open the Graph, add a link and reopen it: each group keeps its shape (since 2.4.0 the view
+places the groups on the screen: docs/beta2/GRAPH-ALL.md section 12). In the
 browser, try the Live view rail, the size control and picture in picture in each browser you use.
 
 ## 2.0.0-rc.7 (device checks pending)
@@ -558,7 +559,7 @@ Run all [phase 3 owner checks](KINDLE.md#phase-3-owner-checks-pending-on-a-kindl
 swipes/taps, pinch after writing and re-grab; zero accidental fires while writing/holding;
 near/far pen hover; five Settings labels upright/sideways in both languages/themes; pattern
 record/reassign/refuse; two/three-sample shape recording, V/check refusals, unknown-shape fade;
-clock-corner tap and shape; hold-clear, Reset, failed-save/Cancel preservation; seven groups and
+clock-corner tap and shape; hold-clear, Reset, failed-save/Cancel preservation; nine groups and
 source restrictions; toggles/cycles including all four sleep-screen choices; trail over Links,
 pen interruption, sleep/layout aborts, no ink/undo/export marks. Capture the build, Kindle,
 firmware, language/theme and failures before marking any item passed.
@@ -1904,7 +1905,7 @@ On the Scribe:
 8. **Sizes survive.** Pick a size, leave the notebook and Grimoire, come back: the width is kept, and Pen feel's
    Max width shows it.
 9. **Live ink on the largest sizes.** With tools/bench-ink.c (docs/INK-PERFORMANCE.md) on charcoal 2 mm, marker
-   2.8 mm, highlighter 8 mm and the eraser's 12 mm: does live ink keep up? A size whose ink lags is to go.
+   1.8 mm, highlighter 8 mm and the eraser's 12 mm: does live ink keep up? A size whose ink lags is to go.
 10. **Live view.** With Live view on, a pen on the card draws no fast ink; after a pick the next stroke's live ink
     has the new width.
 11. **Five chips on each tool, no Pen feel chip.** Hold every pen and the eraser: five sizes each (the ISO series
@@ -3672,6 +3673,73 @@ They check the headless runner's panel; on the Kindle, check what the screen sho
     notebook it came from, its lines as thick and its gaps as wide (before 2.2 they kept their width in mm and came
     out a little thicker and wider). Undo.
 
+## 2.4.0
+
+The first stable release of 2.4, from `release/2.4.0`: 2.4.0-beta.1 (tag `v2.4.0-beta.1` on 2d3bad11, the owner's
+device tests below), then the bump, after the owner chose (2026-12-12) to make 2.4 stable on the Kindle, with the
+Supernote build left on its 2.4 beta 1 (issue #514). The code is 2.4.0-beta.1's; the build differs in `VERSION` and
+What's new (docs/whatsnew/2.4.0.md: 2.4.0-beta.1's list for a 2.3.1 install, with a thanks line). Polish and Japanese
+show the same texts in English as in 2.4.0-beta.1. Automated: the full gate on the release commit (`c64ad7aa`) from an
+empty `build/` with the pinned toolchain (rustc 1.97.1, zig 0.16.0); every crate is at least 14 days old on 2026-12-12
+(`tools/check-crate-dates.py --tag-date 2026-12-12`).
+On the owner's Scribe (firmware 5.20.3): `c64ad7aa` (build `71c53d7aff79`, the gate's KPM package, installed after a
+backup of Grimoire's folder, with the notebooks and settings left as they were). The owner: "it's good".
+
+## 2.4.0-beta.1
+
+The first beta of 2.4, from `release/2.4.0`: cut from `main` at `1cbe183e` on 2026-12-07, after the owner approved a
+2.4.0-beta.1 from main that day, and bumped at `7e6d00db`. It holds CHANGELOG's 2.4.0-beta.1 section: landscape
+notebooks (#357), the lasso's turns (#375), release-feed updates (#376) and the Graph's notebook names (#381), the 2.4
+wave (#421: the lane PRs #387 to #420), then what the owner's device tests of the first candidates asked for (#433 to
+#447: Symmetry's copies drawn live, the lasso's halo over dotted ink, the desk in dots, the sticker naming keyboard, the
+2.4 features bindable, the pixel editor painting with the pen only and keeping its piece, ink feel, swiping the Library
+and Files, the marker as a solid line, and Back to the Apps page), the text note keys (#451) and markdown basics (#456),
+Clear back in the pixel editor (#455), Link to Napture with the Kindle side's hardening (#449, from nebuff's #448; an
+independent review's findings fixed before the merge), What's new for them (#457), and two Bluetooth keyboard fixes from
+the owner's test of `cd91d3f5` (#459: a BLE device at a public address is asked for with its "/P"; #461: a keyboard with
+vendor-defined values is no touch panel). Then Link to Napture's second protocol (#458: pairing by comparing a number on
+both screens, and sealed sessions; with nebuff's Napture 0.26.0; merged as #463, then two independent reviews' fixes and
+the rest of this list as #466), and from the owner's tests: Live view's card opened while a computer watches (#475), no
+watching bar (#468), a large Kindle notebook imported a page at a time (#467), no pressed look where a swipe can start
+(#469), five stickers that come with Grimoire (#470, the owner's, the flower pot's stray cell made flat), a changed
+folder's Delete in Files (#476), serde 1.0.228 (#477, 1.0.229 being yanked), Kindle notebooks' layouts (#480), selecting
+several in Files (#481) and Files writing in the Kindle's Documents (#484); each of #480, #481 and #484 had an
+independent review, its findings fixed before the merge. Spanish for every text (1,435 of 1,435); Polish and Japanese
+show 212 and 211 of the texts in English. What's new is docs/whatsnew/2.4.0-beta.1.md, 16 items on one page. The release
+is dated 2026-12-10, the owner's date.
+Automated: each PR's own gate and CI, the full gate on every merged candidate, and the full gate on the release commit
+from an empty `build/` with the pinned toolchain (rustc 1.97.1, zig 0.16.0). Crate ages: rust/Cargo.lock is as 2.3.1
+shipped it plus the link's key exchange (x25519-dalek 2.0.1 and its new dependencies curve25519-dalek 4.1.3,
+curve25519-dalek-derive 0.1.1, fiat-crypto 0.2.9, rand_core 0.6.4, subtle 2.6.1, cpufeatures 0.2.17, rustc_version 0.4.1
+and semver 1.0.28, published 2022-09-15 to 2026-04-04), the second protocol's sealing and key derivation (aead 0.6.1,
+aes 0.9.4, aes-gcm 0.11.1, block-buffer 0.12.1, cipher 0.5.2, cmov 0.5.4, cpubits 0.1.1, cpufeatures 0.3.1,
+crypto-common 0.2.2, ctr 0.10.1, ctutils 0.4.8, digest 0.11.3, ghash 0.6.0, hkdf 0.13.0, hmac 0.13.0, hybrid-array
+0.4.15, inout 0.2.6, polyval 0.7.3, sha2 0.11.1, typenum 1.20.1 and universal-hash 0.6.1, published 2026-02-27 to
+2026-11-07) and serde, serde_core and serde_derive at 1.0.228; wasmi, wasmi_collections, wasmi_core and wasmi_ir 2.0.3
+(2026-11-24) are 16 days old on 2026-12-10, and every crate is at least 14 days old on that date
+(`tools/check-crate-dates.py --tag-date 2026-12-10`). RUSTSEC-2026-0620 (curve25519-dalek's AVX-512 backend, which no
+build here selects) is let through with its reason in rust/deny.toml until x25519-dalek 3 is two weeks old (2026-12-13).
+Earlier candidates of this release (`7e6d00db`, `f008c8b7`, `cd91d3f5`, `7e18d4be`) were on the owner's Scribe.
+`4d6436dd` was on it too (Linux 4.9.77): a BLE keyboard at a public address pairs, which `cd91d3f5` could not (its
+helper's HCI trace showed the connection asked for a random address), and types in a text note, which `7e18d4be` could
+not (its input node advertises every absolute code from ABS_MISC to ABS_MAX, the multitouch ones among them; Grimoire
+now attaches it as a keyboard).
+The second protocol's candidates were each installed on the owner's Scribe (firmware 5.20.3) from the gate's KPM
+package, after a backup of Grimoire's folder, with the notebooks and settings left as they were. `073981df` (build
+`007768ddd18b`) paired with Napture 0.26.0 once two things outside the build were put right: Grimoire's state folder on
+the Kindle was group-writable from an earlier install, which the pairing card refuses, and was made 2700 and 0600 with
+the owner's yes; and the Mac still had Napture 0.25.8, which speaks only the first protocol. The owner: "everything
+seems to work pretty well", with five asks: Live view slow to come up the first time (Napture's own first start gave up
+after 2.4 s; the Kindle side's part is #475), the watching bar (#468), a Kindle notebook import that stopped (the
+kernel's out-of-memory killer, on a 98 MB notebook: #467), the pressed look where a swipe starts (#469), and the owner's
+five stickers shipped with the app (#470). `a2f75d33` (build `1a7b19731dba`): "works", with folders in Files not always
+offering Delete (#476). `57c67cb9` (build `f9a9f701f7ac`): "Yes, it works". `b5f38694` (build `b40dbc5d8ae8`): "imports
+worked with layouts fully", and Files' selecting "is actually working", with the ask that Files write in Documents too
+(#484). `6fe202c2` (build `7f03211f206c`): "documents works". `d1d76f86`, the release commit before this text (build
+`bebfd5e40530`), differs from `7f03211f206c` in two bytes, What's new's date (2026-12-10 for 2026-12-09); it was
+installed the same way, and the owner, with What's new open: "ok looks good". The tagged commit is that tree with this
+text added; its binary is byte for byte that one (the release gate's cmp).
+
 ## 2.3.1
 
 From `release/2.3.1`, cut from main at 02a4ad44: 2.3.0 with the 1404x1872 layout fixes (#360: #361 to #365, merged as
@@ -4085,3 +4153,49 @@ tell (read grimoire.log over SSH; it names no file):
    `files: the storage keeps no advisory locks` line (if it has, send it).
 4. **The free space**: Settings > System > About right after: the free space grew by about the toast's figure (the
    storage rounds each file up to its blocks, so About may show a little more).
+
+## 2.4, Gray ink (issue #418): device checks
+
+Not run on a Scribe. The Mac's tests: `rust/tests/test_gray_ink.rs` (the gate and its exclusions, Dots the page's
+dither of Smooth over every background, the Shader's dots as dense as its gray, the exclusions as Smooth, erasing over
+dots, every way of drawing a page the same, compaction under every look, the fingerprints, exports Smooth),
+`test_render_keep.rs` (each look's stamps), `test_format.rs` and `test_store.rs` (Dots without the line, for a fresh
+start and an update), `test_ink_edges.rs` (the gate's pixel cells), the editor's unit tests (a pencil line, a
+highlight and a Shader wash settle with nothing sent; a pan by an odd offset or a zoom leaves the dots on the page),
+library.rs's (the row and its list), and the scenarios `z_gray_ink_1_dots_settle` and `_2_es_fit` (1404x1872, in
+Spanish, every text checked for fit), with `y_all_screens` visiting the list in every language.
+
+1. **The default.** After the update from 2.3.1, Settings > Pen > Gray ink says Dots.
+2. **Pencil, Dots.** A pencil word on blank paper: it goes on in black dots and nothing changes at the pause after
+   writing. The same with charcoal, a highlight and a Shader wash.
+3. **Density.** A light pencil line and a firm one, a light and a firm Shader wash: the light ones are sparse dots,
+   never nothing; the firm ones denser.
+4. **Real ink.** The Marker, the wet Ink pen and the Spray look as in 2.3.1.
+5. **Zoom and pan.** Zoomed to 200% and back, panned: the dots stay where they are on the page.
+6. **Erase.** White ink and the precise eraser over a dotted line leave dots or paper, no gray rim.
+7. **Smooth.** Gray ink at Smooth: every stroke in soft grays as in 2.3.1, the pencil's pause settling in grays.
+8. **Export.** A PDF of a page with pencil and highlights under Dots shows the soft grays.
+
+## 2.4, notebook names in the Graph (issue #381): device checks
+
+Not yet run on a device. The Mac's tests cover the rules (docs/beta2/GRAPH-ALL.md section 12: mapview.rs `names_tests`,
+test_graph_all `groups_are_components_with_their_home_and_box`, the scenarios `z_graph_names_*` at 1860x2480,
+1986x2648, 1920x2560 and 1404x1872, upright and sideways). On a Kindle Scribe, a 1920x2560 screen and a 1404x1872 one,
+on the device's own library:
+
+1. **First sight**: open the Graph from the Library (two fingers down) and from a notebook (Pages, Graph), upright
+   and sideways. Every notebook that has linked pages shows its name in a framed tag over its pages without zooming,
+   a notebook's groups side by side under its one name; dots are at most 30 px in radius (the first view is at most
+   1x: no larger than the layout draws them). A notebook whose linked pages are all in other notebooks' groups shows
+   its name next to its pages in one of them.
+2. **Labels**: no page label sits on a link line where there was room elsewhere, and each label is plainly its own
+   dot's (nearer it than any other).
+3. **The order**: the cards go oldest notebook first, row by row. Add a page and a link to an existing notebook and
+   open the Graph again: no other notebook changes row. Make a new notebook with a link: its card comes last (the
+   rows are cut again when the cards cross a step of the grid, or when its name is long enough that a row's names no
+   longer fit across). A turn may cut the rows again for the new shape. Select a page and rename it: nothing moves.
+4. **A tap on a name**: the view fits that notebook's pages, its name over them; a second tap shows the whole map as it
+   opened. Fit and View still give the first view back.
+5. **Nothing written**: note graph-all.ini's size and time (`ls -l --full-time /mnt/us/grimoire/graph-all.ini`) before
+   opening the Graph twice without changing a link: they stay. In Classic (Settings, theme) the tags have Classic's
+   rounded button frame.

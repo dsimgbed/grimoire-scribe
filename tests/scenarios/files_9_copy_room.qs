@@ -16,7 +16,7 @@ tap library files.item.Sorted
 wait 300
 tap library files.item.c.png
 wait 300
-expect files.card.rows is Use as template|Use as photo|Cancel
+expect files.card.rows is Use as template|Use as photo|Rename|Delete|Select|Cancel
 tap library files.card.template
 wait 300
 expect toast is Couldn't copy file. Is the storage full?

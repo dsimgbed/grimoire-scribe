@@ -324,16 +324,16 @@ pub fn part_label(p: MusicPart) -> &'static str {
 }
 
 /// The order papers are offered in pickers (index 0..PICKER_PAPERS-1 -> kind), in the owner's three
-/// rows of six (rc.9): the rules without and with a margin; Cornell, dots, graph, music, tab, blank;
-/// cross grid, isometric, hexagon, Seyes, then the pickers' Custom music tile.
+/// rows of six (rc.9): the rules with and without a margin (with first since 2.4, issue #394); Cornell,
+/// dots, graph, music, tab, blank; cross grid, isometric, hexagon, Seyes, then the pickers' Custom music tile.
 pub fn paper_at(index: i32) -> PaperKind {
     const ORDER: [PaperKind; PICKER_PAPERS as usize] = [
-        PAPER_NARROW_NM,
-        PAPER_MEDIUM_NM,
-        PAPER_WIDE_NM,
         PAPER_NARROW,
         PAPER_MEDIUM,
         PAPER_WIDE,
+        PAPER_NARROW_NM,
+        PAPER_MEDIUM_NM,
+        PAPER_WIDE_NM,
         PAPER_CORNELL,
         PAPER_DOTS,
         PAPER_GRID,
@@ -997,6 +997,15 @@ const RETICLE_GRAY: u8 = 85;
 const ISO_LINE: u8 = 136;
 const HEX_LINE: u8 = 119;
 
+/// Seyes's margin line's x on a page `w` px wide at `dpi` (its own, panel-scaled): 30 mm less what the width leaves
+/// past the last whole 8 mm square, rounded to a pixel, so its squares end on the page's right edge (issue #394).
+fn seyes_margin(w: i32, dpi: f32) -> i32 {
+    let pitch = mm_to_px(8.0, dpi);
+    let room = w as f32 - mm_to_px(30.0, dpi);
+    let squares = if room > 0.0 && pitch > 0.0 { (room / pitch - 1e-3).ceil().max(1.0) } else { 1.0 };
+    lrintf(fmla(-squares, pitch, w as f32)).max(0)
+}
+
 fn seyes(r: &mut Rules, dpi: f32) {
     let dpi = dpi * seyes_scale();
     let (w, h) = (r.w, r.h);
@@ -1005,7 +1014,12 @@ fn seyes(r: &mut Rules, dpi: f32) {
     let bottom = h - px_mm(10.0, dpi);
     let faint = thick(2.0, dpi);
     let strong = thick(3.0, dpi);
-    let margin = px_mm(30.0, dpi);
+    // The margin: 30 mm at most, less by what the page's width leaves past the last whole square, so the squares
+    // to its right fill the width exactly (2.4, issue #394: the owner, "the margin shrinks at the left to accommodate
+    // an entire square rather than having one cut off"). Less than a square less: 22 to 30 mm. A Kindle page,
+    // 157.5 mm: 16 squares, 29.5 mm.
+    let pitch = mm_to_px(8.0, dpi);
+    let margin = seyes_margin(w, dpi);
     let mut i = 0;
     let mut last = lrintf(first);
     loop {
@@ -1022,7 +1036,6 @@ fn seyes(r: &mut Rules, dpi: f32) {
         i += 1;
     }
     let top = lrintf(first);
-    let pitch = mm_to_px(8.0, dpi);
     let mut k = 1;
     loop {
         let x = lrintf(fmla(pitch, k as f32, margin as f32));
@@ -1177,8 +1190,38 @@ mod tests {
         for k in [PAPER_GRAND, PAPER_BASS4, PAPER_BASS5, PAPER_BASS6, PAPER_BASS7] {
             assert!(!seen[k.0 as usize] && paper_is_known(k));
         }
-        assert_eq!((paper_at(-5), paper_at(99)), (PAPER_NARROW_NM, PAPER_SEYES));
+        assert_eq!((paper_at(-5), paper_at(99)), (PAPER_NARROW, PAPER_SEYES));
         assert_eq!(PAPER_PICKER_COUNT, 17);
+        // (the rules with a margin first, then without: issue #394)
+        let first: Vec<PaperKind> = (0..6).map(paper_at).collect();
+        assert_eq!(first, [PAPER_NARROW, PAPER_MEDIUM, PAPER_WIDE, PAPER_NARROW_NM, PAPER_MEDIUM_NM, PAPER_WIDE_NM]);
+    }
+
+    #[test]
+    fn seyes_squares_fill_the_width() {
+        let _panel = paper_panel_lock();
+        // The squares right of the margin end on the page's right edge, a whole number of them, the margin 22 to
+        // 30 mm (issue #394): a Kindle page upright and sideways, a Supernote's, a Nomad's, and one whose width is
+        // whole squares past 30 mm already (no shrink).
+        let dpi = 300.0;
+        let exact = lrintf(mm_to_px(30.0 + 8.0 * 12.0, dpi));
+        for w in [1860, 2480, 1920, 1404, exact] {
+            let m = seyes_margin(w, dpi);
+            let squares = (w - m) as f32 / mm_to_px(8.0, dpi);
+            assert!((squares - squares.round()).abs() < 0.02, "w {w}: margin {m}, {squares} squares");
+            assert!(m >= px_mm(22.0, dpi) && m <= px_mm(30.0, dpi), "w {w}: margin {m}");
+        }
+        assert_eq!(seyes_margin(exact, dpi), px_mm(30.0, dpi));
+        // A Kindle page: 16 squares and a 29.5 mm margin, where 30 mm left 15 and most of another.
+        let m = seyes_margin(1860, dpi);
+        assert!(((1860 - m) as f32 / mm_to_px(8.0, dpi)).round() == 16.0 && (m as f32 - mm_to_px(29.48, dpi)).abs() < 1.0);
+        // and the page draws its margin line there
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1860, 400), 0);
+        canvas_fill(&mut c, Rect::new(0, 0, 1860, 400), 255);
+        seyes(&mut Rules::page(&mut c), dpi);
+        assert_eq!(c.px[10 * 1860 + m as usize], SEYES_MARGIN);
+        assert_eq!(c.px[10 * 1860 + px_mm(30.0, dpi) as usize + 3], 255);
     }
 
     #[test]
@@ -1322,14 +1365,19 @@ mod tests {
         // A page's paper at page size, whole, as the papers draw it without Rules (#308 drew it through Rules):
         // pages, exports, previews and kept drawings are made from it. With the fonts up, so the labels and clefs
         // count too. Recorded from 2.2.0's drawing, then the ruled kinds, graph, the cross grid and Cornell from
-        // main's once #314 drew them darker (graph's fifth lines last); the staves, tabs and Seyes are 2.2.0's.
+        // main's once #314 drew them darker (graph's fifth lines last); the staves and tabs are 2.2.0's, Seyes 2.4's (its
+        // margin on a whole square, #394).
         let _panel = paper_panel_lock();
         paper_set_panel_ppi(0.0, 300.0);
         fonts();
         let want: [&[u64]; 2] = [
-            &[0xf339380e1571c675, 0xc451fc27ba2c5905, 0x7dc09262628797e5, 0xd11c4eccfbfecdb5, 0xabcffc92687cd305, 0xffdf67689a7d1025, 0xa1a577ec867b4f4d, 0x7d0a1f88d05a335d, 0x52396bab48026e79, 0x9dbffd4321094236, 0xedc263a54419970d, 0x2485b0b039a1df00, 0xac78f8b86a26e4f1, 0x68bdc0c37144fc2d, 0xb5945c44b0cbc9f2, 0x568cc9a05ff4ca05, 0x974594c5fb32a729, 0xf3cbe6c16d68763b, 0x3aef1d6ca4a158e0, 0x28f1f66fe03c1e14],
-            &[0xe7a84bdcbe8df3f5, 0x7cabbef0b348ddb5, 0x36639f5ade6ed1b5, 0xaddc14c7b3e70e25, 0xeb953c33fe352e25, 0xa82d9dbfce4a6e25, 0xa734503eb2647ec7, 0xd1b520db89e101c1, 0x55e70ace33180b25, 0xacab7d54913cdda5, 0xeb9971b1bb024af5, 0xa9d94b002c86da39, 0x11e2093e79902c30, 0x7f8663019d32db01, 0x4e4a4f3020f7a6f1, 0x6cb4710b9822f9d1, 0x7b73cdd82fb99ce6, 0x73ff25ba011a9164, 0x080472098184a848, 0xf284801ba8fa76d4],
+            &[0xf339380e1571c675, 0xc451fc27ba2c5905, 0x7dc09262628797e5, 0xd11c4eccfbfecdb5, 0xabcffc92687cd305, 0xffdf67689a7d1025, 0xa1a577ec867b4f4d, 0x7d0a1f88d05a335d, 0x52396bab48026e79, 0x5dcc7df50ad7243e, 0xedc263a54419970d, 0x2485b0b039a1df00, 0xac78f8b86a26e4f1, 0x68bdc0c37144fc2d, 0xb5945c44b0cbc9f2, 0x568cc9a05ff4ca05, 0x974594c5fb32a729, 0xf3cbe6c16d68763b, 0x3aef1d6ca4a158e0, 0x28f1f66fe03c1e14],
+            &[0xe7a84bdcbe8df3f5, 0x7cabbef0b348ddb5, 0x36639f5ade6ed1b5, 0xaddc14c7b3e70e25, 0xeb953c33fe352e25, 0xa82d9dbfce4a6e25, 0xa734503eb2647ec7, 0xd1b520db89e101c1, 0x55e70ace33180b25, 0xfc416bd4ec288ec5, 0xeb9971b1bb024af5, 0xa9d94b002c86da39, 0x11e2093e79902c30, 0x7f8663019d32db01, 0x4e4a4f3020f7a6f1, 0x6cb4710b9822f9d1, 0x7b73cdd82fb99ce6, 0x73ff25ba011a9164, 0x080472098184a848, 0xf284801ba8fa76d4],
         ];
+        // The custom music layouts' clefs are the UI font's glyphs, anti-aliased by stb_truetype, the C build.rs
+        // compiles with the host's cc: their edge pixels round as clang on arm64 rounds them (tests/test_font.rs's
+        // OUTLINE_EXACT). Recorded on an Apple Silicon Mac; elsewhere those kinds are drawn but not compared.
+        let glyphs_exact = cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
         let kinds = ruling_kinds();
         for (n, (w, h)) in [(1860, 2480), (1920, 2560)].into_iter().enumerate() {
             assert_eq!(kinds.len(), want[n].len());
@@ -1337,6 +1385,9 @@ mod tests {
                 let mut c = Canvas::default();
                 assert_eq!(canvas_init(&mut c, w, h), 0);
                 paper_render(&mut c, k, Rect::new(0, 0, w, h), 300.0);
+                if !glyphs_exact && i >= PAPER_VIEW_KINDS.len() {
+                    continue;
+                }
                 assert_eq!(fnv(&c), want[n][i], "kind {:#x} at {w}x{h}", k.0);
             }
         }

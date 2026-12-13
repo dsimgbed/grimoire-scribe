@@ -72,6 +72,19 @@ pub fn tool_params_default_pre21(t: grimoire::prelude::ToolKind, p: &mut grimoir
         p.size_min_mm = lo;
         p.size_max_mm = hi;
     }
+    if key == grimoire::prelude::TOOL_MARKER {
+        pre24_marker(p);
+    }
+}
+
+/// The marker's pre-2.4 size, darkness and grain (2.4 made its defaults real ink's, issue #388), kept with the pre-2.1
+/// sizes for the same reason.
+pub fn pre24_marker(p: &mut grimoire::prelude::ToolParams) {
+    p.size_min_mm = 1.0;
+    p.size_max_mm = 1.0;
+    p.opacity_min = 0.91;
+    p.opacity_max = 1.0;
+    p.grain = 0.15;
 }
 
 /// Every tool of `s` with the pre-2.1 sizes (after settings_default).
@@ -80,6 +93,7 @@ pub fn pin_pre21_sizes(s: &mut grimoire::prelude::Settings) {
         s.tools[t.0 as usize].size_min_mm = lo;
         s.tools[t.0 as usize].size_max_mm = hi;
     }
+    pre24_marker(&mut s.tools[grimoire::prelude::TOOL_MARKER.0 as usize]);
 }
 
 /// tl_done: prints the tally; the #[test] fails if any check did.

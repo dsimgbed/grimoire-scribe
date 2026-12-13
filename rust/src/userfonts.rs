@@ -486,7 +486,9 @@ fn read_at(dir: &OwnedFd, name: &str, max: usize, own: bool) -> Option<Vec<u8>> 
     if !md.is_file() || md.len() > max as u64 || (own && md.uid() != unsafe { libc::geteuid() }) {
         return None;
     }
-    let mut buf = Vec::new();
+    // (room for all of it at once: a buffer grown as it reads leaves its smaller copies freed, and the link's key
+    // file is read here)
+    let mut buf = Vec::with_capacity(md.len() as usize + 1);
     f.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
     (buf.len() <= max).then_some(buf)
 }
@@ -522,6 +524,86 @@ fn unlink_at(dir: &OwnedFd, name: &str, folder: bool) -> bool {
     let Ok(c) = CString::new(name) else { return false };
     // SAFETY: unlinkat on a descriptor we hold and a NUL-terminated name.
     unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), if folder { libc::AT_REMOVEDIR } else { 0 }) == 0 }
+}
+
+/// This data root's folder `sub` in Grimoire's own folder (`state_base`, `root_tag`, then `sub`), held by descriptor,
+/// for another module's private files (the link's keys, link.rs): the walk is the verdicts' (`VerdictDir::open`),
+/// name by name from the base's parent, never through a link, each folder made 0700 when `make` and held to
+/// `own_dir`. The base is made when it is missing, never moved aside (the first font check of a run alone does
+/// that). None where the build has no such folder; Err(why) when the base is no absolute path or a folder on the
+/// way is not Grimoire's own. own_upkeep leaves a data root's folder alone while it holds such a folder.
+pub(crate) fn own_state_folder(sub: &str, make: bool) -> Option<Result<OwnedFd, &'static str>> {
+    let base = state_base()?;
+    let walk = || {
+        if !base.starts_with('/') {
+            return Err(NOT_MADE);
+        }
+        let base = base.trim_end_matches('/');
+        let Some((parent, name)) = base.rsplit_once('/').filter(|(_, n)| !n.is_empty() && *n != "." && *n != "..") else { return Err(NOT_MADE) };
+        let parent = open_dir(if parent.is_empty() { "/" } else { parent }, false).ok_or(NOT_THERE)?;
+        let base = own_dir_at(&parent, name, make)?;
+        let tag = own_dir_at(&base, &root_tag(&store_root()), make)?;
+        own_dir_at(&tag, sub, make)
+    };
+    Some(walk())
+}
+
+/// A small private file of a folder `own_state_folder` gave, read whole: Ok(None) only when there is no such file
+/// (ENOENT); Ok(Some) of its bytes when it is this user's regular file, readable and writable by no one else (no
+/// mode bit in 0o077), at most `max` bytes, read in full; Err when it is anything else (a link, another owner, a
+/// looser mode, too long) or does not read. Never read through a link. The buffer is sized for the whole file at
+/// once, so no smaller copy of it is left freed (the link's keys are read here).
+pub(crate) fn own_file_read(dir: &OwnedFd, name: &str, max: usize) -> Result<Option<Vec<u8>>, ()> {
+    let c = CString::new(name).map_err(|_| ())?;
+    // SAFETY: openat on a descriptor we hold and a NUL-terminated name; the descriptor it gives is the File's.
+    let f = unsafe {
+        let fd = libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        if fd < 0 {
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) { Ok(None) } else { Err(()) };
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    let md = f.metadata().map_err(|_| ())?;
+    // SAFETY: geteuid takes no arguments.
+    if !md.is_file() || md.len() > max as u64 || md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o077 != 0 {
+        return Err(());
+    }
+    let mut buf = Vec::with_capacity(md.len() as usize + 1);
+    f.take(max as u64 + 1).read_to_end(&mut buf).map_err(|_| ())?;
+    if buf.len() > max {
+        crate::linkwire::wipe(&mut buf);
+        return Err(());
+    }
+    Ok(Some(buf))
+}
+
+/// Writes the private file `name` of a folder `own_state_folder` gave, whole and at once, as section 6.1 of
+/// docs/LINK-PROTOCOL.md says: a `<name>.tmp` a cut-off write left is removed, a new one made with `O_CREAT |
+/// O_EXCL | O_NOFOLLOW` and mode 0600, written, synced, renamed onto `name`, and the folder synced, so that the
+/// rename holds across a power cut. False when a step fails (the `.tmp` is then removed): a failed folder sync too,
+/// though `name` may already hold the new text.
+pub(crate) fn own_file_write(dir: &OwnedFd, name: &str, data: &[u8]) -> bool {
+    use std::io::Write;
+    let (Ok(to), Ok(tmp)) = (CString::new(name), CString::new(format!("{name}.tmp"))) else { return false };
+    let d = dir.as_raw_fd();
+    // SAFETY: unlinkat, openat, fsync and renameat on a descriptor we hold and NUL-terminated names; the descriptor
+    // openat gives is the File's, closed before the rename.
+    unsafe {
+        libc::unlinkat(d, tmp.as_ptr(), 0);
+        let fd = libc::openat(d, tmp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint);
+        if fd < 0 {
+            return false;
+        }
+        let ok = {
+            let mut f = std::fs::File::from_raw_fd(fd);
+            f.write_all(data).is_ok() && libc::fsync(fd) == 0
+        };
+        if !ok || libc::renameat(d, tmp.as_ptr(), d, to.as_ptr()) != 0 {
+            libc::unlinkat(d, tmp.as_ptr(), 0);
+            return false;
+        }
+        libc::fsync(d) == 0
+    }
 }
 
 /// The folder the verdicts are in, held by descriptor: every verdict is read and written from it, never by a

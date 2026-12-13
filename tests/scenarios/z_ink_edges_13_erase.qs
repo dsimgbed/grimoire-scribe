@@ -103,7 +103,9 @@ expect display.stale.200.300.1200.1700 is 0
 expect display.dark.250.1160.1100.100 is 1015
 expect editor.live_matches_render is 1
 shot 03-erased-along
-# The stroke eraser takes the third line away whole
+# The stroke eraser takes the third line away whole (the action goes Precise, Area, Whole strokes)
+action eraser-mode
+expect settings.eraser_mode is 2
 action eraser-mode
 expect settings.eraser_mode is 0
 wait 2000

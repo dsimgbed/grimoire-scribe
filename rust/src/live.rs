@@ -378,6 +378,21 @@ struct Viewer {
     pid: libc::pid_t,
     /// the write end of its wake pipe (non-blocking)
     wake: i32,
+    /// who let it in: Share's Live view (link_len 0), or a paired computer's link session (its id, link_len bytes)
+    link: [u8; LINK_ID_MAX],
+    link_len: u8,
+}
+
+/// The longest paired computer's id a viewer is tagged with (link.rs takes ids of 16 to 64 hex digits).
+const LINK_ID_MAX: usize = 64;
+
+impl Viewer {
+    const NONE: Viewer = Viewer { pid: 0, wake: 0, link: [0; LINK_ID_MAX], link_len: 0 };
+
+    /// Whether a link session let it in: any computer's (None), or computer `id`'s.
+    fn of_link(&self, id: Option<&str>) -> bool {
+        self.link_len > 0 && id.is_none_or(|id| id.as_bytes() == &self.link[..self.link_len as usize])
+    }
 }
 
 struct Live {
@@ -396,7 +411,7 @@ struct Live {
 }
 
 thread_local! {
-    static S: RefCell<Live> = const { RefCell::new(Live { sh: None, last_ident: 0, capture_sent: [0; CAPTURE_BYTES], map_sent: [0; MAP_BYTES], v: [Viewer { pid: 0, wake: 0 }; LIVE_VIEWERS * 2], sample_wake: false, last_viewer: 0 }) };
+    static S: RefCell<Live> = const { RefCell::new(Live { sh: None, last_ident: 0, capture_sent: [0; CAPTURE_BYTES], map_sent: [0; MAP_BYTES], v: [Viewer::NONE; LIVE_VIEWERS * 2], sample_wake: false, last_viewer: 0 }) };
 }
 fn with<R>(f: impl FnOnce(&mut Live) -> R) -> R {
     S.with(|s| f(&mut s.borrow_mut()))
@@ -2729,9 +2744,12 @@ Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\
     }
 }
 
-// A viewer child for the connection fd, in a free slot of its kind (the last free one).
-fn take_viewer(fd: i32, fast: bool) -> bool {
+// A viewer child for the connection fd, in a free slot of its kind (the last free one), tagged with who let it in.
+fn take_viewer(fd: i32, fast: bool, link: Option<&str>) -> bool {
     let Some(f) = frame() else { return false };
+    if link.is_some_and(|id| id.is_empty() || id.len() > LINK_ID_MAX) {
+        return false;
+    }
     // Reconnects are served before the next live_poll; reclaim workers that already ended.
     for i in 0..LIVE_VIEWERS * 2 {
         reap(i, false);
@@ -2783,8 +2801,15 @@ fn take_viewer(fd: i32, fast: bool) -> bool {
         return false;
     }
     with(|s| {
-        s.v[slot as usize].pid = pid;
-        s.v[slot as usize].wake = p[1];
+        let v = &mut s.v[slot as usize];
+        v.pid = pid;
+        v.wake = p[1];
+        v.link = [0; LINK_ID_MAX];
+        v.link_len = 0;
+        if let Some(id) = link {
+            v.link[..id.len()].copy_from_slice(id.as_bytes());
+            v.link_len = id.len() as u8;
+        }
     });
     #[cfg(feature = "sim")]
     qlog!("live: (simulator) viewer pid %d", pid as i32); // (tests/live_check.sh: none outlives the app)
@@ -2793,10 +2818,37 @@ fn take_viewer(fd: i32, fast: bool) -> bool {
 
 /// Hands the connection fd (an authenticated GET /live/stream) to a new viewer child: true when it
 /// took it (the caller closes its own copy), false when two are watching already or fork failed.
-pub fn live_take_viewer(fd: i32) -> bool {
-    take_viewer(fd, false)
+/// `link` is the paired computer whose link session it came with, None for Share's Live view.
+pub fn live_take_viewer(fd: i32, link: Option<&str>) -> bool {
+    take_viewer(fd, false, link)
 }
 /// The same for GET /live/pen: a pen viewer, which sends the samples (fast ink).
-pub fn live_take_pen_viewer(fd: i32) -> bool {
-    take_viewer(fd, true)
+pub fn live_take_pen_viewer(fd: i32, link: Option<&str>) -> bool {
+    take_viewer(fd, true, link)
+}
+
+/// The viewers a paired computer's link session let in (every computer's with None) end now: each is stopped and
+/// reaped, as live_stop stops them, whether the link started the streams or Share's Live view did. Share's viewers go
+/// on. A viewer owns its connection and never checks its session again, so this is what ends a forgotten computer's
+/// watching (or one whose session ended, or the link's going off or to sleep). The number ended.
+pub fn live_end_link_viewers(link: Option<&str>) -> i32 {
+    let mut ended = 0;
+    for i in 0..LIVE_VIEWERS * 2 {
+        let v = with(|s| s.v[i]);
+        if v.pid > 0 && v.of_link(link) {
+            // SAFETY: SIGTERM to a child this process forked and has not reaped yet.
+            unsafe { libc::kill(v.pid, libc::SIGTERM) };
+            reap(i, true);
+            ended += 1;
+        }
+    }
+    ended
+}
+
+/// The viewers a link session let in, counted as live_viewers counts (tile and pen viewers apart, the larger).
+pub fn live_link_viewers() -> i32 {
+    with(|s| {
+        let count = |r: std::ops::Range<usize>| r.filter(|&i| s.v[i].pid > 0 && s.v[i].of_link(None)).count() as i32;
+        count(0..LIVE_VIEWERS).max(count(LIVE_VIEWERS..LIVE_VIEWERS * 2))
+    })
 }

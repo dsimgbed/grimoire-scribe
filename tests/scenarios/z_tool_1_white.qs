@@ -26,7 +26,7 @@ expect editor.modal is tools
 expect editor.pin_mode is 0
 shot 01-picker-black
 # White: the picker stays, the pencil's button turns hollow behind it
-pentap 1425 878
+pentap editor picker.ink.1
 wait 200
 expect editor.modal is tools
 expect settings.white is 1
@@ -83,7 +83,7 @@ expect editor.stroke_look is white marker
 # Black again: ink, and no mark
 pentap panel tool-picker
 wait 200
-pentap 951 878
+pentap editor picker.ink.0
 wait 200
 expect editor.modal is tools
 expect settings.white is 0

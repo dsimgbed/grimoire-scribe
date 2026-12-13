@@ -26,9 +26,8 @@ wait 300
 expect editor.strokes is 3
 expect display.dark.822.1135.16.30 not 0
 # white fountain pen: a gap in the line
-tap panel tool-picker
-wait 100
-tap panel picker.tool:fountain
+# (the fountain pen, which the picker no longer offers: the strokes older notebooks hold)
+tool fountain
 wait 100
 expect editor.tool is fountain
 tap panel tool-picker

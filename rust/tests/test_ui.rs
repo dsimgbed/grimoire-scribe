@@ -33,7 +33,8 @@ const ICONS: [IconKind; IconKind::COUNT - 1] = [
     IconKind::Hourglass, IconKind::Font, IconKind::Ban, IconKind::Files, IconKind::Image, IconKind::Pdf,
     IconKind::FileOther, IconKind::LinkOff, IconKind::Sort, IconKind::FolderOpen, IconKind::Home,
     IconKind::Calculator, IconKind::Package, IconKind::Calendar, IconKind::Agenda,
-    IconKind::Browser, IconKind::Wifi, IconKind::Bluetooth, IconKind::Keyboard,
+    IconKind::Browser, IconKind::Wifi, IconKind::Bluetooth, IconKind::Keyboard, IconKind::Spray,
+    IconKind::Shader,
 ];
 
 fn slider_snap() {
@@ -58,6 +59,57 @@ fn press_logic() {
     press_move(&mut p, 300.0, 100.0);
     check!(p.moved && press_is_tap(&p, Rect { x: 50, y: 50, w: 400, h: 100 }));
     check!(!press_is_tap(&p, Rect { x: 50, y: 50, w: 200, h: 100 }));
+}
+
+// One finger swiped across a paged list (2.4, issue #440): ui.rs's PageSwipe is the notebook's one-finger swipe
+// (fingershape.rs's gates): 30 mm or more from landing to lift, within 600 ms, within 30 degrees of an axis, its
+// direction by its sign. A short, slow or diagonal stroke, an unarmed one, the pen, a palm and the off-screen cancel
+// (a second finger, the pen coming) give nothing.
+fn page_swipe_logic() {
+    let ev = |type_: InType, x: f32, y: f32, t_ms: u32, value: i32| InEvent { type_, x, y, t_ms, value, ..Default::default() };
+    // a straight finger path from (x0, y0) to (x1, y1) over `ms`, a move every 13 ms; what it swiped at the lift
+    let path = |x0: f32, y0: f32, x1: f32, y1: f32, ms: u32, armed: bool, value: i32| -> Option<FsSwipe> {
+        let mut s = PageSwipe::default();
+        s.down(&ev(InType::TouchDown, x0, y0, 1000, value), 300.0, armed);
+        let n = (ms / 13).max(1);
+        for i in 1..=n {
+            let f = i as f32 / n as f32;
+            let moved = s.track(&ev(InType::TouchMove, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, 1000 + ms * i / n, value));
+            check!(moved.is_none());
+        }
+        s.track(&ev(InType::TouchUp, x1, y1, 1000 + ms, 0))
+    };
+    check!(path(1500.0, 1200.0, 600.0, 1220.0, 200, true, 0) == Some(FsSwipe::Left));
+    check!(path(600.0, 1200.0, 1500.0, 1180.0, 200, true, 0) == Some(FsSwipe::Right));
+    // (up and down are swipes too: the screens ask only left and right of it)
+    check!(path(1000.0, 1500.0, 1000.0, 900.0, 200, true, 0) == Some(FsSwipe::Up));
+    // 30 mm at 300 dpi is 354 px: 340 px is too short, 370 px is a swipe
+    check!(path(1000.0, 1200.0, 660.0, 1200.0, 150, true, 0).is_none());
+    check!(path(1000.0, 1200.0, 630.0, 1200.0, 150, true, 0) == Some(FsSwipe::Left));
+    // too slow, diagonal, unarmed, a palm
+    check!(path(1500.0, 1200.0, 600.0, 1220.0, 900, true, 0).is_none());
+    check!(path(1000.0, 1000.0, 1500.0, 1500.0, 200, true, 0).is_none());
+    check!(path(1500.0, 1200.0, 600.0, 1220.0, 200, false, 0).is_none());
+    check!(path(1500.0, 1200.0, 600.0, 1220.0, 200, true, TOUCH_F_BROAD).is_none());
+    // a tap
+    check!(path(1000.0, 1200.0, 1004.0, 1203.0, 80, true, 0).is_none());
+    // the pen never arms it
+    let mut s = PageSwipe::default();
+    s.down(&ev(InType::PenDown, 1500.0, 1200.0, 1000, 0), 300.0, true);
+    for i in 1..=15 {
+        check!(s.track(&ev(InType::PenMove, 1500.0 - 60.0 * i as f32, 1200.0, 1000 + 13 * i, 0)).is_none());
+    }
+    check!(s.track(&ev(InType::PenUp, 600.0, 1200.0, 1200, 0)).is_none());
+    // the off-screen cancel (a second finger) and the pen coming down end a finger's swipe
+    for end in [ev(InType::TouchUp, -10000.0, -10000.0, 1200, TOUCH_F_CANCEL), ev(InType::PenDown, 900.0, 1200.0, 1200, 0)] {
+        let mut s = PageSwipe::default();
+        s.down(&ev(InType::TouchDown, 1500.0, 1200.0, 1000, 0), 300.0, true);
+        for i in 1..=15 {
+            check!(s.track(&ev(InType::TouchMove, 1500.0 - 60.0 * i as f32, 1200.0, 1000 + 13 * i, 0)).is_none());
+        }
+        check!(s.track(&end).is_none());
+        check!(s.track(&ev(InType::TouchUp, 600.0, 1200.0, 1210, 0)).is_none());
+    }
 }
 
 fn slider_fine_drag() {
@@ -311,7 +363,7 @@ fn toasts_fit_the_live_view_layer() {
 fn every_hold_reads_hold_ms() {
     check!(HOLD_MS == 600);
     let sites: [(&str, &str, usize); 6] = [
-        ("editor.rs", include_str!("../src/editor.rs"), 3), // a link's card, a Links bar row's card, the toolbar's +
+        ("editor.rs", include_str!("../src/editor.rs"), 4), // a link's card, a Links bar row's card, the toolbar's +, a saved pen
         ("editor/select.rs", include_str!("../src/editor/select.rs"), 1), // the paste (the finger lasso is editor.rs's link hold)
         ("library.rs", include_str!("../src/library.rs"), 2), // a Buttons or Gestures row
         ("pagesview.rs", include_str!("../src/pagesview.rs"), 4), // New page and a tile, at the tick and the lift
@@ -373,6 +425,7 @@ fn test_ui() {
     run!(slider_snap);
     run!(slider_fine_drag);
     run!(press_logic);
+    run!(page_swipe_logic);
     run!(keyboard_typing);
     run!(sheets);
     run!(name_labels);
