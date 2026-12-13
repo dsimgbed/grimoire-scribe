@@ -55,6 +55,7 @@ fn call<'a>(e: &'a Env, curl: &'a str, secret: Option<(&'a str, &'a str)>) -> Cu
         header_out_file: None,
         work_dir: &e.work,
         timeout_s: 30,
+        max_filesize: None,
     }
 }
 

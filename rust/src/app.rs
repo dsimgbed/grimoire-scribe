@@ -2855,6 +2855,7 @@ fn poll_jobs(a: &mut App) -> i32 {
     }
     if done == BgKind::AiQuery as i32 { crate::ai_job::ai_job_finished(a, done_id.as_str()); return 0; } // fork: Ask
     if done == BgKind::Digest as i32 { crate::digest_job::digest_job_finished(a, done_id.as_str()); return 0; } // fork: Digest
+    if done == BgKind::GithubFetch as i32 { crate::github_fetch::fetch_job_finished(a, done_id.as_str()); return 0; } // fork: Two-way GitHub
     if done == BgKind::GraphLayout as i32 {
         crate::editor::editor_map_done(a,done_id.as_str(), r > 0);
         return 0;
@@ -3022,6 +3023,7 @@ fn app_tick_screens(a: &mut App, now: u32) {
     }
     wifi_tick();
     zotero_tick(a);
+    crate::github_fetch::github_fetch_tick(a); // fork: Two-way GitHub
     book_tick(a);
     pdf_import_tick(a, now);
     let bg = poll_jobs(a);

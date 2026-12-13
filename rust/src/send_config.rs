@@ -23,6 +23,9 @@ pub struct Destination {
     pub prompt: String,
     pub prompts: Vec<String>,
     pub ocr: bool,
+    /// fork: Two-way GitHub: the repo folder fetched into the Library (`fetch = to-kindle/`), ending in `/`;
+    /// empty: this destination never fetches (github_fetch.rs).
+    pub fetch: String,
 }
 
 pub struct PathVars<'a> {
@@ -61,6 +64,19 @@ fn repo_ok(repo: &str) -> bool {
         Some((o, n)) => part(o) && part(n),
         None => false,
     }
+}
+
+/// fork: Two-way GitHub: a `fetch` folder as a relative repo path ending in `/` (empty and `.` segments
+/// dropped), or None for one that is absolute, empty or has a `..` segment.
+fn fetch_folder(v: &str) -> Option<String> {
+    if v.starts_with('/') {
+        return None;
+    }
+    let segs: Vec<&str> = v.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segs.is_empty() || segs.contains(&"..") {
+        return None;
+    }
+    Some(format!("{}/", segs.join("/")))
 }
 
 /// Why a section is unusable, if it is.
@@ -137,6 +153,10 @@ pub fn send_parse_destinations(text: &str) -> (Vec<Destination>, Vec<String>) {
                 sec.d.prompts = split_list(v);
                 sec.prompts_set = true;
             }
+            "fetch" => match fetch_folder(v) { // fork: Two-way GitHub
+                Some(f) => sec.d.fetch = f,
+                None => warns.push(format!("destinations: [{}] bad fetch folder '{v}' ignored", sec.d.key)),
+            },
             "ocr" => match parse_bool(v) {
                 Some(b) => {
                     sec.d.ocr = b;

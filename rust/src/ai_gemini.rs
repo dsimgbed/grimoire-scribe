@@ -468,6 +468,7 @@ fn exec(
         header_out_file: if want_headers { Some(&s.hdr) } else { None },
         work_dir: &n.work_dir,
         timeout_s,
+        max_filesize: None,
     };
     match curl_run(&call) {
         Ok(r) => {
