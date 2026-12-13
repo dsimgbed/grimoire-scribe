@@ -1486,20 +1486,33 @@ pub enum StartErr {
 /// A worker the filter ended at its start, at the probe or in the link walk (a page's is `Death::Sigsys`, which
 /// the import logs): the log names the call, in the words the pictures' and the fonts' writers use, and the
 /// caller gets the reason.
-fn refused_call(n: u32) -> &'static str {
-    crate::qlog!("work: a PDF's worker made call %d, which the sandbox does not allow", n as i32);
+fn refused_call(epub: bool, n: u32) -> &'static str {
+    // (an EPUB's worker speaks this protocol too, and says so in the log) // fork: EPUB import
+    if epub {
+        crate::qlog!("work: an EPUB's worker made call %d, which the sandbox does not allow", n as i32);
+    } else {
+        crate::qlog!("work: a PDF's worker made call %d, which the sandbox does not allow", n as i32);
+    }
     "the worker made a call the sandbox does not allow"
 }
 
 pub struct Session {
     w: Worker,
+    /// an EPUB's worker (epubwork.rs), for the log's words // fork: EPUB import
+    epub: bool,
     rec_bytes: usize,
     pub sandboxed: bool,
     pub pages: u32,
     /// the monotonic time (mono_ms) past which no read of this session waits: u64::MAX for an import, whose
     /// watchdogs alone hold it; a time of its own for a file's preview (bgwork_previews.rs), which is held to less
     until: u64,
+    /// how long the probe may take: the page watchdog, longer for an EPUB (which parses and lays out the whole
+    /// book before it answers: epubwork.rs, EPUB_PROBE_FACTOR) // fork: EPUB import
+    probe_ms: u64,
 }
+
+/// The longest TEXT record: a page's text at its cap, in hex, with the record's words. // fork: EPUB import
+const TEXT_LINE_MAX: usize = crate::epublayout::PAGE_TEXT_MAX * 2 + 32;
 
 impl Session {
     /// Starts a worker on the PDF and checks its handshake: the build line, then the sandbox line or
@@ -1511,12 +1524,17 @@ impl Session {
     /// `start`, for a session held to a time of its own: no read of it (the handshake's, the probe's, a page's)
     /// waits past `until` (mono_ms), whatever its watchdog would allow.
     pub fn start_until(source_fd: i32, file_len: u64, limits: &Limits, until: u64) -> Result<Session, StartErr> {
+        Session::start_kind(WorkKind::Pdf, source_fd, file_len, limits, until)
+    }
+
+    /// `start_until` for a worker of another kind that speaks this protocol (an EPUB's: epubwork.rs). // fork: EPUB import
+    pub fn start_kind(kind: WorkKind, source_fd: i32, file_len: u64, limits: &Limits, until: u64) -> Result<Session, StartErr> {
         let limits = Limits { file_len, ..limits.clone() };
         // A worker that ended by itself (`E password`) has closed its pipe: the writer's next line must fail, not
         // end the writer with SIGPIPE before it reads why (the worker inherits this, and exits on a failed write).
         // SAFETY: setting a signal's disposition to ignore.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-        let mut w = match Worker::spawn(WorkKind::Pdf, Some(source_fd), &limits) {
+        let mut w = match Worker::spawn(kind, Some(source_fd), &limits) {
             Ok(w) => w,
             Err(SpawnErr::Sandbox(step)) => return Err(StartErr::Sandbox(step.to_string())),
             Err(SpawnErr::Start) => return Err(StartErr::Worker("start")),
@@ -1544,11 +1562,12 @@ impl Session {
             }
             Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                 w.kill_and_reap();
-                return Err(StartErr::Worker(refused_call(n)));
+                return Err(StartErr::Worker(refused_call(kind == WorkKind::Epub, n)));
             }
             _ => return Err(StartErr::Worker("handshake")),
         }
-        Ok(Session { w, rec_bytes: 0, sandboxed, pages: 0, until })
+        let probe_ms = page_watchdog_ms().saturating_mul(if kind == WorkKind::Epub { crate::epubwork::EPUB_PROBE_FACTOR } else { 1 });
+        Ok(Session { w, epub: kind == WorkKind::Epub, rec_bytes: 0, sandboxed, pages: 0, until, probe_ms })
     }
 
     /// The probe: the page count (the writer checks it against the caps).
@@ -1557,7 +1576,7 @@ impl Session {
         let _ = self.w.send("PROBE\n");
         let mut pages = None;
         loop {
-            let deadline = (mono_ms() + page_watchdog_ms()).min(self.until);
+            let deadline = (mono_ms() + self.probe_ms).min(self.until);
             let line = match self.w.read_line(4096, deadline) {
                 Ok(l) => l,
                 Err(_) => {
@@ -1588,7 +1607,7 @@ impl Session {
                 }
                 Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                     self.w.kill_and_reap();
-                    return Err(StartErr::Failed(refused_call(n)));
+                    return Err(StartErr::Failed(refused_call(self.epub, n)));
                 }
                 _ => {
                     self.w.kill_and_reap();
@@ -1630,11 +1649,64 @@ impl Session {
                 }
                 Ok(Rec::Err(ErrCode::Sigsys(n))) => {
                     self.w.kill_and_reap();
-                    return Err(refused_call(n));
+                    return Err(refused_call(self.epub, n));
                 }
                 _ => {
                     self.w.kill_and_reap();
                     return Err("an unexpected record");
+                }
+            }
+        }
+    }
+
+    /// An EPUB worker's page size, sent before PROBE (no reply). // fork: EPUB import
+    pub fn size(&mut self, w: i32, h: i32) -> bool {
+        self.w.send(&format!("SIZE {w} {h}\n"))
+    }
+
+    /// An EPUB worker's text layer (TEXT, asked after PROBE): (page, text) for each page with text, at most
+    /// `max` bytes of text in all. A worker that dies, stalls or lies costs the notebook its text only. // fork: EPUB import
+    pub fn text(&mut self, max: usize) -> Result<Vec<(u32, String)>, &'static str> {
+        if !self.w.send("TEXT\n") {
+            return Err("the worker could not be asked");
+        }
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        loop {
+            let deadline = (mono_ms() + page_watchdog_ms()).min(self.until);
+            let Ok(line) = self.w.read_line(TEXT_LINE_MAX, deadline) else {
+                self.w.kill_and_reap();
+                return Err("the worker died or stalled reading the text");
+            };
+            if line == b"K" {
+                return Ok(out);
+            }
+            let rec = std::str::from_utf8(&line).ok().and_then(|l| l.strip_prefix("X ")).and_then(|r| r.split_once(' '));
+            let parsed = rec.and_then(|(p, h)| {
+                let p = number(p).filter(|&p| p >= 1 && p <= self.pages)?;
+                if h.len() % 2 != 0 {
+                    return None;
+                }
+                let b: Option<Vec<u8>> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect();
+                Some((p, String::from_utf8_lossy(&b?).into_owned()))
+            });
+            match parsed {
+                // (past `max` the rest of the pages are read past: the layer is cut, not lost)
+                Some((p, _)) if out.last().is_some_and(|(q, _)| *q >= p) => {
+                    self.w.kill_and_reap();
+                    return Err("an unexpected text record");
+                }
+                Some((p, t)) => {
+                    if total + t.len() <= max {
+                        total += t.len();
+                        out.push((p, t));
+                    } else {
+                        total = max;
+                    }
+                }
+                _ => {
+                    self.w.kill_and_reap();
+                    return Err("an unexpected text record");
                 }
             }
         }

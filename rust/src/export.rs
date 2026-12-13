@@ -1153,7 +1153,8 @@ fn add_raw_files(nb: &NotebookInfo, z: &mut ZipWriter, dirprefix: &str) -> i32 {
     let mut name = String::new();
     // Notebook metadata, the book-page map and named sections: a notebook put back from the zip
     // keeps its navigation as well as its ink and pictures (and, from 2.2, its web links).
-    const K_INFO: [&str; 6] = ["notebook.ini", "source.ini", "nav.ini", "links.ini", "doclinks.ini", WEBLINKS_FILE];
+    // (and an imported EPUB's text layer, which Ask sends: fork, EPUB import)
+    const K_INFO: [&str; 7] = ["notebook.ini", "source.ini", "nav.ini", "links.ini", "doclinks.ini", WEBLINKS_FILE, crate::epubtext::EPUBTEXT_FILE];
     for k in K_INFO {
         csnprintf!(&mut path, 900, "%s/%s", &dir, k);
         let Some(d) = read_file(&path) else { continue };
