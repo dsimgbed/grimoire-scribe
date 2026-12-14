@@ -52,6 +52,8 @@ const LB_AROUND: i32 = 14;
 const LB_NAME: i32 = 15;
 /// The Zotero sheet button, in the list-mode tool row, only while a bridge directory is present.
 const LB_ZOTERO: i32 = 16;
+/// The forward chip in the header: "Forward to ..." (reading history, fork).
+const LB_FORWARD: i32 = 17;
 
 /// The bar lists the page's links (List), or it is Link to..., picking where a new link goes (Pick).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +102,8 @@ pub enum LbResult {
     Cancel,
     /// the back chip: "‹ Page 3" while peeking (look at the origin again), "Back to ..." otherwise
     Back,
+    /// the forward chip: "Forward to ..." (go forward in the reading history, fork)
+    Forward,
     NewLink,
     NamePage,
     GoTo,
@@ -317,6 +321,10 @@ pub struct LinkBar {
     /// with nothing in back_to, the back chip goes to the Library's Graph, which opened this notebook ("Back to
     /// Graph", its own words: the shared "Back to %s" does not read well with a common noun in every language)
     pub back_graph: bool,
+    /// where the reading history's next place is, named ("Forward to %s"), "" while there is none (fork)
+    pub forward_to: FixedStr<NAV_NAME_LEN>,
+    /// true when the forward chip wraps onto a row below the header row (fork)
+    forward_row: bool,
     /// a press that began on the grip or the header: a drag down from it closes the bar
     drag: bool,
     // The layout (linkbar_layout)
@@ -384,6 +392,8 @@ impl Default for LinkBar {
             back_label: 0,
             back_to: FixedStr::default(),
             back_graph: false,
+            forward_to: FixedStr::default(),
+            forward_row: false,
             drag: false,
             cols: 2,
             per: 6,
@@ -495,6 +505,25 @@ pub fn linkbar_set_from(lb: &mut LinkBar, mut rows: Vec<LbFrom>, generation: u32
     lb.from_gen = generation;
 }
 
+fn header_forward_wraps(lb: &LinkBar, aw: i32) -> bool {
+    let fwd_text = linkbar_forward_text(lb, 0);
+    let back_text = linkbar_back_text(lb, 0);
+    if fwd_text.is_empty() || back_text.is_empty() {
+        return false;
+    }
+    let bh = u(100.0);
+    let ts = ui_text_size();
+    let inn_w = aw - 4 * u(20.0);
+    let mut right = u(118.0) + u(16.0);
+    if lb.screens > 1 {
+        right += u(118.0) + u(110.0) + u(118.0) + u(16.0);
+    }
+    let avail = inn_w - right - u(230.0);
+    let bw = ui_chip_w(FontFace::Bold, ts, &back_text, bh, u(200.0), u(380.0));
+    let fw = ui_chip_w(FontFace::Bold, ts, &fwd_text, bh, u(200.0), u(380.0));
+    bw + u(20.0) + fw + u(20.0) + u(240.0) + u(15.0) > avail
+}
+
 /// The card on an aw x ah screen: its width, its height from how many rows its entries need (the most
 /// any screenful has, so it does not change size as the pager turns), 20 px above the screen's edge.
 pub fn linkbar_layout(lb: &mut LinkBar, aw: i32, ah: i32) {
@@ -505,7 +534,9 @@ pub fn linkbar_layout(lb: &mut LinkBar, aw: i32, ah: i32) {
     lb.screens = ((n + lb.per - 1) / lb.per).max(1);
     lb.screen = clampi(lb.screen, 0, lb.screens - 1);
     lb.rows = clampi((n + cols - 1) / cols, 1, max_rows);
-    let h = u(316.0 + 140.0 * lb.rows as f32) + if lb.header_hint { u(60.0) } else { 0 };
+    lb.forward_row = header_forward_wraps(lb, aw);
+    let fwd_h = if lb.forward_row { u(116.0) } else { 0 };
+    let h = u(316.0 + 140.0 * lb.rows as f32) + fwd_h + if lb.header_hint { u(60.0) } else { 0 };
     lb.rect = Rect { x: u(20.0), y: ah - u(20.0) - h, w: aw - 2 * u(20.0), h };
     let top = lb.rect.y + u(16.0) + u(36.0);
     lb.grid = Rect { x: lb.rect.x, y: top, w: lb.rect.w, h: chips_y(lb) + lb.rows * u(124.0) + (lb.rows - 1) * u(16.0) - top };
@@ -513,7 +544,7 @@ pub fn linkbar_layout(lb: &mut LinkBar, aw: i32, ah: i32) {
 
 // Where the chips begin: under the header (and its hint line).
 fn chips_y(lb: &LinkBar) -> i32 {
-    lb.rect.y + u(16.0) + u(36.0) + u(100.0) + if lb.header_hint { u(60.0) } else { 0 }
+    lb.rect.y + u(16.0) + u(36.0) + u(100.0) + if lb.forward_row { u(116.0) } else { 0 } + if lb.header_hint { u(60.0) } else { 0 }
 }
 
 fn inner(lb: &LinkBar) -> Rect {
@@ -691,7 +722,8 @@ pub fn linkbar_draw(lb: &mut LinkBar, a: &mut App, nb: &NotebookInfo, nav: &Nav,
     canvas_fill(c, Rect { x: card.x + (card.w - u(160.0)) / 2, y: gy + u(14.0), w: u(160.0), h: u(8.0) }, 160);
     let hy = gy + u(36.0);
     let head = Rect { x: inn.x, y: hy, w: inn.w, h: u(100.0) };
-    hits_add(&mut lb.hits, Rect { x: card.x, y: card.y, w: card.w, h: hy + u(100.0) - card.y }, LB_GRIP, 0);
+    let fwd_h = if lb.forward_row { u(116.0) } else { 0 };
+    hits_add(&mut lb.hits, Rect { x: card.x, y: card.y, w: card.w, h: hy + u(100.0) + fwd_h - card.y }, LB_GRIP, 0);
     // The X, and the pager left of it with more than a screenful.
     let bw = u(118.0);
     let bh = u(100.0);
@@ -721,6 +753,19 @@ pub fn linkbar_draw(lb: &mut LinkBar, a: &mut App, nb: &NotebookInfo, nav: &Nav,
     let page=if peek>0 {peek}else{lb.origin+1};let mut left=head.x;
     let back_text=linkbar_back_text(lb,peek);
     if !back_text.is_empty(){let bw=ui_chip_w(FontFace::Bold,ts,&back_text,bh,u(200.0),u(380.0));let back=Rect::new(left,hy,bw,bh);ui_button(c,back,IconKind::None,&back_text,ButtonStyle::Plain);hits_add(&mut lb.hits,back,LB_BACK,0);left+=bw+u(20.0);}
+    let fwd_text = linkbar_forward_text(lb, peek);
+    if !fwd_text.is_empty() {
+        let fw = ui_chip_w(FontFace::Bold, ts, &fwd_text, bh, u(200.0), u(380.0));
+        let fwd = if lb.forward_row {
+            Rect::new(head.x, hy + bh + u(16.0), fw, bh)
+        } else {
+            let r = Rect::new(left, hy, fw, bh);
+            left += fw + u(20.0);
+            r
+        };
+        ui_button(c, fwd, IconKind::None, &fwd_text, ButtonStyle::Plain);
+        hits_add(&mut lb.hits, fwd, LB_FORWARD, 0);
+    }
     let count=Rect::new(right-u(230.0),hy,u(230.0),bh);
     font_draw_centered(c,FontFace::Bold,ts,count,&format!("{} / {}",page,nb.npages()),0);
     if lb.in_docs {
@@ -733,7 +778,7 @@ pub fn linkbar_draw(lb: &mut LinkBar, a: &mut App, nb: &NotebookInfo, nav: &Nav,
         font_draw_left_name(c,FontFace::Bold,ts,Rect::new(left,hy,(count.x-left-u(15.0)).max(0),bh),nb.name.as_str(),0);
     }
     if lb.header_hint && peek==0 {
-        font_draw_left(c,FontFace::Regular,ui_small_size(),Rect::new(head.x,hy+bh-u(4.0),head.w,u(60.0)),tr("Tap a link to look. Tap the page to stay."),0);
+        font_draw_left(c,FontFace::Regular,ui_small_size(),Rect::new(head.x,hy+bh+fwd_h-u(4.0),head.w,u(60.0)),tr("Tap a link to look. Tap the page to stay."),0);
     }
     // The chips, or why there are none.
     let cy = chips_y(lb);
@@ -875,6 +920,7 @@ pub fn linkbar_pointer(lb: &mut LinkBar, a: &mut App, ph: i32, ev: &InEvent, dir
             }
         }
         LB_BACK => LbResult::Back,
+        LB_FORWARD => LbResult::Forward,
         LB_GO => LbResult::GoTo,
         LB_NEW => LbResult::NewLink,
         LB_NAME => LbResult::NamePage,
@@ -942,6 +988,17 @@ pub fn linkbar_back_text(lb: &LinkBar, peek: i32) -> String {
     }
 }
 
+/// The header's forward chip as it reads: "Forward to %s" when not peeking and a forward place exists, "" otherwise.
+pub fn linkbar_forward_text(lb: &LinkBar, peek: i32) -> String {
+    if peek == 0 && !lb.forward_to.is_empty() {
+        // TRANSLATORS: the Links bar's chip forward to the next place in the reading history (%s is a page
+        // or notebook label, matching "Back to %s"; a chip of at most about 380 px at 44 px in bold).
+        cformat!(tr("Forward to %s"), lb.forward_to.as_str())
+    } else {
+        String::new()
+    }
+}
+
 pub fn linkbar_probe(lb: &LinkBar, key: &str, out: &mut String, cap: usize) -> bool {
     if lb.mode == LbMode::Pick {
         return linkbar_probe_pick(lb, key, out, cap);
@@ -951,6 +1008,9 @@ pub fn linkbar_probe(lb: &LinkBar, key: &str, out: &mut String, cap: usize) -> b
     } else if key == "back" {
         // The back chip as it reads on the open page ("Back to ..."), empty for none or closed.
         csnprintf!(out, cap, "%s", &if lb.open { linkbar_back_text(lb, 0) } else { String::new() });
+    } else if key == "forward" {
+        // The forward chip as it reads on the open page ("Forward to ..."), empty for none or closed.
+        csnprintf!(out, cap, "%s", &if lb.open { linkbar_forward_text(lb, 0) } else { String::new() });
     } else if key == "incoming" {
         csnprintf!(out, cap, "%d", lb.incoming);
     } else if key == "zotero" {
@@ -1341,7 +1401,7 @@ pub fn linkbar_control_point(lb:&LinkBar,name:&str)->Option<(f32,f32)> {
             _=>return None,
         }
     } else {
-        if let Some(chip)=name.strip_prefix("chip.") {(LB_CHIP,chip.parse::<i32>().ok()?-1)} else {(match name {"name"=>LB_NAME,"goto"=>LB_GO,"back"=>LB_BACK,"index"=>LB_INDEX,"incoming"=>LB_AROUND,"new"=>LB_NEW,"areas"=>LB_AREAS,"zotero"=>LB_ZOTERO,"close"=>LB_X,_=>return None},0)}
+        if let Some(chip)=name.strip_prefix("chip.") {(LB_CHIP,chip.parse::<i32>().ok()?-1)} else {(match name {"name"=>LB_NAME,"goto"=>LB_GO,"back"=>LB_BACK,"forward"=>LB_FORWARD,"index"=>LB_INDEX,"incoming"=>LB_AROUND,"new"=>LB_NEW,"areas"=>LB_AREAS,"zotero"=>LB_ZOTERO,"close"=>LB_X,_=>return None},0)}
     };
     lb.hits.h.iter().find(|h|h.id==id&&h.arg==arg).map(|h|((h.r.x+h.r.w/2) as f32,(h.r.y+h.r.h/2) as f32))
 }

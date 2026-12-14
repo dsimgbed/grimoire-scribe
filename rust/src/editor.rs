@@ -324,6 +324,8 @@ struct Peek {
     count: i32,
     /// it is the back list's newest page ("Back to ..."): staying there pops the list instead of pushing
     from_back: bool,
+    /// reading history index to move to when committing a from_back peek (fork)
+    nav_target: Option<usize>,
 }
 
 /// A page canvas the bar keeps for a peek (the origin's is page_canvas, so three in all): rendered ahead of the
@@ -780,6 +782,10 @@ pub struct EditorState {
     /// opened from the Graph the Library shows (2.0.0-beta.2): Back with nothing before it, and the Library
     /// button, go back to that Graph (library_return_to_graph); kept across links into other notebooks
     from_graph: bool,
+    /// Back/Forward reading history (fork): loaded on first use via nav_history_load()
+    navh: Option<crate::navhistory::NavHistory>,
+    /// true while Back/Forward itself opens a place, so the editor's nav hooks record nothing
+    nav_quiet: bool,
     requested_page: Option<u32>,
     previews_checked: u32,
     // whether a previews batch of the notebook whose previews show was queued or running at the last tick
@@ -7236,14 +7242,158 @@ struct NotebookBack {
     back: Vec<u32>,
 }
 
+// ---- Back/Forward reading history (fork) ----
+
+fn navh_mut(s: &mut EditorState) -> &mut crate::navhistory::NavHistory {
+    s.navh.get_or_insert_with(crate::navhistory::nav_history_load)
+}
+
+fn here_place(s: &EditorState) -> Option<crate::navhistory::Place> {
+    let pid = s.open_pid();
+    if pid == 0 || s.nb.id.as_str().is_empty() {
+        return None;
+    }
+    Some(crate::navhistory::Place {
+        nb: s.nb.id.as_str().to_string(),
+        pid,
+        zoom: s.zoom,
+        ox: s.ox,
+        oy: s.oy,
+        view_w: s.view_w,
+        view_h: s.view_h,
+    })
+}
+
+fn nav_note_here(a: &mut App) {
+    let s = ed(a);
+    if s.nav_quiet {
+        return;
+    }
+    let Some(here) = here_place(s) else { return };
+    let h = navh_mut(s);
+    h.note_here(here);
+    crate::navhistory::nav_history_save(h);
+}
+
+fn nav_jumped(a: &mut App) {
+    let s = ed(a);
+    if s.nav_quiet {
+        return;
+    }
+    let Some(here) = here_place(s) else { return };
+    let h = navh_mut(s);
+    h.jump(here);
+    crate::navhistory::nav_history_save(h);
+}
+
+fn nav_place_exists(nb: &NotebookInfo, p: &crate::navhistory::Place) -> bool {
+    if p.nb == nb.id.as_str() {
+        nb.page_ids.contains(&p.pid)
+    } else {
+        let mut info = NotebookInfo::default();
+        store_load_info(&p.nb, &mut info) == 0 && info.page_ids.contains(&p.pid)
+    }
+}
+
+fn nav_place_label(nb: &NotebookInfo, nav: &Nav, p: &crate::navhistory::Place) -> Option<String> {
+    if p.nb == nb.id.as_str() {
+        let i = nb.page_ids.iter().position(|&pid| pid == p.pid)?;
+        let name = nav_name(nav, p.pid);
+        Some(if name.is_empty() { cformat!(tr("Page %d"), i as i32 + 1) } else { name.to_string() })
+    } else {
+        let target = nav_notebook_target(&p.nb, p.pid)?;
+        nav_target_label(&target)
+    }
+}
+
+fn nav_go(a: &mut App, dir: crate::navhistory::Dir) -> bool {
+    let s = ed(a);
+    let Some(here) = here_place(s) else { return false };
+    let from_graph = s.from_graph;
+    let cur_nb = s.nb.id;
+    let target = {
+        let nb = &s.nb;
+        let h = s.navh.get_or_insert_with(crate::navhistory::nav_history_load);
+        h.note_here(here.clone());
+        let exists = |p: &crate::navhistory::Place| nav_place_exists(nb, p);
+        let found = h.target(dir, &here, &exists);
+        match found {
+            Some(i) => h.place(i).cloned().map(|p| (i, p)),
+            None => {
+                crate::navhistory::nav_history_save(h);
+                None
+            }
+        }
+    };
+    let Some((i, p)) = target else {
+        if dir == crate::navhistory::Dir::Back && from_graph {
+            return back_to_graph(a);
+        }
+        match dir {
+            crate::navhistory::Dir::Back => {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Back to the page
+                // before was asked with no page to go back to.
+                app_toast(a, tr("Nothing to go back to."), 2000);
+            }
+            crate::navhistory::Dir::Forward => {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Forward to the page
+                // after was asked with no page to go forward to.
+                app_toast(a, tr("Nothing to go forward to."), 2000);
+            }
+        }
+        return true;
+    };
+    let same_nb = p.nb == cur_nb.as_str();
+    let same_idx = if same_nb {
+        ed_ref(a).nb.page_ids.iter().position(|&pid| pid == p.pid)
+    } else {
+        None
+    };
+    ed(a).nav_quiet = true;
+    let ok = if same_nb {
+        match same_idx {
+            Some(idx) => {
+                bar_drop(ed(a));
+                go_to_page(a, idx as i32)
+            }
+            None => false,
+        }
+    } else {
+        open_external_page(a, &p.nb, p.pid, false)
+    };
+    ed(a).nav_quiet = false;
+    if ok {
+        let s = ed(a);
+        if p.zoom > 0.0
+            && p.view_w == s.view_w
+            && p.view_h == s.view_h
+            && (p.zoom, p.ox, p.oy) != (s.zoom, s.ox, s.oy)
+        {
+            s.zoom = p.zoom.clamp(s.zoom_min, s.zoom_max);
+            s.ox = p.ox;
+            s.oy = p.oy;
+            view_clamp(a);
+            compose_all(a, RefreshMode::Full);
+        }
+        let h = navh_mut(ed(a));
+        h.move_to(i);
+        crate::navhistory::nav_history_save(h);
+        true
+    } else {
+        false
+    }
+}
+
 /// go_to_page, leaving the page it left on the back list (when it went anywhere else).
 fn go_to_page_pushing(a: &mut App, index: i32) -> bool {
     let s = ed(a);
     let (from, at) = (s.open_pid(), s.index);
+    nav_note_here(a);
     let ok = go_to_page(a, index);
     let s = ed(a);
     if ok && s.index != at && from != 0 {
         s.back_push(from);
+        nav_jumped(a);
     }
     ok
 }
@@ -7404,6 +7554,7 @@ fn closed_record(a: &mut App) {
 fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
+    nav_note_here(a);
     files_drop(a); // (the picture pick goes with its notebook)
     let s = ed(a);
     pb_reset(s);
@@ -7595,6 +7746,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     arrive_readonly(a);
     first_open_tip(a);
     ask::ask_on_open(a); // fork: Ask
+    nav_jumped(a);
 }
 
 // The owner who updated from the build before is told once, as the first notebook comes up, what two
@@ -7629,6 +7781,7 @@ pub fn editor_open_notebook_at(a: &mut App, id: &str, page_id: u32, added: bool)
     if let Some(i) = s.nb.page_ids.iter().position(|&p| p == page_id) {
         if i as i32 != s.index {
             go_to_page(a, i as i32);
+            nav_note_here(a);
         }
     }
     if !added {
@@ -11656,10 +11809,12 @@ fn pages_result(a: &mut App, r: PvResult) {
             let to = ed(a).pv.target;
             let s = ed(a);
             let (from, at) = (s.open_pid(), s.index);
+            nav_note_here(a);
             pages_hide(a, to);
             let s = ed(a);
             if s.index != at && from != 0 {
                 s.back_push(from);
+                nav_jumped(a);
             }
         }
         PvResult::GoTo => {
@@ -12266,7 +12421,7 @@ fn bar_rebuild(a: &mut App) {
     let s = ed(a);
     let Some(page) = s.open_page() else { return };
     let old = s.lb.rect;
-    let (hint, label, back_to, back_graph) = (s.lb.header_hint, s.lb.back_label, s.lb.back_to, s.lb.back_graph);
+    let (hint, label, back_to, back_graph, forward_to) = (s.lb.header_hint, s.lb.back_label, s.lb.back_to, s.lb.back_graph, s.lb.forward_to);
     let mut lb = LinkBar::default();
     linkbar_build(&mut lb, &s.nb, &s.nav, page, s.index, dpi);
     let docs = doclinks_targets(&s.dl, page, s.open_pid());
@@ -12275,6 +12430,7 @@ fn bar_rebuild(a: &mut App) {
     lb.back_label = label;
     lb.back_to = back_to;
     lb.back_graph = back_graph;
+    lb.forward_to = forward_to;
     lb.screen = s.lb.screen; // (the pager stays where it was: a row the owner was at stays in view)
     let from = bar_from_rows(s);
     linkbar_set_from(&mut lb, from, backlinks_generation());
@@ -13546,11 +13702,16 @@ fn bar_show(a: &mut App, count_open: bool) {
     linkbar_set_docs(&mut lb, &s.nb, &docs, dpi, false);
     lb.header_hint = shown < HINT_BAR_MASK;
     lb.back_label = s.index + 1;
-    if let Some((_, label)) = s.back_top() {
-        lb.back_to.set_cut(&label);
-    } else if let Some(b)=s.notebook_back.last() {
-        if let Some(label)=nav_target_label(&nav_notebook_target(b.id.as_str(),b.pid).unwrap_or_default()) {
+    if let Some(here) = here_place(s) {
+        let back_p = s.navh.get_or_insert_with(crate::navhistory::nav_history_load).peek(crate::navhistory::Dir::Back, &here).cloned();
+        let fwd_p = s.navh.as_ref().and_then(|h| h.peek(crate::navhistory::Dir::Forward, &here)).cloned();
+        if let Some(label) = back_p.as_ref().and_then(|p| nav_place_label(&s.nb, &s.nav, p)) {
             lb.back_to.set_cut(&label);
+        } else if s.from_graph {
+            lb.back_graph = true; // ("Back to Graph": the Library's, which opened this notebook)
+        }
+        if let Some(label) = fwd_p.as_ref().and_then(|p| nav_place_label(&s.nb, &s.nav, p)) {
+            lb.forward_to.set_cut(&label);
         }
     } else if s.from_graph {
         lb.back_graph = true; // ("Back to Graph": the Library's, which opened this notebook)
@@ -13625,6 +13786,7 @@ fn bar_commit(a: &mut App) {
         return;
     }
     let pk = s.peek;
+    nav_note_here(a);
     if !save_page(a) {
         bar_cancel(a);
         return;
@@ -13647,7 +13809,11 @@ fn bar_commit(a: &mut App) {
     if s.hist[e].page.is_none() {
         // (the page was lost somewhere: read it again, as go_to_page does)
         bar_drop(s);
-        go_to_page_pushing(a, pk.index);
+        if pk.from_back {
+            nav_go(a, crate::navhistory::Dir::Back);
+        } else {
+            go_to_page_pushing(a, pk.index);
+        }
         return;
     }
     live_reset();
@@ -13687,6 +13853,15 @@ fn bar_commit(a: &mut App) {
     view_reset(a);
     compose_all(a, RefreshMode::Full);
     arrive_readonly(a);
+    if pk.from_back {
+        if let Some(i) = pk.nav_target {
+            let h = navh_mut(ed(a));
+            h.move_to(i);
+            crate::navhistory::nav_history_save(h);
+        }
+    } else if from != 0 {
+        nav_jumped(a);
+    }
 }
 
 // ---- the peek's canvases ----
@@ -13822,8 +13997,7 @@ fn peek_page(a: &mut App, t: i32, selected: i32, from_back: bool) {
     s.cache_tick = s.cache_tick.wrapping_add(1);
     s.ccache[slot].used = s.cache_tick;
     let count = s.peek.count + 1;
-    s.peek = Peek { active: true, index: t, pid, slot, count, from_back ,
-    };
+    s.peek = Peek { active: true, index: t, pid, slot, count, from_back, nav_target: None };
     s.lb.selected = selected;
     let area = Rect { x: 0, y: 0, w: aw, h: s.lb.rect.y ,
     };
@@ -13847,11 +14021,36 @@ fn bar_back(a: &mut App) {
         compose(a, area);
         compose(a, bar);
         app_invalidate(a, rect_union(area, bar), RefreshMode::Ui);
-    } else if let Some((t, _)) = s.back_top() {
-        peek_page(a, t, -1, true);
-    } else if !s.notebook_back.is_empty() {
-        return_to_notebook(a);
-    } else if s.from_graph {
+        return;
+    }
+    let from_graph = s.from_graph;
+    let cur_nb = s.nb.id;
+    let target = here_place(s).and_then(|here| {
+        let nb = &s.nb;
+        let h = s.navh.get_or_insert_with(crate::navhistory::nav_history_load);
+        h.note_here(here.clone());
+        let exists = |p: &crate::navhistory::Place| nav_place_exists(nb, p);
+        let found = h.target(crate::navhistory::Dir::Back, &here, &exists);
+        match found {
+            Some(i) => h.place(i).cloned().map(|p| (i, p)),
+            None => {
+                crate::navhistory::nav_history_save(h);
+                None
+            }
+        }
+    });
+    if let Some((i, p)) = target {
+        if p.nb == cur_nb.as_str() {
+            if let Some(idx) = ed_ref(a).nb.page_ids.iter().position(|&pid| pid == p.pid) {
+                peek_page(a, idx as i32, -1, true);
+                if ed_ref(a).peek.active && ed_ref(a).peek.from_back {
+                    ed(a).peek.nav_target = Some(i);
+                }
+            }
+        } else {
+            nav_go(a, crate::navhistory::Dir::Back);
+        }
+    } else if from_graph {
         back_to_graph(a);
     }
 }
@@ -13944,6 +14143,7 @@ fn bar_result(a: &mut App, r: LbResult, d: Rect) {
         }
         LbResult::Commit => bar_commit(a),
         LbResult::Back => bar_back(a),
+        LbResult::Forward => { nav_go(a, crate::navhistory::Dir::Forward); }
         LbResult::GoTo => {
             // Find acts on the page that shows: stay on it, then the sheet (the go-to-page action's, which
             // takes a page number or a name).
@@ -14821,32 +15021,9 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
     } else if action == SHORTCUT_NAME_PAGE {
         pages_name(a);
     } else if action == SHORTCUT_GO_BACK {
-        ed(a).back_prune();
-        ed(a).back_trim();
-        if ed_ref(a).back.is_empty() && !ed_ref(a).notebook_back.is_empty() {
-            return return_to_notebook(a);
-        }
-        if ed_ref(a).back.is_empty() && ed_ref(a).from_graph {
-            return back_to_graph(a);
-        }
-        // Back to the page the last link, Find or Pages view left: the newest on the list that is still
-        // in the notebook and is not the page on show, which is not pushed again.
-        let s = ed(a);
-        s.back_prune();
-        s.back_trim();
-        match s.back.pop() {
-            Some(pid) => {
-                let at = (0..s.nb.npages()).find(|&i| s.nb.page_ids[i as usize] == pid);
-                if let Some(i) = at {
-                    go_to_page(a, i);
-                }
-            }
-            None => {
-                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): Back to the page
-                // before was asked with no page to go back to.
-                app_toast(a, tr("Nothing to go back to."), 2000);
-            }
-        }
+        return nav_go(a, crate::navhistory::Dir::Back);
+    } else if action == SHORTCUT_GO_FORWARD {
+        return nav_go(a, crate::navhistory::Dir::Forward);
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -18695,6 +18872,44 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
             Some(b) => csnprintf!(out, cap, "%d %s", s.notebook_back.len() as i32, b.id.as_str()),
             None => csnprintf!(out, cap, "%s", "0"),
         };
+    } else if key == "nav_history" {
+        // Back/Forward reading history (fork): "<len> <cursor> <nb-id> <page-num-or-0>", or "0" when empty.
+        let loaded;
+        let h = match s.navh.as_ref() {
+            Some(h) => h,
+            None => {
+                loaded = crate::navhistory::nav_history_load();
+                &loaded
+            }
+        };
+        match h.current() {
+            Some(cur) => {
+                let pnum = if s.open && cur.nb == s.nb.id.as_str() {
+                    s.nb.page_ids.iter().position(|&p| p == cur.pid).map_or(0, |i| i as i32 + 1)
+                } else {
+                    let mut nb = NotebookInfo::default();
+                    if store_load_info(&cur.nb, &mut nb) == 0 {
+                        nb.page_ids.iter().position(|&p| p == cur.pid).map_or(0, |i| i as i32 + 1)
+                    } else {
+                        0
+                    }
+                };
+                csnprintf!(out, cap, "%d %d %s %d", h.len() as i32, h.cursor() as i32, cur.nb.as_str(), pnum);
+            }
+            None => {
+                csnprintf!(out, cap, "%s", "0");
+            }
+        };
+    } else if key == "bar_back" {
+        // Links bar Back chip label as shown ("Back to ...", "Back to Graph", or "‹ Page N" while peeking), "" when none or closed (fork).
+        let peek = if s.peek.active { s.peek.index + 1 } else { 0 };
+        let v = if s.lb.open { linkbar_back_text(&s.lb, peek) } else { String::new() };
+        csnprintf!(out, cap, "%s", &v);
+    } else if key == "bar_forward" {
+        // Links bar Forward chip label as shown ("Forward to ..."), "" when none, peeking, or closed (fork).
+        let peek = if s.peek.active { s.peek.index + 1 } else { 0 };
+        let v = if s.lb.open { linkbar_forward_text(&s.lb, peek) } else { String::new() };
+        csnprintf!(out, cap, "%s", &v);
     } else if key == "page_size" {
         // The open page's own size: its notebook's, whatever the screen (a page that came at the
         // screen's size instead would show here).
@@ -20746,7 +20961,7 @@ mod tests {
         page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect { x: 0, y: 0, w: s.pgw, h: s.pgh }, dpi);
         s.ccache[0] = CacheEntry { pid: 2, w: s.pgw, h: s.pgh, pic_gen: bgimage_generation(), canvas: peeked, rows_done: s.pgh, from_hist: true, ..Default::default() };
         s.lb.open = true;
-        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
         s.picture_missing = true;
         bar_commit(&mut a);
         let s = ed(&mut a);
@@ -23742,7 +23957,7 @@ mod tests {
             page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
             scatter_ink(&mut peeked, 3000, 7);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             let whole = Rect::new(0, 0, 2480, 1860);
             compose(&mut a, whole);
             let shown = a.screen.px.clone();
@@ -23784,7 +23999,7 @@ mod tests {
             let w = peeked.stride as usize;
             peeked.px[rows_done as usize * w..].fill(255);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             compose(&mut a, whole);
             let shown = a.screen.px.clone();
             let s = ed_ref(&a);
@@ -23870,7 +24085,7 @@ mod tests {
         let other_ink = peeked.clone();
         assert!(solid_marks(&mut peeked, &paper, 1860) > 20_000);
         s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
         compose(&mut a, whole);
         assert!(a.screen.px == ruled(&a, &ed_ref(&a).ccache[0].canvas, false), "the bar at Smooth");
         let without = ruled(&a, &other_ink, false);
@@ -23906,7 +24121,7 @@ mod tests {
             let other_ink = peeked.clone();
             assert!(solid_marks(&mut peeked, &paper2, 1860) > 20_000);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             let (zoom, ox, oy) = peek_view(2480, 1860, 1860, 2480, true);
             assert_eq!(zoom, 0.75);
             let sampled = |a: &App, pc: &Canvas| {
@@ -26801,6 +27016,7 @@ fn follow_target(a:&mut App,target:&str)->bool {
 
 // Both following a link and returning across notebooks must save the current links and validate
 // the requested page before closing the editor that owns the current notebook.
+#[allow(dead_code)] // kept for upstream merges; Go back uses nav_go (fork)
 fn return_to_notebook(a:&mut App)->bool {
     let Some(b)=ed_ref(a).notebook_back.last().cloned() else {return false;};
     let mut stack=ed_ref(a).notebook_back.clone();stack.pop();

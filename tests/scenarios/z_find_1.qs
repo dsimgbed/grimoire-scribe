@@ -92,4 +92,4 @@ tap 1643 2365
 wait 300
 expect editor.find is 0
 expect editor.page is 5
-expect editor.back is 1 1
+expect editor.nav_history has 2 1

@@ -22,11 +22,11 @@ expect editor.back is 0 0
 key 48 0
 expect editor.notebook_id is A
 expect editor.page is 2
-expect editor.notebook_back is 0
-expect editor.back is 1 1
+expect editor.nav_history is 3 1 A 2
 shot 01-back-with-its-list
 key 48 0
 expect editor.notebook_id is A
 expect editor.page is 1
+expect editor.nav_history is 3 0 A 1
 expect editor.back is 0 0
 quit

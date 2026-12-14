@@ -16338,9 +16338,11 @@ mod tests {
         assert_eq!(learn_row_at(GROUP_PAGES, 2).unwrap().act, [SHORTCUT_ZOOM_OUT, SHORTCUT_ZOOM_IN]);
         assert_eq!(learn_row_at(GROUP_PAGES, 7).unwrap().act, [SHORTCUT_LANDSCAPE_FIT, 0]);
         assert_eq!(learn_row_at(GROUP_PAGES, 8).unwrap().act, [SHORTCUT_GESTURE_NEW_PAGE, 0]);
-        assert_eq!(group_row_count(GROUP_INDEX), 7);
+        // (the fork's Go forward follows Go back)
+        assert_eq!(group_row_count(GROUP_INDEX), 8);
         assert_eq!(ACTION_GROUPS[GROUP_INDEX].probe, "index");
-        assert_eq!(learn_row_at(GROUP_INDEX, 6).unwrap().act, [SHORTCUT_LINK_AREAS, 0]);
+        assert_eq!(learn_row_at(GROUP_INDEX, 4).unwrap().act, [crate::actions::SHORTCUT_GO_FORWARD, 0]);
+        assert_eq!(learn_row_at(GROUP_INDEX, 7).unwrap().act, [SHORTCUT_LINK_AREAS, 0]);
         // (Menus: Pixel art's row, issue #406, then Stickers', 2.4)
         assert_eq!(group_row_count(GROUP_MENUS), 11);
         assert_eq!(learn_row_at(GROUP_MENUS, 9).unwrap().act, [SHORTCUT_PIXEL, 0]);
