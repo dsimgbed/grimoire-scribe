@@ -93,6 +93,20 @@ libc = "0.2"
 # build of the unit tests and of the headless runner), where a call in tail position is a real call
 # and takes native stack for every instruction a module runs. The feature adds no crate.
 wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+# The link's pairing key exchange (link.rs): X25519, pure Rust, so it follows the app to armv7. Pinned exactly,
+# as the lock has it: curve25519-dalek 5.1 (under x25519-dalek 3) is under two weeks old until 2026-12-13, and
+# deny.toml names the advisory on the 4.1.3 this brings (its AVX-512 backend, which no build here uses).
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+# The rest of the link's primitives (docs/LINK-PROTOCOL.md, section 12): SHA-256, HMAC-SHA256, HKDF-SHA256,
+# AES-256-GCM and constant-time comparison, each the crate's, none written here. Pinned exactly, at the versions
+# docs/link-protocol/rust-check checks the test vectors with; every crate they bring was published more than two
+# weeks before it came in (block-buffer stays at 0.12.1 and ctutils at 0.4.8 in Cargo.lock for that reason).
+# sha2 and hmac zero their hash states when they go (`zeroize`, through the zeroize crate aes-gcm brings already).
+sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
+hkdf = { version = "=0.13.0", default-features = false }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
+subtle = { version = "=2.6.1", default-features = false }
 # The PDF import (2.1.0-beta.2, DESIGN.md 5): hayro pinned exactly; 0.9.0 is under two weeks old until
 # 2026-11-16 (D12). `png` is already in its tree (same version), used to encode the pages.
 hayro = { version = "=0.8.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }

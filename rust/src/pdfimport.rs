@@ -1123,6 +1123,9 @@ struct Ui {
     /// the last scan (now_ms), and a look due sooner because a file waits to be stable
     last_scan: Option<u32>,
     rescan_at: Option<u32>,
+    /// a PDF the link took waits for its import: the look is taken wherever the Kindle is, not only with
+    /// the Library in front (nobody is at the Kindle to bring it there)
+    link_scan: bool,
     /// a previous run's detached child holds the lock: the notice reads the coarse progress in .marks
     detached: bool,
     detached_read: u32,
@@ -1527,6 +1530,9 @@ pub fn scan_queue(found: &Found, dpi: f32, lock_busy: bool) -> i32 {
     if waiting > 0 || differ > 0 {
         ui(|u| u.rescan_at = Some(now.wrapping_add(WAIT_RESCAN_MS)));
     }
+    // (the link's look is spent: what it queued imports in the background wherever the Kindle is. A PDF not
+    // steady yet, or the lock held elsewhere, keeps the flag, so the look it waits for is taken anywhere too)
+    ui(|u| u.link_scan = waiting > 0 || differ > 0 || skipped_busy > 0);
     if queued != 0 || waiting != 0 || tried_out != 0 || found.skipped != 0 || already_made != 0 || skipped_busy != 0 || no_room != 0 || differ != 0 || not_files != 0 {
         qlog!(
             "import: %d PDF(s) queued; left as they are: %d not yet steady, %d that failed and have not changed since, %d imported already, %d skipped (links or odd names), %d while the lock is held elsewhere, %d waiting for room, %d that differ from their listing, %d no longer files",
@@ -1900,6 +1906,20 @@ pub fn rescan_clear() {
 /// next time the Library is in front, however recently it last looked.
 pub fn rescan_soon() {
     ui(|u| u.rescan_at = Some(now_ms()));
+}
+
+/// A PDF a paired computer sent (the link): the scan is due at once, and taken wherever the Kindle is, because
+/// nobody is at it to bring the Library in front. A Share upload waits for the Library, the owner being there.
+pub fn rescan_now_from_link() {
+    ui(|u| {
+        u.rescan_at = Some(now_ms());
+        u.link_scan = true;
+    });
+}
+
+/// Whether the look import/ is due for was asked for by the link, so the screen does not hold it back.
+pub fn scan_anywhere() -> bool {
+    ui(|u| u.link_scan)
 }
 
 /// The scan is due now: at most every 10 s, or sooner when a file was waiting to be stable.

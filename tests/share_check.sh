@@ -160,10 +160,11 @@ if [ -n "$FOLDER" ]; then
     # grimoire.log goes to public bug reports: the request is logged without the folder's name.
     check "the log leaves the folder's name out" \
         "grep -qF 'httpd: GET /folder/<name>.zip' $B/app.log && ! grep -qF '/folder/$FOLDER' $B/app.log"
-    # However the path is spelled: the same folder with 'folder' percent-encoded.
-    curl -fsS "$URL/%66older/$(python3 -I -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$FOLDER").zip" -o "$B/folder2.zip"
-    check "an encoded folder path is served and logged without its name" \
-        "[ \"\$(unzip -Z1 $B/folder.zip)\" = \"\$(unzip -Z1 $B/folder2.zip)\" ] && [ \$(grep -cF 'httpd: GET /folder/<name>.zip' $B/app.log) -ge 2 ] && ! grep -qF '%66older' $B/app.log"
+    # However the path is spelled: the same folder with 'folder' percent-encoded is logged without its name too,
+    # then refused, as a route's own words spelled with %-escapes are (#415: one spelling of each route is answered).
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/%66older/$(python3 -I -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$FOLDER").zip")
+    check "an encoded folder path is refused ($code) and logged without its name" \
+        "[ $code = 400 ] && [ \$(grep -cF 'httpd: GET /folder/<name>.zip' $B/app.log) -ge 2 ] && ! grep -qF '%66older' $B/app.log && ! grep -qF '/folder/$FOLDER' $B/app.log"
 fi
 # A request in proxy form names an address in its request line: the log never repeats it.
 curl -s -o /dev/null --request-target "http://203.0.113.9:$PORT/api/list.json" "$URL/" || true

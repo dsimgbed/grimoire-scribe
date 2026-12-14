@@ -56,6 +56,7 @@ root/controller.ini                     controller buttons learned in Settings (
 root/shortcuts/<device>.ini             one keyboard's or controller's own shortcuts, with .controller.ini and .off beside it (2.0.0-beta.2; settings.ini)
 root/gestures.ini                       touch, pen-button bindings and recorded finger shapes, over the built-ins (2.0; settings.ini)
 root/live-keys.ini                      the keys a Live view browser sends, the owner edits (2.0; settings.ini)
+root/.link/state                        Link to Napture's record: this Kindle's link id and name and each paired computer with its keys, written by rust/src/link.rs; secret (2.4; settings.ini's `link_on`)
 root/touch-trace                        an empty file the owner makes: asks for touch-trace.txt (2.0)
 root/touch-trace.txt                    the touch trace (docs/KINDLE.md), never exported (2.0)
 root/bluetooth/                         the Bluetooth helper, unpacked by the owner, and its own data (2.0)
@@ -63,16 +64,21 @@ root/.update-failed                     an update KPM could not install: told at
 root/templates/                         pictures the owner copies in to use as paper, and PDFs, a template a page (Templates; Template PDFs, 2.2)
 root/photos/                            photos the owner copies in, each to be a page's paper (2.0; Photos)
 root/fonts/                             font files the owner copies in, for Classic's text (2.1.0-beta.2; Your own fonts)
+root/stickers/<Name>.qpg                selections Save sticker saved, placed again from the Stickers sheet (2.4, issue #403; Stickers)
+root/.default-stickers                  the record that the stickers that come with Grimoire were written into stickers/ (2.4, issue #470; Stickers)
+root/pixel-draft.txt                    the pixel editor's piece, kept between its openings and across restarts (2.4; Pixel art draft)
+root/notes/                             text notes, plain .md files Files' New text note makes (2.4; Text notes)
 root/.font-inuse                        the crash guard of a font of the owner's own (2.1.0-beta.2; Your own fonts)
 root/import/<Name>/                     page pictures to become a notebook at the next start (Imports)
 root/import/.annotate/                  a page KOReader sends to annotate, and its request (Annotated pages)
-root/trash/                             deleted notebooks and pages, moved here, unlinked only by Files' Empty trash (2.3); from 2.2 also files and folders of import/, templates/, photos/ and fonts/, each with its record (The trash)
+root/trash/                             deleted notebooks and pages, moved here, unlinked only by Files' Empty trash (2.3); from 2.2 also files and folders of import/, templates/, photos/ and fonts/ (2.4: and stickers/ and notes/, and of the Kindle's documents/ with a book's sidecar), each with its record (The trash)
 root/trash/.grimoire-emptying/          what Empty trash is removing, out of every listing; gone when it ends (2.3; The trash)
 root/PDFs/                              the PDF mirror (an export, not data)
 root/.cache/pdf/<id>/                   the notebook PDF's page streams, disposable (2.1.0-beta.2)
 root/.cache/files/                      Files' previews of the files its Covers view shows, disposable (2.2; Files' previews)
 root/.cache/packages/                   the worker's pictures of installed apps' icons and of the Package Store's icons and screenshots, disposable (2.3; Packages' pictures)
 root/.cache/trash-emptied               Empty trash's count while it runs, under its request's tag (2.3; The trash)
+root/.cache/release-feed                the last answer of the platform's release feed, taken again for a day, disposable (issue #376; Settings > Updates, rust/src/update.rs)
 ```
 
 `root` is `/mnt/us/grimoire` on the Kindle. A notebook id is the folder's name: letters, digits,
@@ -82,7 +88,7 @@ root/.cache/trash-emptied               Empty trash's count while it runs, under
 From 2.2.0 on Grimoire reads these files only when the entry at the name is a plain file: `settings.ini`,
 `folders.ini`, `sleep.pgm`, a notebook's `notebook.ini`, page files, `erased.txt`, `thumb.pgm`, previews and
 `bg/`, the pictures and folders of `templates/`, `photos/` and `import/`, the import marks and
-`import/.attempts`, an import's work files `links.part`, `names.part` and (2.2) `webs.part`, `clipboard.qpg`, the shortcut files
+`import/.attempts`, an import's work files `links.part`, `names.part` and (2.2) `webs.part`, `clipboard.qpg`, (2.4) `pixel-draft.txt` and `.default-stickers`, the shortcut files
 (`shortcuts.ini`, `controller.ini`, `shortcuts/`, `gestures.ini`, `live-keys.ini`) and the PDF cache's
 records. A link there (to a file, to a folder or to nothing), a folder or anything else reads as a file that
 is not there; for the shortcut files it is a file that is there and does not read, as their section says. A
@@ -92,7 +98,7 @@ the check's verdicts, marks and previews (Your own fonts).
 
 The small text files are read up to a size, and a longer one is not read: `settings.ini`, `notebook.ini`,
 `folders.ini`, `bg/index.ini` and `bg/pages.ini` up to 1 MiB (1,048,576 bytes), an import folder's mark up to
-4 KiB, `import/.attempts` and a notebook's `erased.txt` up to 64 KiB, an import's `links.part` up to 4,194,314
+4 KiB, `import/.attempts` and a notebook's `erased.txt` up to 64 KiB, `pixel-draft.txt` (2.4) up to 32 KiB, `.default-stickers` (2.4) up to 64 bytes, an import's `links.part` up to 4,194,314
 bytes, its `names.part` up to 406,000 and its `webs.part` (2.2) up to 4,194,304 (the most one worker's walk can
 have the first slice write: "Imports: PDFs" below), and a PGM (`thumb.pgm`, `sleep.pgm`, a preview) up to 64,000,064 bytes (its largest picture,
 8000 x 8000, and a header). Page files and pictures have no limit of this kind. A `folders.ini` over its limit
@@ -132,7 +138,7 @@ version has written it, and 4 (Blank) for any other kind. Readers ignore it in v
 | offset | size | field | meaning |
 |---|---|---|---|
 | 0 | 1 | u8 tool | the tool id (see Registry) |
-| 1 | 3 | u8 ext[3] | colour, layer, flags (see Registry); 0 0 0 for an ordinary stroke |
+| 1 | 3 | u8 ext[3] | colour, floor, flags (see Registry); 0 0 0 for an ordinary stroke |
 | 4 | 4 | u32 seed | drives the brush's jitter and grain; erase strokes use bits 24 to 31 |
 | 8 | 52 | f32 params[13] | the tool's settings when the stroke was drawn, in ToolParams order |
 | 60 | 4 | u32 npts | the number of points |
@@ -182,7 +188,10 @@ the bottom of the page.
   screen's width), as the sleep screen does, except a page a little smaller than the screen
   (within 4% on both axes, larger on neither), which it shows at 100%, centred; the Pages view,
   the thumbnails and every export are made at the page's own size. New pages get the notebook's
-  size. A page file of another size than its notebook's (one a version before 1.1 scaled to
+  size. New notebook's Landscape (issue #357) makes a notebook with the device's size turned,
+  `page_w=2480`, `page_h=1860` on an 1860x2480 Scribe: nothing else marks it, and every reader
+  above takes it as it takes any other size (the paper starts at the page's top left as always,
+  so a landscape page has fewer rules, each as long as the page is wide). A page file of another size than its notebook's (one a version before 1.1 scaled to
   another screen, below) has its points scaled back to the notebook's size when it is opened,
   which puts the ink written on the notebook's own screen back on its lines, and is written at
   that size after an edit. Exports scale it back the same way and leave its file as it is.
@@ -240,22 +249,24 @@ brush, blend, texture byte and hash bits; only what it restores toward differs. 
 the paper, so a scoped erase stroke draws exactly what an ordinary one draws.
 
 - **Floor marker.** A tool-3 stroke with exactly one point at (-8192, -8192), pressure 0, tilt 0, t_ms 0,
-  the precise eraser's default parameters, seed 0 (the round tip) and ext[1] = g, the layer it marks.
+  the precise eraser's default parameters, seed 0 (the round tip) and ext[1] = g, the floor it marks (1 to 255;
+  this section called it a layer before 2.4 gave that word to User layers, below).
   It is off every page (pages are at most 1986 x 2648) and inside every reader's -10000..30000 clamp, so
   it draws nothing in any version. A reader recognises one as a tool-3 stroke with one point at
   x <= -5000 and y <= -5000. Scaling a page to another size (Page size) leaves a marker's point where it is.
-- **Floor of layer g:** the canvas as drawn up to, not including, the first marker with ext[1] = g, at its
-  place in the stroke order. A later marker of the same layer is ignored.
-- **Scoped erase stroke:** an erase stroke with ext[1] = g after layer g's first marker restores toward the
-  floor of g instead of the paper. With no marker of g before it, it is an ordinary erase stroke. Since
+- **Floor g:** the canvas as drawn up to, not including, the first marker with ext[1] = g, at its
+  place in the stroke order. A later marker of the same floor is ignored.
+- **Scoped erase stroke:** an erase stroke with ext[1] = g after floor g's first marker restores toward
+  floor g instead of the paper. With no marker of g before it, it is an ordinary erase stroke. Since
   it restores never past its target, a scoped erase stroke never lightens a pixel past its floor.
 - Ink always keeps ext[1] = 0, so deleting ink never moves a floor. Markers are never selected, and the
-  stroke eraser never removes an erase stroke (1.1 on).
-- A writer takes a layer no stroke of the page uses (nor any stroke an undo or redo could bring back).
+  stroke eraser never removes an erase stroke (1.1 on), but for pixel art's white runs, which are content
+  (2.4; Cell strokes).
+- A writer takes a floor no stroke of the page uses (nor any stroke an undo or redo could bring back).
   All 255 in use: the paste or move is refused ("Too many moved groups on this page: paste
   elsewhere.").
 - Each scoped erase stroke names its own floor, so groups pasted inside groups need no table: a group
-  lifted with two floors gets two markers and two layers.
+  lifted with two floors gets two markers and two floor numbers.
 - Scoping is written only when it is needed: when the floor is not the paper under the tiles the group's
   erase strokes draw in (ink lies under the group's erasure at its new place). A group pasted over empty
   paper is written with ordinary erase strokes and no marker, and looks the same in every version from
@@ -274,7 +285,7 @@ What older versions do with a page the lasso wrote (Moving between versions has 
 |---|---|---|---|
 | ink moved, pasted or cut, no erasure carried | ordinary strokes | exact | exact |
 | carried erasure, plain (pasted over empty paper) | erase strokes not drawn (as on every page); kept on a re-save | exact | exact |
-| carried erasure, scoped (layer byte and marker) | not drawn; a re-save zeroes the layer bytes, so back in 2.0.0-beta.2 that erasure is ordinary and also lightens the ink under the group's gaps | drawn flat: the erasure also lightens the ink under its gaps, on their screen only; layer bytes and marker kept byte for byte on a re-save; their compaction leaves the page alone | exact |
+| carried erasure, scoped (floor byte and marker) | not drawn; a re-save zeroes the floor bytes, so back in 2.0.0-beta.2 that erasure is ordinary and also lightens the ink under the group's gaps | drawn flat: the erasure also lightens the ink under its gaps, on their screen only; floor bytes and marker kept byte for byte on a re-save; their compaction leaves the page alone | exact |
 | a floor marker | draws nothing; kept with ext zeroed (then a dead stroke) | draws nothing; kept | draws nothing |
 | a page the lasso never touched | as today | as today | as today |
 | an exact-area lasso's cut (the pieces of a cut stroke) | ordinary strokes | ordinary strokes | ordinary strokes |
@@ -283,6 +294,131 @@ An exact-area lasso writes ordinary strokes: a stroke it cuts becomes its pieces
 tool, parameters, ext and seed, whose points are the stroke's own and new ones stored at the file's
 precision; no header, tool id, chunk or settings key changes, and every version from 1.0.0-beta reads,
 draws and re-saves them.
+
+### User layers (2.4, issue #408)
+
+A page may hold user layers: sheets of ink stacked one over another, each of which can be hidden, named
+and erased on its own. They are written with the floors of Scoped erase strokes above, so every version
+from 1.1 keeps them byte for byte and every version from 2.0.0-beta.2 draws them exactly (hidden layers
+shown). In 2.4 no editor tool makes one yet: this is the format and how it draws.
+
+- **A layer is a run of the stroke order.** Layers are stored bottom-up: each one is the strokes from its
+  marker to the next layer's marker (or the end). The **bottom layer** is the strokes before the first
+  layer marker and has no marker, so a page of one layer is written byte for byte as before 2.4.
+- **Layer marker.** A floor marker (its shape as above, ext[1] = g) with ext[2] bit 4 set. Only the first
+  marker of floor g opens a layer, and only when it has the bit: a later marker of that floor, flagged or
+  not, opens nothing, and a lasso group's marker (bit 4 clear) never opens a layer. No version before 2.4
+  draws by a bit of ext[2] past the low 4 (the tip variant), and a marker draws nothing, so the bit changes
+  nothing they draw (their compaction leaves a page with it alone, Compaction).
+- **A layer's erasure is the floor rule.** The precise eraser in the layer of marker g writes ext[1] = g:
+  it restores toward floor g, the canvas as drawn below that marker, so it takes away only that layer's
+  own ink and shows the layers below, never past them. In the bottom layer it writes ext[1] = 0 (the
+  paper). **White ink is a colour, not an eraser** (the owner, 2026-12-07): it is written unscoped,
+  ext[1] = 0, at its layer's place in the order, so it paints the paper over everything below it, and the
+  layers above it draw over it. Every version from 1.1 draws it the same.
+- **Ink in a layer** goes at the layer's end: before the next layer's marker, or at the page's end in the
+  top layer. Ink keeps ext[1] = 0, as on every page.
+- **Hidden layers.** A hidden layer's strokes are not drawn: on the screen, in previews, kept drawings,
+  the notebook's PDFs, exports and share pages (exports show the visible layers only: the owner,
+  2026-12-07). Its marker's floor is still taken at its place, so a layer above it restores toward what
+  is shown below it. Until the editor's layer controls ship, this version draws hidden layers too, as
+  older versions do (page.rs `LAYERS_HIDE`, off): no stroke of a page is out of sight, however its
+  `layr` chunk came to hide it. The flag is read and written back as it was, and the landing marker is
+  still written.
+- **The cap.** The editor gives a page at most 16 layers (the owner, 2026-12-07); a reader draws any
+  number. Layers are per page: each page has its own. The 255 floors are shared with the lasso's groups:
+  16 layers take 15 of them for their markers, and the landing marker (below) at most one more, so at
+  least 239 stay free for groups. A writer takes a free floor for a layer marker as the lasso does for a
+  group (no stroke of the page uses it, nor any stroke an undo or redo could bring back).
+- **Landing marker.** While the top layer is hidden, a version before 2.4 would add its strokes to that
+  hidden layer (at the page's end), out of sight back in 2.4. So a writer then puts one more layer marker
+  last, with ext[2] bits 4 and 5 set, of the first floor no stroke, no `layr` entry and no undo step uses.
+  A reader leaves out a landing marker that is the last stroke (it is no layer, and is written again
+  while the top layer is still hidden). One with strokes after it (an older version added them) opens
+  their layer, shown, and is an ordinary layer marker from then on (bit 5 cleared at the next write).
+  With every floor taken, none is written. A hidden bottom layer alone takes one too.
+- **Moving the bottom layer** (editor tools to come). The bottom layer has no marker, so moving it up
+  gives it the marker of a free floor g at the page's start and rewrites its precise erasers' ext[1] = 0
+  to g (floor g there is the paper, so they look the same; its white ink stays unscoped), and its `layr`
+  entry moves from floor 0 to g. A layer marker that would come first is dropped, the erase strokes of
+  its floor in its layer become ext[1] = 0 (the floor at the start is the paper), and its entry moves to
+  floor 0 (the empty bottom layer's goes). Either way every pixel is drawn as before.
+- **Merging a layer down** clears its marker's bits 4 and 5: the marker is then a group's, its erasure
+  restores toward the same floor, and the page draws the same. Its entry is left out at the next write.
+
+**`layr`**, a safe chunk (lowercase: every version from 1.1.0-beta.1 carries it unread, Chunks), holds
+what a layer has besides its strokes. It is keyed by floor number only (0 = the bottom layer), never by a
+stroke's index, a place on the page or the page's size, so it stays true whatever an older version does
+to the strokes, the paper or the size. Version 1:
+
+| size | field |
+|---|---|
+| 1 | u8 version: 1 |
+| 1 | u8 page flags: bit 0 reserved for issue #405 (text hidden); every bit kept as read |
+| 1 | u8 n: the entries that follow |
+| per entry: 1 | u8 floor: the layer's marker's ext[1], 0 for the bottom layer |
+| 1 | u8 flags: bit 0 = hidden; the other bits reserved and kept as read |
+| 1 | u8 opacity: 255 = opaque, the only value 2.4 writes. How another value draws is fixed below (Opacity: the owner wants it, 2026-12-07); 2.4 keeps it as read and draws the layer opaque |
+| 1 | u8 len: at most 48 |
+| len | the layer's name, UTF-8; none = unnamed |
+
+- **Written only when needed:** the chunk is written when a layer is hidden or named (or an entry has a
+  reserved flag or opacity, or the page flags are not 0), and removed when nothing is left. It is written
+  in place of the page's first `layr` chunk (or after the other chunks), which keep their places; a
+  second `layr` chunk is carried as it was and not read.
+- **Entries that say nothing true:** an entry whose floor opens no layer on the page (its marker gone, or
+  a group's) is ignored, and left out at the next write unless an undo or redo step holds that layer's
+  marker. A second entry of the same floor is ignored (the first wins) and left out. So a page an older
+  version cleared, or whose layer it deleted, keeps a chunk that 2.4 tidies at its next save.
+- **A chunk this version cannot read** (another version, or bytes that do not read as version 1: cut
+  short, a name longer than 48 bytes or not UTF-8, bytes after the last entry) is kept byte for byte in
+  its place. The page opens writable, its layers drawn, shown and unnamed; hiding, showing, naming and
+  moving the bottom layer are refused on it (they would change keys this version cannot read), and no
+  landing marker is written (owner to confirm, docs/BACKLOG.md).
+
+**Opacity** is fixed here before any version writes a value other than 255, so that every version that draws it
+draws the same pixels (`layer_opacity_blend` in `rust/src/page.rs`; 2.4 does not draw it yet). A shown layer of
+opacity a is drawn as its strokes draw it, over its floor F (the canvas at its marker, its hidden layers left out;
+for the bottom layer, the paper), giving A. Then each pixel at page position (x, y) becomes
+
+    out = (F * (16 - k) + A * k + 8) / 16, rounded down
+
+where k, from 0 to 16, is a * 16 / 255 rounded down, plus one when (a * 16 mod 255) * 128 > (2 * B + 1) * 255, with
+B the entry at row y mod 8, column x mod 8 of this ordered dither (the Shader's, issue #400, so a page has one screen):
+
+|   | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 0 | 32 | 8 | 40 | 2 | 34 | 10 | 42 |
+| 1 | 48 | 16 | 56 | 24 | 50 | 18 | 58 | 26 |
+| 2 | 12 | 44 | 4 | 36 | 14 | 46 | 6 | 38 |
+| 3 | 60 | 28 | 52 | 20 | 62 | 30 | 54 | 22 |
+| 4 | 3 | 35 | 11 | 43 | 1 | 33 | 9 | 41 |
+| 5 | 51 | 19 | 59 | 27 | 49 | 17 | 57 | 25 |
+| 6 | 15 | 47 | 7 | 39 | 13 | 45 | 5 | 37 |
+| 7 | 63 | 31 | 55 | 23 | 61 | 29 | 53 | 21 |
+
+So the layer goes k sixteenths of the way from its floor to what its strokes drew: one of 17 levels, the one below
+the opacity or the one above, in proportion, by a screen fixed to the page. A pixel the layer leaves as it was
+(A = F) stays as it was, so a layer still changes only the pixels its strokes reach, and drawing a page again in tiles
+or pieces stays exact; opacity 255 is the layer as drawn and 0 none of it. The layers above draw over the result.
+A rule that changed pixels the layer does not reach (quantising every pixel), or a dither that moved with the view,
+would break both. A version before the one
+that draws it draws every layer opaque.
+
+What older versions do with a page of user layers (tests/test_layers.rs draws it with frozen copies of the
+renderer before floors and of 2.3's; tests/test_format.rs runs it through 1.0.0-beta's frozen reader and
+writer):
+
+| a page of user layers | 1.0.0-beta, rc.1 | 1.1.0-beta.1 to 2.0.0-beta.1, and the C tree | 2.0.0-beta.2 to 2.3 |
+|---|---|---|---|
+| one layer, nothing hidden or named | as today | as today | as today |
+| each layer's ink | drawn, hidden layers too | drawn, hidden layers too | drawn exactly, hidden layers too |
+| a layer's erasure (scoped to its floor) | not drawn (as every erase stroke); a re-save zeroes ext, so back in 2.4 it is ordinary and also lightens the layers below | drawn flat: it also lightens the lower layers' ink under it, on their screen only; bytes kept | exact |
+| white ink (unscoped) | not drawn (as every erase stroke) | exact | exact |
+| layer markers, the landing marker | draw nothing; kept with ext zeroed (then dead strokes) | draw nothing; kept byte for byte | draw nothing; kept byte for byte |
+| `layr` | ignored; dropped on a re-save, so back in 2.4 every layer is shown and unnamed | carried unread, byte for byte | carried unread, byte for byte |
+| strokes they add | at the page's end; a re-save zeroes ext, so back in 2.4 the page is one layer | at the page's end: in the top layer, or after the landing marker while it is hidden, a layer of its own, shown, back in 2.4. Their eraser and white ink write unscoped erase strokes, which back in 2.4 restore the paper through every layer below them | the same; ink their lasso moves goes to the page's end too, and its groups take floors no stroke uses, never a layer's |
+| compaction | none | leaves the page alone (ext bytes, a chunk) | leaves the page alone (floors) |
 
 ### Compaction
 
@@ -314,6 +450,9 @@ zip, a `grimoire-pull` copy or an older version.
 - A page with floors (Scoped erase strokes, 2.0.0-beta.2) has ext[1] != 0, so every version, 2.0.0-beta.2
   included for now, leaves it as it is (teaching compaction floors is in docs/BACKLOG.md). A move or cut
   lists the source page when the original erase strokes stay behind there.
+- A page of user layers (User layers, 2.4) has floors, so it is left as it is too. Were it judged, it would
+  be judged with every layer drawn, hidden ones too (`page_droppable` draws them all), so the ink of a
+  hidden layer is never taken for erased.
 - A page that is done goes off the list: compacted, with nothing to leave out, missing (there is
   no ink in it), or no longer in the notebook. A page compaction cannot judge stays listed, for a
   later pass or for the version that can: one that does not read, one of another size than its
@@ -393,7 +532,9 @@ No version before 1.1 writes a tool 3 stroke (their eraser removes whole strokes
 its meaning in 1.1 changed no existing page: an erase stroke, white ink or a precise eraser that
 restores the paper (see Erase strokes).
 
-**Seed.** For tools 0 to 9 except 3, the seed feeds the brush (per-dab jitter, charcoal dust). For
+**Seed.** For tools 0 to 9 except 3, the seed feeds the brush (per-dab jitter, charcoal dust), and
+since 2.4, with Gray ink at Dots, all 32 bits of it pick which of seven ordered dithers the stroke's
+dots take (DESIGN.md, Gray ink): the pieces of a cut stroke, which keep its seed, keep its dots. For
 an erase stroke (tool 3), bits 24 to 31 hold its texture: the drawing tool whose texture it uses,
 plus 1 (0 = a round tip), and a version that draws erase strokes hashes only the low 24 bits
 (see Erase strokes). 1.0.0-beta keeps the seed byte for byte and never reads it for tool 3.
@@ -401,13 +542,14 @@ plus 1 (0 = a round tip), and a version that draws erase strokes hashes only the
 **ext[3]** (the three spare bytes of the stroke record). 1.0.0-beta writes 0 0 0 on a re-save, and
 from 1.0.0-beta.2 on a version reads, keeps and writes them back. Since 2.0.0-beta.5 a version
 reads ext[2]'s low 4 bits, the tip variant. Since 2.0.0-beta.2 a version reads ext[1] on erase strokes
-(the layer, below and Scoped erase strokes); nothing else in them is interpreted yet.
+(the floor, below and Scoped erase strokes). Since 2.4 a version reads ext[2]'s bits 4 and 5 on floor markers
+(User layers); nothing else in them is interpreted yet.
 
 | byte | meaning | 0 means |
 |---|---|---|
 | ext[0] | colour: an index into one append-only palette (never reordered) | the tool's own gray |
-| ext[1] | layer. On an erase stroke: 0 = the page (it restores toward the paper); 1 to 255 = scoped to that layer's floor (2.0.0-beta.2, Scoped erase strokes). On ink: always 0; other values reserved | the base layer |
-| ext[2] | bits 0 to 3: the tip variant (below); bits 4 to 7: flags, every bit's meaning reserved | the tool's first tip; nothing |
+| ext[1] | floor. On an erase stroke: 0 = the page (it restores toward the paper); 1 to 255 = scoped to that floor (2.0.0-beta.2, Scoped erase strokes; since 2.4 also a user layer's eraser, User layers). On a floor marker: the floor it marks. On ink: always 0; other values reserved | the paper (no floor) |
+| ext[2] | bits 0 to 3: the tip variant (below); bits 4 to 7: flags. On a floor marker (2.4, User layers): bit 4 = it opens a user layer (a layer marker), bit 5 with bit 4 = the landing marker; bits 6 and 7 reserved. On any other stroke every flag bit's meaning is reserved | the tool's first tip; nothing (on a marker: a lasso group's floor) |
 
 **Tip variants.** A tool's tip, the shape of its dabs, changes only by a new variant, which strokes
 drawn with it record. A page already written keeps its look in every later version, and tool ids
@@ -419,7 +561,52 @@ does not know with the tip it gives that tool's new strokes.
 |---|---|---|---|
 | any | 0 | the tool's first tip, as every version drew it before variants | |
 | highlighter (4) | 1 | a fixed vertical broad edge | 1.2.0 to 2.0.0-beta.4 drew every highlighter stroke with it, old ones too; recorded on strokes since 2.0.0-beta.5, which draws variant 0 round again |
+| highlighter (4) | 2 | a fixed horizontal broad edge: variant 1 turned a quarter (2.4) | a turned lasso selection's (Turned strokes, below) |
+| fountain pen (5) | 1 | the italic nib at 130 degrees: variant 0's, at 40, turned a quarter (2.4) | a turned lasso selection's (Turned strokes, below) |
+| fountain pen (5) | 2 | the italic nib at 140 degrees: variant 0's mirrored (2.4) | the same |
+| fountain pen (5) | 3 | the italic nib at 50 degrees: variant 0's mirrored and turned a quarter (2.4) | the same |
+| calligraphy pen (9) | 1 | the broad edge whose pen, held upright, leans toward the bottom left, so that the edge rises to the right at 45 degrees (variant 0's leans toward the bottom right) (2.4) | the same |
 | fineliner (6) | 1 | variant 0's round tip: a stroke of the Ink pen, pressure-led ink (2.3.0-beta.2) | how a page file holds the Ink pen, which has no tool id of its own (tool ids stay 0 to 9). Its look is the fineliner's and its widths come from the stroke's own parameters, so every version draws it as 2.3 does: a version that does not know the variant draws the fineliner's current tip, the same round one, and 1.0.0-beta's re-save (0 0 0 in the ext bytes) leaves a fineliner stroke that draws the same. Read as the Ink pen since 2.3.0-beta.2 (its stroke in memory is the Ink pen's, tip 0), and written back as this variant |
+| fineliner (6) | 2 | variant 0's round tip: a stroke of the Ink pen with its real-ink tip (2.4) | as variant 1, how a page file holds the Ink pen's strokes since 2.4: read as the Ink pen (its stroke in memory has its own variant 1), and written back as this variant. A version that does not know it draws the fineliner's current tip, the same round one, as it draws variant 1 |
+| marker (7) | 1 | real ink: variant 0's solid black line, pooling a little where the pen rests or slows (2.4) | the tip 2.4 gives new marker strokes. 2.4's test builds drew it otherwise (a stippled gray body pooling to near black, then a dark core with a soft edge); its strokes draw as the solid line since (the owner's rulings of 2026-12-08: "Reuse the 2.4 type", and the solid line picked). A version that does not know it draws the marker's current tip, variant 0: the same line without the pool |
+| marker (7) | 2 | a stroke of the Spray (2.4) | how a page file holds the Spray, which has no tool id of its own (tool ids stay 0 to 9). Read as the Spray since 2.4 (its stroke in memory is the Spray's, tip 0), and written back as this variant. A version that does not know it draws the stroke as a marker stroke, with the marker's current tip, and 1.0.0-beta's re-save (0 0 0 in the ext bytes) leaves a marker stroke |
+| marker (7) | 3 to 6 | a stroke of the Spray in its Mist, Splatter, Rings or Flecks pattern (2.4, #389) | the Spray's patterns, as variant 2 is its Blots: read as the Spray since 2.4 (its stroke in memory is the Spray's, tip 1 to 4, the pattern), and written back as this variant. Each pattern's look is fixed, as every variant's. A version that does not know them draws the stroke as a marker stroke, with the marker's current tip |
+| highlighter (4) | 3 | a stroke of the Shader, the highlighter's second tip on the screens (2.4, #400) | how a page file holds the Shader, which has no tool id of its own (tool ids stay 0 to 9). Read as the Shader since 2.4 (its stroke in memory is the Shader's, tip 0), and written back as this variant. Its look is fixed, as every variant's: a soft round wash that darkens what lies under it by a share (so black stays black), passes of different strokes building up and a stroke never darkening itself where it goes over itself (DESIGN.md, Brush model). No version before 2.4 wrote it (highlighter strokes record 0, 1 or, since 2.4, 2). A version that does not know it draws the stroke as a highlighter stroke, with the highlighter's current tip, and leaves its page out of compaction, as data it reads past; 1.0.0-beta's re-save (0 0 0 in the ext bytes) leaves a highlighter stroke. White ink with the Shader draws the highlighter's white (an erase stroke with the highlighter's texture and tip): no erase stroke records this variant |
+| ballpoint (2) | 1 | cells: the whole cells of the page's one grid that the stroke walks, each filled with the panel's gray of the stroke's darkness, darker only (2.4) | pixel art's stored form (Cell strokes, below). White ink of the ballpoint's texture with this variant paints its cells white (255), over the paper's lines and pictures too, where other white ink gives the paper back. A version that does not know the variant draws such white ink as white bars with round ends that give the paper back, so the paper's lines show through them there |
+
+**Turned strokes** (2.4, issue #375). A lasso selection turned a quarter or flipped is put down as strokes of the
+same tools, whose points are the old ones turned (their coordinates swapped and negated about the page's origin,
+then moved back by whole pixels), so it draws as the selection turned. What a point stores that has a direction
+turns with it: its tilt, the pen's lean as a vector in the page's frame (tilt_x and tilt_y swapped and negated as
+x and y are, which a page file's hundredths keep exactly). A tip with a direction takes the variant that draws it
+turned: the fountain pen's italic nib (variants 0 to 3: the four angles the eight turns and flips of a square make
+of 40 degrees, a variant's bit 0 saying the axes were swapped and bit 1 that it was mirrored), the calligraphy pen's
+upright lean (variants 0 and 1: a quarter turn or a flip takes either to the other; a lean the pen's tilt gives is
+the points' own, and turns with them), and the highlighter's fixed edge (variants 1 and 2: a quarter turn lays one
+as the other). White ink takes its texture's. No pen draws variants 2 and 3 of the highlighter or the fountain
+pen's and calligraphy pen's 1 to 3: new strokes stay at variant 0 (the highlighter at 1). A version that does not
+know them (2.3 and before) draws such a stroke with that tool's current tip, the nib as it was before the turn
+(its points, widths and darkness are right; only the nib's angle is not), and leaves its page out of compaction,
+as data it reads past; 1.0.0-beta's re-save writes 0. The page format, its version and the tool ids do not change.
+Since the two draw such a page otherwise, the renderer's fingerprint has a stroke of every tip variant on its
+sample page of ink from 2.4 on (Disposable page previews): 2.4's fingerprint is another than 2.3's, so neither
+takes the Pages previews, Library cards and kept drawings the other drew, and each draws them again once, at the
+update and after a move back (Moving between versions).
+
+**Mirrored strokes** (2.4, issue #401). With Symmetry on (settings.ini `symmetry`) a stroke of ink or white ink is
+kept with one copy for each mirror of its mode, appended right after it in the page's stroke order: ordinary strokes
+of the same tool, feel, ext bits and white-ink texture, each its stroke turned as a flipped lasso selection is (Turned
+strokes: the points, their tilts negated across the mirror and the tip's mirrored variant) and moved back across the
+page by its whole width or height, so a point at x lands at width - x and pixel column i on column width - 1 - i, on
+any page size, a landscape notebook's too. Each copy has a seed of its own made from the stroke's (an erase stroke's
+copies keep its texture byte), moved off every seed the page's strokes and links hold as a new stroke's is. Nothing
+in the file marks them: a stroke and its copies are as many strokes, and every version reads, draws and erases them
+as such (variants 2 and 3 of the fountain pen's nib and 1 of the calligraphy pen's lean as Turned strokes says).
+One exception lasts: an exact-area lasso of 2.0.0-beta.2 to 2.3.1 that cuts a turned calligraphy stroke (variant 1, at the
+pen's defaults) starts each piece after the first with a point leaning to the nib the stroke had there as that
+version draws it (variant 0's, unturned), and the piece keeps variant 1. Back in 2.4 such a piece starts with the
+unturned edge and comes round to the turned one along its first millimetres (over about 12 mm for a pen held
+upright, whose two nibs are opposite). The points are that version's, so 2.4 draws them as they are.
 
 On the fineliner's id (6), ext[2]'s low 4 bits say which pen: 0 the fineliner, 1 the Ink pen; any other value is read
 as a fineliner stroke drawn with variant 0's tip, its byte kept as written (and the page left out of compaction, as
@@ -427,6 +614,36 @@ data this version reads past). Bits 4 to 7 are kept as they are either way. No v
 nonzero ext[2] on a fineliner stroke: 1.0.0-beta writes 0 0 0, versions from 1.0.0-beta.2 keep the ext bytes as they
 read them, and from 2.0.0-beta.5 (#5) a new stroke records the tip it is drawn with, 0 for every tool but the
 highlighter. So variant 1 on that id is always an Ink pen stroke, and nothing else has been written there.
+
+**Cell strokes** (2.4, issue #406). Pixel art is kept as ordinary strokes: the ballpoint's (tool 2) with tip variant 1.
+A cell stroke fills whole cells of one grid, the same for every cell stroke of a page and wherever the stroke is:
+cells of side n x 0.625 mm, n from 1 to 19, laid from the page's origin (cell i spans i x pitch to (i + 1) x pitch,
+pitch = n x 0.625 mm in page pixels at the panel's 300 dpi, kept fractional). A pixel is in the cell its centre is
+in: column x is in cell floor((x + 0.5) / pitch), and the same for rows. The stroke records n as its width
+(size_min_mm = size_max_mm = n x 0.625; a reader takes n as size_max_mm / 0.625 rounded, 1 to 19) and its gray as its
+darkness (opacity_min = opacity_max = level / 15, level 1 to 15, read back as opacity_max x 15 rounded). Its points
+are the centres of its first and last cells, pressure 1 (one point for a single cell), and it fills the cells a walk
+from the first point's cell to the last point's passes, one cell a step (both axes rounded half up), so a run along a
+row fills every cell between. Each pixel of those cells becomes the darker of itself and 255 - 17 x level, the panel's
+16 grays. White ink with the variant (erase strokes, tool 3, of the ballpoint's texture: seed bits 24 to 31 = 3) sets
+each pixel of its cells to 255, solid white whatever the paper (its lines, a template's picture) and whatever ink is
+under it; other white ink gives the paper back.
+
+A piece is written so that every painted cell covers what lies under it (the owner's rulings of 2026-12-07). First a
+white base: one white cell stroke (opacity 1, ext[1] = 0: the page, not scoped to a layer, so it covers the layers
+below) for each run of painted cells in a row, whatever their values. Then the grays: one cell stroke for each run of
+same-gray cells in a row, exact over the white. A white cell is the base alone. An empty cell writes nothing, so
+whatever is under it shows. A row of w cells writes at most w + 1 strokes (a base and a gray a cell, two grays by
+turns): a piece of 64 x 64 cells at most 4,160 and one of 128 x 128 at most 16,512, within the clipboard's 20,000. The
+page format, its version and the tool ids do not change.
+
+Ink edges at Solid leaves a cell stroke's gray as it is: it is never a solid pen's stroke. A white run is content,
+not an eraser: the lasso selects it as it selects ink (never carried as erasing with other ink), the stroke eraser
+takes it as it takes ink, and compaction keeps it and the ink it covers. The exact-area lasso takes a cell stroke whole (never cuts it), Apply pen changes its gray alone (the darkest gray of the pen applied,
+1 to 15; white cells stay white), and a resize steps its cells' side in whole steps of 0.625 mm, so its cells stay
+cells of the page's grid (docs/DESIGN.md, Pixel art). Its bounding box (the stroke record's) is the union of the cells
+it fills. Drawing it takes a fill of each cell its walk passes, which the drawing-work bound of a sticker counts cell
+for cell (Stickers): a piece of 128 x 128 at the largest cells takes about a third of the budget.
 
 **Paper values** (u32). The top four bits name the namespace.
 
@@ -469,6 +686,7 @@ the value and writes it back (version 2).
 | tag | kind | meaning | since |
 |---|---|---|---|
 | `CLIP` | critical | the clipboard's source and its carried links; only in `root/clipboard.qpg`, never in a notebook's page | 2.0.0-beta.2 |
+| `layr` | safe | user layers' eyes, names and opacity, keyed by floor (User layers) | 2.4 |
 
 ### Frozen invariants
 
@@ -485,6 +703,8 @@ the value and writes it back (version 2).
 - How an erase stroke draws (Erase strokes: the texture byte, the hash bits, the blend), from 1.1
   on: a page with erase strokes must look the same in every later version, as any page does.
 - From 2.0.0-beta.2: the floor rule and the floor marker's shape (Scoped erase strokes and floor markers).
+- From 2.4: which marker opens a user layer, the landing marker's meaning and `layr` version 1's layout
+  (User layers).
 - A page with no new data is written byte for byte as 1.0.0-beta writes it.
 - The limits of `settings.ini` and `notebook.ini` given in their own sections below.
 
@@ -526,9 +746,9 @@ never takes the number of a page file that is already there. Every recovery is l
 
 ## Image papers (1.1 on)
 
-An image paper is a picture as a page's paper: a template the owner copied in, or a page of a
-document they imported as pictures. Its paper value (Registry) names the picture by an id of 24
-bits, and a role:
+An image paper is a picture as a page's paper: a template the owner copied in, a page of a
+document they imported as pictures, or the layout of a Kindle notebook's page (2.4.0-beta.1, a
+template). Its paper value (Registry) names the picture by an id of 24 bits, and a role:
 
 - **0, a template.** A page added after a page on it (the editor's next-page button, or a next-page
   key or controller button, at the end of the notebook, the page left when every page is deleted)
@@ -584,6 +804,10 @@ that one is taken by another key (0 is never given):
 - for a photo (2.0), a key of the same inputs as a template's but of another kind (its own seed):
   a photo is turned upright before it is fitted, so the same file used as a template and as a
   photo makes two pictures.
+- for a Kindle notebook's layout (2.4.0-beta.1), the key of the picture as stored, as for a page
+  picture of an import: the import draws it from the notebook's own drawing of the layout (KINDLE.md,
+  Kindle notebooks), 8-bit gray of the page's size, and two layouts that draw the same picture are
+  one file. Its pages are on it with role 0, a template.
 
 `index.ini` is `# ...`, then one `<pic>=<key, 16 hex digits>` line per picture. The keys are
 Grimoire's own; other writers can leave their pictures out of it. It is read up to 1 MiB (2.2.0 on): a
@@ -780,6 +1004,20 @@ with two it is left alone until the file changes (another key). A file that does
 afresh. It is read only when the entry at its name is a plain file of at most 1 KiB: a link there is not
 followed, a FIFO is not waited on, and anything else there is no guard file. Deleting it only forgets the
 strikes.
+
+### Text notes: `root/notes/` (2.4, issue #405)
+
+Plain text, UTF-8, one file a note: what the note screen shows is the file as it is, its markdown (headings,
+lists, tasks, `**bold**`) styled on screen and never rewritten. Files' New text note makes the folder when it is
+not there, and in it an empty `Note YYYY-MM-DD.md` (the date of the day it was made; ` 2` to ` 99` before `.md`
+when that name is taken), never over anything; a new note left empty is removed as it is left. Grimoire reads any
+`.md` or `.txt` file Files lists as a note (Grimoire's other folders' text files excepted, their `README.txt`
+among them), at most 256 KiB (262,144 bytes; a longer file is not opened), and writes one back only inside its
+folders for the user's files (`notes`, `import`, `templates`, `photos`, `fonts`): the Kindle's own folders, and a
+file that is not UTF-8, are read only. A note is written atomically (`<file>.tmp`, fsync, rename) a moment after
+typing stops and whenever the screen is left; a file read with CR LF line breaks is written back with CR LF. No
+other file goes with a note: nothing else in `notes/` is Grimoire's, and an older version leaves the folder alone
+(Files lists its files as other files).
 
 ### Imports: `root/import/<Name>/`
 
@@ -1573,7 +1811,7 @@ critical on purpose.
 
 - A version-1 page file: w and h the size of the page the group came from, paper 4 (Blank), its strokes
   the group in page order at that page's coordinates (selected ink, with entirely erased ink left out, and
-  the erase strokes that took parts of it away), floors encoded as on a page with layers numbered from 1
+  the erase strokes that took parts of it away), floors encoded as on a page with floors numbered from 1
   in the group (Scoped erase strokes; every carried erase stroke is scoped there, the first floor at the
   group's start).
 - After the strokes, exactly one critical chunk `CLIP`: a format byte (1); the source notebook's id (u8
@@ -1594,6 +1832,113 @@ critical on purpose.
   `index` is left out (it cannot name another notebook's Index). Pasted in the notebook it came from,
   every link is kept exactly, `index` included. A paste that would pass 64 links on the page or 4000 in the notebook, or carries
   links while links.ini cannot be written, is refused whole.
+
+### Stickers: `root/stickers/` (2.4, issue #403)
+
+Selections saved with Select mode's Save sticker (the selection's bar, its second row), to be placed on a page again
+from the tool picker's Stickers. One file a sticker, `<Name>.qpg`, written once, atomically (`.tmp`, fsync, rename),
+and never written again by Grimoire; the folder is made at the first save, or when the stickers that come with
+Grimoire are written (below). The Stickers sheet is where the library
+is kept (the owner, 2026-12-07): its Edit renames a sticker (the file renamed in place, its bytes untouched) and moves
+stickers to the trash, through the storage layer Files writes with, so Files' Trash restores them (The trash).
+`stickers/` is one of Grimoire's folders for the user's files (as `templates/`, `photos/` and `fonts/`), so Files with
+All files, its Show chip's other choice, renames and deletes them too; its default Show leaves them out. A sticker is
+ordinary ink once placed: nothing on a page says it came from one.
+
+- The clipboard's layout (The clipboard): a version-1 page file whose w and h are the size of the selection's ink
+  box (the box of its ink strokes and of pixel art's white runs (Cell strokes), cut to the page: not its other erase
+  strokes, its floor markers or its link areas),
+  paper 4 (Blank); its strokes the selection as Copy lifts it (the selected ink still visible, the erase strokes
+  that took parts of it away, floors encoded as on a page), every point moved by the same whole pixels so that the
+  ink box's top left corner is 0, 0 (floor markers stay where they are, off the page, as a lasso move leaves them).
+  Then exactly one critical chunk `CLIP`, format 1, with an empty source id, source page id 0, the box 0, 0, w, h
+  and no links: the selection's links are not carried (the owner, on #403), and the toast says "without its links"
+  when it had some. A reader takes none whatever the chunk names: its link text is passed over unread and its source
+  id and page are not used, so placing a sticker never adds a link. Its box must be 0, 0, w, h and meet the box of
+  its ink strokes and pixel art's white runs, or the sticker does not read. (So a piece whose edge is white cells is
+  placed centred on all of its cells, and a piece of white cells alone is a sticker too.)
+- A sticker may hold any stroke a page may hold, ink of any pen, white ink, erase strokes scoped to their floors: a
+  reader assumes no more of it than of the clipboard. Pixel art (issue #406) will save into the same folder. At most
+  16 floor markers (of layers 1 to 255; a lasso group has one a floor, a few at most; a user layer's marker, ext[2]
+  bit 4, is one of them): with more it does not read. Nor does one holding a landing marker (bits 4 and 5), which
+  only a page's writer puts last: a sticker's strokes are read as written, the landing marker not taken out.
+- Its name is its file's name without `.qpg`. Save sticker asks for it (2.4), offering "Sticker N", N the
+  lowest free from 1, or for pixel art "Pixel art N" (the words in the language in use), which a name typed replaces;
+  nothing typed saves under the name offered. A name is cleaned: characters that draw as nothing or turn text (format characters,
+  direction marks, invisible fillers, joiners, selectors: as from a PDF's name sent from the Share page) go and a
+  line or paragraph separator becomes a space, which is also how a name is shown (its tile, Rename's keyboard); then
+  for FAT, `\ / : * ? " < > |` and control characters become `-`, dots and white space at either end go, at most 96
+  bytes; a name taken, without regard to case, gets " 2" up to " 99".
+  Rename on the sheet takes Files' rules for a name instead of cleaning it (a character FAT refuses, a dot or a space
+  at either end, past 96 bytes: refused, saying why), and refuses a name another sticker has without regard to case
+  ("That name is taken."); a change of case alone goes through. The extension keeps the case it had.
+- The library is the folder's plain files (a link is not followed) whose UTF-8 names end in `.qpg` in any case and
+  are not names Files' zones refuse (a dot-name, one ending in a dot or a space, `*.sdr`), newest first by their
+  modification time (a rename keeps it), then by name, at most 500 (the owner, 2026-12-07): Save sticker refuses a
+  501st ("Stickers full (500). Delete some first."). A sticker is at most 4 MiB (4,194,304 bytes) and 20,000 strokes
+  (the clipboard's); a larger selection is "Too large for a sticker.", and a larger file does not read. Nor does a
+  sticker whose drawing would take more work than 2,000,000,000 (page.rs `strokes_work_bound`, read from its points
+  before anything is drawn: each stroke's path over its brush's dab spacing, a dab counted as the square of its
+  largest radius and 32 more; real ink's still dabs, one for every 12 ms its points' times stand, each gap counted
+  as at most 250 ms; a Spray stroke's blots instead, what its time and way owe at the most, at most 400 a point, each
+  at its pattern's largest reach; a cell stroke each cell its walk fills, counted as a dab of half the cell's side;
+  about twice the heaviest page of handwriting measured): its tile is crossed out, a tap
+  on it says "Too large for a sticker.", and it is not placed.
+- The stickers that come with Grimoire (2.4, issue #470): five pixel art pieces the maintainer drew, `Apple.qpg`,
+  `Eye.qpg`, `Flower Pot.qpg`, `Fountain Pen.qpg` and `Guitar.qpg` (those names in every language; kept in the source
+  as `assets/stickers/` and built into the app), are written into the folder the first time a version that has them
+  starts on a data root, in that order, each as Save sticker writes one, and are stickers like any other from then on.
+  Each belongs to a set, the version that first gave it: these five are set 1. Unless 16 MB stays free on the storage
+  after them, none is written and no record, and the next start looks again. One whose name the folder already has,
+  without regard to case (any entry: a folder at the name takes it too), is left out: the entry there is left as it
+  is, and no " 2" is made. Once the library holds 500, the rest are left out. Then `root/.default-stickers` records
+  that they were given: one line, the number of the highest set given, `1` for 2.4 (a plain file of at most 64 bytes
+  holding a number; anything else is no record, as 0). A start writes only those of a set higher than the record's
+  number, so a sticker deleted or renamed stays as the user left it: a later version that gives more puts them in set
+  2 or higher, writes only those, and records its number, and a set-1 sticker the user deleted does not come back. A
+  start at which one could not be written (the storage full) writes no record, and the next start writes what is
+  missing; a failure never stops the start. Older versions leave the record alone.
+- Placed from the Stickers sheet, a sticker goes on the open page by the paste's path (scaled down only to fit a
+  smaller page, on the layer a paste lands on), centred in the view, selected, one undo step. A read-only page
+  refuses the sheet and the placement. Save sticker is no edit: no undo step, and it works on a read-only page.
+
+Across versions (what 2.4 does with a sticker a later version writes; a later version keeps to these so that 2.4
+reads what it can and refuses the rest whole, never placing less than was saved):
+
+- A stroke of a tool 2.4 does not know: the page reader leaves it out, so the page holds fewer strokes than its
+  header counts. Such a sticker is refused whole, "Couldn't place: this sticker uses a pen this version doesn't
+  have.", and its tile is crossed out; placed without that ink it would be another picture.
+- A tip variant 2.4 does not know (Tip variants): placed as it is, drawn with the tool's current tip and its byte
+  kept, as on a page.
+- A safe-to-copy chunk after `CLIP` (its tag's first letter lowercase): passed over. A critical chunk there, a
+  `CLIP` of another format, or a page version above 2: the sticker does not read ("Couldn't read sticker.", its tile
+  crossed out).
+- The page's paper is never placed (a sticker's is Blank); a paper kind 2.4 does not know changes nothing.
+
+### Pixel art draft: `root/pixel-draft.txt` (2.4)
+
+The pixel editor's piece (rust/src/pixelart.rs), so that nothing it holds is lost: the editor opens on it every
+time, Place and Save sticker leave it as it is, and only the editor's Clear (an undo step while the editor is up)
+empties it. One file for the store, not one a notebook. Written atomically (`.tmp`, fsync, rename) whenever the
+piece changed and the editor closes for any reason (Close, Back, Place, or put away as the notebook closes),
+when Grimoire saves everything (quitting, the power button, sleep, leaving the editor's screen; a gesture under way
+counts as painted), and 2 s after a change while the editor is up with no contact down. Read at the editor's first
+opening after a start. The undo steps are not kept: after a restart the piece opens with none.
+
+UTF-8 text, lines ended by `\n`:
+
+```
+grimoire pixel draft 1
+W H
+<H lines of W characters, the top row first>
+```
+
+- `W` and `H`: the grid's width and height in cells, 8 to 128 each, in decimal, one space apart.
+- A cell is one character: `.` empty, `1` to `9` and `a` to `f` the grays 1 to 15 (15 black), `w` white.
+- A reader takes the file only as all of this: another first line (a later version's `draft 2`), a size out of range,
+  a row of another length, another character, rows missing or more than `H`, or a file over 32 KiB (the largest is
+  16,543 bytes) or not a plain file, and the editor opens on an empty 32 x 32 grid, as with no file; its next write
+  replaces it.
 
 ## `widgets.ini` (2.2, issue #200)
 
@@ -1792,15 +2137,17 @@ owner's to copy back or delete. Older versions ignore it.
 
 | key | value |
 |---|---|
-| `current_tool` | the tool the pen draws with: a tool id, 0 to 9, or 10, the Ink pen (2.3.0-beta.2: a tool of the settings and the picker, whose strokes a page file holds as the fineliner's variant 1, Tip variants). 10 is the default since 2.3.0-beta.2 (0, the pencil, before). Older versions read 10 as 9, the calligraphy pen, and write the 10 back until the tool changes |
+| `current_tool` | the tool the pen draws with: a tool id, 0 to 9, or 10, the Ink pen (2.3.0-beta.2: a tool of the settings and the picker, whose strokes a page file holds as the fineliner's variant 1, Tip variants), or 11, the Spray (2.4: the same, its strokes the marker's variant 2), or 12, the Shader (2.4: the same, its strokes the highlighter's variant 3; the screens offer it as the highlighter's second tip: a file that names 4 or 12 here, as `draw_tool` or as a pin opens with that tip, `highlighter_tip` below). 10 is the default since 2.3.0-beta.2 (0, the pencil, before). Older versions read 10 as 9, the calligraphy pen, and write the 10 back until the tool changes; 2.3 reads 11 and 12 as 10, the Ink pen, and the versions before it as 9, writing the 11 or 12 back the same way |
 | `draw_tool` | the drawing tool the toolbar's tool button shows: as `current_tool` |
 | `panel_x`, `panel_y` | the floating panel's top-left, screen pixels (-1 = the default place) |
 | `panel_collapsed` | 0 or 1 |
 | `side_button` | holding the pen's button: 0 nothing, 1 eraser, 2 highlighter (ink, even with `white`), 3 white ink with the pen's drawing tool (with the eraser picked, the pen a tap on the eraser goes back to: `before_eraser`; since 1.1). Numeric and append-only: a new behaviour takes the next number (1.0.0-beta clamps the value to 0..2: it reads 3 as 2, the highlighter, and saves 2) |
-| `eraser_mode` | the eraser (its button, the pen's eraser end, `side_button` 1): 0 takes whole strokes away (never an erase stroke: that would bring back the ink it covers), 1 is the precise eraser, which draws erase strokes with the round tip (Erase strokes) and the eraser's settings, its widths divided by the zoom (at least 0.10 mm) so that it keeps its size on the screen. Numeric and append-only (since 1.1; 1.0.0-beta drops it and its eraser takes whole strokes away) |
+| `eraser_mode` | the eraser (its button, the pen's eraser end, `side_button` 1): 0 takes whole strokes away (never an erase stroke: that would bring back the ink it covers), 1 is the precise eraser, which draws erase strokes with the round tip (Erase strokes) and the eraser's settings, its widths divided by the zoom (at least 0.10 mm) so that it keeps its size on the screen, 2 (Area, since 2.4) draws a loop and erases what it encloses at the lift, as the exact-area lasso's Delete does, one undo step (no new page data: what it leaves is what that Delete leaves). Numeric and append-only (since 1.1; 1.0.0-beta drops it and its eraser takes whole strokes away; 1.1 to 2.3 read 2 as 1, the precise eraser, and write the 2 back until the eraser's mode changes there) |
 | `white` | 0 or 1: the drawing tools draw white ink, erase strokes with each tool's own settings and texture (since 1.1; 1.0.0-beta drops it) |
-| `panel_tools` | the pens pinned to the editor's panel under its tool button, in pin order: their names as `<tool>.<param>` has them (below), comma-separated, e.g. `highlighter,inkpen`; empty for none, spaces around a name allowed. A reader keeps the drawing tools it has, each once, in the order given, at most 4: a name it does not have (a later version's pen), `eraser` (the eraser has its own button) and a repeat are left out, and the line is written back as it was until the pins change (below). The pen in use (`current_tool`) always has a button: one that is neither `draw_tool` nor pinned (its pin dropped) becomes `draw_tool` as a notebook opens. Since 1.1; 1.0.0-beta drops it on its next save (it has no pins) |
-| `before_eraser` | the pen in use when the eraser was last picked on the panel: a tool id, 0 to 10 but the eraser's 3, or -1 for none (the default; any other value is read as -1 and written back as it was, below). A tap on the eraser in use goes back to it while it is on the panel (`draw_tool`, or pinned), else to `draw_tool`; while the eraser is in use the pen's button draws white (`side_button` 3) with that pen too. The pen's eraser end and its button never set it. Since 1.1; 1.0.0-beta drops it on its next save (its eraser goes back to `draw_tool`) |
+| `panel_tools` | the pens pinned to the editor's panel under its tool button, in pin order: their names as `<tool>.<param>` has them (below), comma-separated, e.g. `highlighter,inkpen`; empty for none, spaces around a name allowed. A reader keeps the drawing tools it has, each once, in the order given, at most 4: a name it does not have (a later version's pen), `eraser` (the eraser has its own button) and a repeat are left out, and the line is written back as it was until the pins change (below). The pen in use (`current_tool`) always has a button: one that is neither `draw_tool` nor pinned (its pin dropped) becomes `draw_tool` as a notebook opens. Since 1.1; 1.0.0-beta drops it on its next save (it has no pins). From 2.4 the pinned saved pens (`panel_saved_pens`, below) take the toolbar's places these leave: the two lists together hold at most 3, the tools' first |
+| `saved_pen.<n>.<field>` | a saved pen (2.4, #397): a pen kept under a name in the tool picker's Saved pens, to pick again or pin. `<n>` is its number, 1 to 999 in plain digits with no leading zero (a line with any other, `saved_pen.01.name` or `saved_pen.x.name`, is a line this version does not know, kept as it is), fixed for the pen's life and never reused while a line has it; the pens are listed in the order their numbers first come in the file. `<field>` is `name` (the name as typed, one line, at most 47 bytes, cut at a character's start), `tool` (a drawing tool's name as `<tool>.<param>` has them, never `eraser`; `shader`, the Highlighter's Shader tip, since 2.4's #400 too), `tip` (the tool's tip variant when it was saved, 0 to 15: for the Spray its pattern, `spray_pattern`'s when it was saved, which a pick applies; recorded only for the others, as this version has no other tip choice), `white` (0 or 1: white ink) or one of the 13 parameter names, written `%.4f` as the tool's own. A missing field is the tool's default (the name empty: the pen shows its tool's name; the tip the tool's current one). Saved only for a pen that exists: a file without saved pens gains no line. A pen whose `tool` this version does not have (a later version's pen, none at all), and the pens past the 12 it keeps, are kept unread: all their lines go back as they were and their numbers are never given to a new pen. A field it does not know is written back as it was, after the pen's own lines, and goes with the pen when it is deleted. A parameter or `tip` past its range is used as the nearest value, and a `white` other than 0 or 1 as on; either is written back as it was until the pen changes (the kept values, at the top of this file). Picking a saved pen writes its 13 fields into the tool's own `<tool>.<param>` lines, `white` into `white`, and its tool into `current_tool`, and into `draw_tool` unless the saved pen or its tool is pinned; a saved `shader` or `highlighter` first makes it `highlighter_tip`, with every place that names the Highlighter (`highlighter_tip`, above), and a saved `spray` writes its `tip` into `spray_pattern` (a tip past the five patterns changes nothing): no key says which saved pen is in use (it is the one whose fields the tool's own still equal, within 0.00005, a Spray's pattern too). Older versions carry every `saved_pen.` line as one they do not know (their keys start with no tool's name) |
+| `panel_saved_pens` | the saved pens pinned to the editor's panel (2.4, #397), under the pinned tools, in pin order: their numbers, comma-separated, e.g. `3,1`; no line for none (the default). A reader keeps the numbers of saved pens it keeps, each once, into the places `panel_tools` leaves of the 3: a number of no kept pen (a pen kept unread, one deleted by hand, a later version's) and a repeat are left out, and the line is written back as it was until the pins change. Older versions carry it as a line they do not know |
+| `before_eraser` | the pen in use when the eraser was last picked on the panel: a tool id, 0 to 12 but the eraser's 3 (11, the Spray, and 12, the Shader, since 2.4), or -1 for none (the default; any other value is read as -1 and written back as it was, below). A tap on the eraser in use goes back to it while it is on the panel (`draw_tool`, or pinned), else to `draw_tool`; while the eraser is in use the pen's button draws white (`side_button` 3) with that pen too. The pen's eraser end and its button never set it. Since 1.1; 1.0.0-beta drops it on its next save (its eraser goes back to `draw_tool`) |
 | `mirror_pdf` | 0 or 1: write `PDFs/<folder>/<name>.pdf` when a notebook closes |
 | `follow_rotation` | 0 or 1 |
 | `invert` | 0 or 1: white on black |
@@ -1816,7 +2163,7 @@ owner's to copy back or delete. Older versions ignore it.
 | `status_size` | its size, 0 small, 1 medium, 2 large (the Display sheet's row), 0 (small) by default since 2.3 (#329; 1, medium, from 2.0.0-rc.12 to 2.2, 0 before), and clamped to 0..2. A file saved with a `settings_version` of 1 to 4 that holds 1 reads as 0 once (`settings_version`). Since 2.0.0-beta.5, as `status_on` |
 | `gestures` | 0 or 1: touch patterns and one-finger gestures, on by default; off, the touch recognizer does not dispatch these actions. Pinch and pan remain available when pinch zoom is enabled. Since 2.0.0-beta.5; older versions keep the line as one they do not know |
 | `landscape_fit` | 0 or 1: sideways, the editor shows the whole page (the page is as wide as the screen is tall, so it rests at the height of the screen), on by default; off, the page's width fills the screen as it does upright. Since 2.0.0-beta.5, as `gestures` |
-| `hints` | 0 to 2147483647: a bitmask of the one-time tips already shown (bit 0 the first-open tip, 1 the first-link tip (from 2.0.0-beta.6), 3 and 4 a counter 0 to 3 of the Links bar's header hints, 7 the finger-shape reject tip, 9 (from 2.1) the quick sizes tip, set when Pen feel first opens from the toolbar or the sizes card is first used; bits 2 (the link areas tip), 5 (the first smart shape), 6 (the pan hint) and 8 (the sideways hint) were tips 2.0.0-beta.2 left out: no longer written, a file may still have them set; the other bits are for later versions). The quick sizes card writes no other key: a chosen size is the tool's own `size_min_mm` and `size_max_mm`), 0 by default. Since 2.0.0-beta.5, as `gestures` |
+| `hints` | 0 to 2147483647: a bitmask of the one-time tips already shown (bit 0 the first-open tip, 1 the first-link tip (from 2.0.0-beta.6), 3 and 4 a counter 0 to 3 of the Links bar's header hints, 7 the finger-shape reject tip, 9 (from 2.1) the quick sizes tip, set when Pen feel first opens from the toolbar or the sizes card is first used, 10 (from 2.4) the saved pens tip, set when the first pen is saved; bits 2 (the link areas tip), 5 (the first smart shape), 6 (the pan hint) and 8 (the sideways hint) were tips 2.0.0-beta.2 left out: no longer written, a file may still have them set; the other bits are for later versions). The quick sizes card writes no other key: a chosen size is the tool's own `size_min_mm` and `size_max_mm`), 0 by default. Since 2.0.0-beta.5, as `gestures` |
 | `link_areas` | 0 or 1: dotted boxes over the page show where a finger tap follows a link (the Links bar's Areas button), off by default. Since 2.0.0-beta.5, as `gestures` |
 | `status_corner` | the corner of the notebook page the clock and battery sits in (and where its tap zone is): 0 top left, the default, 1 top right, 2 bottom right, 3 bottom left (clockwise from the top left); clamped to 0..3. The Display sheet's row and the `status-corner` shortcut step it. Written after `link_areas`. Since 2.0.0-beta.5, as `gestures` |
 | `clock_12h` | 0 or 1: the clock and battery corner's time on the 12-hour clock (`Nov 14, 10:13 PM`) instead of the 24-hour one (`Nov 14, 22:13`), off by default; the Display sheet's "Display time as 12 hour" row. Written after `status_corner`. Since 2.1.0-beta.2; older versions keep the line as one they do not know |
@@ -1836,17 +2183,22 @@ owner's to copy back or delete. Older versions ignore it.
 | `home` | the home folder, where the main menu opens at each start (2.2, issue #160): `notebooks/<folder>`, a Library folder by its path (`notebooks/School/2026`), or `files/<path>`, a folder of the Kindle's storage by its path from the storage root (`files/documents/Planners`); absent, empty or `notebooks`, the Library's top (the default, not written). Read strictly: UTF-8, under 608 bytes, no control character, no absolute path, no empty, `.` or `..` part, never the storage root; a Library folder is looked up by name in the Library's list, a storage folder reached only by Files' walk (no link followed, no refused place, not the trash). A value that is not one of these, or names a folder that is gone or refused, is not used: the Library's top with the toast "Home folder not found.", and the line is taken out at once (unlike `files_sort`'s, it is not written back; a folder that could not be read for another reason keeps it). Written after `home_sort`. Since 2.2, as `files_card` |
 | `pdf_gamma` | darker lines in imported PDFs (2.2, issue #173; Settings > System's Darker lines in imported PDFs row): `1.5` (Medium) or `2.0` (Strong), the gamma a PDF queued from then on draws its gray pages at (Imports: PDFs); absent, or `1.0`, Off (the default, not written). Read exactly as written: any other value is Off and is written back as it was until the setting changes. Written after `home`. Since 2.2; older versions keep the line as one they do not know |
 | `recent_apps` | the apps in the order they were used, most recently used first (2.3): the built-ins `files`, `share`, `settings` and `store` and each installed app package as `pkg:<id>`, comma-separated (`files,share,settings,store` by default). Opening an app from its tile or another of its entrances (Settings from the home's gear) moves it to the front; the file is saved only when that order changes. A word this build does not have, or a repeat, is left out, and a built-in the line does not name follows in the default order. The home's app row and the Apps page take only the `pkg:` tokens from it: Files, the Package Store and Share stand first, always, then the installed apps in the line's order, then the ones it does not name, by name (#319); the built-in names are still written as before, so a build that ordered them reads the line as it did. Written after `pdf_gamma`. Since 2.3; older versions keep the line as one they do not know |
-| `ink_edges` | Ink edges (2.3, #320; Settings > Pen's Ink edges row): `solid`, the solid pens (the ballpoint, fineliner, Ink pen, fountain pen, marker and calligraphy pen in a black or dark gray ink) drawn on the screen in pure black with hard edges (DESIGN.md, Brush model), the default since #329, also when the line is absent (not written); `smooth`, Smooth, soft gray edges as every version before 2.3 draws. Exports draw with Smooth whatever it says. Read exactly as written: any other value is Smooth and is written back as it was until the setting changes. Written after `recent_apps`. Since 2.3; older versions keep the line as one they do not know and draw every stroke as Smooth does |
+| `ink_edges` | Ink edges (2.3, #320; Settings > Pen's Ink edges row): `solid`, the solid pens (the ballpoint, fineliner, Ink pen, fountain pen, marker and calligraphy pen in a black or dark gray ink; never the Spray, whose grays are its dots, nor the Shader, whose gray is its wash) drawn on the screen in pure black with hard edges (DESIGN.md, Brush model), the default since #329, also when the line is absent (not written); `smooth`, Smooth, soft gray edges as every version before 2.3 draws. Exports draw with Smooth whatever it says. Read exactly as written: any other value is Smooth and is written back as it was until the setting changes. Written after `recent_apps`. Since 2.3; older versions keep the line as one they do not know and draw every stroke as Smooth does |
+| `gray_ink` | Gray ink (2.4, #418; Settings > Pen's Gray ink row, after Ink edges): `dots`, every stroke Ink edges does not draw Solid shown on the screen as black dots fixed to the page, with no second redraw (DESIGN.md, Brush model, Gray ink), the default, also when the line is absent (not written), so a fresh install and an update from 2.3 both start at Dots; `smooth`, every stroke in soft grays as 2.3 draws. Left as Smooth draws them whatever it says: ink feel (the Ink pen's wet tip, the fineliner's variant 2 in page files, and the Spray, the marker's variants 2 to 6), pixel art's cells (the ballpoint's variant 1), a colour of a palette and erase strokes; a solid pen follows Ink edges alone (the marker's real-ink tip, its variant 1, among them since the owner's rulings of 2026-12-08). Exports draw with Smooth whatever it says. Read exactly as written: any other value is Smooth and is written back as it was until the setting changes. Written after `ink_edges`. Since 2.4; older versions keep the line as one they do not know and draw every stroke as Smooth does |
+| `spray_pattern` | the Spray's pattern for new strokes (2.4, #389; the Spray's sizes card, its second row): `mist`, the default, also when the line is absent (not written), `blots`, `splatter`, `rings` or `flecks`. Read exactly as written: any other value is Mist and is written back as it was until the pattern changes. Written after `gray_ink`. Strokes keep the pattern they were drawn with (Tip variants) |
+| `symmetry` | Symmetry (2.4, issue #401; the `symmetry` action and the tool picker's Symmetry row): `1` Left-right (each ink stroke written again mirrored about the page's vertical centre line), `2` Top-bottom (about its horizontal one), `3` Four ways (both, and the two together: three copies); absent, or `0`, off (the default, not written). One mode for every notebook. Clamped to 0..3: a larger value (a later version's mode) is used as four ways, a smaller one as off, and written back as it was until the mode changes. Written after `ink_edges`. The copies are ordinary strokes in the page file (Mirrored strokes, above), so a version without the setting reads every page as it is. Since 2.4; older versions keep the line as one they do not know (carried after their own keys) and draw no copies of new strokes |
+| `highlighter_tip` | the highlighter's tip (2.4, #400; the highlighter's sizes card, its second row): `edge`, the highlighter's own, the default, also when the line is absent (not written), or `shader`, the Shader (tool id 12, its own `shader.` lines). The picker's Highlighter, key 9, next and previous tool, a highlighter pin and `side_button` 2 draw with the tip it names. The pen in use, `draw_tool`, `before_eraser` and the pins name the tip in use as well (4 or 12, `highlighter` or `shader`), and win over this line at a load: the first of `current_tool`, `draw_tool` and the pins, in that order, that names 4 or 12 sets the tip, and every other place that names one of the two is made to name it (a pin of each: one, in the first's place). Read exactly as written: any other value is `edge` and is written back as it was until the tip changes. Written after `symmetry`. Strokes keep the tool they were drawn with: the Shader's are the highlighter's variant 3 in page files (Tip variants). Since 2.4; older versions keep the line as one they do not know |
 | `status_mode` | Retired status-strip preference. New saves write 1 (corner). Legacy 0 becomes the small enabled top-left corner, 2 becomes an off corner (`status_on` 0, which in a file with a `settings_version` of 1 to 4 then reads as 1 once, as `settings_version` says). There is no reserved strip or mode selector. `status-mode` is a compatibility alias for the corner toggle. |
 | `shortcuts_enabled` | 0 or 1: keyboard and controller shortcuts, off by default (`shortcuts.ini`, below). Since 2.0.0-beta.1; 1.1.0-beta.1 and 1.1.0-beta.2 keep the line and have no shortcuts, 1.0.0-beta drops it on its next save |
+| `link_on` | 0 or 1: Link to Napture (2.4; Settings > General's Link to Napture row), off by default and written only when on: while it is on and the Kindle is awake, the share server stays up for computers paired through Napture, without the Share screen. Pairing and the paired computers are not here but in `root/.link/state`, which holds the link's keys: no file to share. Turning the link off keeps the computers paired; Settings > Paired computers forgets them (with the link on or off). Earlier versions carry the unknown key |
 | `controller` | 0 or 1: start the Bluetooth helper with Grimoire (Settings > Pair > Bluetooth controller, Settings > Controller before 2.0.0-beta.2; docs/SHORTCUTS.md), off by default; it only starts while shortcuts are on too. Since 2.0.0-beta.5; versions before keep the line (from 1.0.0-beta.2 on) or drop it (1.0.0-beta), and start nothing |
 | `updates` | `stable` (releases only) or `preview` (betas too): which of Grimoire's feeds Settings > Updates checks (docs/KPM.md, Updating). Absent: by the running version (a beta or RC: preview). Since 2.0.0-beta.5; versions before keep or drop it as above |
-| `settings_version` | 6: which default-changing upgrades have run (2: the pencil and mechanical pencil defaults; 3: the ballpoint's smoothing, since 2.0.0-beta.4; 4: the pens' widths moved onto the pen-width series, since 2.1.0; 5: the status bar small, and shown in notebooks once, since 2.3; 6: since 2.3.0-beta.2, no upgrade of its own; the fineliner's move below runs at every load). Each moves a value still at its old default, in files from before its version. The fineliner (6), which no picker, action or key offers since the Ink pen took its place, moves to the Ink pen (10) as `current_tool`, `draw_tool` and `before_eraser`, and as a pin in `panel_tools` (in its place, or gone where `inkpen` is pinned already), at every load since 2.3.0-beta.2, whatever the `settings_version`: a file at version 6 can name it too, saved by 2.3.0-beta.1 or older after a later version wrote it, or written by hand. Its `fineliner.` lines stay. Version 5 runs in files at versions 1 to 4 only. Version 5 moves `status_size` 1 (medium, the default from 2.0.0-rc.12 to 2.2) to 0 only in a file that has a `settings_version` (1 to 4): every version that wrote `status_size` wrote it too, so a file without one was written by hand and keeps the size it names. In the same files version 5 sets `status_on` to 1 once, whatever it held (#337: 0 there was 2.2's clock and battery corner turned off), after the retired `status_mode` is read, so a notebook shows the status bar on the first start after the update; `status_in_notebooks` stays as it is, a file without a `settings_version` keeps the `status_on` it names, and a file at version 5 keeps what a tap on the bar saves. Version 4 goes by the pair: a tool's `size_min_mm` and `size_max_mm` move to the new default only when BOTH still equal the old default pair (pencil 0.12 and 0.32, charcoal 0.30 and 0.55, ballpoint 0.30 and 0.48, fineliner 0.28, calligraphy pen 1.75, highlighter 5.0, eraser 2.5 and 7.0, each within 0.005); a pair changed in either field stays as it is |
+| `settings_version` | 6: which default-changing upgrades have run (2: the pencil and mechanical pencil defaults; 3: the ballpoint's smoothing, since 2.0.0-beta.4; 4: the pens' widths moved onto the pen-width series, since 2.1.0; 5: the status bar small, and shown in notebooks once, since 2.3; 6: since 2.3.0-beta.2, no upgrade of its own; the fineliner's move below runs at every load). Each moves a value still at its old default, in files from before its version. The fineliner (6), which no picker, action or key offers since the Ink pen took its place, moves to the Ink pen (10) as `current_tool`, `draw_tool` and `before_eraser`, and as a pin in `panel_tools` (in its place, or gone where `inkpen` is pinned already), at every load since 2.3.0-beta.2, whatever the `settings_version`: a file at version 6 can name it too, saved by 2.3.0-beta.1 or older after a later version wrote it, or written by hand. Its `fineliner.` lines stay. The fountain pen (5), which no picker, action or key offers since the Spray took its place (2.4), moves the same way to the calligraphy pen (9), at every load since 2.4, whatever the `settings_version`; its `fountain.` lines stay. Version 5 runs in files at versions 1 to 4 only. Version 5 moves `status_size` 1 (medium, the default from 2.0.0-rc.12 to 2.2) to 0 only in a file that has a `settings_version` (1 to 4): every version that wrote `status_size` wrote it too, so a file without one was written by hand and keeps the size it names. In the same files version 5 sets `status_on` to 1 once, whatever it held (#337: 0 there was 2.2's clock and battery corner turned off), after the retired `status_mode` is read, so a notebook shows the status bar on the first start after the update; `status_in_notebooks` stays as it is, a file without a `settings_version` keeps the `status_on` it names, and a file at version 5 keeps what a tap on the bar saves. Version 4 goes by the pair: a tool's `size_min_mm` and `size_max_mm` move to the new default only when BOTH still equal the old default pair (pencil 0.12 and 0.32, charcoal 0.30 and 0.55, ballpoint 0.30 and 0.48, fineliner 0.28, calligraphy pen 1.75, highlighter 5.0, eraser 2.5 and 7.0, each within 0.005); a pair changed in either field stays as it is |
 | `pen.valid`, `pen.swap`, `pen.ax`, `pen.bx`, `pen.ay`, `pen.by` | pen calibration (0/1, 0/1, then floats) |
 | `pen.panel` | `WxH`: the panel the pen calibration was made on, upright (since 1.1; below) |
 | `touch.valid`, `touch.swap`, `touch.ax`, `touch.bx`, `touch.ay`, `touch.by` | touch calibration |
 | `touch.panel` | `WxH`: the panel the touch calibration was made on (since 1.1) |
-| `<tool>.<param>` | a tool's setting: `<tool>` is `pencil`, `mech`, `ballpoint`, `eraser`, `highlighter`, `fountain`, `fineliner`, `marker`, `charcoal`, `calligraphy` or `inkpen` (2.3.0-beta.2); `<param>` is one of the 13 parameter names above |
+| `<tool>.<param>` | a tool's setting: `<tool>` is `pencil`, `mech`, `ballpoint`, `eraser`, `highlighter`, `fountain`, `fineliner`, `marker`, `charcoal`, `calligraphy`, `inkpen` (2.3.0-beta.2), `spray` (2.4) or `shader` (2.4, #400); `<param>` is one of the 13 parameter names above |
 
 A calibration maps the digitizer's axes (u and v, each 0 to 1, swapped when `swap` is 1) to the
 pixels of the panel it was made on: x = ax * u + bx, y = ay * v + by. From 1.1 on, `panel`
@@ -2213,7 +2565,7 @@ kinds of entry, told apart by the name alone:
 |---|---|---|
 | `<id>-<time>` | a notebook's folder, as it was in `notebooks/` | every version (Library > Delete) |
 | `<id>-p<page id>-<time>` | a page file (`p<page id>.qpg`) | every version (the Pages view's Delete) |
-| `files-<YYYYMMDD-HHMMSS>-<4 hex>/` | a folder holding one file or folder of `import/`, `templates/`, `photos/` or `fonts/` under its own name, and `.grimoire-trash`, its record | 2.2 on (the storage layer, `fsview.rs`) |
+| `files-<YYYYMMDD-HHMMSS>-<4 hex>/` | a folder holding one file or folder of `import/`, `templates/`, `photos/` or `fonts/` (2.4: or `stickers/`, `notes/`, or the Kindle's `documents/`) under its own name, and `.grimoire-trash`, its record; 2.4: a book's sidecar folder beside it (`Name.sdr` with `Name.pdf`), named in the record | 2.2 on (the storage layer, `fsview.rs`) |
 
 `<time>` is unix seconds; `<YYYYMMDD-HHMMSS>` is the local time and `<4 hex>` four lowercase hex digits
 (random), so two in one second have two folders. A page's place in its notebook is kept nowhere, so a page is
@@ -2237,10 +2589,38 @@ with `#` passed over, `from=` and `time=` each exactly once, `from=` a path unde
 return, no key this version does not know). A record that does not read so leaves its item listed and not
 restorable from Grimoire. A path with a line break in it cannot be recorded, so such an item is not trashed.
 
+2.4 (issue #484) adds one key, written only when a book went with its sidecar:
+
+```
+# Grimoire: where this went from, for Restore (docs/FORMAT.md, The trash)
+from=documents/Books/Dune.pdf
+time=1763200000
+with=Dune.sdr
+```
+
+`with=` is the name of the sidecar folder in the entry beside the item: at most once, and exactly the item's name
+before its last dot followed by `.sdr`, in any ASCII case (no `/`, no other name); a record whose `with=` is not
+so does not read. A version before 2.4 knows no `with=`, so it lists such an entry and does not restore it. A
+reader's sidecar is the folder the Kindle's reader or KOReader keeps beside a book for what it knows of it; the
+entry holds it so that it comes back with its book. When the item is no longer in the entry but the sidecar is
+(its book went back while another writer took the sidecar's name), the entry is the sidecar's: listed by its name,
+and restored to `from=`'s folder under that name only, never numbered. Its record then names the book as it went
+back: when the book came back numbered, Grimoire renamed the sidecar in the entry to the new stem and wrote the
+record anew (`from=documents/Books/Dune 2.pdf`, `with=Dune 2.sdr`), first at `.grimoire-trash-new` in the entry
+and then renamed over `.grimoire-trash`; a `.grimoire-trash-new` a crash left is removed by the next rewrite and
+is no record. When the sidecar could not take the new stem there, the record is written without `with=`, and the
+entry restores nothing.
+
 Restore puts a file or folder back in the folder `from=` names, when that folder is still there, no import
-holds it, and it is inside Grimoire's `import/`, `templates/`, `photos/` or `fonts/` (never the folder itself,
-never `import/done` itself); a name taken there gets " 2", " 3" and so on up to " 99" (before a file's
-extension: `Holiday 2.png`). Then the record and the emptied `files-...` folder are removed: the only removal the
+holds it, and it is inside Grimoire's `import/`, `templates/`, `photos/` or `fonts/` (2.4: or `stickers/` or
+`notes/`, or inside the Kindle's `documents/` but never `documents/` itself nor its `dictionaries/` and
+`Downloads/`; never the folder itself, never `import/done` itself); a name taken there gets " 2", " 3" and so on
+up to " 99" (before a file's extension: `Holiday 2.png`). A sidecar named by `with=` then goes back beside it, at
+the stem the item went back under (`Dune 2.sdr` beside `Dune 2.pdf`). The item and its sidecar go back together at
+the first name free for both: a number whose sidecar name is taken in the folder is passed over as a taken name
+is. When the sidecar cannot follow all the same (another writer between), the item stays back, and the record and
+the sidecar stay in the entry. An entry that still holds anything besides its record once the item is back keeps
+the record. Then the record and the emptied `files-...` folder are removed: the only removal the
 trash sees but Empty trash's. Anything put into that folder by hand stays there, in a folder with no record. A record
 whose `from=` is `grimoire/notebooks/<id>` over a folder named `<id>` restores that notebook, as `<id>-<time>` does
 (2.2 writes notebooks in the old form; the record form is read so a later version may write it).
@@ -2296,7 +2676,7 @@ marked 1.1 shipped in 1.1.0-beta.1 together with those rules, so for it the last
 
 | new data | 1.0.0-beta, 1.0.0-rc.1 | 1.0.0-beta.2 |
 |---|---|---|
-| ext bytes (colour, layer, flags) | opens the page and ignores them; a re-save writes 0 0 0 | keeps them and writes them back |
+| ext bytes (colour, floor, flags) | opens the page and ignores them; a re-save writes 0 0 0 | keeps them and writes them back |
 | a highlighter stroke's vertical tip (ext[2] = 1, 2.0) | draws it round; a re-save writes 0, so it is round from then on, also in 2.0 | keeps the byte; 1.1 draws it round, 1.2.0 to 2.0.0-beta.4 draw every highlighter stroke vertical |
 | an erase stroke (tool 3, 1.1) | opens the page and draws nothing for it, so erased ink shows again (all but the ink the writer left out) and white ink does not show; keeps the stroke on a re-save; its eraser can delete it | drawn (Erase strokes) |
 | an erase stroke's texture (seed bits 24 to 31, 1.1) | kept, so white ink comes back unchanged in 1.1 after a re-save here | drawn |
@@ -2347,8 +2727,9 @@ marked 1.1 shipped in 1.1.0-beta.1 together with those rules, so for it the last
 | `shortcuts/` (2.0.0-beta.2) | never read | never read: every device uses `shortcuts.ini` (and `controller.ini` from 2.0.0-beta.5) |
 | `gestures.ini` (2.0) | never read | never read: 1.2.0 to 2.0.0-beta.4 have no touch gestures (two fingers only pinch) |
 | the `settings.ini` keys `gestures`, `landscape_fit`, `hints` and `link_areas` (2.0) | unknown lines: dropped on the next save | unknown lines: kept, so turning back to a build before them and forward again keeps what was set |
-| an erase stroke's layer byte and a floor marker (ext[1], 2.0.0-beta.2: Scoped erase strokes) | the marker draws nothing (off the page); a re-save zeroes ext, so a scoped group's erasure becomes ordinary there for good | kept; 1.1 to 2.0.0-beta.1 draw a scoped erasure flat (also over the ink under it, on their screen only) and keep the bytes |
+| an erase stroke's floor byte and a floor marker (ext[1], 2.0.0-beta.2: Scoped erase strokes) | the marker draws nothing (off the page); a re-save zeroes ext, so a scoped group's erasure becomes ordinary there for good | kept; 1.1 to 2.0.0-beta.1 draw a scoped erasure flat (also over the ink under it, on their screen only) and keep the bytes |
 | `root/clipboard.qpg` (2.0.0-beta.2) | never read | never read (versions before 2.0.0-beta.2 look for no file in the data root) |
+| user layers (2.4: layer markers, the landing marker and `layr`, User layers) | every layer drawn, hidden ones too, and no erasure (as on every page); a re-save zeroes ext and drops `layr`, so back in 2.4 the page is one flat layer, its markers dead strokes and its layers' erasure ordinary | kept byte for byte; 1.1 to 2.0.0-beta.1 draw every layer, hidden ones too, and a layer's erasure flat; 2.0.0-beta.2 to 2.3 draw every layer exactly, hidden ones too (User layers has the table) |
 | a page with none of the above | written byte for byte the same | written byte for byte the same |
 
 What 2.0.0 and 2.1.0-beta.1 do with data 2.1.0-beta.2 writes (read in their code at the tags):
@@ -2365,6 +2746,12 @@ What 2.0.0 and 2.1.0-beta.1 do with data 2.1.0-beta.2 writes (read in their code
 What 2.1 does with what 2.2's Files writes: the `settings.ini` keys `files_card`, `files_sort`, `files_show`,
 `files_view` and `home` are lines it does not know, kept as they are on its saves (so turning back and forward keeps
 them; 2.1 opens at the Library's top whatever `home` says).
+What 2.3 and the versions before it do with 2.4's saved pens (#397): the `settings.ini` lines `saved_pen.<n>.<field>`
+and `panel_saved_pens` are lines they do not know, kept as they are on their saves (1.1 on; 1.0.0-beta drops them),
+so turning back and forward keeps the saved pens and their pins. The pen feel a saved pen last wrote into its tool
+is that tool's own and stays in use there. Their toolbar shows the pinned tools alone. They pin as many as 3 tools,
+so a version that comes back to 2.4 with 3 pinned keeps `panel_saved_pens` unread until a place is free. No page
+changes.
 Files writes nothing else of its own but its previews, `.cache/files/`, a folder 2.1 never looks in: it reads the
 storage.
 
@@ -2443,6 +2830,33 @@ tags):
 |---|---|
 | a preview's stamp (`p<page ID>.stamp`) and a card's `thumb.src` ending with the renderer's fingerprint | not a stamp they make, so not current: they draw the preview again as its Pages view opens, and the card as the notebook is next left, with their own lines. Back in 2.3.0 those stamps end with the generation, so it draws them again too |
 | a kept drawing's stamp (`p<page ID>.full.stamp`) whose first part ends with the renderer's fingerprint | another stamp and another renderer: the page is drawn instead, as with a kept drawing of any other build |
+
+What 2.3 and the versions before it do with turned strokes (2.4, issue #375; Tip variants), read in their code at
+the tags:
+
+| new data (2.4) | 2.3 and before |
+|---|---|
+| a stroke of the fountain pen with tip variant 1, 2 or 3, of the calligraphy pen with 1, or of the highlighter with 2 (white ink of those textures too) | a variant they do not know: drawn with the tool's current tip (2.0.0-beta.5 on; the fountain pen at 40 degrees, the calligraphy pen leaning to the bottom right when upright, the highlighter's vertical edge), its byte kept as written on their saves (1.0.0-beta.2 on), and its page left out of compaction. Back in 2.4 the page draws turned again, with one exception: a turned calligraphy stroke their exact-area lasso cut (2.0.0-beta.2 to 2.3.1) keeps their unturned nib at the start of each piece after the first (Tip variants, Turned strokes) |
+| a turned stroke's points and tilts | ordinary points and tilts |
+| `eraser_mode=2` in `settings.ini` (the eraser's Area mode, issue #399) | a value past their range (they read 0 or 1: 1.1.0-beta.1's `keep_int`, 2.3.1's store.rs): used as 1, the precise eraser, and written back as 2 until the eraser's mode changes there (a change there writes 0 or 1). 1.0.0-beta and 1.0.0-rc.1 drop the key, as any 1.1 key above. No page holds anything new: the Area eraser's step is the exact-area lasso's Delete |
+| a preview's stamp and a card's `thumb.src` ending with 2.4's renderer fingerprint, and a kept drawing's stamp whose first part ends with it and whose tag names it (its sample page of ink has a stroke of every tip variant) | another renderer's (2.3.0's and 2.3.1's sample page has no turned tip, so their fingerprint is never 2.4's): not current, so they draw those pictures again with their own nibs, as a Pages view opens, a notebook is left or a page is opened. Back in 2.4 their pictures are not current either and are drawn again, turned. Before 2.3.0 a preview's stamp and a card's `thumb.src` name no fingerprint, and a kept drawing's tag names the ink-only one of the ten-stroke sample page (2.0.0-beta.1 on): not current in either direction either |
+
+What 2.3 and the versions before it do with pixel art (2.4, issue #406; Tip variants, Cell strokes), read in their
+code at the tags:
+
+| new data (2.4) | 2.3 and before |
+|---|---|
+| a cell stroke (the ballpoint with tip variant 1) | a variant they do not know: drawn with the ballpoint's current tip (2.0.0-beta.5 on), a ballpoint line through its first and last cells' centres, a cell wide, with round ends (the corners of each run's end cells left out) and the ballpoint's soft edge, at about its gray; its byte kept as written on their saves (1.0.0-beta.2 on), and its page left out of compaction. 2.3 with Ink edges at Solid draws the four darkest grays (levels 12 to 15, 51 and darker) black. Their exact-area lasso may cut one (they take it as a line); the pieces keep the variant, and 2.4 draws each piece as the cells between its ends. Back in 2.4 the page draws its cells again |
+| a white run (white ink of the ballpoint's texture with tip variant 1: a white cell, or the base under painted cells) | the same: a white line with round ends, of the ballpoint's texture, which gives the paper back (the paper's lines show through it) where 2.4 paints solid white; their lasso takes it as white ink (not selected alone, carried after selected ink), and their stroke eraser leaves it |
+| either, re-saved by 1.0.0-beta | written with 0 0 0 in the ext bytes: a plain ballpoint line (or white ink) from then on, in every version, 2.4 too |
+
+What 2.3 and the versions before it do with stickers (2.4, issue #403):
+
+| new data (2.4) | 2.3 and before |
+|---|---|
+| `root/stickers/` and its `*.qpg` files | never read: no version before 2.4 looks for the folder. 2.2 and 2.3's Files list it as a folder of the storage, its stickers with All files, and offer no Rename or Delete there (it is not one of their folders for the user's files) |
+| `trash/files-.../` holding a sticker, its record's `from=` under `grimoire/stickers` | listed in 2.2 and 2.3's Trash, not restorable there (their Restore takes `import/`, `templates/`, `photos/` and `fonts/` alone); emptied by 2.3's Empty trash as any entry. Back in 2.4 it restores |
+| a page with a sticker placed on it | an ordinary page: a placed sticker is the paste of its strokes, ink and erase strokes as a paste writes them (Scoped erase strokes) |
 
 ## Highlighter rendering in 1.2.0
 
@@ -2623,9 +3037,9 @@ The folder holds three more kinds of file, all disposable too:
   whole page canvas run-length coded (runs of one byte as `(count - 1) | 0x80` then the byte, anything
   else as `count - 1` then that many bytes). Its stamp is the preview's stamp, then `|WxH|` (the page
   size it was drawn at), the renderer's fingerprint in 16 hex digits (a sample page of ink with every tool,
-  and since 2.3.0 every paper after it, each on a sample page with every kind of line it has, drawn and
-  hashed: a change to how ink or a paper draws there changes it, so 2.3.0's darker papers retire every kept
-  drawing once) and, since 2.1.0, the kept drawings'
+  since 2.4 every tip variant too, and since 2.3.0 every paper after it, each on a sample page with every kind of
+  line it has, drawn and hashed: a change to how ink or a paper draws there changes it, so 2.3.0's darker papers
+  retire every kept drawing once, and so do 2.4's turned tips, issue #375) and, since 2.1.0, the kept drawings'
   version (`|k2`), with `|L` after them for a page with floors. Anything that does not match exactly (another page file, size, renderer or layering) is
   never used: the page is drawn instead. The editor keeps one for a page that took a second or more to
   draw (as it opens, and at the idle save), and since 2.0.0-beta.2 the previews job keeps one for each
@@ -2651,7 +3065,15 @@ with the generation) matches no stamp of this one, so each Pages view draws its 
 card is drawn again as its notebook is next left. Nothing is written to make it so, and nothing of it is done as
 the app starts. The same holds for a notebook back from the trash or a backup, and for pictures an older version drew
 between two starts of 2.3.0. Older versions take 2.3.0's previews and cards as not theirs, the same way, and draw
-them again (Moving between versions).
+them again (Moving between versions). Since 2.4 the sample page of ink has a stroke of every tip variant
+the renderer knows (issue #375: the tips a turned lasso selection gives, which 2.3 draws with their tools' current
+tips), so 2.4's fingerprint is another than 2.3's, and the first start of 2.4 draws every preview, card and kept
+drawing again in the same way, once. Since 2.4 the sample page of ink also has two user layers (issue #408): a
+line in the first layer above the bottom one, with a precise erase scoped to that layer, and a second layer above it,
+hidden, so a change to how layers draw changes the fingerprint too (until the layer controls ship that layer is
+drawn, as every hidden layer is; turning `LAYERS_HIDE` on changes the fingerprint). A drawing of a page of user layers
+is of what it shows, its hidden layers left out once they hide; hiding or showing a layer changes the page file
+(`layr`), and so its stamp.
 
 ## The notebook PDF and its page streams: `.cache/pdf/<id>/` (2.1.0-beta.2)
 

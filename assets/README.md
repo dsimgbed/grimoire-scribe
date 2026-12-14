@@ -119,3 +119,8 @@ files byte for byte what it makes.
 `eraser-sample.qpg` contains the maintainer's handwritten “erase me!” practice ink, contributed
 to Grimoire under the project's GPL-3.0 license. The app fits a private in-memory copy to the
 eraser pad. It does not read or modify a notebook to provide this sample.
+
+`stickers/*.qpg` are the five pixel art stickers that come with Grimoire (2.4, issue #470): Apple, Eye, Flower Pot,
+Fountain Pen and Guitar, drawn by the maintainer for Grimoire under the project's GPL-3.0 license. Each is a sticker
+file as Save sticker writes one (docs/FORMAT.md, Stickers), built into the app (rust/src/assets.rs `STICKERS`) and
+written into the sticker library once (rust/src/stickers.rs `sticker_defaults_at_start`). Their names are the files'.

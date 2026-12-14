@@ -26,7 +26,7 @@ pen leave
 # White ink on (the tool picker's White)
 pentap panel tool-picker
 wait 50
-pentap 1425 878
+pentap editor picker.ink.1
 wait 50
 pentap 300 1800
 wait 100
@@ -48,7 +48,7 @@ pen leave
 # (white ink with the Ink pen has the fineliner's texture, the look it draws with)
 expect editor.stroke_look is white fineliner
 expect editor.stroke_screen_mm is 0.80
-# The eraser's card: Precise is the mode shown; Whole strokes taps through to settings and the card stays.
+# The eraser's card: Precise is the mode shown; Whole strokes and Area tap through to settings and the card stays.
 touch down 1768 574
 wait 700
 touch up 1768 574
@@ -61,6 +61,11 @@ wait 200
 expect settings.eraser_mode is 0
 expect editor.quicksize is eraser
 expect editor.quicksize.mode is 0
+tap panel quicksize.area
+wait 200
+expect settings.eraser_mode is 2
+expect editor.quicksize is eraser
+expect editor.quicksize.mode is 2
 tap panel quicksize.precise
 wait 200
 expect settings.eraser_mode is 1

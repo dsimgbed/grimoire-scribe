@@ -92,7 +92,7 @@ tap 1029 1782
 wait 100
 tap 895 297
 wait 100
-expect penset.tab is fountain
+expect penset.tab is spray
 expect penset.title_cut is 0
 expect penset.clash is
 expect penset.page is 1/2
@@ -213,7 +213,7 @@ tap 1497 1314
 wait 100
 tap 1200 297
 wait 100
-expect penset.tab is fountain
+expect penset.tab is spray
 expect penset.title_cut is 0
 expect penset.clash is
 expect penset.page is 1/2

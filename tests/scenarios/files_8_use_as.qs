@@ -17,7 +17,7 @@ wait 300
 tap library files.item.c.png
 wait 300
 expect files.card is picture
-expect files.card.rows is Use as template|Use as photo|Cancel
+expect files.card.rows is Use as template|Use as photo|Rename|Delete|Select|Cancel
 shot 01-picture-card
 tap library files.card.template
 waitbg
@@ -51,7 +51,7 @@ wait 300
 tap library files.item.c.png
 wait 300
 expect files.card is picture
-expect files.card.rows is Use as photo|Rename|Delete|Cancel
+expect files.card.rows is Use as photo|Rename|Delete|Select|Cancel
 shot 03-in-templates
 tap library files.card.cancel
 wait 200

@@ -17,6 +17,16 @@
 //! opposite corner, the strokes themselves scaled at the lift, one undo step (`resize_tick`,
 //! `resize_done`, `sel_scale`); the outline and the handles follow the pen, its strips a DU each.
 //!
+//! A second row of the bar turns the selection (issue #375): a quarter turn left or right, a flip left to right or
+//! top to bottom, each one undo step about the middle of its box, kept on the page (`sel_turn`). Each turn puts
+//! down the selection as it was before its first turn, turned by every turn since together (`TurnBase`), so four
+//! quarter turns or two flips give back its very points. No handle turns it freely: a free angle would leave the
+//! box's rect, the link areas' rects and the nibs' directions, which only quarter turns and flips keep exact.
+//!
+//! The same row's first button, Apply pen (issue #398), restyles the selection with the pen in use: its ink takes
+//! the pen's tool, tip and pen feel and keeps its points (`sel_restyle`), one undo step, a move by nothing whose
+//! group is restyled first, as a turn is a move whose group is turned first.
+//!
 //! Not a tool id: a mode beside link making, entered from the tool picker or the bindable `select`
 //! action, left by choosing a pen, the action again, or the bar's Done.
 //!
@@ -52,6 +62,54 @@ pub(super) enum SelBtn {
     /// and with a selection, the same lasso judged again in the other
     Mode,
     Done,
+    /// the turns' row (issue #375): a quarter turn counterclockwise and clockwise, a flip left to right and
+    /// top to bottom
+    TurnLeft,
+    TurnRight,
+    FlipH,
+    FlipV,
+    /// Apply pen (issue #398): the selected ink takes the pen in use's tool, tip and pen feel, keeping its points
+    Restyle,
+    /// Save sticker (issue #403): the selection, lifted as Copy lifts it, saved into the sticker library
+    SaveSticker,
+}
+
+/// The bar's second row under a selection, in its order: Apply pen (issue #398), Save sticker (issue #403), then the
+/// turns.
+const ROW2_BTNS: [SelBtn; 6] = [SelBtn::Restyle, SelBtn::SaveSticker, SelBtn::TurnLeft, SelBtn::TurnRight, SelBtn::FlipH, SelBtn::FlipV];
+
+/// Whether bar button b is in the second row (its labels all at one size, as a grid of buttons draws them).
+fn in_row2(b: SelBtn) -> bool {
+    ROW2_BTNS.contains(&b)
+}
+
+/// What a turn button does to the selection.
+fn btn_turn(b: SelBtn) -> Option<Turn> {
+    match b {
+        SelBtn::TurnLeft => Some(Turn::LEFT),
+        SelBtn::TurnRight => Some(Turn::RIGHT),
+        SelBtn::FlipH => Some(Turn::FLIP_H),
+        SelBtn::FlipV => Some(Turn::FLIP_V),
+        _ => None,
+    }
+}
+
+/// The selection as it was before its first turn (issue #375), kept while the selection is what the turns since
+/// made of it: each turn puts down this group turned by all of them together, so no turn rounds a point an earlier
+/// one rounded (a point's turn alone is exact; moving it back onto the page is an f32 sum), and four quarter turns
+/// or two flips give back its very points, tilts and tips.
+struct TurnBase {
+    /// the page, the group lifted at the first turn (its ink and the erasing that goes with it, its links, at
+    /// the page's coordinates then) and the selection's box then
+    pid: u32,
+    group: Group,
+    box0: Rect,
+    /// every turn since, together
+    turn: Turn,
+    /// the selection the last turn left, its ink by identity and its links' seeds: the base holds only while
+    /// the selection is still that one (anything else that changes it drops the base too)
+    ids: Vec<StrokeId>,
+    seeds: Vec<u32>,
 }
 
 /// The lasso's mode for this run of Grimoire (owner question 1: not remembered across restarts): false
@@ -114,6 +172,10 @@ pub(super) struct SelMode {
     /// entered by a finger's hold and nothing of the mode drawn yet (the panel still shows the pen): leaving
     /// it so redraws nothing
     quiet: bool,
+    /// borrowed by the eraser's Area loop (issue #399, sel_area_begin): its lasso is the loop, judged in exact
+    /// area, and its lift deletes what it encloses instead of selecting it; the mode shows nothing of itself (no
+    /// bar, no outline, the panel's pen kept) and ends with the contact
+    pub(super) area: bool,
     /// the live preview of the lasso being drawn (docs/beta2/PIXEL-LASSO.md 2): what it would select now,
     /// a halo on that ink; None when the page could not be read, or an edit made it stale
     live: Option<Box<LassoLive>>,
@@ -156,6 +218,11 @@ pub(super) struct SelMode {
     pub(super) resize_handle: i32,
     resize_box0: Rect,
     resize_shown: Rect,
+    /// the resize's pixel art cells (issue #406): the cell size its cell strokes share, which it steps in whole cells
+    /// (0: no cell strokes)
+    resize_cells: i32,
+    /// the selection before its first turn, while it is what the turns made of it (TurnBase)
+    turned: Option<Box<TurnBase>>,
 }
 
 /// A drag of the selection as the screen shows it, while `drag` is where the pen has taken it.
@@ -289,7 +356,11 @@ fn resize_box(s: &EditorState, from: Rect, handle: i32, px: f32, py: f32) -> Rec
     let kw = if d0x > 0.0 { s.pgw as f32 - ax } else { ax } / from.w as f32;
     let kh = if d0y > 0.0 { s.pgh as f32 - ay } else { ay } / from.h as f32;
     let k = if k.is_finite() { k } else { 1.0 };
-    let k = k.clamp(kmin, kw.min(kh).max(kmin));
+    let kmax = kw.min(kh).max(kmin);
+    let k = k.clamp(kmin, kmax);
+    // (pixel art, issue #406: whole cells, the nearest size its cells can take, the page's room allowing)
+    let n = s.sel.resize_cells;
+    let k = if n > 0 { Some(cells_scale(n, k, false)).filter(|&q| q <= kmax).unwrap_or_else(|| cells_scale(n, kmax, true)) } else { k };
     let w = (from.w as f32 * k).round().max(1.0) as i32;
     let h = (from.h as f32 * k).round().max(1.0) as i32;
     let x = if d0x > 0.0 { ax.round() as i32 } else { ax.round() as i32 - w };
@@ -321,6 +392,46 @@ fn sel_indices(s: &EditorState) -> Option<Vec<usize>> {
     (out.len() == s.sel.ids.len()).then_some(out)
 }
 
+/// Pixel art (issue #406): the cell size the selection's cell strokes share (lasso.rs cells_steps): None with none,
+/// Some(0) when they differ.
+fn sel_cells(s: &EditorState) -> Option<i32> {
+    let p = s.open_page()?;
+    cells_steps(sel_indices(s)?.into_iter().map(|i| &*p.strokes[i]))
+}
+
+/// Whether a stroke placed with the selection is one of it: ink, and pixel art's white runs (issue #406), content
+/// though they are erase strokes (lasso.rs stroke_white_cells).
+fn sel_member(st: &Stroke) -> bool {
+    stroke_is_content(st)
+}
+
+/// Spot `spot` for a group put down with cell strokes (issue #406; first: its first, at its source's coordinates,
+/// turned by `turn` first): moved by less than half a cell so their points sit on their cells' middles
+/// (lasso.rs cells_spot), and by a whole cell more where that would take box `b` (where spot puts it) off the page.
+fn cells_spot_on(s: &EditorState, first: Option<&Stroke>, turn: Turn, spot: Spot, b: Rect, dpi: f32) -> Spot {
+    let Some(c) = first else { return spot };
+    let mut out = cells_spot(c, turn, spot, dpi);
+    let n = ((brush_cell_steps(&c.params) as f32 * spot.scale).round() as i32).clamp(1, CELL_STEPS_MAX);
+    let pitch = n as f32 * mm_to_px(CELL_MM, dpi);
+    let bx = spot_box(b, out);
+    if bx.x < 0 {
+        out.dx += pitch;
+    } else if bx.x + bx.w > s.pgw && bx.x >= pitch as i32 {
+        out.dx -= pitch;
+    }
+    if bx.y < 0 {
+        out.dy += pitch;
+    } else if bx.y + bx.h > s.pgh && bx.y >= pitch as i32 {
+        out.dy -= pitch;
+    }
+    out
+}
+
+// The first cell stroke with points among `strokes` (floor markers passed over).
+fn first_cells<'a>(mut strokes: impl Iterator<Item = &'a Stroke>) -> Option<&'a Stroke> {
+    strokes.find(|st| !is_floor_marker(st) && stroke_cells(st) && !st.pts.is_empty())
+}
+
 /// Exact area: the indices on the open page of the strokes the plan cuts, in the plan's order (ascending
 /// on the page when it was made); None when one is gone.
 fn plan_indices(s: &EditorState) -> Option<Vec<usize>> {
@@ -329,7 +440,7 @@ fn plan_indices(s: &EditorState) -> Option<Vec<usize>> {
 }
 
 /// The page rect the open view shows.
-fn view_page(a: &App) -> Rect {
+pub(super) fn view_page(a: &App) -> Rect {
     let s = ed_ref(a);
     let top = status_reserved(a);
     let (x0, y0) = (s.ox, s.oy + top as f32 / s.zoom);
@@ -341,8 +452,8 @@ fn view_page(a: &App) -> Rect {
 /// a drag moves it).
 fn overlay_rect(a: &App) -> Rect {
     let m = sel_ref(a);
-    if !matches!(m.state, SelState::Selected | SelState::Dragging | SelState::Armed) {
-        return RECT_EMPTY;
+    if !matches!(m.state, SelState::Selected | SelState::Dragging | SelState::Armed) || m.area {
+        return RECT_EMPTY; // (the eraser's Area loop has no overlay: nothing of Select mode shows)
     }
     let mut r = if bar_hidden(m) { RECT_EMPTY } else { m.bar };
     if m.state != SelState::Armed && !rect_is_empty(m.box_) {
@@ -501,8 +612,9 @@ fn layout_bar(a: &mut App) {
     let has_clip = clipboard_has();
     let s = ed(a);
     let st = s.sel.state;
+    let selected = st == SelState::Selected || st == SelState::Dragging;
     let mut kinds: Vec<SelBtn> = Vec::new();
-    if st == SelState::Selected || st == SelState::Dragging {
+    if selected {
         kinds.extend([SelBtn::Copy, SelBtn::Cut, SelBtn::Delete]);
     }
     if has_clip {
@@ -514,7 +626,9 @@ fn layout_bar(a: &mut App) {
     let mw = ui_px(360.0); // (the mode button: its longer names)
     let bh = ui_px(100.0);
     let m = ui_px(15.0);
-    let h = bh + 2 * m;
+    // (with a selection, a second row under the buttons: the turns', issue #375)
+    let rows = if selected { 2 } else { 1 };
+    let h = rows * bh + (rows + 1) * m;
     let n = kinds.len() as i32;
     // (under the box where the screen shows it)
     let off = outline_off(&s.sel).unwrap_or(s.sel.drag);
@@ -562,6 +676,65 @@ fn layout_bar(a: &mut App) {
             (r, b)
         })
         .collect();
+    if selected {
+        // Apply pen and the turns share the bar's width, each in proportion to the width its label needs at the
+        // usual size, the last one ending where the row above does; sel_draw draws their labels at the one size
+        // the tightest needs, so where the bar is wide enough every label shows at the usual size, and where it
+        // is not they all shrink alike (issue #398: in five equal shares Classic would draw the row at about 35 px
+        // on a 1404 x 1872 screen and 37 on an 1860 x 2480 one, where it draws all five at 44; the bar's size stays
+        // the turns' bar's)
+        // A share that falls short of the width its label needs on two lines at the small size (a translation's
+        // longest word, issue #403's sixth button: Spanish on a 1404 x 1872 screen) is raised to that width, the
+        // others' shares paying for it in proportion; when the row cannot give every label that much, the shares
+        // stay by need alone.
+        let need: Vec<i64> = ROW2_BTNS.iter().map(|&b| ui_button_need_w(bh, IconKind::None, btn_label(b), ButtonStyle::Plain).max(1) as i64).collect();
+        let least: Vec<i64> = ROW2_BTNS.iter().map(|&b| ui_button_two_line_w(bh, btn_label(b), ButtonStyle::Plain) as i64).collect();
+        let n = ROW2_BTNS.len() as i32;
+        let room = (w - (n + 1) * m).max(n) as i64;
+        let mut raised = vec![false; ROW2_BTNS.len()];
+        if least.iter().sum::<i64>() <= room {
+            loop {
+                let left = room - (0..raised.len()).filter(|&k| raised[k]).map(|k| least[k]).sum::<i64>();
+                let by: i64 = (0..raised.len()).filter(|&k| !raised[k]).map(|k| need[k]).sum();
+                let short: Vec<usize> = (0..raised.len()).filter(|&k| !raised[k] && left * need[k] < least[k] * by.max(1)).collect();
+                if short.is_empty() {
+                    break;
+                }
+                short.iter().for_each(|&k| raised[k] = true);
+            }
+        }
+        let left = room - (0..raised.len()).filter(|&k| raised[k]).map(|k| least[k]).sum::<i64>();
+        let by: i64 = (0..raised.len()).filter(|&k| !raised[k]).map(|k| need[k]).sum::<i64>().max(1);
+        let ty = y + 2 * m + bh;
+        let (mut at, mut sum, mut fixed) = (x + m, 0i64, 0i64);
+        for (k, &b) in ROW2_BTNS.iter().enumerate() {
+            if raised[k] {
+                fixed += least[k];
+            } else {
+                sum += need[k];
+            }
+            let end = if k as i32 == n - 1 { x + w - m } else { x + (k as i32 + 1) * m + (fixed + left * sum / by) as i32 };
+            s.sel.btns.push((Rect { x: at, y: ty, w: end - at, h: bh }, b));
+            at = end + m;
+        }
+    }
+}
+
+/// Whether bar button b acts now: a quarter turn needs a page wide and tall enough for the selection's box turned
+/// (it is drawn greyed and its tap does nothing otherwise; a flip always fits); Apply pen needs a selected stroke
+/// the pen in use would change (`st`'s: restyle_pen); the rest always do.
+fn btn_on(s: &EditorState, st: &Settings, b: SelBtn) -> bool {
+    if b == SelBtn::Restyle {
+        let (t, p) = restyle_pen(st);
+        return sel_ink(s).iter().any(|x| restyle_changes(x, t, &p));
+    }
+    match btn_turn(b) {
+        Some(t) if t.swaps() => {
+            let bx = s.sel.box_;
+            !rect_is_empty(bx) && bx.h <= s.pgw && bx.w <= s.pgh
+        }
+        _ => true,
+    }
 }
 
 fn btn_label(b: SelBtn) -> &'static str {
@@ -578,6 +751,23 @@ fn btn_label(b: SelBtn) -> &'static str {
         // TRANSLATORS: Select mode's bar: leaves Select mode.
         SelBtn::Done => c_("select", "Done"),
         SelBtn::Mode => mode_label(exact_mode()),
+        // TRANSLATORS: Select mode's bar, its second row of five buttons (Apply pen and the four turns, about 1360 px
+        // shared by the width each label needs; the labels at the size the tightest fits in, 44 px at most): turns
+        // the selection a quarter turn counterclockwise.
+        SelBtn::TurnLeft => c_("select", "Rotate left"),
+        // TRANSLATORS: Select mode's bar, second row: turns the selection a quarter turn clockwise.
+        SelBtn::TurnRight => c_("select", "Rotate right"),
+        // TRANSLATORS: Select mode's bar, second row: mirrors the selection left to right.
+        SelBtn::FlipH => c_("select", "Flip horizontal"),
+        // TRANSLATORS: Select mode's bar, second row: mirrors the selection top to bottom.
+        SelBtn::FlipV => c_("select", "Flip vertical"),
+        // TRANSLATORS: Select mode's bar, the first button of its second row (about 220 px at 44 px): the selected
+        // ink takes the pen in use (its tool, tip, width, darkness and grain), each stroke staying where it is.
+        SelBtn::Restyle => c_("select", "Apply pen"),
+        // TRANSLATORS: Select mode's bar, the second button of its second row (about 260 px at 44 px, shared with
+        // Apply pen and the turns as they are): saves a copy of the selected ink into the sticker library (the
+        // Stickers sheet of the tool picker), to place again on any page.
+        SelBtn::SaveSticker => c_("select", "Save sticker"),
     }
 }
 
@@ -649,12 +839,22 @@ pub(super) fn sel_draw(a: &mut App, r: Rect) {
     canvas_set_clip(&mut a.screen, r);
     let s = ed_ref(a);
     let (bar, btns, nlinks) = (s.sel.bar, s.sel.btns.clone(), s.sel.links.len());
+    let drawn = !hidden && rect_overlaps(r, bar);
+    // (only for a bar drawn: Apply pen's looks at every selected stroke)
+    let on: Vec<bool> = if drawn { btns.iter().map(|&(_, b)| btn_on(s, &a.settings, b)).collect() } else { Vec::new() };
     let pressed = s.sel.pressed.map(|(pr, _)| pr);
-    if !hidden && rect_overlaps(r, bar) {
+    if drawn {
+        // (the second row's labels, Apply pen's and the turns', all at the size the tightest one needs, as a grid
+        // of buttons draws them)
+        let turn_px = btns
+            .iter()
+            .filter(|(_, b)| in_row2(*b))
+            .map(|&(br, b)| ui_button_text_px(br, btn_label(b), ButtonStyle::Plain))
+            .fold(f32::MAX, f32::min);
         let c = &mut a.screen;
         ui_frame(c, bar, ui_px(24.0), 255, true, 0);
         ui_frame(c, bar, ui_px(24.0), 0, false, ui_px(6.0));
-        for (br, b) in &btns {
+        for (k, (br, b)) in btns.iter().enumerate() {
             let mut label = btn_label(*b).to_string();
             if *b == SelBtn::Copy && nlinks > 0 {
                 // TRANSLATORS: Select mode's Copy button when the selection carries links: %d is how many
@@ -663,14 +863,20 @@ pub(super) fn sel_draw(a: &mut App, r: Rect) {
             }
             // (the one a contact holds drawn as the panel's pressed buttons are: its tap answers at once,
             // and a draw made while it is held keeps the look -- issue #50)
-            let st = if pressed == Some(*br) {
+            let st = if !on[k] {
+                ButtonStyle::Disabled
+            } else if pressed == Some(*br) {
                 ButtonStyle::Selected
             } else if *b == SelBtn::Done {
                 ButtonStyle::Primary
             } else {
                 ButtonStyle::Plain
             };
-            ui_button(c, *br, IconKind::None, &label, st);
+            if in_row2(*b) {
+                ui_button_text_at(c, *br, &label, st, turn_px);
+            } else {
+                ui_button(c, *br, IconKind::None, &label, st);
+            }
         }
     }
     a.screen.clip = clip;
@@ -761,10 +967,11 @@ pub(super) fn sel_hold_reset(s: &mut EditorState) {
 }
 
 /// Select mode a held button entered ends once it is let go and nothing is selected (a lasso still being
-/// drawn finishes first); so does one a finger's hold entered, once nothing is selected.
+/// drawn finishes first); so does one a finger's hold entered, once nothing is selected, and one the
+/// eraser's Area loop borrowed, once its loop is done.
 fn sel_settle_hold(a: &mut App) {
     let m = sel_ref(a);
-    if ((m.by_hold && !m.holding) || m.by_finger) && m.state == SelState::Armed {
+    if ((m.by_hold && !m.holding) || m.by_finger || m.area) && m.state == SelState::Armed {
         sel_off(a);
     }
 }
@@ -808,6 +1015,7 @@ pub(super) fn sel_deselect(a: &mut App) {
     s.sel.zlinks.clear();
     s.sel.box_ = RECT_EMPTY;
     s.sel.drag = (0, 0);
+    s.sel.turned = None;
     s.sel.dv = DragView::default(); // (a drag ended by Back, an undo...: its copy of the screen goes)
     layout_bar(a);
     let r = rect_union(r, overlay_rect(a));
@@ -822,10 +1030,48 @@ pub(super) fn sel_drop(s: &mut EditorState) {
         if s.owner == Owner::Select {
             s.owner = Owner::None;
         }
-        let keep = !s.sel.by_finger;
+        let keep = !s.sel.by_finger && !s.sel.area;
         let (by_hold, holding) = (s.sel.by_hold, s.sel.holding);
         s.sel = SelMode { state: if keep { SelState::Armed } else { SelState::Off }, by_hold, holding, ..Default::default() };
     }
+}
+
+// ---- the eraser's Area mode (issue #399) ----
+
+/// The eraser's Area mode (settings.ini eraser_mode 2): a pen contact the eraser starts on the page (its button, the
+/// pen's eraser end, the pen's button set to erase, Erase while held; draw_begin) draws a loop as Select mode's lasso
+/// does, with its live preview in exact area, its halo on what will go. At the lift what the loop encloses goes as
+/// that lasso's Delete takes it (lasso_done, area_erase): one undo step, crossing strokes cut along the loop, the
+/// erasing over the ink left as it is. A loop around nothing does nothing. The loop closes from the lift back to
+/// where it began, as the lasso does (Lasso::new). Select mode is borrowed for the contact alone, quietly: no bar,
+/// no outline, the panel's pen kept (sel_mode_shown), no paste on a still pen (sel_tick); it ends with the contact
+/// whatever happened (sel_settle_hold), and a contact cancelled (its lift lost, sleep) erases nothing.
+pub(super) fn sel_area_begin(a: &mut App, ev: &InEvent) {
+    let dpi = a.dpi;
+    let s = ed(a);
+    s.sel = SelMode { area: true, quiet: true, ..Default::default() };
+    let (mut px, mut py) = (0.0, 0.0);
+    to_page(s, ev.x, ev.y, &mut px, &mut py);
+    lasso_begin_at(s, px, py, false, ev.t_ms, dpi);
+    s.owner = Owner::Select;
+}
+
+/// The Area loop lifted around ink it took (`n` strokes, `ncut` of them cut, now the selection): Delete takes it
+/// off, one undo step, and the borrowed Select mode ends. One Ui refresh covers the loop, its preview's refreshes
+/// and the place the ink left (`drawn`, the lift's; sel_delete's and sel_off's rects join in the one flush).
+fn area_erase(a: &mut App, drawn: Rect, n: usize, ncut: usize) {
+    let s = ed(a);
+    s.sel.lift_rect = drawn;
+    s.sel.lasso_rect = drawn; // (sel_off draws the loop away with the mode)
+    let done = sel_delete(a, false);
+    qlog!("eraser: area n=%d cut=%d erased=%d", n as i32, ncut as i32, done as i32);
+    sel_off(a); // (when Delete was refused: the mode ends all the same)
+}
+
+/// Whether Select mode shows itself now (the panel's tool button as the lasso, its pens unselected): on, and not
+/// borrowed by the eraser's Area loop, which keeps the panel as it was.
+pub(super) fn sel_mode_shown(s: &EditorState) -> bool {
+    s.sel.state != SelState::Off && !s.sel.area
 }
 
 // ---- the pointer ----
@@ -875,9 +1121,14 @@ pub(super) fn sel_down(a: &mut App, ev: &InEvent, pen: bool) {
         return;
     }
     let (x, y) = (ev.x as i32, ev.y as i32);
+    let hit = ed_ref(a).sel.btns.iter().find(|(r, _)| rect_contains(*r, x, y)).copied();
+    let on = hit.is_some_and(|(_, b)| btn_on(ed_ref(a), &a.settings, b));
     let s = ed(a);
     s.owner = Owner::Select;
-    if let Some(&(r, b)) = s.sel.btns.iter().find(|(r, _)| rect_contains(*r, x, y)) {
+    if let Some((r, b)) = hit {
+        if !on {
+            return; // (a greyed button: no press, nothing done; the rest of the contact swallowed)
+        }
         // The press shows at once (the panel's buttons' pressed look, a DU of its own) and acts at the
         // lift, so a button that changes nothing visible (Copy) still answers the tap (issue #50).
         // (the rest of the contact is swallowed)
@@ -898,8 +1149,17 @@ pub(super) fn sel_down(a: &mut App, ev: &InEvent, pen: bool) {
     to_page(s, ev.x, ev.y, &mut px, &mut py);
     if s.sel.state == SelState::Selected {
         let handle = resize_at(s, x, y);
+        let cells = if handle > 0 { sel_cells(s).unwrap_or(0) } else { 0 };
+        if handle > 0 && cells == 0 && sel_cells(s).is_some() {
+            // (pixel art of more than one cell size, issue #406: no whole-cell step suits them all)
+            // TRANSLATORS: a toast: a resize handle of a selection holding pieces of pixel art whose cells differ in
+            // size, which cannot all be resized in whole cells.
+            app_toast(a, c_("pixel", "Pixel art of different cell sizes can't be resized together."), 3000);
+            return;
+        }
         if handle > 0 {
             // a corner handle resizes the box about its opposite corner (one undo step at the lift)
+            s.sel.resize_cells = cells;
             s.sel.state = SelState::Dragging;
             s.sel.resize_handle = handle;
             s.sel.resize_box0 = s.sel.box_;
@@ -957,6 +1217,7 @@ fn lasso_begin_at(s: &mut EditorState, px: f32, py: f32, finger: bool, t: u32, d
     // Shift held on a paired keyboard as the lasso begins flips the mode for this lasso; Alt (Option on an
     // Apple keyboard) does too
     s.sel.exact = exact_mode() != (hidkeys_mods_held() & (KEYMOD_SHIFT | KEYMOD_ALT) != 0);
+    s.sel.exact |= s.sel.area; // (the eraser's Area loop always erases exactly what it encloses)
     s.sel.kept.clear();
     s.sel.plan.clear();
     s.sel.visible.borrow_mut().clear();
@@ -1617,7 +1878,7 @@ fn lasso_done(a: &mut App) {
     let page_zlinks: Vec<crate::zotero_bridge::ZoteroRef> = crate::zotero_bridge::zoterolinks_of(&s.zl.links, pid).to_vec();
     let t0 = now_ms();
     let mut reused = false;
-    let exact = s.sel.exact;
+    let exact = s.sel.exact || s.sel.area;
     let picked = match (&lasso, s.open_page()) {
         (Some(l), Some(p)) => {
             let on = match live.as_deref().filter(|lv| lv.holds(p)) {
@@ -1648,6 +1909,12 @@ fn lasso_done(a: &mut App) {
     let Some((plan, _)) = picked.filter(|(plan, _)| !plan.is_empty() && !unseen) else {
         ed(a).sel.lift_rect = drawn;
         redraw(a, drawn, RefreshMode::Ui);
+        if sel_ref(a).area {
+            // (the eraser's loop around nothing: nothing erased, no undo step and no toast; its Select mode ends)
+            qlog!("eraser: area n=0");
+            sel_settle_hold(a);
+            return;
+        }
         if erasure_there && !unseen {
             // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a lasso in Select mode went
             // around only white ink or eraser marks, which are not objects: they move with the ink they cover.
@@ -1674,6 +1941,10 @@ fn lasso_done(a: &mut App) {
     sel_take(s, plan, &page_links, &page_zlinks, pts);
     s.sel.visible_key.set(key);
     s.sel.visible.borrow_mut().extend(handed);
+    if s.sel.area {
+        area_erase(a, drawn, n, ncut);
+        return;
+    }
     qlog!("lasso: select n=%d cut=%d links=%d exact=%d ms=%u", n as i32, ncut as i32, s.sel.links.len() as i32, exact as i32, ms);
     let quiet = std::mem::take(&mut s.sel.quiet);
     layout_bar(a);
@@ -1739,6 +2010,7 @@ fn sel_take(s: &mut EditorState, plan: CutPlan, page_links: &[NavLink], page_zli
     s.sel.kept = pts;
     s.sel.box_ = rect_intersect(b, Rect { x: 0, y: 0, w: s.pgw, h: s.pgh });
     s.sel.drag = (0, 0);
+    s.sel.turned = None;
 }
 
 /// The bar's mode button: whole strokes or exact area for the lassos to come; with a selection, its lasso
@@ -2263,6 +2535,18 @@ fn resize_done(a: &mut App, cancelled: bool) {
     redraw(a, r, RefreshMode::Ui);
 }
 
+/// A selection action from a key, a controller's button or a gesture (2.4: rotate-left to save-sticker): bar button
+/// b's tap, with ink selected (no drag under way, no button pressed) and b not greyed (btn_on); false, nothing done,
+/// otherwise.
+pub(super) fn sel_bar_action(a: &mut App, b: SelBtn) -> bool {
+    let s = ed_ref(a);
+    if s.sel.state != SelState::Selected || s.sel.pressed.is_some() || !s.sel.btns.iter().any(|&(_, x)| x == b) || !btn_on(s, &a.settings, b) {
+        return false;
+    }
+    sel_button(a, b);
+    true
+}
+
 fn sel_button(a: &mut App, b: SelBtn) {
     match b {
         SelBtn::Copy => {
@@ -2275,6 +2559,13 @@ fn sel_button(a: &mut App, b: SelBtn) {
         SelBtn::Paste => sel_paste(a, None),
         SelBtn::Mode => sel_mode_toggle(a),
         SelBtn::Done => sel_off(a),
+        SelBtn::TurnLeft | SelBtn::TurnRight | SelBtn::FlipH | SelBtn::FlipV => {
+            if let Some(t) = btn_turn(b) {
+                sel_turn(a, t);
+            }
+        }
+        SelBtn::Restyle => sel_restyle(a),
+        SelBtn::SaveSticker => sel_save_sticker(a),
     }
 }
 
@@ -2411,6 +2702,15 @@ fn sel_scale(a: &mut App, from: Rect, to: Rect, handle: i32) {
     if !k.is_finite() || k <= 0.02 {
         return;
     }
+    // (pixel art, issue #406: its cells' size in whole steps, as resize_box showed it)
+    let k = match sel_cells(ed_ref(a)) {
+        Some(0) => return,
+        Some(n) => cells_scale(n, k, false),
+        None => k,
+    };
+    if k == 1.0 {
+        return;
+    }
     let (ax, ay) = resize_anchor(from, handle);
     sel_place(a, Spot { dx: ax - ax * k, dy: ay - ay * k, scale: k });
 }
@@ -2445,26 +2745,57 @@ fn zotero_placed(z: &crate::zotero_bridge::ZoteroRef, spot: Spot, pid: u32, seed
 /// The selection put by spot: moved (a drag released) or scaled (a resize released), one undo step: the ink
 /// off its place, the group at the end of the page with its erasing, carried link areas moved or scaled.
 fn sel_place(a: &mut App, spot: Spot) {
+    let from = sel_ref(a).box_;
+    let _ = sel_place_from(a, spot, Turn::IDENT, from, None, None);
+    ed(a).sel.turned = None; // (the selection is no longer what its turns made of it)
+}
+
+/// sel_place's work, for a turn too (sel_turn): the selection's ink taken off its place, and a group turned by
+/// `turn` about the page's origin (lasso_turned) and put down by spot at the end of the page with its erasing and
+/// its carried links, one undo step. The group is the one lifted from the selection now, or `base` (a TurnBase's,
+/// lifted at the selection's first turn, whose links are those the selection carries now as they were then);
+/// `from` is its box. With `pen` (Apply pen, issue #398; spot and turn none), the group's ink is restyled with that
+/// tool and pen feel instead (lasso_restyled), its links left as they are, and the selection's box is the restyled
+/// ink's. The group (at its source's coordinates, not turned) when it was put down; otherwise `base` back.
+fn sel_place_from(a: &mut App, spot: Spot, turn: Turn, from: Rect, base: Option<Group>, pen: Option<(ToolKind, ToolParams)>) -> Result<Group, Option<Group>> {
     let dpi = a.dpi;
     if refuse_readonly(a) {
         ed(a).sel.drag = (0, 0);
-        return;
+        return Err(base);
     }
     let s = ed(a);
     let (Some(ih), Some(ip), Some(idx)) = (s.cur_hist(), s.page_ix(), sel_indices(s)) else {
         sel_deselect(a);
-        return;
+        return Err(base);
     };
     let pid = s.open_pid();
     let t0 = now_ms();
+    // pixel art's cells kept on their cells' middles wherever they go (issue #406)
+    let spot = if pen.is_some() {
+        spot
+    } else {
+        let first = match &base {
+            Some(g) => first_cells(g.strokes.iter().map(|b| &**b)),
+            None => s.hist[ip].page.as_deref().and_then(|p| first_cells(idx.iter().map(|&i| &*p.strokes[i]))),
+        };
+        cells_spot_on(s, first, turn, spot, turn.rect(from), dpi)
+    };
+    let s = ed(a);
     let carried = s.sel.links.clone();
-    let carried_z = s.sel.zlinks.clone();
-    // the links first: if they cannot be saved, nothing changes
+    let carried_z = s.sel.zlinks.clone(); // fork: Zotero citation badges carried
+    // the links first: if they cannot be saved, nothing changes (a base's links put down, each in place of the
+    // one the selection carries now with its seed)
     let mut records: Vec<(Option<LinkRec>, Option<LinkRec>)> = Vec::new();
     let mut moved_links: Vec<NavLink> = Vec::new();
-    for l in &carried {
-        let Some(m) = link_placed(l, spot, pid, l.seed, l.target.as_str(), s.pgw, s.pgh) else { continue };
-        records.push((Some(link_rec(l)), Some(link_rec(&m))));
+    for l in base.as_ref().map_or(&carried, |g| &g.links) {
+        if pen.is_some() {
+            // (a restyle moves no link: each stays as it is, and links.ini is not written)
+            moved_links.push(*l);
+            continue;
+        }
+        let Some(m) = link_placed(&link_turned(l, turn), spot, pid, l.seed, l.target.as_str(), s.pgw, s.pgh) else { continue };
+        let now = carried.iter().find(|c| c.seed == l.seed).map(link_rec);
+        records.push((now, Some(link_rec(&m))));
         moved_links.push(m);
     }
     if !records.is_empty() {
@@ -2479,14 +2810,23 @@ fn sel_place(a: &mut App, spot: Spot) {
             s.sel.drag = (0, 0);
             // TRANSLATORS: a toast: a move in Select mode could not save the links it carries.
             app_toast(a, tr("Couldn't save links: nothing moved."), 3000);
-            return;
+            return Err(base);
         }
     }
     let mut zrecords: Vec<(Option<crate::zotero_bridge::ZoteroRef>, Option<crate::zotero_bridge::ZoteroRef>)> = Vec::new();
     let mut moved_zlinks: Vec<crate::zotero_bridge::ZoteroRef> = Vec::new();
-    for z in &carried_z {
-        if let Some(m) = zotero_placed(z, spot, pid, z.seed, s.pgw, s.pgh) {
-            zrecords.push((Some(z.clone()), Some(m.clone())));
+    for z in base.as_ref().map_or(&carried_z, |g| &g.zlinks) {
+        if pen.is_some() {
+            // (a restyle moves no citation badge, as it moves no link)
+            moved_zlinks.push(z.clone());
+            continue;
+        }
+        // a turn (issue #375) turns the badge's area with the ink, as link_turned turns a link's
+        let mut zt = z.clone();
+        zt.area = turn.rect(z.area);
+        if let Some(m) = zotero_placed(&zt, spot, pid, z.seed, s.pgw, s.pgh) {
+            let now = carried_z.iter().find(|c| c.seed == z.seed).cloned();
+            zrecords.push((now, Some(m.clone())));
             moved_zlinks.push(m);
         }
     }
@@ -2507,9 +2847,17 @@ fn sel_place(a: &mut App, spot: Spot) {
     let sp = splice_plan(s, ip, &idx);
     let idx: Vec<usize> = sp.as_ref().map_or(idx, |sp| sp.sel.clone());
     let page = s.hist[ip].page.as_deref().unwrap();
-    let mut g = lasso_lift_with_zlinks(page, &idx, carried.clone(), carried_z.clone(), dpi);
-    // a resize (a move's spot has scale 1): the widths scale with the points, its erasing's too (issue #204)
-    lasso_scale_widths(&mut g, spot.scale);
+    let mut src = match base {
+        Some(g) => g,
+        None => lasso_lift_with_zlinks(page, &idx, carried.clone(), carried_z.clone(), dpi), // fork: Zotero
+    };
+    // a resize (a move's and a turn's spot have scale 1): the widths scale with the points, its erasing's too
+    // (issue #204)
+    lasso_scale_widths(&mut src, spot.scale);
+    let turned = (!turn.is_ident()).then(|| lasso_turned(&src, turn, dpi));
+    // Apply pen (issue #398): the group's ink restyled, put down where it was
+    let restyled = pen.map(|(t, p)| lasso_restyled(&src, t, &p, dpi));
+    let g = restyled.as_ref().or(turned.as_ref()).unwrap_or(&src);
     let src_seeds = staying_link_seeds(s, pid, &carried);
     // take the selection off
     let page = s.hist[ip].page.as_deref_mut().unwrap();
@@ -2574,7 +2922,7 @@ fn sel_place(a: &mut App, spot: Spot) {
                 crate::editor::zotero_save(a);
             }
             app_toast(a, tr(TOO_MANY_LAYERS), 3000);
-            return;
+            return Err(Some(src));
         }
     };
     let dst_ms = now_ms().wrapping_sub(t1);
@@ -2612,10 +2960,11 @@ fn sel_place(a: &mut App, spot: Spot) {
     // the selection follows its ink
     let page = s.hist[ip].page.as_deref().unwrap();
     let n = page.strokes.len();
-    s.sel.ids = page.strokes[n - n_added..].iter().filter(|st| stroke_is_ink(st)).map(|st| stroke_id(st)).collect();
+    s.sel.ids = page.strokes[n - n_added..].iter().filter(|st| sel_member(st)).map(|st| stroke_id(st)).collect();
     s.sel.links = moved_links;
-    s.sel.zlinks = moved_zlinks;
+    s.sel.zlinks = moved_zlinks; // fork: Zotero
     if s.sel.ids.is_empty() {
+        // fork: a selection of Zotero citation badges (and links) alone: its box is theirs
         let mut b = RECT_EMPTY;
         for z in &s.sel.zlinks {
             b = rect_union(b, z.area);
@@ -2627,7 +2976,7 @@ fn sel_place(a: &mut App, spot: Spot) {
         }
         s.sel.box_ = Rect { x: b.x.clamp(0, (s.pgw - b.w).max(0)), y: b.y.clamp(0, (s.pgh - b.h).max(0)), w: b.w, h: b.h };
     } else {
-        let b = spot_box(s.sel.box_, spot);
+        let b = if restyled.is_some() { g.box_ } else { spot_box(turn.rect(from), spot) };
         s.sel.box_ = Rect { x: b.x.clamp(0, (s.pgw - b.w).max(0)), y: b.y.clamp(0, (s.pgh - b.h).max(0)), w: b.w, h: b.h };
     }
     s.sel.drag = (0, 0);
@@ -2638,6 +2987,135 @@ fn sel_place(a: &mut App, spot: Spot) {
     show(a, dirty, RefreshMode::Ui);
     mark_changed(ed(a));
     repaint_panel(a, RefreshMode::Ui);
+    Ok(src)
+}
+
+/// A turn button (issue #375): the selection turned by t about the middle of its box, moved back onto the page by
+/// whole pixels where the turn would take it past an edge, one undo step (as a move: the ink off its place, the
+/// group turned at the end of the page with its erasing, carried link areas and outlines turned). What has a
+/// direction turns with the points (lasso.rs lasso_turned: each point's tilt, and the tips with a direction). The
+/// group put down is the selection before its first turn turned by every turn since together (TurnBase), so four
+/// quarter turns or two flips give back the selection's very points, and the box where it was. A quarter turn
+/// the page has no room for does nothing (its button is greyed, btn_on).
+fn sel_turn(a: &mut App, t: Turn) {
+    if refuse_readonly(a) {
+        return;
+    }
+    let s = ed(a);
+    if s.sel.state != SelState::Selected {
+        return;
+    }
+    if sel_indices(s).is_none() {
+        sel_deselect(a);
+        return;
+    }
+    let pid = s.sel.pid;
+    let seeds: Vec<u32> = s.sel.links.iter().map(|l| l.seed).collect();
+    let base = s.sel.turned.take().filter(|b| b.pid == pid && b.ids == s.sel.ids && b.seeds == seeds);
+    let (box0, total) = match &base {
+        Some(b) => (b.box0, b.turn.then(t)),
+        None => (s.sel.box_, t),
+    };
+    let Some(spot) = turn_spot(box0, total, s.pgw, s.pgh) else {
+        s.sel.turned = base;
+        return;
+    };
+    let before = overlay_rect(a);
+    // (the base's group goes into the step, and comes back with it)
+    let (base, kept) = match base {
+        Some(b) => {
+            let TurnBase { group, box0, turn, .. } = *b;
+            (Some(group), Some((box0, turn)))
+        }
+        None => (None, None),
+    };
+    let r = sel_place_from(a, spot, total, box0, base, None);
+    let s = ed(a);
+    match r {
+        Ok(group) => {
+            let seeds = s.sel.links.iter().map(|l| l.seed).collect();
+            s.sel.turned = Some(Box::new(TurnBase { pid, group, box0, turn: total, ids: s.sel.ids.clone(), seeds }));
+            qlog!("lasso: turn %s total %s dx=%d dy=%d", turn_name(t), turn_name(total), spot.dx as i32, spot.dy as i32);
+        }
+        // (refused: the page as it was, and the base with it, when there was one and the selection stays)
+        Err(group) => {
+            if let (Some(group), Some((box0, turn)), SelState::Selected) = (group, kept, s.sel.state) {
+                s.sel.turned = Some(Box::new(TurnBase { pid, group, box0, turn, ids: s.sel.ids.clone(), seeds }));
+            }
+        }
+    }
+    let r = rect_union(before, overlay_rect(a));
+    redraw(a, r, RefreshMode::Ui);
+}
+
+/// A turn's name, for the log and the probe editor.sel_turn: none, right, half, left (quarter turns clockwise),
+/// flip-h, flip-v, and flip-d / flip-a (the mirrors across the diagonals: a flip and a quarter turn together).
+fn turn_name(t: Turn) -> &'static str {
+    match t.m {
+        [[1, 0], [0, 1]] => "none",
+        [[0, -1], [1, 0]] => "right",
+        [[-1, 0], [0, -1]] => "half",
+        [[0, 1], [-1, 0]] => "left",
+        [[-1, 0], [0, 1]] => "flip-h",
+        [[1, 0], [0, -1]] => "flip-v",
+        [[0, 1], [1, 0]] => "flip-d",
+        _ => "flip-a",
+    }
+}
+
+/// The pen Apply pen gives a selection (issue #398): the drawing tool the pen draws ink with (pen_drawing_tool:
+/// while the eraser is in use, the pen the tool button shows) and its pen feel, every field, as draw_begin takes
+/// them for a stroke of ink. White ink drawn or not, the selection stays ink: Apply pen gives the pen's look, not
+/// its colour.
+fn restyle_pen(st: &Settings) -> (ToolKind, ToolParams) {
+    let t = pen_drawing_tool(st);
+    (t, st.tools[t.0 as usize])
+}
+
+/// The selection's ink as it stands: the strokes it takes whole on the open page, and the inside pieces of those an
+/// exact-area plan cuts (their tool, feel and tip are their stroke's); none when the selection no longer holds.
+fn sel_ink(s: &EditorState) -> Vec<&Stroke> {
+    let (Some(idx), Some(p)) = (sel_indices(s), s.open_page()) else { return Vec::new() };
+    let mut v: Vec<&Stroke> = idx.iter().map(|&i| &*p.strokes[i]).collect();
+    v.extend(s.sel.plan.iter().flat_map(|(_, pcs)| pcs.iter().filter(|q| q.1).map(|q| &*q.0)));
+    v
+}
+
+/// Apply pen (issue #398): the selected ink takes the pen in use's tool, tip and pen feel (restyle_pen,
+/// lasso_restyled), each stroke keeping its points and seed, one undo step that undo takes back exactly. It is a
+/// move by nothing whose group is restyled first, as a turn is a move whose group is turned first: the ink off its
+/// place and put down at the end of the page with the erasing that goes with it (scoped where the page needs it),
+/// so the history's patch, the floors, the redraw and Live view are a move's. As with a move, the restyled ink goes
+/// to the end of the stroke order (on top of ink drawn after it), and an exact-area piece takes a fresh seed (the
+/// piece left outside keeps the stroke's). Erase strokes and white ink in the selection are left as they are. With
+/// no selected stroke the pen would change the button is greyed (btn_on) and nothing is done.
+fn sel_restyle(a: &mut App) {
+    if refuse_readonly(a) {
+        return;
+    }
+    let (t, p) = restyle_pen(&a.settings);
+    let s = ed(a);
+    if s.sel.state != SelState::Selected {
+        return;
+    }
+    if sel_indices(s).is_none() {
+        sel_deselect(a);
+        return;
+    }
+    let s = ed_ref(a);
+    let n = sel_ink(s).iter().filter(|x| restyle_changes(x, t, &p)).count();
+    if n == 0 {
+        return;
+    }
+    let before = overlay_rect(a);
+    let from = sel_ref(a).box_;
+    let ok = sel_place_from(a, Spot { dx: 0.0, dy: 0.0, scale: 1.0 }, Turn::IDENT, from, None, Some((t, p))).is_ok();
+    ed(a).sel.turned = None; // (the selection is no longer what its turns made of it)
+    if ok {
+        qlog!("lasso: restyle tool=%s changed=%d", tool_name(t), n as i32);
+    }
+    let r = rect_union(before, overlay_rect(a));
+    redraw(a, r, RefreshMode::Ui);
 }
 
 /// Cut: Copy, then Delete. Refused whole on a read-only page or when the links it carries cannot be saved
@@ -2675,28 +3153,15 @@ const NOTHING_CUT: &str = n_("Couldn't save links: nothing cut.");
 /// an undo step; works on a read-only page too. False when nothing was copied. `cut`: for Cut, which takes
 /// the ink off the page next. Neither says so with a toast (the owner, 2026-11-04): Paste appears.
 fn sel_copy(a: &mut App, cut: bool) -> bool {
-    let dpi = a.dpi;
-    let s = ed(a);
-    let Some(idx) = sel_indices(s) else {
-        sel_deselect(a);
-        return false;
-    };
     let t0 = now_ms();
-    // exact area: the pieces spliced in for the lift and out again at once (the page must not change)
-    let ip = s.page_ix();
-    let sp = ip.and_then(|ip| splice_plan(s, ip, &idx));
-    let idx: Vec<usize> = sp.as_ref().map_or(idx, |sp| sp.sel.clone());
-    let page = s.open_page().unwrap();
-    // erased content does not travel: ink entirely erased is left out
-    let visible: Vec<usize> = idx.iter().copied().filter(|&i| stroke_visible(page, i, dpi)).collect();
-    let mut g = lasso_lift_with_zlinks(page, &visible, s.sel.links.clone(), s.sel.zlinks.clone(), dpi);
-    if let (Some(sp), Some(ip)) = (sp, ip) {
-        #[cfg(debug_assertions)]
-        let n_before = s.hist[ip].page.as_deref().map_or(0, |p| p.strokes.len()) - sp.outside.len() - sp.sel.len() + sp.originals.len() + sp.whole.len();
-        unsplice_plan(s, ip, sp);
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(s.hist[ip].page.as_deref().map_or(0, |p| p.strokes.len()), n_before, "Copy left the page as it was");
+    let links = sel_ref(a).links.clone();
+    let Some(mut g) = sel_lift_visible(a, links) else { return false };
+    let s = ed(a);
+    // fork: Copy and Cut carry the selection's Zotero citation badges too (Save sticker carries none)
+    for z in &s.sel.zlinks {
+        g.box_ = rect_intersect(rect_union(g.box_, z.area), Rect { x: 0, y: 0, w: g.w, h: g.h });
     }
+    g.zlinks = s.sel.zlinks.clone();
     g.src_pid = s.open_pid();
     g.src_nb = s.nb.id.as_str().to_string();
     if clipboard_write(&g) != 0 {
@@ -2713,6 +3178,48 @@ fn sel_copy(a: &mut App, cut: bool) -> bool {
     redraw(a, r, RefreshMode::Ui);
     app_toast_dismiss(a); // (a toast left up from before goes)
     true
+}
+
+/// The selection lifted as Copy takes it, the page left as it was: its visible ink (ink entirely erased is left out),
+/// the erasing that goes with it, and `links` (Copy's are those the selection carries; Save sticker's none, issue
+/// #403). Exact area splices the plan's pieces in for the lift and out again at once. None (the selection gone)
+/// when its ink is no longer on the page.
+fn sel_lift_visible(a: &mut App, links: Vec<NavLink>) -> Option<Group> {
+    let dpi = a.dpi;
+    let s = ed(a);
+    let Some(idx) = sel_indices(s) else {
+        sel_deselect(a);
+        return None;
+    };
+    // exact area: the pieces spliced in for the lift and out again at once (the page must not change)
+    let ip = s.page_ix();
+    let sp = ip.and_then(|ip| splice_plan(s, ip, &idx));
+    let idx: Vec<usize> = sp.as_ref().map_or(idx, |sp| sp.sel.clone());
+    let page = s.open_page().unwrap();
+    // erased content does not travel: ink entirely erased is left out
+    let visible: Vec<usize> = idx.iter().copied().filter(|&i| stroke_visible(page, i, dpi)).collect();
+    let g = lasso_lift(page, &visible, links, dpi);
+    if let (Some(sp), Some(ip)) = (sp, ip) {
+        #[cfg(debug_assertions)]
+        let n_before = s.hist[ip].page.as_deref().map_or(0, |p| p.strokes.len()) - sp.outside.len() - sp.sel.len() + sp.originals.len() + sp.whole.len();
+        unsplice_plan(s, ip, sp);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(s.hist[ip].page.as_deref().map_or(0, |p| p.strokes.len()), n_before, "the lift left the page as it was");
+    }
+    Some(g)
+}
+
+/// Save sticker (issue #403): the selection, lifted as Copy lifts it (so white ink and the erasing scoped to it come
+/// along), made ready for the sticker library (stickers.rs), and a keyboard over it to name it, on the next free
+/// "Sticker N" (2.4, the owner on 2.4.0-beta.1: editor.rs sticker_naming_open); its Done saves it and a short toast
+/// says so, its Cancel saves nothing. Its links are not carried (the owner, 2026-12-07: each placed copy starts with
+/// none; a link can be made on it as on any ink). Not an undo step, and it works on a read-only page too, as Copy
+/// does: the page does not change. The selection stays.
+fn sel_save_sticker(a: &mut App) {
+    let had_links = !sel_ref(a).links.is_empty();
+    let Some(g) = sel_lift_visible(a, Vec::new()) else { return };
+    let from = StnFrom::Lasso { ink: g.ink as i32, carried: g.carried as i32 };
+    sticker_naming_open(a, &g, from, had_links);
 }
 
 /// Delete (and Cut, after its copy): the selected ink off the page with its carried links, one step. The
@@ -2803,6 +3310,7 @@ fn sel_delete(a: &mut App, cut: bool) -> bool {
     s.sel.links.clear();
     s.sel.zlinks.clear();
     s.sel.box_ = RECT_EMPTY;
+    s.sel.turned = None;
     s.boxes.stale = true;
     qlog!("lasso: %s n=%d", if cut { "cut" } else { "delete" }, n as i32);
     layout_bar(a);
@@ -2824,7 +3332,7 @@ pub(super) fn sel_tick(a: &mut App, now: u32) {
     drag_tick(a, now);
     preview_tick(a, now);
     let m = sel_ref(a);
-    if m.state != SelState::Lasso || m.finger || !m.still || now.wrapping_sub(m.down_at) < HOLD_MS || ed_ref(a).owner != Owner::Select {
+    if m.state != SelState::Lasso || m.finger || m.area || !m.still || now.wrapping_sub(m.down_at) < HOLD_MS || ed_ref(a).owner != Owner::Select {
         return;
     }
     if !clipboard_has() {
@@ -2920,7 +3428,6 @@ fn finger_lift(a: &mut App) {
 /// in the middle of the view; centred on `at`, a long press; scaled down, widths too, only to fit a smaller
 /// page), selected, one step with its links.
 pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
-    let dpi = a.dpi;
     if refuse_readonly(a) {
         return;
     }
@@ -2929,16 +3436,61 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
         app_toast(a, tr("Couldn't read clipboard."), 3000);
         return;
     };
+    sel_paste_group(a, g, at);
+}
+
+/// A sticker tapped on the Stickers sheet (issue #403), already read: placed as a paste is, centred in the view (never
+/// at its box's own place, the page's top left corner: a sticker's box is at the origin), selected so a drag, the
+/// resize handles, the turns and Apply pen work on it, one undo step. Select mode is entered for it when it is off
+/// (Armed, as the tool picker's Select enters it), and left again when the page refuses the sticker (no free layer
+/// for its erasing); a read-only page refuses it first, Select mode left as it was. Whether it was placed.
+pub(super) fn sel_place_sticker(a: &mut App, g: Group) -> bool {
+    if !ed_ref(a).open || refuse_readonly(a) {
+        return false;
+    }
+    let entered = sel_ref(a).state == SelState::Off;
+    if entered {
+        sel_enter(a, false);
+    }
+    let s = ed_ref(a);
+    let page = Rect { x: 0, y: 0, w: s.pgw, h: s.pgh };
+    let v = view_page(a);
+    let v = if rect_is_empty(rect_intersect(v, page)) { page } else { rect_intersect(v, page) };
+    let placed = sel_paste_group(a, g, Some((v.x + v.w / 2, v.y + v.h / 2)));
+    if !placed && entered {
+        sel_off(a);
+    }
+    placed
+}
+
+/// sel_paste's work for a group read already, the clipboard's or a sticker's (sel_place_sticker): put at the end of
+/// the open page through lasso_place and add_placed (the one way a group goes onto a page: so a sticker lands where a
+/// paste does, on whatever layer that is), selected, one step with its links. Whether it was put down.
+pub(super) fn sel_paste_group(a: &mut App, g: Group, at: Option<(i32, i32)>) -> bool {
+    let dpi = a.dpi;
+    if refuse_readonly(a) {
+        return false;
+    }
     let view = view_page(a);
     let before = overlay_rect(a);
     let s = ed(a);
-    let (Some(ih), Some(ip)) = (s.cur_hist(), s.page_ix()) else { return };
+    let (Some(ih), Some(ip)) = (s.cur_hist(), s.page_ix()) else { return false };
     let pid = s.open_pid();
     let here = s.nb.id.as_str();
     // offset 3 mm only on its own page while the originals are there (design 6.7): after a Cut it lands
     // where it was
     let same_page = g.src_nb == here && g.src_pid == pid && s.hist[ip].page.as_deref().is_some_and(|p| group_originals_on(p, &g));
     let spot = paste_spot(g.box_, view, s.pgw, s.pgh, same_page, at, dpi);
+    // pixel art (issue #406): scaled down to fit only in whole cells, and its cells on their middles
+    let spot = match cells_steps(g.strokes.iter().map(|b| &**b)) {
+        Some(n) if n > 0 && spot.scale != 1.0 => {
+            let k = cells_scale(n, spot.scale, true);
+            let (x, y) = (spot.dx + g.box_.x as f32 * spot.scale, spot.dy + g.box_.y as f32 * spot.scale);
+            Spot { dx: x - g.box_.x as f32 * k, dy: y - g.box_.y as f32 * k, scale: k }
+        }
+        _ => spot,
+    };
+    let spot = cells_spot_on(s, first_cells(g.strokes.iter().map(|b| &**b)), Turn::IDENT, spot, g.box_, dpi);
     // the links: targets as they read from here, fresh seeds, limits checked before anything changes
     let page = s.hist[ip].page.as_deref().unwrap();
     let dst_links: Vec<NavLink> = s.nav.links.iter().filter(|l| l.pid == pid).copied().collect();
@@ -2968,7 +3520,7 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
             // TRANSLATORS: a toast: Paste was refused whole because its links do not fit (64 on a page,
             // 4000 in a notebook) or links.ini cannot be written.
             app_toast(a, tr("Couldn't paste: its links don't fit here."), 3000);
-            return;
+            return false;
         }
         let ok = new_links.iter().all(|m| nav_link_put(&mut s.nav, m) == 0);
         if !ok || !save_links(s) {
@@ -2977,7 +3529,7 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
                 migration_reset(s);
             }
             app_toast(a, tr("Couldn't paste: its links don't fit here."), 3000);
-            return;
+            return false;
         }
     }
     let mut new_zlinks: Vec<crate::zotero_bridge::ZoteroRef> = Vec::new();
@@ -3024,7 +3576,7 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
             draw_page(a, e.drawn);
             step_end(ed(a), RECT_EMPTY);
             app_toast(a, tr(TOO_MANY_LAYERS), 3000);
-            return;
+            return false;
         }
     };
     let ms = now_ms().wrapping_sub(t0);
@@ -3054,9 +3606,10 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
     let y1 = ((b.y + b.h) as f32 * spot.scale + spot.dy).ceil() as i32;
     s.sel.state = SelState::Selected;
     s.sel.pid = pid;
-    s.sel.ids = page.strokes[n - n_added..].iter().filter(|st| stroke_is_ink(st)).map(|st| stroke_id(st)).collect();
+    s.sel.ids = page.strokes[n - n_added..].iter().filter(|st| sel_member(st)).map(|st| stroke_id(st)).collect();
     s.sel.plan.clear(); // (a pasted group is whole strokes: no cut plan, no lasso to judge again)
     s.sel.kept.clear();
+    s.sel.turned = None;
     s.sel.links = new_links;
     s.sel.zlinks = new_zlinks;
     if s.sel.ids.is_empty() && !s.sel.zlinks.is_empty() {
@@ -3095,12 +3648,14 @@ pub(super) fn sel_paste(a: &mut App, at: Option<(i32, i32)>) {
         // notebook's Index.
         app_toast(a, tr("Index links stay in their notebook."), 3000);
     }
+    true
 }
 
 // ---- the scripts' probes ----
 
 /// editor.select, editor.selected, editor.sel_links, editor.sel_box, editor.sel_bar.<button>,
-/// editor.clipboard, editor.layered, editor.lasso_ms, editor.drag_*: None for another key.
+/// editor.clipboard, editor.layered, editor.lasso_ms, editor.drag_*, editor.sel_restyle, editor.sel_tools: None for
+/// another key.
 pub(super) fn sel_probe(a: &App, key: &str) -> Option<String> {
     let s = ed_ref(a);
     Some(match key {
@@ -3125,6 +3680,32 @@ pub(super) fn sel_probe(a: &App, key: &str) -> Option<String> {
         "page_sig_same" => ((PAGE_SIG.with(|c| c.get()) == page_sig(s)) as i32).to_string(),
         "sel_links" => s.sel.links.len().to_string(),
         "sel_zlinks" => s.sel.zlinks.len().to_string(),
+        // the turns (issue #375): those the bar's row can do now (a quarter turn the page has no room for is
+        // left out), by their `tap panel select.` names; and every turn since the selection was made, together
+        // (turn_name: "none" before its first turn, and again after four quarter turns)
+        "sel_turns" => {
+            let v: Vec<&str> = s.sel.btns.iter().filter(|(_, b)| btn_turn(*b).is_some() && btn_on(s, &a.settings, *b)).map(|(_, b)| match b {
+                SelBtn::TurnLeft => "rotate-left",
+                SelBtn::TurnRight => "rotate-right",
+                SelBtn::FlipH => "flip-h",
+                _ => "flip-v",
+            }).collect();
+            v.join(" ")
+        }
+        "sel_turn" => turn_name(s.sel.turned.as_ref().filter(|b| b.ids == s.sel.ids).map_or(Turn::IDENT, |b| b.turn)).to_string(),
+        // Apply pen (issue #398): 1 while it would change a selected stroke (lit), 0 while it is greyed; and the
+        // tools of the selected ink by their settings.ini names, each once, in the page's order (sel_ink)
+        "sel_restyle" => (btn_on(s, &a.settings, SelBtn::Restyle) as i32).to_string(),
+        "sel_tools" => {
+            let mut v: Vec<&str> = Vec::new();
+            for x in sel_ink(s) {
+                let name = app_probe_tool(x.tool).unwrap_or("?");
+                if !v.contains(&name) {
+                    v.push(name);
+                }
+            }
+            v.join(" ")
+        }
         "sel_box" => {
             let b = s.sel.box_;
             format!("{} {} {} {}", b.x, b.y, b.w, b.h)
@@ -3214,7 +3795,7 @@ fn page_sig(s: &EditorState) -> u64 {
     h
 }
 
-/// The centre of a bar button for `tap panel select.<copy|cut|delete|paste|done>`.
+/// The centre of a bar button for `tap panel select.<copy|cut|delete|paste|mode|done|rotate-left|rotate-right|flip-h|flip-v|apply-pen|save-sticker>`.
 pub(super) fn sel_control_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
     let want = match name {
         "copy" => SelBtn::Copy,
@@ -3223,7 +3804,102 @@ pub(super) fn sel_control_point(s: &EditorState, name: &str) -> Option<(f32, f32
         "paste" => SelBtn::Paste,
         "mode" => SelBtn::Mode,
         "done" => SelBtn::Done,
+        "rotate-left" => SelBtn::TurnLeft,
+        "rotate-right" => SelBtn::TurnRight,
+        "flip-h" => SelBtn::FlipH,
+        "flip-v" => SelBtn::FlipV,
+        "apply-pen" => SelBtn::Restyle,
+        "save-sticker" => SelBtn::SaveSticker,
         _ => return None,
     };
     s.sel.btns.iter().find(|(_, b)| *b == want).map(|(r, _)| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The bar under a selection on a w x h screen at 300 dpi (every Scribe's), laid out as sel_draw lays it out.
+    fn bar_on(w: i32, h: i32) -> App {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let mut a = App { w, h, dpi: 300.0, ..Default::default() };
+        a.ed = Some(Box::default());
+        let s = ed(&mut a);
+        s.pgw = w;
+        s.pgh = h;
+        s.zoom = 1.0;
+        s.sel.state = SelState::Selected;
+        s.sel.box_ = Rect { x: w / 3, y: h / 4, w: 400, h: 200 };
+        layout_bar(&mut a);
+        a
+    }
+
+    // In Spanish, Polish and Japanese, whose labels for the row go on two lines on the smaller screens, every button of
+    // the second row is wide enough for its label on two lines at the small size, so no word is cut (issue #403's sixth
+    // button left Aplicar herramienta 169 px for the 186 its longest word needs, on 1404 x 1872 in Gothic).
+    #[test]
+    fn the_second_row_cuts_no_word_in_translations() {
+        let mut spoken = 0;
+        for lang in ["es", "pl", "ja", "de", "fr"] {
+            if !i18n_set(lang) {
+                continue;
+            }
+            spoken += 1;
+            for theme in [UiTheme::Gothic, UiTheme::Classic] {
+                ui_set_theme(theme);
+                for (w, h) in [(1404, 1872), (1860, 2480), (1872, 1404), (2480, 1860)] {
+                    let a = bar_on(w, h);
+                    for &(r, b) in ed_ref(&a).sel.btns.iter().filter(|(_, b)| in_row2(*b)) {
+                        let least = ui_button_two_line_w(r.h, btn_label(b), ButtonStyle::Plain);
+                        assert!(r.w >= least, "{lang} {theme:?} {w}x{h}: {:?} {} px wide, needs {least}", btn_label(b), r.w);
+                    }
+                }
+            }
+        }
+        i18n_set("en");
+        ui_set_theme(UiTheme::Gothic);
+        assert!(spoken >= 3, "the catalogs read");
+    }
+
+    // Apply pen leads the bar's second row (issue #398), Save sticker after it (issue #403), and the six buttons share
+    // the bar's width by what their labels need: the row ends where the first one does, the bar's size is the turns'
+    // bar's, and on each screen size, upright and sideways, in both styles, every label shows whole on one line at the
+    // one size the row draws them at. In Gothic, whose face has no size between the usual 44 px and 34.8 here, 34.8 px,
+    // as Flip horizontal alone had in a quarter of this bar (without Paste, 1450 px wide at most). In Classic the sixth
+    // button costs the usual size the five had: 37.5 px on the larger screens, 35.5 on 1404 x 1872, still above the
+    // small size (labels that need more room take two lines there: a translation's, as the scenarios check).
+    #[test]
+    fn apply_pen_fits_the_second_row() {
+        for theme in [UiTheme::Gothic, UiTheme::Classic] {
+            ui_set_theme(theme);
+            for (w, h) in [(1404, 1872), (1860, 2480), (1986, 2648), (1872, 1404), (2480, 1860), (2648, 1986)] {
+                let a = bar_on(w, h);
+                let s = ed_ref(&a);
+                let (bar, m, bh) = (s.sel.bar, ui_px(15.0), ui_px(100.0));
+                assert_eq!(bar.h, 2 * bh + 3 * m, "two rows, as the turns' bar");
+                let row: Vec<(Rect, SelBtn)> = s.sel.btns.iter().filter(|(_, b)| in_row2(*b)).copied().collect();
+                assert_eq!(row.iter().map(|r| r.1).collect::<Vec<_>>(), ROW2_BTNS.to_vec());
+                let first = s.sel.btns.iter().filter(|(_, b)| !in_row2(*b)).map(|(r, _)| *r).collect::<Vec<_>>();
+                let end = first.last().map(|r| r.x + r.w).unwrap();
+                assert_eq!(row[0].0.x, bar.x + m);
+                assert_eq!(row[row.len() - 1].0.x + row[row.len() - 1].0.w, end, "the row ends where the first one does");
+                for k in 1..row.len() {
+                    assert_eq!(row[k].0.x, row[k - 1].0.x + row[k - 1].0.w + m);
+                    assert_eq!(row[k].0.y, row[0].0.y);
+                }
+                let px = row.iter().map(|&(r, b)| ui_button_text_px(r, btn_label(b), ButtonStyle::Plain)).fold(f32::MAX, f32::min);
+                // (the turns alone: a quarter of the row each)
+                let quarter = Rect { w: (bar.w - 5 * m) / 4, ..row[4].0 };
+                let alone = ui_button_text_px(quarter, btn_label(SelBtn::FlipH), ButtonStyle::Plain);
+                let least = if theme == UiTheme::Classic { ui_small_size() + 1.5 } else { alone.max(ui_small_size() + 0.5) };
+                eprintln!("{:?} {}x{}: bar {} wide, row labels at {:.1} px, Apply pen {} px, Save sticker {} px", theme, w, h, bar.w, px, row[0].0.w, row[1].0.w);
+                assert!(px >= least, "{:?} {}x{}: the row's labels at {} px", theme, w, h, px);
+                for &(r, b) in &row {
+                    assert!(ui_button_text_px(r, btn_label(b), ButtonStyle::Plain) >= px);
+                }
+            }
+        }
+        ui_set_theme(UiTheme::Gothic);
+    }
 }

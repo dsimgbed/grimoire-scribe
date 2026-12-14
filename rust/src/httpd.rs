@@ -14,6 +14,7 @@
 //!   GET /font/<name>.ttf          the page fonts (the binary's own copies: Gothic's, Terminess and the
 //!                                 Classic fonts, font.rs's FONT_FAMILIES)
 //!   GET /font/licenses.txt        the fonts' licenses (assets.rs's FONT_LICENSES)
+//!   GET /folder/<name>/           a folder's page: its notebooks (the index shows the folders)
 //!   GET /folder/<name>.zip        every notebook in a folder
 //!   GET /all.zip                  everything
 //!   GET /api/list.json            machine-readable listing (used by tools/grimoire-pull)
@@ -24,9 +25,14 @@
 //!   GET /live/time                the Kindle's now_ms(), for a paired browser's latency meter
 //!   POST /upload                  a PDF sent from the Share page (issue #175): kept only once the Kindle has
 //!                                 asked and the user said Import (upload.rs has the request's rules)
+//!   POST /link/v2/...             the link's routes (Link to Napture, grimoire-link/2, linkhttp.rs and
+//!                                 docs/LINK-PROTOCOL.md): pairing by number comparison and sessions in plain
+//!                                 JSON; every other operation sealed under its session's keys
 //! The server runs while an owner keeps it (httpd_acquire): the Share screen, whose routes are every
-//! one above but /live, and Live view, whose are /live and the fonts. A route no owner has answers
-//! 403 (a download while only Live view runs) or 404.
+//! one above but /live and /link, Live view, whose are /live and the fonts, and the link, whose are
+//! /link (it keeps the server up with no screen open, while Settings > Link to Napture is on). A
+//! route no owner has answers 403 (a download while only Live view runs) or 404. The /link routes
+//! pass the protocol's one gate (linkhttp::link_request) before anything else reads them.
 //! Non-blocking sockets, up to 16 connections at once, each with its own buffer; responses are
 //! built into a Buf then written in chunks from httpd_poll so the UI stays responsive. Renders
 //! run in forked children, two at a time; more wait in a queue (oldest first) and are dropped if
@@ -53,6 +59,13 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::SeqCst};
 
 pub const HTTPD_SHARE: u32 = 1;
 pub const HTTPD_LIVE: u32 = 2;
+/// The link to a paired computer (link.rs): keeps the server up with no screen open.
+pub const HTTPD_LINK: u32 = 4;
+
+// The link's /link routes: a file of their own (rust/src/linkhttp.rs), a child of this module so they answer
+// with the server's own helpers.
+#[path = "linkhttp.rs"]
+mod linkhttp;
 
 // (The C defines MSG_NOSIGNAL as 0 where the system has none, and sets SO_NOSIGPIPE where it has
 // that: the Apple libc has the one and not the other. SIGPIPE is ignored from httpd_start on.)
@@ -177,7 +190,7 @@ fn download_begin(id: &[u8]) -> Option<usize> {
 // handed to a forked child. Each has its own buffer, so a new connection is never answered from
 // an older one's request, and a slow or idle one (browsers open spare connections) holds up
 // nobody.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientState {
     Free,    // C_FREE
     Reading, // C_READING
@@ -189,6 +202,8 @@ enum ClientState {
     Waiting,
     /// a refusal of an upload is sent: what the browser still sends is read and dropped, then it closes
     Draining,
+    /// a /link events request held until its answer is due (linkhttp::link_held)
+    Held,
 }
 struct Client {
     st: ClientState,
@@ -205,6 +220,18 @@ struct Client {
     download: Option<usize>,
     /// once its answer is out, Draining rather than closed (an upload refused while its body may still come)
     drain: bool,
+    /// a Queued render's request as handle_request read it: the child (or, with no fork, start_renders) answers
+    /// this, the value it was classified by, and never reads the request again
+    target: Target,
+    /// a paired computer's render (linkhttp::LinkRender): its job and the sealer of its answer, taken by the render
+    /// child (serve_in_child), dropped by the parent once the fork is made
+    link_render: Option<linkhttp::LinkRender>,
+    /// when it was accepted (its head must be in by HEAD_TOTAL_MS from then)
+    born: u32,
+    /// when its head's first byte came (the rest must follow within HEAD_DEADLINE_MS)
+    head_from: Option<u32>,
+    /// the address it came from (at most PER_ADDR_SLOW of one address's connections read a head slowly)
+    addr: Option<Ipv4Addr>,
 }
 impl Client {
     fn new() -> Client {
@@ -219,8 +246,41 @@ impl Client {
             seq: 0,
             download: None,
             drain: false,
+            target: Target::default(),
+            link_render: None,
+            born: 0,
+            head_from: None,
+            addr: None,
         }
     }
+}
+
+/// How long a request's head may take from its first byte to its blank line. A browser sends it at once; a
+/// connection that drips it a byte at a time is closed, however steady the drip.
+const HEAD_DEADLINE_MS: i32 = 10_000;
+/// How long a connection may go from its accept without a whole head, bytes or none (a browser's spare connection
+/// waits this long at most).
+const HEAD_TOTAL_MS: i32 = 30_000;
+/// While the link keeps the server up, a request's whole head (and a short /link request's body) comes within this
+/// long of its accept (section 11 of docs/LINK-PROTOCOL.md).
+const LINK_HEAD_MS: i32 = 5_000;
+/// A connection reading its head this long is slow: one address keeps at most PER_ADDR_SLOW of those (a new one
+/// closes its oldest), and a full table makes room by closing the oldest of them.
+const HEAD_SLOW_MS: i32 = 1_000;
+const PER_ADDR_SLOW: usize = 4;
+
+/// A request's target read once (target_read): `path` is the path with its %-escapes decoded, the one value that
+/// decides whether a render child answers the request (heavy), what the log shows and what route answers, in the UI
+/// process and in the child alike; `query` is the query as it came (each value is decoded where it is read).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Target {
+    /// a HEAD request: the answer without its body
+    head: bool,
+    path: Vec<u8>,
+    query: Vec<u8>,
+    /// the route's own words are spelled plainly in the path as it came (route_words_plain); a target that is not
+    /// is refused before it is classified
+    plain: bool,
 }
 
 /// Where the upload is (issue #175): one at a time.
@@ -233,6 +293,33 @@ pub enum UploadState {
     /// its body is in, and the Kindle asks
     Asking,
 }
+
+/// A PDF a paired computer is sending (linkhttp's push/body): its body's records opened as they come, and the sealer
+/// of its answer.
+struct LinkUpload {
+    opener: crate::link::LinkOpener,
+    sealer: Option<crate::link::LinkSealer>,
+    tag: crate::link::SessionTag,
+    /// the PDF's bytes expected, and those opened
+    size: u64,
+    plain: u64,
+}
+
+/// The Live view token the link issued to a paired computer (linkhttp's live/start, section 9.7). It is the link's
+/// own, not one of Share's (pair.rs): it takes none of the phones' sessions. One at a time, good from the address it
+/// was issued to only, for watching only (no Live view keys), first used within LINK_LIVE_FIRST_MS, and gone with its
+/// session, the watcher (link::watcher_tag), Live view stopping, the link going off or the Kindle sleeping.
+struct LinkLive {
+    token: [u8; PAIR_TOKEN_LEN],
+    ip: Ipv4Addr,
+    peer: crate::link::PeerId,
+    tag: crate::link::SessionTag,
+    issued: u32,
+    used: bool,
+}
+
+/// A link token not used this soon after it was issued goes.
+const LINK_LIVE_FIRST_MS: u32 = 30_000;
 
 /// The upload under way: its connection, its temporary file, what it said and what came.
 #[derive(Default)]
@@ -256,6 +343,8 @@ struct Upload {
     /// its code (upload::new_code): in its own reply and under its question on the Kindle, nowhere else; never logged
     /// or stored, gone with it
     code: String,
+    /// Some for a PDF a paired computer sends (asked about before its body came)
+    link: Option<LinkUpload>,
 }
 
 /// How an upload ended without the user's yes: what its connection is told, and what the log says.
@@ -275,9 +364,17 @@ pub enum UploadEnd {
     TooLong,
     /// the server stops
     Stopped,
+    /// a paired computer's PDF, and the link went off (Settings, or the Kindle went to sleep with nothing coming in)
+    LinkOff,
+    /// a paired computer's PDF, and its computer was forgotten (answered as a computer no longer paired is)
+    Forgotten,
 }
 
 const MAX_CLIENTS: usize = 16;
+/// One session's renders: LINK_RENDERS_RUNNING made at once at most (render children), and linkhttp's RENDERS_QUEUED
+/// waiting at most; a render past those is answered busy and the computer asks again, so one computer holds neither
+/// every connection nor every child.
+const LINK_RENDERS_RUNNING: usize = 2;
 // Renders run in forked children, two at a time; more wait their turn (Queued). A page of
 // previews asks for many at once.
 const MAX_CHILDREN: usize = 2;
@@ -289,6 +386,9 @@ struct State {
     download_next: u32,
     child_response: bool,
     child_head: bool,
+    /// start_renders answers a render in the UI process because the fork failed: the one time respond_made makes an
+    /// export outside a render child
+    export_here: bool,
     listen: i32,
     dpi: f32,
     gothic: bool,
@@ -297,6 +397,9 @@ struct State {
     served: i32,
     /// HTTPD_SHARE, HTTPD_LIVE: who keeps the server up
     owners: u32,
+    /// HTTPD_LIVE is held for a paired computer's Live view alone (httpd_live_for_link), not Share's: only requests
+    /// with the link's token, from its address, reach anything outside /link/ then
+    live_for_link: bool,
     live_pairings: i32,
     live_keys: LiveKeys,
     /// the request being answered is a HEAD
@@ -307,10 +410,16 @@ struct State {
     seq: u32,
     children: [libc::pid_t; MAX_CHILDREN],
     child_download: [Option<usize>; MAX_CHILDREN],
+    /// the session each render child answers for, None for Share's
+    child_link: [Option<crate::link::SessionTag>; MAX_CHILDREN],
     /// the upload under way (issue #175)
     upload: Upload,
     /// the Share page's token, while Share keeps the server (a new one each time it opens; never logged or stored)
     token: Option<String>,
+    /// the request being answered came in as a POST (the /link routes sign their method)
+    post: bool,
+    /// the Live view token the link issued to a paired computer (link_live_open), if one is live
+    link_live: Option<LinkLive>,
     /// when the last upload ended, however it ended (Import too): no new one is taken for UPLOAD_QUIET_MS after it
     quiet_from: Option<u32>,
 }
@@ -323,6 +432,7 @@ impl Default for State {
             download_next: 0,
             child_response: false,
             child_head: false,
+            export_here: false,
             listen: -1,
             dpi: 300.0,
             gothic: true,
@@ -337,9 +447,13 @@ impl Default for State {
             seq: 0,
             children: [0; MAX_CHILDREN],
             child_download: [None; MAX_CHILDREN],
+            child_link: [None; MAX_CHILDREN],
             upload: Upload::default(),
             token: None,
+            post: false,
+            link_live: None,
             quiet_from: None,
+            live_for_link: false,
         }
     }
 }
@@ -366,7 +480,9 @@ fn owners() -> u32 {
 fn cur_fd() -> i32 {
     with(|s| s.cl[s.cur].fd)
 }
-/// g_cur->req, as the C string it is
+/// g_cur->req, as the C string it is: every route reads its request line and headers from this, and none
+/// reads a byte after a NUL. The two uploads, whose bodies may hold any byte, read their connection's whole
+/// buffer themselves (route_upload, route_link_send).
 fn cur_req() -> Vec<u8> {
     with(|s| cbytes(&s.cl[s.cur].req[..s.cl[s.cur].reqlen]).to_vec())
 }
@@ -374,9 +490,16 @@ fn cur_req() -> Vec<u8> {
 fn reap_children() {
     for i in 0..MAX_CHILDREN {
         let pid = with(|s| s.children[i]);
-        // SAFETY: waitpid on a child this module forked and has not reaped (pid > 0); WNOHANG, and
-        // no status is wanted.
-        if pid > 0 && unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } > 0 {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid on a child this module forked and has not reaped (pid > 0); WNOHANG, its status into
+        // the local.
+        if pid > 0 && unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } > 0 {
+            // (a link render that exited says what it sealed: the rest of its reserve goes back to its session)
+            if let Some(tag) = with(|s| s.child_link[i]) {
+                if libc::WIFEXITED(status) {
+                    linkhttp::render_exited(tag, libc::WEXITSTATUS(status));
+                }
+            }
             if let Some(d) = with(|s| s.child_download[i]) {
                 if shared(d).state.load(SeqCst) != DL_DONE {
                     shared(d).state.store(DL_FAILED, SeqCst);
@@ -386,6 +509,7 @@ fn reap_children() {
             with(|s| {
                 s.children[i] = 0;
                 s.child_download[i] = None;
+                s.child_link[i] = None;
             });
         }
     }
@@ -451,7 +575,7 @@ fn httpd_start(port: i32, dpi: f32, gothic: bool) -> i32 {
     0
 }
 
-/// Keeps the server up for owner (HTTPD_SHARE or HTTPD_LIVE), starting it on 0.0.0.0:port if no
+/// Keeps the server up for owner (HTTPD_SHARE, HTTPD_LIVE or HTTPD_LINK), starting it on 0.0.0.0:port if no
 /// owner had it: 0, or -1 when it could not start. gothic: the pages use the Gothic style's fonts (else
 /// Classic's: the font in use as it starts, font_family).
 pub fn httpd_acquire(owner: u32, port: i32, dpi: f32, gothic: bool) -> i32 {
@@ -463,8 +587,22 @@ pub fn httpd_acquire(owner: u32, port: i32, dpi: f32, gothic: bool) -> i32 {
         let token = crate::upload::new_token();
         with(|s| s.token = token);
     }
-    with(|s| s.owners |= owner);
+    with(|s| {
+        s.owners |= owner;
+        // (Share's Live view, from its screen: Share's own rules, its card and codes)
+        if owner & HTTPD_LIVE != 0 {
+            s.live_for_link = false;
+        }
+    });
     0
+}
+
+/// HTTPD_LIVE was just taken for a paired computer's Live view (true), with no Share screen asking for it (app.rs's
+/// link Live view start): until Share's Live view takes it (false, or its httpd_acquire), or it is released, a request
+/// outside /link/ is answered only when it carries the link's token from its address (section 11 of
+/// docs/LINK-PROTOCOL.md).
+pub fn httpd_live_for_link(on: bool) {
+    with(|s| s.live_for_link = on);
 }
 
 /// The style changed while the server may be up (Live view keeps it up across screens): the pages
@@ -481,14 +619,26 @@ pub fn httpd_restyle(gothic: bool) {
 /// owner is done with it: the server stops once no owner is left (its downloads and connections
 /// with it), and the routes only owner had stop answering at once.
 pub fn httpd_release(owner: u32) {
+    if owner & HTTPD_LINK != 0 {
+        // (the row off or sleep ended the link's sessions already, link.rs: what httpd keeps for them goes now)
+        link_sessions_check(true);
+        link_live_end(None);
+    }
     if owner & HTTPD_SHARE != 0 {
-        // (the upload is Share's: it goes with it, and so does the page's token)
-        upload_end(UploadEnd::ShareClosed);
+        // (an upload from the Share page is Share's: it goes with it, and so does the page's token; a paired
+        // computer's PDF is the link's, and comes in whether Share is open or not)
+        if !upload_is_link() {
+            upload_end(UploadEnd::ShareClosed);
+        }
         with(|s| s.token = None);
     }
     let none = with(|s| {
         s.owners &= !owner;
-        if owner & HTTPD_LIVE != 0 { s.live_keys = LiveKeys::default(); }
+        if owner & HTTPD_LIVE != 0 {
+            s.live_keys = LiveKeys::default();
+            s.link_live = None;
+            s.live_for_link = false;
+        }
         s.owners == 0
     });
     if none {
@@ -505,6 +655,21 @@ pub fn httpd_live_keys_load(path: &str) {
     let map = crate::live_keys::live_keys_load(path);
     with(|s| s.live_keys.reset(map));
 }
+/// For app.rs's tests: a key pressed in Live view's browser, as /live/key queues it (a Live view session made here,
+/// the default bindings). /live/key's answer.
+#[cfg(test)]
+pub(crate) fn test_live_key_press(code: i32) -> i32 {
+    use crate::pair::*;
+    let mut map = crate::shortcuts::Shortcuts::default();
+    crate::shortcuts::shortcuts_load(&mut map, "/nonexistent/live-key-test.ini");
+    with(|s| s.live_keys.reset(map));
+    pair_reset();
+    assert_eq!(pair_begin(PAIR_LIVE, 0), PAIR_OK);
+    let mut token = String::new();
+    assert_eq!(pair_redeem(&pair_code(), 0, &mut token), PAIR_OK);
+    with(|s| s.live_keys.submit(format!("grimoire_session={token}"), code, 0, 1, now_ms()))
+}
+
 pub fn httpd_live_key_pop() -> Option<LiveKey> {
     with(|s| s.live_keys.pop(now_ms()))
 }
@@ -545,7 +710,7 @@ fn client_close(i: usize) {
         // SAFETY: closes the connection's descriptor, which this module owns.
         unsafe { libc::close(fd) };
     }
-    with(|s| {
+    let link_push = with(|s| {
         let c = &mut s.cl[i];
         c.fd = -1;
         c.st = ClientState::Free;
@@ -553,14 +718,24 @@ fn client_close(i: usize) {
         c.req[0] = 0;
         c.sent = 0;
         c.drain = false;
+        c.target = Target::default();
+        c.link_render = None;
         buf_free(&mut c.out);
         // An upload's connection closed under it, however (the browser gone, a timeout, the server stopping): its bytes
         // go with it (the temporary file is removed as its Part drops). Its yes, when it came, ended it first.
+        // (a paired computer's PDF ends as failed: link::push_finished, below)
+        let tag = s.upload.link.as_ref().filter(|_| s.upload.client == i).map(|l| l.tag);
         if s.upload.st != UploadState::None && s.upload.client == i {
             s.upload = Upload { serial: s.upload.serial, ..Upload::default() };
             s.quiet_from = Some(now_ms());
+            return tag;
         }
+        None
     });
+    linkhttp::link_conn_gone(i);
+    if let Some(tag) = link_push {
+        crate::link::push_finished(tag, Err("failed"), now_ms());
+    }
 }
 
 /// Stops it whoever has it (Grimoire leaving).
@@ -933,12 +1108,17 @@ impl Sink for ExactSink<'_> {
 /// at a time) and sends that with its length; with no room for a spool it makes the file twice, a
 /// first time to count it and a second time into the connection, which must give exactly that many
 /// bytes (a notebook saved between the two makings fails the download, never answers it with another
-/// length). A file past 4 GiB fails: its length is not said on the 32-bit Kindle. Anywhere but a render
-/// child (the fork failed: the export runs in-process) it is made into a Buf and answered as every
-/// answer is. `make` is told whether this is the first making of the file (the one that reports the
-/// pages made).
+/// length). A file past 4 GiB fails: its length is not said on the 32-bit Kindle. Outside a render child it
+/// is made only when the fork failed (start_renders' export_here): then into a Buf, answered as every answer
+/// is. Anywhere else in the UI process it is refused: every export route is heavy, so one asked for here is a
+/// request classified otherwise than it was routed. `make` is told whether this is the first making of the
+/// file (the one that reports the pages made).
 fn respond_made(ctype: &str, name: Option<&[u8]>, make: &mut dyn FnMut(&mut dyn Sink, bool) -> i32) {
     if !with(|s| s.child_response) {
+        if !with(|s| s.export_here) {
+            qlog!("httpd: an export was asked for outside a render child; refused");
+            return respond_text(500, tr("export failed"));
+        }
         let mut b = Buf::default();
         let rc = make(&mut BufSink(&mut b), true);
         if rc == 0 {
@@ -1296,6 +1476,8 @@ fn script_bare(b: &mut Buf, src: &[u8]) {
     }
 }
 
+/// The share index (issue #386): the folders as cards, each opening its own page (route_folder_page),
+/// then the notebooks in no folder. One page with every notebook in it grew without end.
 fn route_index() {
     let mut nbs: Vec<NotebookInfo> = Vec::new();
     let mut folders: Vec<String> = Vec::new();
@@ -1316,41 +1498,94 @@ fn route_index() {
     html_esc_bold(&mut b, tr("Download everything (zip)").as_bytes());
     buf_printf!(&mut b, "</a></p>");
     upload_box(&mut b);
-    for f in -1..folders.len() as i32 {
-        let folder: &str = if f < 0 { "" } else { &folders[f as usize] };
-        let mut count = 0;
-        for nb in &nbs {
-            count += (nb.folder.as_bytes() == folder.as_bytes()) as i32;
-        }
-        if f < 0 && count == 0 {
-            continue;
-        }
+    if !folders.is_empty() {
         buf_printf!(&mut b, "<h2>");
-        // TRANSLATORS: the share index's heading over the notebooks in no folder.
-        html_esc(&mut b, if f < 0 { tr("Library") } else { folder }.as_bytes());
-        if f >= 0 {
-            buf_printf!(&mut b, " <a class=meta href='/folder/");
-            url_esc(&mut b, folder.as_bytes());
-            buf_printf!(&mut b, ".zip'>(zip)</a>");
-        }
+        html_esc(&mut b, tr("Folders").as_bytes());
         buf_printf!(&mut b, "</h2><div class=grid>");
-        for nb in &nbs {
-            if nb.folder.as_bytes() == folder.as_bytes() {
-                nb_card(&mut b, nb);
-            }
-        }
-        if count == 0 {
-            buf_printf!(&mut b, "<p class=meta>");
-            // TRANSLATORS: on the share index, under a folder with no notebooks.
-            html_esc(&mut b, c_("folder", "empty").as_bytes());
-            buf_printf!(&mut b, "</p>");
+        for folder in &folders {
+            folder_card(&mut b, folder, &nbs);
         }
         buf_printf!(&mut b, "</div>");
     }
-    buf_printf!(&mut b, "<p class=meta style='margin-top:40px'>Grimoire %s</p>", GRIMOIRE_VERSION);
-    download_footer(&mut b);
-    respond(200, "text/html; charset=utf-8", &b, None);
-    buf_free(&mut b);
+    if nbs.iter().any(|nb| nb.folder.as_bytes().is_empty()) {
+        buf_printf!(&mut b, "<h2>");
+        // TRANSLATORS: the share index's heading over the notebooks in no folder.
+        html_esc(&mut b, tr("Library").as_bytes());
+        buf_printf!(&mut b, "</h2><div class=grid>");
+        for nb in nbs.iter().filter(|nb| nb.folder.as_bytes().is_empty()) {
+            nb_card(&mut b, nb);
+        }
+        buf_printf!(&mut b, "</div>");
+    }
+    index_tail(&mut b);
+}
+
+/// A folder on the share index: its newest notebook's thumbnail, its name and how many notebooks it
+/// has, opening the folder's page; and its zip.
+fn folder_card(b: &mut Buf, folder: &str, nbs: &[NotebookInfo]) {
+    let inside = || nbs.iter().filter(|nb| nb.folder.as_bytes() == folder.as_bytes());
+    let count = inside().count() as i32;
+    buf_printf!(b, "<div class=card><a href='/folder/");
+    url_esc(b, folder.as_bytes());
+    buf_printf!(b, "/'>");
+    if let Some(newest) = inside().max_by_key(|nb| nb.modified) {
+        buf_printf!(b, "<img loading=lazy src='/nb/%s/thumb.png' alt=''>", &newest.id);
+    }
+    buf_printf!(b, "<div class=name>");
+    html_esc(b, folder.as_bytes());
+    buf_printf!(b, "</div></a><div class=meta>");
+    if count == 0 {
+        // TRANSLATORS: on the share index, under a folder with no notebooks.
+        html_esc(b, c_("folder", "empty").as_bytes());
+    } else {
+        let mut many = String::new();
+        csnprintf!(&mut many, 64, ng_("%d notebook", "%d notebooks", count as i64), count);
+        html_esc(b, many.as_bytes());
+    }
+    buf_printf!(b, "</div><div class=links><a href='/folder/");
+    url_esc(b, folder.as_bytes());
+    buf_printf!(b, ".zip'>ZIP</a></div></div>");
+}
+
+/// One folder's page (issue #386): a way back to the index, the folder's name and zip, its
+/// notebooks. A folder there is not answers 404.
+fn route_folder_page(folder: &[u8]) {
+    let mut nbs: Vec<NotebookInfo> = Vec::new();
+    let mut folders: Vec<String> = Vec::new();
+    store_list(&mut nbs);
+    store_list_folders_from(&nbs, &mut folders);
+    let Some(folder) = folders.iter().find(|f| f.as_bytes() == folder) else {
+        return respond_text(404, tr("not found"));
+    };
+    let mut b = Buf::default();
+    page_head(&mut b, folder.as_bytes());
+    buf_printf!(&mut b, "<p><a href='/'>&larr; ");
+    html_esc(&mut b, tr("Back").as_bytes());
+    buf_printf!(&mut b, "</a></p><h2>");
+    html_esc(&mut b, folder.as_bytes());
+    buf_printf!(&mut b, " <a class=meta href='/folder/");
+    url_esc(&mut b, folder.as_bytes());
+    buf_printf!(&mut b, ".zip'>(zip)</a></h2><div class=grid>");
+    let mut count = 0;
+    for nb in nbs.iter().filter(|nb| nb.folder.as_bytes() == folder.as_bytes()) {
+        nb_card(&mut b, nb);
+        count += 1;
+    }
+    if count == 0 {
+        buf_printf!(&mut b, "<p class=meta>");
+        html_esc(&mut b, c_("folder", "empty").as_bytes());
+        buf_printf!(&mut b, "</p>");
+    }
+    buf_printf!(&mut b, "</div>");
+    index_tail(&mut b);
+}
+
+/// The index's and a folder page's end: the version, the download footer, and the answer.
+fn index_tail(b: &mut Buf) {
+    buf_printf!(b, "<p class=meta style='margin-top:40px'>Grimoire %s</p>", GRIMOIRE_VERSION);
+    download_footer(b);
+    respond(200, "text/html; charset=utf-8", b, None);
+    buf_free(b);
 }
 
 /// strtol(s, &end, 10) of a C string: the C `long` is wider here than on the Kindle, and the one
@@ -1603,13 +1838,104 @@ fn header_get(req: &[u8], name: &str, cap: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// The request's Cookie header, as text (a NUL ends the C string; what is not UTF-8 cannot be a token anyway).
+fn cookie_header() -> Option<String> {
+    header_get(&cur_req(), "Cookie", 1024).map(|c| String::from_utf8_lossy(cbytes(&c)).into_owned())
+}
+
+/// The scopes of the request's Share session: a browser that paired with a code from Share's card (pair.rs).
+fn share_scopes() -> u32 {
+    cookie_header().map_or(0, |c| pair_cookie_scopes(&c))
+}
+
+/// The scopes of the request's session: Share's, or PAIR_LIVE for the link's Live view session from the address it
+/// was opened for.
 fn session_scopes() -> u32 {
-    match header_get(&cur_req(), "Cookie", 1024) {
-        // (a NUL ends the C string; pair_cookie_scopes reads text, and what is not UTF-8 cannot be a
-        // token anyway)
-        Some(cookie) => pair_cookie_scopes(&String::from_utf8_lossy(cbytes(&cookie))),
-        None => 0,
+    let share = share_scopes();
+    if share != 0 {
+        return share;
     }
+    if link_live_here() { PAIR_LIVE } else { 0 }
+}
+
+/// Whether the request carries the link's Live view token, from the address it was issued to. A token read off the
+/// network is no use from another machine. Its first use is noted (an unused token goes after LINK_LIVE_FIRST_MS).
+fn link_live_here() -> bool {
+    let Some(cookie) = cookie_header() else { return false };
+    let Some(tok) = cookie_token(cookie.as_bytes()) else { return false };
+    let ip = peer_ipv4(cur_fd());
+    with(|s| {
+        s.link_live.as_mut().is_some_and(|l| {
+            // (every byte compared, as pair.rs compares tokens)
+            let same = l.token.iter().zip(tok).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+            let here = same & (ip == Some(l.ip));
+            l.used |= here;
+            here
+        })
+    })
+}
+
+/// A Live view token for paired computer `peer`'s session `tag` (linkhttp's live/start), bound to the address that
+/// asked for it; it replaces another computer's, whose viewers stop. False (no token) when the connection has no
+/// address or no random bytes could be had.
+pub(super) fn link_live_open(peer: crate::link::PeerId, tag: crate::link::SessionTag, tok: &mut String) -> bool {
+    tok.clear();
+    let Some(ip) = peer_ipv4(cur_fd()) else { return false };
+    let mut bytes = [0u8; PAIR_TOKEN_LEN / 2];
+    if !crate::util::random_fill(&mut bytes) {
+        return false;
+    }
+    let hex = b"0123456789abcdef";
+    let mut token = [0u8; PAIR_TOKEN_LEN];
+    for (i, b) in bytes.iter().enumerate() {
+        token[i * 2] = hex[(b >> 4) as usize];
+        token[i * 2 + 1] = hex[(b & 15) as usize];
+    }
+    crate::linkwire::wipe(&mut bytes);
+    tok.push_str(std::str::from_utf8(&token).unwrap_or(""));
+    // (one computer watches through the link at a time: another's token goes, and its viewers with it)
+    if with(|s| s.link_live.as_ref().is_some_and(|l| l.peer != peer || l.tag != tag)) {
+        link_live_end(None);
+    }
+    with(|s| s.link_live = Some(LinkLive { token, ip, peer, tag, issued: now_ms(), used: false }));
+    true
+}
+
+/// The link's Live view token goes, and every viewer admitted with it stops: computer `peer`'s (None: whoever's).
+pub(super) fn link_live_end(peer: Option<crate::link::PeerId>) {
+    let gone = with(|s| {
+        if s.link_live.as_ref().is_some_and(|l| peer.is_none_or(|p| p == l.peer)) {
+            if let Some(mut l) = s.link_live.take() {
+                crate::linkwire::wipe(&mut l.token);
+            }
+            return true;
+        }
+        false
+    });
+    // (its viewers too: each owns its connection and never asks about the token again)
+    let id = peer.map(|p| crate::linkwire::hex(&p.0));
+    let ended = crate::live::live_end_link_viewers(id.as_deref());
+    if gone || ended > 0 {
+        qlog!("link: the link's Live view ended (%d viewer(s) stopped)", ended);
+    }
+}
+
+/// The link's Live view token goes, and its viewers with it: the Kindle goes to sleep, the link stops the Live view it
+/// started (app.rs), or Stop on Share's Live view card (share.rs). Share's Live view and its viewers go on.
+pub fn httpd_link_live_end() {
+    link_live_end(None);
+}
+
+/// The session token of a Cookie value pair_cookie_scopes took (so exactly one, of PAIR_TOKEN_LEN bytes), read as
+/// it reads it.
+fn cookie_token(cookie: &[u8]) -> Option<&[u8]> {
+    let blank = |b: &u8| *b == b' ' || *b == b'\t';
+    cookie.split(|&b| b == b';').find_map(|part| {
+        let start = part.iter().position(|b| !blank(b)).unwrap_or(part.len());
+        let v = part[start..].strip_prefix(PAIR_COOKIE_NAME.as_bytes())?.strip_prefix(b"=")?;
+        let end = v.iter().rposition(|b| !blank(b)).map_or(0, |i| i + 1);
+        (end == PAIR_TOKEN_LEN).then_some(&v[..end])
+    })
 }
 
 fn now_s() -> i64 {
@@ -1827,6 +2153,8 @@ fn route_live_key(req: &[u8]) {
     if !host_ok(req) { return respond_text(400, "bad host"); }
     if owners() & HTTPD_LIVE == 0 || !live_on() { return respond_text(404, "live view is off"); }
     if session_scopes() & PAIR_LIVE == 0 { return respond_text(401, "pair first"); }
+    // (the link's session is for watching: Live view's keys are for a browser that paired with Share's code)
+    if share_scopes() & PAIR_LIVE == 0 { return respond_text(403, "watch only"); }
     if header_get(req, "Transfer-Encoding", 64).is_some()
         || header_get(req, "Content-Length", 32).is_some_and(|v| v != b"0") {
         return respond_text(400, "no body allowed");
@@ -1887,7 +2215,8 @@ fn route_live(path: &[u8], query: &[u8]) {
     }
     if path == b"/live/keys" {
         if session_scopes() & PAIR_LIVE == 0 { return respond_text(401, "pair first"); }
-        let map = with(|s| s.live_keys.map.clone());
+        // (the link's session watches only: no keys to show it)
+        let map = if share_scopes() & PAIR_LIVE != 0 { with(|s| s.live_keys.map.clone()) } else { Default::default() };
         let mut b = Buf::default();
         buf_puts(&mut b, "[");
         for (i, key) in map.bindings.iter().take(map.count as usize).enumerate() {
@@ -1924,7 +2253,9 @@ fn route_live(path: &[u8], query: &[u8]) {
         if !live_on() {
             return respond_text(503, "live view is off");
         }
-        let taken = if path == b"/live/pen" { live_take_pen_viewer(cur_fd()) } else { live_take_viewer(cur_fd()) };
+        // (who let it in: Share's session, else the link's, whose computer's viewers go when its session does)
+        let link = if share_scopes() & PAIR_LIVE != 0 { None } else { with(|s| s.link_live.as_ref().map(|l| crate::linkwire::hex(&l.peer.0))) };
+        let taken = if path == b"/live/pen" { live_take_pen_viewer(cur_fd(), link.as_deref()) } else { live_take_viewer(cur_fd(), link.as_deref()) };
         if !taken {
             // TRANSLATORS: Live view's answer to a third computer (two can watch at once).
             return respond_text(503, tr("Two computers are watching already."));
@@ -2021,18 +2352,11 @@ fn atoi(s: &[u8]) -> i32 {
     strtol10(s).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-fn route(path_in: &[u8]) {
-    let path_in = cbytes(path_in);
-    let mut query: Vec<u8> = Vec::new();
-    let mut raw = path_in;
-    if let Some(q) = path_in.iter().position(|&b| b == b'?') {
-        // strlcpy_q(query, q + 1, sizeof query)
-        let rest = &path_in[q + 1..];
-        query = rest[..rest.len().min(127)].to_vec();
-        raw = &path_in[..q];
-    }
-    let path = url_decode(raw);
-    let path = &path[..];
+/// The answer to a target as target_read read it: its path decoded once, as heavy classified it.
+fn route(t: &Target) {
+    // strlcpy_q(query, q + 1, sizeof query)
+    let query = t.query[..t.query.len().min(127)].to_vec();
+    let path = &t.path[..];
     if contains(path, b"..") {
         return respond_text(400, "bad path");
     }
@@ -2086,7 +2410,11 @@ fn route(path_in: &[u8]) {
         let folder = &rest[..rest.len().min(STORE_NAME_LEN + 8 - 1)];
         let l = folder.len();
         if l < 5 || &folder[l - 4..] != b".zip" {
-            return respond_text(404, tr("not found"));
+            let name = rest.strip_suffix(b"/").unwrap_or(rest);
+            if name.is_empty() || name.len() >= STORE_NAME_LEN {
+                return respond_text(404, tr("not found"));
+            }
+            return route_folder_page(name);
         }
         let folder = &folder[..l - 4];
         if l - 4 >= STORE_NAME_LEN {
@@ -2194,6 +2522,21 @@ fn route(path_in: &[u8]) {
     buf_free(&mut b);
 }
 
+// ---- Link to a paired computer (link.rs; its /link routes are linkhttp.rs's) ----
+
+/// The IPv4 address at the other end of connection `fd` (the server listens on IPv4 only), None when it has none.
+fn peer_ipv4(fd: i32) -> Option<Ipv4Addr> {
+    // SAFETY: sockaddr_in is plain data; all zeros is a valid value of it.
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: getpeername writes at most `len` bytes into the local sa, and the length it wrote into len.
+    let r = unsafe { libc::getpeername(fd, &mut sa as *mut libc::sockaddr_in as *mut libc::sockaddr, &mut len) };
+    if r != 0 || i32::from(sa.sin_family) != libc::AF_INET {
+        return None;
+    }
+    Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+}
+
 // The Host header must name the Kindle by address (or be absent). A page on another site that
 // rebinds its own hostname to the Kindle's address sends that hostname, and is refused.
 fn host_ok(req: &[u8]) -> bool {
@@ -2283,6 +2626,11 @@ fn upload_state() -> UploadState {
     with(|s| s.upload.st)
 }
 
+/// The upload under way is a paired computer's PDF (/link/v2/push/body), not one from the Share page.
+fn upload_is_link() -> bool {
+    with(|s| s.upload.st != UploadState::None && s.upload.link.is_some())
+}
+
 /// The upload forgotten without a yes, its temporary file removed (its Part drops), its connection left as it is;
 /// no new one is taken for UPLOAD_QUIET_MS (Import's yes forgets it in httpd_upload_answer, with the same quiet time).
 fn upload_drop() {
@@ -2306,7 +2654,26 @@ fn upload_reply(c: usize, code: i32, msg: &str, drain: bool) {
 /// The upload request on connection c refused, before or while its body comes: the log says why (never a name).
 fn upload_refuse(c: usize, code: i32, msg: &str, why: &str) {
     qlog!("httpd: an upload was refused (%s)", why);
-    upload_reply(c, code, msg, true);
+    upload_reply(c, code, msg, body_unread(c));
+}
+
+/// Whether connection c's request said a body longer than what came with its head (or a body of no stated length):
+/// only then is what follows an early answer read and dropped (Draining); a request whose body is all in closes once
+/// its answer is out, and holds no slot meanwhile.
+fn body_unread(c: usize) -> bool {
+    with(|s| {
+        let raw = &s.cl[c].req[..s.cl[c].reqlen];
+        let Some(hl) = head_len(raw) else { return true };
+        let head = &raw[..hl];
+        if !header_all(head, "Transfer-Encoding").is_empty() {
+            return true;
+        }
+        match header_one(head, "Content-Length", 32) {
+            Ok(None) => false,
+            Ok(Some(v)) => crate::upload::body_length(Some(&v)).is_none_or(|n| n > (raw.len() - hl) as u64),
+            Err(()) => true,
+        }
+    })
 }
 
 /// `POST /upload` on connection c: its head checked, then its temporary file made and the body's first bytes (those
@@ -2355,12 +2722,19 @@ fn route_upload(c: usize) {
         // (a connection sends exactly the length it said: more is refused, as it is once the body is in)
         return upload_refuse(c, 400, "more than its length", "more bytes than its length");
     }
+    if upload_is_link() || crate::link::push_pending() {
+        // (a paired computer's PDF is asked about, accepted or coming in: this one waits its turn, and that one goes
+        // on)
+        return upload_refuse(c, 409, "another PDF is being sent", "a paired computer's PDF was under way");
+    }
     if upload_state() != UploadState::None {
         // (two sends at once: both end, and neither is kept)
         upload_end(UploadEnd::Another);
         return upload_refuse(c, 409, "another PDF is being sent", "a second upload came while one was under way");
     }
-    if with(|s| s.quiet_from).is_some_and(|t| ms_since(now_ms(), t) < limit_ms("QUIET", UPLOAD_QUIET_MS) as i32) {
+    let quiet = limit_ms("QUIET", UPLOAD_QUIET_MS);
+    // (a paired computer's PDF that ended without a body, declined, expired or cancelled, counts as a send that ended)
+    if with(|s| s.quiet_from).is_some_and(|t| ms_since(now_ms(), t) < quiet as i32) || crate::link::push_ended_within(now_ms(), quiet) {
         // (a send ended moments ago, Import or not: its question is seen to go before another can come)
         return upload_refuse(c, 503, "wait a few seconds", "too soon after the last one ended");
     }
@@ -2383,6 +2757,254 @@ fn route_upload(c: usize) {
     if raw.len() > hl {
         body_take(c, &raw[hl..]);
     }
+}
+
+/// An accepted PDF's body (linkhttp's push/body, section 9.6), on connection c: the upload starts with its records'
+/// opener in place of Share's question, Share's rules for the file (one temporary file, made afresh, removed on every
+/// way out). Busy and room are checked again; a refusal is answered sealed (link_push_done).
+fn link_push_start(c: usize, p: linkhttp::LinkPushStart) {
+    use crate::fsview::fsview_room_for;
+    use crate::upload::{free_bytes, Part};
+    let linkhttp::LinkPushStart { size, name, wire_left, opener, sealer, tag, .. } = p;
+    if upload_state() != UploadState::None {
+        return linkhttp::link_push_done(c, sealer, tag, Err("busy"));
+    }
+    if !free_bytes().is_some_and(|free| fsview_room_for(free, size)) {
+        return linkhttp::link_push_done(c, sealer, tag, Err("no-room"));
+    }
+    let part = match Part::create() {
+        Ok(p) => p,
+        Err(_) => return linkhttp::link_push_done(c, sealer, tag, Err("storage")),
+    };
+    let now = now_ms();
+    with(|s| {
+        let serial = s.upload.serial;
+        s.upload = Upload {
+            st: UploadState::Receiving,
+            client: c,
+            part: Some(part),
+            want: wire_left,
+            name,
+            t0: now,
+            last: now,
+            serial,
+            link: Some(LinkUpload { opener, sealer: Some(sealer), tag, size, plain: 0 }),
+            ..Upload::default()
+        };
+        s.cl[c].st = ClientState::Body;
+    });
+    qlog!("link: an accepted PDF of %u KB is coming in", (size >> 10) as u32);
+    // (the bytes read with record 0 wait in the opener: they are opened first)
+    link_body_feed(c, &[]);
+}
+
+/// Wire bytes of a link upload's body: at most two records opened a call (inking stays smooth), the plaintext
+/// checked (`%PDF-` first, never past its size) and written into the temporary file. The last record with exactly the
+/// size commits the file into import/; every failure ends it with its sealed error.
+fn link_body_feed(c: usize, wire: &[u8]) {
+    use crate::upload::PDF_MAGIC;
+    let now = now_ms();
+    let mut plain = Vec::new();
+    let (r, tag) = with(|s| {
+        s.upload.got += wire.len() as u64;
+        s.upload.last = now;
+        let l = s.upload.link.as_mut().expect("a link upload");
+        (l.opener.feed(wire, &mut plain, 2), l.tag)
+    });
+    if !plain.is_empty() && !crate::link::session_opened(tag, plain.len() as u64) {
+        crate::linkwire::wipe(&mut plain);
+        return link_body_end(c, Err("failed"));
+    }
+    let bad = with(|s| {
+        let l = s.upload.link.as_mut().expect("a link upload");
+        let first = l.plain;
+        l.plain += plain.len() as u64;
+        if l.plain > l.size {
+            return Some("failed");
+        }
+        // (the PDF's first five bytes are `%PDF-`, as far as they have come)
+        let head_end = (PDF_MAGIC.len() as u64).saturating_sub(first).min(plain.len() as u64) as usize;
+        if head_end > 0 && plain[..head_end] != PDF_MAGIC[first as usize..first as usize + head_end] {
+            return Some("failed");
+        }
+        None
+    });
+    if let Some(code) = bad {
+        crate::linkwire::wipe(&mut plain);
+        return link_body_end(c, Err(code));
+    }
+    if !plain.is_empty() {
+        if let Err(e) = with(|s| s.upload.part.as_mut().map_or(Err(libc::EBADF), |p| p.write(&plain))) {
+            crate::linkwire::wipe(&mut plain);
+            return link_body_end(c, Err(if e == libc::ENOSPC { "no-room" } else { "storage" }));
+        }
+    }
+    crate::linkwire::wipe(&mut plain);
+    match r {
+        Err(_) => link_body_end(c, Err("failed")),
+        Ok(crate::link::Opened::Done) => {
+            let whole = with(|s| s.upload.link.as_ref().is_some_and(|l| l.plain == l.size) && s.upload.got == s.upload.want);
+            if !whole {
+                return link_body_end(c, Err("failed"));
+            }
+            let (part, name) = with(|s| (s.upload.part.take(), std::mem::take(&mut s.upload.name)));
+            match part.map_or(Err(libc::EBADF), |p| p.commit(&name)) {
+                Ok(kept) => {
+                    qlog!("link: a PDF was kept in import/; the import takes it from there");
+                    crate::pdfimport::rescan_now_from_link();
+                    link_body_end(c, Ok(kept));
+                }
+                Err(e) => {
+                    qlog!("link: a PDF could not go into import/ (%s); nothing kept", &strerror(e));
+                    link_body_end(c, Err(if e == libc::ENOSPC { "no-room" } else { "storage" }));
+                }
+            }
+        }
+        Ok(crate::link::Opened::More) => {
+            if with(|s| s.upload.got >= s.upload.want) && with(|s| s.upload.link.as_ref().is_some_and(|l| l.opener.wants() > 0)) {
+                // (the Content-Length is used up without the last record)
+                link_body_end(c, Err("failed"));
+            }
+        }
+    }
+}
+
+/// A link upload ends: its file goes unless it was kept, the sealed answer goes to its connection, and link.rs is
+/// told (the transfer's state, the notice, the quiet time).
+fn link_body_end(c: usize, result: Result<String, &'static str>) {
+    let (sealer, tag) = with(|s| {
+        let l = s.upload.link.as_mut().expect("a link upload");
+        (l.sealer.take(), l.tag)
+    });
+    if result.is_err() {
+        qlog!("link: a PDF body did not arrive whole; nothing kept");
+    }
+    upload_drop();
+    match sealer {
+        Some(sealer) => linkhttp::link_push_done(c, sealer, tag, result),
+        None => client_close(c),
+    }
+    if with(|s| s.cl[c].st) != ClientState::Writing {
+        client_close(c);
+    }
+}
+
+/// A link upload's body coming in on connection c: read only as far as its opener wants, two records a pass at most;
+/// it ends when it stalls, takes too long, or its session ends.
+fn link_body(c: usize, now: u32) {
+    use crate::upload::{limit_ms, UPLOAD_BODY_MS, UPLOAD_STALL_MS};
+    let (t0, last, tag) = with(|s| (s.upload.t0, s.upload.last, s.upload.link.as_ref().map(|l| l.tag)));
+    let Some(tag) = tag else { return };
+    if !crate::link::push_receiving(tag) || !crate::link::session_alive(tag) {
+        // (its session ended, its peer was forgotten, or the transfer was cancelled: the file goes, no answer)
+        upload_drop();
+        crate::link::push_finished(tag, Err("cancelled"), now);
+        return client_close(c);
+    }
+    if ms_since(now, last) > limit_ms("STALL", UPLOAD_STALL_MS) as i32 || ms_since(now, t0) > limit_ms("BODY", UPLOAD_BODY_MS) as i32 {
+        return link_body_end(c, Err("failed"));
+    }
+    crate::link::session_used(tag, now);
+    let mut buf = vec![0u8; 2 * (crate::linkwire::RECORD_MAX + 20)];
+    let mut records = 0;
+    while records < 2 {
+        let (st, fd, left, want) = with(|s| (s.cl[c].st, s.cl[c].fd, s.upload.want - s.upload.got, s.upload.link.as_ref().map_or(0, |l| l.opener.wants())));
+        if st != ClientState::Body {
+            return;
+        }
+        if want == 0 {
+            link_body_feed(c, &[]);
+            records += 1;
+            continue;
+        }
+        let room = (left as usize).min(want).min(buf.len());
+        if room == 0 {
+            return link_body_feed(c, &[]);
+        }
+        // SAFETY: recv writes at most room bytes into the local buf, which holds that many.
+        let r = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, room, 0) };
+        if r == 0 {
+            qlog!("httpd: a link upload was cut short; nothing kept");
+            upload_drop();
+            crate::link::push_finished(tag, Err("failed"), now);
+            return client_close(c);
+        }
+        if r < 0 {
+            let e = errno();
+            if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::EINTR {
+                return;
+            }
+            upload_drop();
+            crate::link::push_finished(tag, Err("failed"), now);
+            return client_close(c);
+        }
+        let whole = r as usize == want;
+        link_body_feed(c, &buf[..r as usize]);
+        if whole {
+            records += 1;
+        }
+    }
+}
+
+/// What httpd keeps for the link's sessions, checked against link.rs on every poll: a connection held, queued or
+/// receiving for a session that ended closes (its render child is killed, its upload's file removed), and the Live
+/// view token of an ended session or watcher goes. With `all`, everything of the link's goes (the link released).
+fn link_sessions_check(all: bool) {
+    let gone = |tag: crate::link::SessionTag| all || !crate::link::session_alive(tag);
+    for i in 0..MAX_CLIENTS {
+        let (st, render) = with(|s| (s.cl[i].st, s.cl[i].link_render.as_ref().map(|r| r.tag())));
+        let tag = render.or_else(|| linkhttp::link_conn_tag(i));
+        let Some(tag) = tag else { continue };
+        let kept = matches!(st, ClientState::Queued | ClientState::Held | ClientState::Body);
+        if kept && gone(tag) {
+            if st == ClientState::Body {
+                upload_drop();
+                crate::link::push_finished(tag, Err("cancelled"), now_ms());
+            }
+            client_close(i);
+        }
+    }
+    let mut killed = 0;
+    for i in 0..MAX_CHILDREN {
+        let pid = with(|s| if s.child_link[i].is_some_and(gone) { s.children[i] } else { 0 });
+        if pid > 0 {
+            // SAFETY: SIGKILL to a render child this process forked and has not reaped (children[i] > 0).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            with(|s| s.child_link[i] = None);
+            killed += 1;
+        }
+    }
+    if killed > 0 {
+        qlog!("link: %d running render(s) of an ended session stopped", killed);
+    }
+    let token = with(|s| s.link_live.as_ref().map(|l| (l.peer, l.tag, l.issued, l.used)));
+    if let Some((peer, tag, issued, used)) = token {
+        let watching = crate::link::watcher_tag() == Some((peer, tag));
+        if gone(tag) || !watching || (!used && ms_since(now_ms(), issued) > LINK_LIVE_FIRST_MS as i32) {
+            if watching {
+                crate::link::watch_ended();
+            }
+            link_live_end(None);
+        }
+    }
+}
+
+/// In a forked child (link::wipe_in_child, its first act): every sealer and opener httpd keeps for the link goes, and
+/// so does the Live view token. A render child holds its own job apart (serve_in_child took it out of its slot).
+pub(crate) fn link_wipe_in_child() {
+    S.with(|cell| {
+        // (the server's state held as this process forked: no wipe can be sure, so the child goes now, as link.rs's)
+        // SAFETY: _exit in the forked child, which owns nothing that needs flushing.
+        let Ok(mut s) = cell.try_borrow_mut() else { unsafe { libc::_exit(127) } };
+        for k in s.cl.iter_mut() {
+            k.link_render = None;
+        }
+        s.upload.link = None;
+        if let Some(mut l) = s.link_live.take() {
+            crate::linkwire::wipe(&mut l.token);
+        }
+    });
+    linkhttp::wipe_in_child();
 }
 
 /// Bytes of the upload's body from its connection c, never past the length it said: its first five held until they
@@ -2575,6 +3197,10 @@ fn upload_end(end: UploadEnd) {
     if st == UploadState::None {
         return;
     }
+    if upload_is_link() {
+        // (a paired computer's PDF: its answer is sealed, its connection closes once it is out)
+        return link_body_end(c, Err(if end == UploadEnd::Forgotten { "cancelled" } else { "failed" }));
+    }
     let (code, msg, why) = match end {
         UploadEnd::Declined => (410, "declined on the Kindle", "Cancel on the Kindle"),
         UploadEnd::NoAnswer => (408, "no answer on the Kindle", "no answer on the Kindle"),
@@ -2583,6 +3209,8 @@ fn upload_end(end: UploadEnd) {
         UploadEnd::Another => (409, "another PDF was sent", "a second upload came"),
         UploadEnd::TooLong => (400, "more than its length", "more bytes than its length came"),
         UploadEnd::Stopped => (410, "share is closed", "the server stopped"),
+        UploadEnd::LinkOff => (410, "the link is off", "the link went off"),
+        UploadEnd::Forgotten => (401, "unauthorized", "its computer was forgotten"),
     };
     qlog!("httpd: an upload was not kept (%s)", why);
     upload_drop();
@@ -2597,7 +3225,7 @@ fn upload_end(end: UploadEnd) {
     // (a short answer, written at once: out even when the server stops before its next poll, as when Share's X answers
     // Cancel and closes Share)
     client_write(c, now_ms());
-    if matches!(end, UploadEnd::ShareClosed | UploadEnd::Asleep | UploadEnd::Stopped) && with(|s| s.cl[c].st) != ClientState::Free {
+    if matches!(end, UploadEnd::ShareClosed | UploadEnd::Asleep | UploadEnd::Stopped | UploadEnd::LinkOff | UploadEnd::Forgotten) && with(|s| s.cl[c].st) != ClientState::Free {
         client_close(c);
     }
 }
@@ -2613,9 +3241,25 @@ pub fn httpd_upload_state() -> UploadState {
     upload_state()
 }
 
-/// The upload under way ends without a yes (sleep; Share's own leaving goes through httpd_release).
+/// A PDF from a paired computer is coming in now, or is in and waits for the Kindle's yes: the link's server stays
+/// up for it, even through a sleep (the computer's owner is nowhere near the Kindle to touch it awake).
+pub fn httpd_link_upload_busy() -> bool {
+    httpd_link_receiving()
+}
+
+/// A PDF from a paired computer is coming in now: the Kindle is doing that work, so it must not doze off in the
+/// middle of it. One that is in and waits feeds no idle timer: its question comes up at a quiet moment
+/// (linkui.rs), which fed input would put off for as long as it waits.
+pub fn httpd_link_receiving() -> bool {
+    with(|s| s.upload.st == UploadState::Receiving && s.upload.link.is_some())
+}
+
+/// The Share page's upload under way ends without a yes (sleep; Share's own leaving goes through httpd_release).
+/// A paired computer's PDF is the link's, and the link keeps the server up until it is in.
 pub fn httpd_upload_discard(end: UploadEnd) {
-    upload_end(end);
+    if !upload_is_link() {
+        upload_end(end);
+    }
 }
 
 /// The user's answer to question `serial` (one that has gone is no answer: None, nothing done). Import renames the
@@ -2653,6 +3297,8 @@ pub fn httpd_upload_answer(serial: u32, import: bool) -> Option<Result<String, i
     Some(r)
 }
 
+/// Whether a request is a render, answered by a forked child: `path` is its target's decoded path (Target), the
+/// value route answers, so every export route is one.
 fn heavy(path: &[u8]) -> bool {
     if path.starts_with(b"/all.zip") || path.starts_with(b"/folder/") {
         return true;
@@ -2661,6 +3307,68 @@ fn heavy(path: &[u8]) -> bool {
         return false;
     }
     contains(path, b".pdf") || contains(path, b".zip") || (contains(path, b".png") && !contains(path, b"thumb.png"))
+}
+
+/// A request target (the request line's second word: a path and its query) read once: the path's %-escapes decoded,
+/// the query kept as it came. Everything after this reads the Target, never the request line again.
+fn target_read(raw: &[u8], head: bool) -> Target {
+    let raw = cbytes(raw);
+    let (spelled, query) = match raw.iter().position(|&b| b == b'?') {
+        Some(q) => (&raw[..q], raw[q + 1..].to_vec()),
+        None => (raw, Vec::new()),
+    };
+    let path = url_decode(spelled);
+    let plain = route_words_plain(spelled, &path);
+    Target { head, path, query, plain }
+}
+
+/// Whether the words of the route `path` names (the path decoded) stand as they are in `spelled` (the same path as it
+/// came). A %-escape, or a '+' (which url_decode reads as a space), may spell only a name a route carries: a folder's
+/// name before its ".zip", a font's name, a download's token, a notebook's id, a page's number, the folder path in a
+/// link folder face ("/link/folder/<path>/face.png", the path escaped as one name). It never spells a route's own
+/// words ("/nb/", "/folder/", ".pdf", ".zip", ".png", "/studio", "/all.zip", "/link/folder/", "/face.png", the fixed
+/// pages), nor a '.' or '/' that would move where a name ends. A path so spelled names one route, read decoded or as
+/// it came.
+fn route_words_plain(spelled: &[u8], path: &[u8]) -> bool {
+    // `spelled` is `pre`, then a name, then `suf`, where the name decodes to what `path` has between the same words
+    fn named(spelled: &[u8], path: &[u8], pre: &[u8], suf: &[u8]) -> bool {
+        let words = pre.len() + suf.len();
+        spelled.len() >= words
+            && path.len() >= words
+            && spelled.starts_with(pre)
+            && spelled.ends_with(suf)
+            && path.starts_with(pre)
+            && path.ends_with(suf)
+            && url_decode(&spelled[pre.len()..spelled.len() - suf.len()]) == path[pre.len()..path.len() - suf.len()]
+    }
+    if path.starts_with(b"/folder/") {
+        let suf: &[u8] = if path.ends_with(b".zip") { b".zip" } else { b"" };
+        return named(spelled, path, b"/folder/", suf);
+    }
+    if path.starts_with(b"/link/folder/") && path.ends_with(b"/face.png") {
+        return named(spelled, path, b"/link/folder/", b"/face.png");
+    }
+    for pre in [&b"/font/"[..], b"/api/download/"] {
+        if path.starts_with(pre) {
+            return named(spelled, path, pre, b"");
+        }
+    }
+    if let Some(rest) = path.strip_prefix(b"/nb/") {
+        let Some(srest) = spelled.strip_prefix(b"/nb/") else { return false };
+        // the id runs to its first '.' or '/' (as route reads it) in both, and is the same id
+        let cut = |s: &[u8]| s.iter().position(|&b| b == b'.' || b == b'/').unwrap_or(s.len());
+        let (il, sl) = (cut(rest), cut(srest));
+        if url_decode(&srest[..sl]) != rest[..il] {
+            return false;
+        }
+        let (after, safter) = (&rest[il..], &srest[sl..]);
+        // after it the route's words as they are, but for a page's number in "/<n>.png"
+        if scan_page_png(after).is_some_and(|(_, end)| end == after.len()) {
+            return named(safter, after, b"/", b".png");
+        }
+        return safter == after;
+    }
+    spelled == path
 }
 
 // Milliseconds since t (signed, so a t taken a moment after `now` is not 49 days ago).
@@ -2705,8 +3413,13 @@ fn scan_request_line(req: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((method, s[b..i].to_vec()))
 }
 
-// Child side of a heavy request: render, send everything (blocking), exit.
-fn serve_in_child(c: usize, method: &[u8], path: &[u8]) -> ! {
+// Child side of a heavy request: render, send everything (blocking), exit. `t` is the target handle_request
+// classified, answered as it was classified.
+fn serve_in_child(c: usize, t: &Target) -> ! {
+    // (a paired computer's render: its job and sealer leave the slot before the wipe, which zeroes every other one)
+    let job = with(|s| s.cl[c].link_render.take());
+    // (the wipe is the child's first act, section 6.5: child_caps_apply's again below changes nothing)
+    crate::link::wipe_in_child(crate::link::Keep::Nothing);
     work_pump_set(None); // the pens are Grimoire's to read (common.h), never a child's
     input_forget_signal_pipe(); // (its numbers are closed below, and the render's files take them)
     let keep = with(|s| s.cl[c].fd);
@@ -2749,14 +3462,21 @@ fn serve_in_child(c: usize, method: &[u8], path: &[u8]) -> ! {
     with(|s| {
         s.cur = c;
         s.child_response = true;
-        s.child_head = method == b"HEAD";
+        s.child_head = t.head;
     });
-    route(path);
+    // (a link render's exit status says what it sealed, so the parent gives back the rest of its reserve)
+    let code = match job {
+        Some(job) => linkhttp::render_exit_code(linkhttp::link_render(c, job)),
+        None => {
+            route(t);
+            0
+        }
+    };
     // SAFETY: shutdown of the connection's write side, then _exit, which ends the child at once and
     // runs none of the parent's exit handlers or flushes (PORTING.md, The process model).
     unsafe {
         libc::shutdown(keep, libc::SHUT_WR);
-        libc::_exit(0)
+        libc::_exit(code)
     }
 }
 
@@ -2764,9 +3484,24 @@ fn handle_request(c: usize) {
     with(|s| {
         s.cur = c;
         s.head = false;
+        s.post = false;
     });
     let req = cur_req();
     let Some((method, path)) = scan_request_line(&req) else { return respond_text(400, "bad request") };
+    // A /link request goes through the link's own gate before anything else reads it (linkhttp::link_request).
+    if path.starts_with(b"/link/") {
+        return link_dispatch(c, &method, &path);
+    }
+    // The link alone keeps the server (Settings > Link to Napture on, no Share screen, no Live view): only its own
+    // routes are answered, so nothing else is there to reach on the network meanwhile.
+    if owners() & (HTTPD_SHARE | HTTPD_LIVE) == 0 {
+        return respond_text(404, "not found");
+    }
+    // Live view runs for a paired computer alone (no Share screen, no Share Live view): only that computer's requests,
+    // with its token from its address, reach Live view's page and streams; nothing else is there to reach.
+    if owners() & HTTPD_SHARE == 0 && with(|s| s.live_for_link) && !link_live_here() {
+        return respond_text(404, "not found");
+    }
     let head = method == b"HEAD";
     with(|s| s.head = head);
     if method == b"POST" && path == b"/live/key" {
@@ -2784,54 +3519,92 @@ fn handle_request(c: usize) {
         // address (as a page on another site would).
         return respond_text(400, tr("use the address shown on the Kindle"));
     }
-    // grimoire.log goes to public bug reports: a folder's name (the user's own words) stays out,
-    // however the path is spelled, and so does anything that is not a plain path (a request in
-    // proxy form carries this Kindle's address).
-    let shown = url_decode(&path);
-    // Nor does Live view's code or token, nor its query at all.
-    let live = shown.starts_with(b"/live") && (shown.len() == 5 || shown[5] == b'/' || shown[5] == b'?');
-    let bare = &path[..path.iter().position(|&b| b == b'?').unwrap_or(path.len())];
-    // (the log is text: a byte that is not UTF-8 shows as U+FFFD there)
-    let logged_path: &[u8] = if path.first() != Some(&b'/') {
-        b"(not a path)"
-    } else if shown.starts_with(b"/folder/") {
-        b"/folder/<name>.zip"
-    } else if live {
-        bare
-    } else {
-        &path
-    };
-    let logged = String::from_utf8_lossy(logged_path).into_owned();
+    // The target is read once: its decoded path classifies the request (a render or not, Live view or
+    // not, what the log shows) and is what route answers, here or in a render child.
+    let t = target_read(&path, head);
+    let logged = String::from_utf8_lossy(logged_target(&path, &t)).into_owned();
     qlog!("httpd: %s %s", &String::from_utf8_lossy(&method).into_owned(), &logged);
-    if heavy(&path) && owners() & HTTPD_SHARE == 0 {
-        route(&path); // (refused: no render for it)
+    if !t.plain {
+        // (a route's own words spelled with %-escapes: one spelling of each route is answered)
+        return respond_text(400, "bad path");
+    }
+    if heavy(&t.path) && owners() & HTTPD_SHARE == 0 {
+        route(&t); // (refused: no render for it)
         return;
     }
-    if heavy(&path) {
-        let query = path.iter().position(|&b| b == b'?');
-        let ext = path.windows(4).position(|w| w == b".pdf");
-        if method == b"GET" && path.starts_with(b"/nb/") {
-            if let (Some(ext), Some(query)) = (ext, query) {
-                let after = path.get(ext + 4).copied().unwrap_or(0);
-                if after == 0 || after == b'?' {
-                    if let Some(token) = query_get(&path[query + 1..], "progress", 64) {
-                        let d = download_begin(&token);
-                        with(|s| s.cl[c].download = d);
-                        if d.is_none() {
-                            return respond_text(400, "invalid or busy download identifier");
-                        }
-                    }
+    if heavy(&t.path) {
+        let pdf = t.path.windows(4).position(|w| w == b".pdf");
+        if !head && t.path.starts_with(b"/nb/") && pdf.is_some_and(|i| i + 4 == t.path.len()) {
+            if let Some(token) = query_get(&t.query, "progress", 64) {
+                let d = download_begin(&token);
+                with(|s| s.cl[c].download = d);
+                if d.is_none() {
+                    return respond_text(400, "invalid or busy download identifier");
                 }
             }
         }
-        with(|s| s.cl[c].st = ClientState::Queued); // start_renders() takes it from here; t0 = when the request came in
+        with(|s| {
+            s.cl[c].target = t;
+            s.cl[c].st = ClientState::Queued; // start_renders() takes it from here; t0 = when the request came in
+        });
         return;
     }
-    route(&path);
+    route(&t);
     if method == b"HEAD" {
         with(|s| keep_headers(&mut s.cl[c].out));
     }
     with(|s| s.served += 1);
+}
+
+/// A /link request on connection c, its head (and its short body) in: the link's gate and route answer it, or hold
+/// it, queue its render, or start its PDF body. The log shows its route only.
+fn link_dispatch(c: usize, method: &[u8], path: &[u8]) {
+    qlog!("httpd: %s %s", if method == b"POST" { "POST" } else { "(other)" }, linkhttp::logged_route(path));
+    let now = now_ms();
+    match linkhttp::link_request(c, now) {
+        linkhttp::LinkStep::Answered => {
+            // (what the computer still sends after an early answer is read and dropped, so that it reads the answer)
+            let drain = body_unread(c);
+            with(|s| s.cl[c].drain = drain);
+        }
+        linkhttp::LinkStep::Held => with(|s| {
+            s.cl[c].st = ClientState::Held;
+            s.cl[c].t0 = now;
+        }),
+        linkhttp::LinkStep::Push(p) => link_push_start(c, p),
+        linkhttp::LinkStep::Render(r) => with(|s| {
+            s.cl[c].link_render = Some(r);
+            s.cl[c].target = Target::default();
+            s.cl[c].st = ClientState::Queued;
+            s.cl[c].t0 = now;
+        }),
+    }
+    with(|s| s.served += 1);
+}
+
+/// What the log shows of request target `path` (the request line's second word), `t` being target_read's reading of it.
+fn logged_target<'a>(path: &'a [u8], t: &Target) -> &'a [u8] {
+    // grimoire.log goes to public bug reports: a folder's name (the user's own words) stays out,
+    // however the path is spelled, and so does anything that is not a plain path (a request in
+    // proxy form carries this Kindle's address).
+    // Nor does Live view's code or token, nor its query at all (nor a '?' spelled as an escape: the
+    // log line comes before such a path is refused); nor the link's pairing data or a signed path's query.
+    let live = t.path.starts_with(b"/live") && (t.path.len() == 5 || t.path[5] == b'/' || t.path[5] == b'?');
+    let link = t.path.starts_with(b"/link/");
+    let bare = &path[..path.iter().position(|&b| b == b'?').unwrap_or(path.len())];
+    // (the log is text: a byte that is not UTF-8 shows as U+FFFD there; it shows the path as it came,
+    // which has no white space, never the decoded one)
+    if path.first() != Some(&b'/') {
+        b"(not a path)"
+    } else if t.path.starts_with(b"/folder/") {
+        if t.path.ends_with(b".zip") { b"/folder/<name>.zip" } else { b"/folder/<name>/" }
+    } else if t.path.starts_with(b"/link/folder/") {
+        b"/link/folder/<name>/face.png"
+    } else if live || link {
+        bare
+    } else {
+        path
+    }
 }
 
 // True once the browser has hung up (the studio drops pages you flipped past).
@@ -2841,6 +3614,30 @@ fn peer_gone(fd: i32) -> bool {
     let r = unsafe { libc::recv(fd, &mut b as *mut u8 as *mut libc::c_void, 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
     let e = errno();
     r == 0 || (r < 0 && e != libc::EAGAIN && e != libc::EWOULDBLOCK && e != libc::EINTR)
+}
+
+/// The target a Queued render answers: the one handle_request classified it by.
+fn queued_target(c: usize) -> Target {
+    with(|s| s.cl[c].target.clone())
+}
+
+/// Whether queued render `i` is a paired computer's that has LINK_RENDERS_RUNNING renders being made already.
+fn link_renders_running_full(i: usize) -> bool {
+    with(|s| {
+        let Some(tag) = s.cl[i].link_render.as_ref().map(|r| r.tag()) else { return false };
+        (0..MAX_CHILDREN).filter(|&c| s.children[c] > 0 && s.child_link[c] == Some(tag)).count() >= LINK_RENDERS_RUNNING
+    })
+}
+
+/// For the tests: the next render's fork fails, as fork does when memory is short.
+#[cfg(test)]
+static RENDER_FORK_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn render_fork_fails() -> bool {
+    #[cfg(test)]
+    return RENDER_FORK_FAILS.swap(false, SeqCst);
+    #[cfg(not(test))]
+    false
 }
 
 // Queued renders start oldest first while a child slot is free; one whose browser has gone is
@@ -2856,6 +3653,8 @@ fn start_renders() {
             if peer_gone(fd) {
                 qlog!("httpd: dropped a render the browser no longer wants");
                 client_close(i);
+            } else if link_renders_running_full(i) {
+                // (its computer has LINK_RENDERS_RUNNING renders being made: it waits, and the others go first)
             } else if next.is_none() || seq < with(|s| s.cl[next.unwrap()].seq) {
                 next = Some(i);
             }
@@ -2870,8 +3669,8 @@ fn start_renders() {
         if slot < 0 {
             return;
         }
-        let req = with(|s| cbytes(&s.cl[next].req[..s.cl[next].reqlen]).to_vec());
-        let (method, path) = scan_request_line(&req).unwrap_or_default();
+        // (the target handle_request classified: the child answers that, never the request read again)
+        let t = queued_target(next);
         with(|s| s.served += 1);
         let d = with(|s| s.cl[next].download);
         if let Some(d) = d {
@@ -2881,27 +3680,40 @@ fn start_renders() {
         // SAFETY: fork; the child (pid 0) never returns from serve_in_child, which ends in _exit. The
         // quiet thread (display_fbink) holds no allocator or other lock across its waits, so the child
         // may allocate (PORTING.md, The process model).
-        let pid = unsafe { libc::fork() };
+        let pid = if render_fork_fails() { -1 } else { unsafe { libc::fork() } };
         if pid == 0 {
             crate::pdfimport::lock_close_in_child(); // (the import lock is the UI's: DESIGN.md 3.9)
-            serve_in_child(next, &method, &path);
+            serve_in_child(next, &t);
         }
         if pid > 0 {
             with(|s| {
                 s.children[slot as usize] = pid;
                 s.child_download[slot as usize] = d;
+                s.child_link[slot as usize] = s.cl[next].link_render.as_ref().map(|r| r.tag());
             });
-            client_close(next); // the child owns the connection now
+            client_close(next); // the child owns the connection now (and the parent's copy of a render's sealer goes)
             continue;
         }
-        qlog!("httpd: fork failed (%s), exporting in-process", &strerror(errno()));
-        with(|s| s.cur = next);
-        route(&path);
+        let e = errno();
+        if let Some(job) = with(|s| s.cl[next].link_render.take()) {
+            // (a paired computer's render is never made in the UI process, which holds the link's keys and has none of
+            // a child's caps: it is answered busy, sealed, and the computer asks again)
+            qlog!("httpd: fork failed (%s), a paired computer's render is answered busy", &strerror(e));
+            linkhttp::link_render_refused(next, job);
+            continue;
+        }
+        qlog!("httpd: fork failed (%s), exporting in-process", &strerror(e));
+        with(|s| {
+            s.cur = next;
+            s.export_here = true;
+        });
+        route(&t);
+        with(|s| s.export_here = false);
         if let Some(d) = d {
             with(|s| s.download_busy[d] = false);
             shared(d).state.store(DL_FAILED, SeqCst);
         }
-        if method == b"HEAD" {
+        if t.head {
             with(|s| keep_headers(&mut s.cl[next].out));
         }
     }
@@ -2913,20 +3725,35 @@ fn accept_new(now: u32) {
     loop {
         let mut c: Option<usize> = None;
         let mut idle: Option<usize> = None;
+        let mut slow: Option<usize> = None;
+        let mut draining: Option<usize> = None;
         with(|s| {
             for i in 0..MAX_CLIENTS {
                 let k = &s.cl[i];
                 if k.st == ClientState::Free {
                     c = c.or(Some(i));
+                } else if k.st == ClientState::Draining {
+                    // (its answer is out: what it still reads is only dropped)
+                    if draining.is_none_or(|j| ms_since(now, k.t0) > ms_since(now, s.cl[j].t0)) {
+                        draining = Some(i);
+                    }
                 } else if k.st == ClientState::Reading
                     && k.reqlen == 0
                     && ms_since(now, k.t0) > 3000
                     && idle.is_none_or(|j| k.t0 < s.cl[j].t0)
                 {
                     idle = Some(i);
+                } else if k.st == ClientState::Reading
+                    && ms_since(now, k.born) > HEAD_SLOW_MS
+                    && slow.is_none_or(|j| ms_since(now, k.born) > ms_since(now, s.cl[j].born))
+                {
+                    slow = Some(i);
                 }
             }
         });
+        // (a full table makes room: a spare connection that said nothing first, else the oldest of those draining
+        // after their answer, else the oldest slow head)
+        let idle = idle.or(draining).or(slow);
         let listen = with(|s| s.listen);
         let c = match c {
             Some(c) => c,
@@ -2961,17 +3788,41 @@ fn accept_new(now: u32) {
                 );
             }
         }
+        let addr = peer_ipv4(fd);
         with(|s| {
             s.seq = s.seq.wrapping_add(1);
             let seq = s.seq;
-            s.cl[c] = Client { st: ClientState::Reading, fd, t0: now, seq, ..Client::new() };
+            s.cl[c] = Client { st: ClientState::Reading, fd, t0: now, seq, born: now, addr, ..Client::new() };
         });
+        // One address keeps at most PER_ADDR_SLOW connections reading a head slowly or draining after an answer:
+        // past that its oldest goes, so one machine cannot hold the table with heads it never finishes, nor with
+        // bodies it keeps sending after their refusal.
+        let crowd: Vec<usize> = with(|s| {
+            let mut v: Vec<usize> = (0..MAX_CLIENTS)
+                .filter(|&i| {
+                    let k = &s.cl[i];
+                    let slow = k.st == ClientState::Reading && ms_since(now, k.born) > HEAD_SLOW_MS;
+                    i != c && (slow || k.st == ClientState::Draining) && addr.is_some() && k.addr == addr
+                })
+                .collect();
+            v.sort_by_key(|&i| std::cmp::Reverse(ms_since(now, s.cl[i].born)));
+            v
+        });
+        for &old in crowd.iter().take(crowd.len().saturating_sub(PER_ADDR_SLOW - 1)) {
+            client_close(old);
+        }
     }
 }
 
 fn client_read(c: usize, now: u32) {
-    if ms_since(now, with(|s| s.cl[c].t0)) > 30000 {
+    let (t0, born, head_from) = with(|s| (s.cl[c].t0, s.cl[c].born, s.cl[c].head_from));
+    if ms_since(now, t0) > 30000 {
         return client_close(c); // said nothing (more) for 30 s
+    }
+    // (while the link keeps the server, a request's head is whole within LINK_HEAD_MS of its accept)
+    let total = if owners() & HTTPD_LINK != 0 { LINK_HEAD_MS } else { HEAD_TOTAL_MS };
+    if ms_since(now, born) > total || head_from.is_some_and(|f| ms_since(now, f) > HEAD_DEADLINE_MS) {
+        return client_close(c); // its head took too long, however steadily it came
     }
     let (r, e) = with(|s| {
         let k = &mut s.cl[c];
@@ -2992,9 +3843,20 @@ fn client_read(c: usize, now: u32) {
         k.reqlen += r as usize;
         k.req[k.reqlen] = 0;
         k.t0 = now;
+        k.head_from.get_or_insert(now);
         let req = cbytes(&k.req[..k.reqlen]);
         (contains(req, b"\r\n\r\n") || contains(req, b"\n\n"), k.reqlen >= k.req.len() - 1)
     });
+    // (a /link request's short body comes with it before it is answered: linkhttp::link_wants)
+    let short = done
+        && with(|s| {
+            let raw = &s.cl[c].req[..s.cl[c].reqlen];
+            let target = raw.iter().position(|&b| b == b' ').map(|i| &raw[i + 1..]).unwrap_or(&[]);
+            target.starts_with(b"/link/") && linkhttp::link_wants(raw).is_some_and(|n| s.cl[c].reqlen < n)
+        });
+    if done && short && !full {
+        return;
+    }
     if done {
         handle_request(c);
     } else if full {
@@ -3044,6 +3906,19 @@ fn client_write(c: usize, now: u32) {
     }
 }
 
+/// The sessions httpd holds something for (an events answer held, a render queued or running, a PDF body coming in,
+/// the Live view token): they do not idle out meanwhile.
+fn link_busy_tags() -> Vec<crate::link::SessionTag> {
+    let mut v = linkhttp::held_tags();
+    with(|s| {
+        v.extend(s.cl.iter().filter_map(|k| k.link_render.as_ref().map(|r| r.tag())));
+        v.extend(s.child_link.iter().flatten().copied());
+        v.extend(s.upload.link.as_ref().map(|l| l.tag));
+        v.extend(s.link_live.as_ref().map(|l| l.tag));
+    });
+    v
+}
+
 /// Accept / read / write some work; returns quickly. Call every loop iteration while running.
 pub fn httpd_poll() {
     if with(|s| s.listen) < 0 {
@@ -3051,6 +3926,13 @@ pub fn httpd_poll() {
     }
     reap_children();
     let now = now_ms();
+    // The link's discovery socket is read here, on the main loop, as the server's are: no thread of its own
+    // (rust/PORTING.md section 6). It does nothing while the link is off.
+    crate::linkfind::poll(now);
+    // (the link's timers, with what httpd holds for its sessions; then what an ended session held goes)
+    let busy = link_busy_tags();
+    crate::link::tick(now, &busy);
+    link_sessions_check(false);
     accept_new(now);
     for i in 0..MAX_CLIENTS {
         if with(|s| s.cl[i].st) == ClientState::Reading {
@@ -3058,9 +3940,17 @@ pub fn httpd_poll() {
         }
         // (an upload's: its body, its wait for the Kindle's answer, or what follows a refusal of it)
         match with(|s| s.cl[i].st) {
+            ClientState::Body if upload_is_link() => link_body(i, now),
             ClientState::Body => client_body(i, now),
             ClientState::Waiting => client_waiting(i, now),
             ClientState::Draining => client_drain(i, now),
+            ClientState::Held => {
+                if peer_gone(with(|s| s.cl[i].fd)) {
+                    client_close(i);
+                } else {
+                    linkhttp::link_held(i, now);
+                }
+            }
             _ => {}
         }
         if with(|s| s.cl[i].st) == ClientState::Writing {
@@ -3412,12 +4302,353 @@ mod tests {
 
     #[test]
     fn renders_are_the_requests_that_take_a_child() {
+        let heavy_target = |t: &str| heavy(&target_read(t.as_bytes(), false).path);
         for yes in ["/all.zip", "/all.zip?x", "/folder/x", "/folder/", "/nb/id.pdf", "/nb/id.zip", "/nb/id/1.png", "/nb/id/1.png?f=2", "/nb/id.pdf?progress=1"] {
-            assert!(heavy(yes.as_bytes()), "{yes}");
+            assert!(heavy_target(yes), "{yes}");
         }
-        for no in ["/", "/nb/id", "/nb/id/studio", "/nb/id/thumb.png", "/nb/id/studio?p=2", "/font/x.zip", "/api/list.json", "/live", "/icon.svg", "/ALL.ZIP"] {
-            assert!(!heavy(no.as_bytes()), "{no}");
+        for no in ["/", "/nb/id", "/nb/id/studio", "/nb/id/thumb.png", "/nb/id/studio?p=2", "/font/x.zip", "/api/list.json", "/live", "/icon.svg", "/ALL.ZIP", "/nb/id?x=.pdf"] {
+            assert!(!heavy_target(no), "{no}");
         }
+    }
+
+    #[test]
+    fn a_target_is_decoded_once_and_its_route_words_are_plain() {
+        let t = target_read(b"/folder/Work%20%26%20%3CPlay%3E.zip?x=%31", true);
+        assert_eq!(t, Target { head: true, path: b"/folder/Work & <Play>.zip".to_vec(), query: b"x=%31".to_vec(), plain: true });
+        let plain = |raw: &str| target_read(raw.as_bytes(), false).plain;
+        // names a route carries may be spelled with escapes (and a '+' is a space there, as the C reads it)
+        for ok in [
+            "/", "/index.html", "/icon.svg?v=1", "/api/list.json", "/live", "/live/pair?code=123%20456", "/all.zip",
+            "/folder/Work%20%26%20%3CPlay%3E.zip", "/folder/a+b.zip", "/folder/a%2Ezip.zip", "/folder/x",
+            "/font/jersey10%2Ettf", "/api/download/%61b", "/nb/id", "/nb/id/", "/nb/a%62c.pdf", "/nb/id/%201.png",
+            "/nb/id/%2B1.png?f=2", "/nb/%zz", "/nb/id/studio?p=%32", "/nb/id/thumb.png", "http://10.0.0.1/",
+            "/link/folder/Work/face.png", "/link/folder/Work%2FSide%20notes/face.png", "/link/folder/a%2Eb/face.png",
+        ] {
+            assert!(plain(ok), "{ok}");
+        }
+        // a route's own words never are, nor a '.' or '/' that moves where a name ends
+        for no in [
+            "/%61ll.zip", "/all%2Ezip", "/all.zi%70", "/all.zip+", "/%2Fall.zip", "%2Fall.zip", "/index%2Ehtml", "/api/list%2Ejson",
+            "/live%2Fstream", "/l%69ve", "/fo%6Cder/x.zip", "/folder%2Fx.zip", "/folder/x%2Ezip", "/folder/x.zi%70",
+            "/f%6Fnt/x", "/api%2Fdownload/x", "/n%62/id.pdf", "/nb%2Fid.pdf", "/nb/id%2Epdf", "/nb/id.%70df", "/nb/id%2Ezip",
+            "/nb/id/1%2Epng", "/nb/id/1.pn%67", "/nb/id%2F1.png", "/nb/id/studi%6F", "/nb/id/thumb%2Epng",
+            "/nb/id%2Fthumb.png", "/nb/%2e%2e/x", "/l%69nk/folder/x/face.png", "/link%2Ffolder/x/face.png",
+            "/link/folder/x%2Fface.png", "/link/folder/x/face%2Epng", "/link/folder/x/fac%65.png", "/link/folder/x%2Fface%2Epng",
+            "/link/m%61nifest", "/link/notebook/id%2Fpage/1.png",
+        ] {
+            assert!(!plain(no), "{no}");
+        }
+    }
+
+    /// A path in parts: (bytes, whether they are a name the route carries rather than its own words).
+    type Spelled = &'static [(&'static str, bool)];
+    const RENDERS: [Spelled; 6] = [
+        &[("/all.zip", false)],
+        &[("/folder/", false), ("Work", true), (".zip", false)],
+        &[("/nb/", false), ("id", true), (".pdf", false)],
+        &[("/nb/", false), ("id", true), (".zip", false)],
+        &[("/nb/", false), ("id", true), ("/", false), ("12", true), (".png", false)],
+        &[("/nb/", false), ("id", true), ("/", false), ("3", true), (".png", false)],
+    ];
+
+    #[test]
+    fn every_render_spelled_any_way_is_a_render_or_refused() {
+        let esc = |b: u8, lower: bool| if lower { format!("%{b:02x}") } else { format!("%{b:02X}") };
+        for parts in RENDERS {
+            let path: String = parts.iter().map(|p| p.0).collect();
+            assert!(heavy(path.as_bytes()), "{path}");
+            // every byte spelled as an escape, one at a time (both cases of hex), then all of them at once
+            let mut spellings: Vec<(String, bool)> = Vec::new();
+            let mut at = 0;
+            for &(part, name) in parts.iter() {
+                for k in 0..part.len() {
+                    for lower in [false, true] {
+                        let b = path.as_bytes()[at + k];
+                        let s = format!("{}{}{}", &path[..at + k], esc(b, lower), &path[at + k + 1..]);
+                        spellings.push((s, name));
+                    }
+                }
+                at += part.len();
+            }
+            spellings.push((path.bytes().map(|b| esc(b, false)).collect(), false));
+            spellings.push((path.clone(), true));
+            for (s, plain) in spellings {
+                for q in ["", "?f=2", "?progress=ab"] {
+                    let raw = format!("{s}{q}");
+                    let t = target_read(raw.as_bytes(), false);
+                    // the decoded path is the one value, and it is a render however it was spelled
+                    assert_eq!(t.path, path.as_bytes(), "{raw}");
+                    assert!(heavy(&t.path), "{raw}");
+                    // a route's own words spelled otherwise are refused; a name so spelled is not
+                    assert_eq!(t.plain, plain, "{raw}");
+                }
+            }
+        }
+    }
+
+    /// handle_request on a request line in connection 0, with Share keeping the server.
+    fn handled(line: &str) -> (ClientState, Target, Vec<u8>) {
+        with(|s| {
+            s.owners = HTTPD_SHARE;
+            s.cl[0] = Client { st: ClientState::Reading, fd: -1, ..Client::new() };
+            let req = format!("{line}\r\n\r\n");
+            s.cl[0].req[..req.len()].copy_from_slice(req.as_bytes());
+            s.cl[0].reqlen = req.len();
+        });
+        handle_request(0);
+        with(|s| (s.cl[0].st, s.cl[0].target.clone(), s.cl[0].out.data.clone()))
+    }
+
+    /// The server's state back as it was before a test drove it (tests share a thread when they run one at a time).
+    fn state_reset() {
+        with(|s| *s = State::default());
+    }
+
+    #[test]
+    fn a_queued_render_answers_the_target_it_was_classified_by() {
+        for parts in RENDERS {
+            let path: String = parts.iter().map(|p| p.0).collect();
+            for (raw, head) in [(path.clone(), false), (format!("{path}?f=2"), true)] {
+                let method = if head { "HEAD" } else { "GET" };
+                let (st, t, _) = handled(&format!("{method} {raw} HTTP/1.0"));
+                assert_eq!(st, ClientState::Queued, "{raw}");
+                assert!(heavy(&t.path), "{raw}");
+                // what the child (or the in-process answer when the fork fails) routes is what was classified
+                assert_eq!(queued_target(0), target_read(raw.as_bytes(), head), "{raw}");
+                assert_eq!(queued_target(0).path, path.as_bytes(), "{raw}");
+            }
+            // a route's words spelled with an escape: refused here, never queued and never routed
+            let first_word = parts[0].0;
+            let raw = format!("%{:02X}{}{}", first_word.as_bytes()[0], &first_word[1..], &path[first_word.len()..]);
+            let (st, t, out) = handled(&format!("GET {raw} HTTP/1.0"));
+            assert_eq!(st, ClientState::Writing, "{raw}");
+            assert!(out.starts_with(b"HTTP/1.0 400 ") && out.ends_with(b"bad path\n"), "{raw}");
+            assert_eq!(t, Target::default(), "{raw}");
+        }
+        state_reset();
+    }
+
+    #[test]
+    fn an_export_is_made_in_the_ui_process_only_when_the_fork_failed() {
+        for raw in ["/all.zip", "/folder/x.zip"] {
+            with(|s| {
+                s.owners = HTTPD_SHARE;
+                s.cur = 0;
+                s.cl[0] = Client { st: ClientState::Reading, fd: -1, ..Client::new() };
+            });
+            route(&target_read(raw.as_bytes(), false));
+            let out = with(|s| s.cl[0].out.data.clone());
+            assert!(out.starts_with(b"HTTP/1.0 500 "), "{raw}: {}", String::from_utf8_lossy(&out));
+        }
+        state_reset();
+    }
+
+    /// Every route reads the request as the C string it is: a header after a NUL is no header (here a second Host
+    /// that would be refused, or a Cookie), whatever bytes follow it in the buffer.
+    #[test]
+    fn a_route_reads_the_request_up_to_its_first_nul() {
+        let req = b"GET /live HTTP/1.1\r\nHost: 10.0.0.2:8765\r\n\0Host: evil.example\r\nCookie: grimoire_session=x\r\n\r\n";
+        with(|s| {
+            s.cur = 0;
+            s.cl[0] = Client { st: ClientState::Reading, fd: -1, ..Client::new() };
+            s.cl[0].req[..req.len()].copy_from_slice(req);
+            s.cl[0].reqlen = req.len();
+        });
+        let seen = cur_req();
+        assert_eq!(seen, b"GET /live HTTP/1.1\r\nHost: 10.0.0.2:8765\r\n");
+        assert!(host_ok(&seen));
+        assert_eq!(header_get(&seen, "Cookie", 1024), None);
+        state_reset();
+    }
+
+    /// A request on connection 0 with the server held by `owners`, handled: its state and what it answered.
+    fn handled_as(owners: u32, req: &str) -> Vec<u8> {
+        with(|s| {
+            s.owners = owners;
+            s.cl[0] = Client { st: ClientState::Reading, fd: -1, ..Client::new() };
+            s.cl[0].req[..req.len()].copy_from_slice(req.as_bytes());
+            s.cl[0].reqlen = req.len();
+        });
+        handle_request(0);
+        with(|s| s.cl[0].out.data.clone())
+    }
+
+    /// A head must come whole: a connection is closed 10 s after its first byte, or 30 s after it was accepted,
+    /// without its blank line, however steadily it drips. One address keeps at most four slow heads (a fifth closes
+    /// its oldest), and a full table makes room by closing the oldest slow head.
+    #[test]
+    fn heads_have_a_deadline_and_one_address_cannot_hold_the_table() {
+        use std::os::fd::AsRawFd;
+        state_reset();
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        l.set_nonblocking(true).expect("nonblocking");
+        let at = l.local_addr().expect("address");
+        with(|s| {
+            s.listen = l.as_raw_fd();
+            s.owners = HTTPD_SHARE;
+        });
+        let reading = || with(|s| (0..MAX_CLIENTS).filter(|&i| s.cl[i].st == ClientState::Reading).collect::<Vec<_>>());
+        // (a connection made is in the listen queue a moment later, not at once, on a busy machine: accept until it is)
+        let accept_until = |now: u32, done: &dyn Fn() -> bool| {
+            for _ in 0..400 {
+                accept_new(now);
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("a connection never reached the listen queue");
+        };
+        let close_all = || {
+            for i in 0..MAX_CLIENTS {
+                client_close(i);
+            }
+        };
+        // its first byte came at 1 s: 10 s later it is still read, a moment after that it is closed
+        let _a = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(1_000, &|| reading().len() == 1);
+        let c = reading()[0];
+        assert!(with(|s| s.cl[c].addr) == Some(Ipv4Addr::LOCALHOST));
+        with(|s| s.cl[c].head_from = Some(1_000));
+        with(|s| s.cl[c].t0 = 11_000);
+        client_read(c, 11_000);
+        assert_eq!(with(|s| s.cl[c].st), ClientState::Reading);
+        with(|s| s.cl[c].t0 = 11_001);
+        client_read(c, 11_001);
+        assert_eq!(with(|s| s.cl[c].st), ClientState::Free, "a head dripped past its deadline");
+        // no blank line 30 s after the accept, whatever came meanwhile
+        let _b = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(1_000, &|| reading().len() == 1);
+        let c = reading()[0];
+        with(|s| s.cl[c].t0 = 31_000);
+        client_read(c, 31_000);
+        assert_eq!(with(|s| s.cl[c].st), ClientState::Reading);
+        with(|s| s.cl[c].t0 = 31_001);
+        client_read(c, 31_001);
+        assert_eq!(with(|s| s.cl[c].st), ClientState::Free, "no head 30 s after the accept");
+        // one address: four slow heads, and a fifth connection closes the oldest
+        let streams: Vec<_> = (0..4).map(|_| std::net::TcpStream::connect(at).expect("connect")).collect();
+        accept_until(0, &|| reading().len() == 4);
+        let oldest = reading()[0];
+        with(|s| s.cl[oldest].born = u32::MAX - 500);
+        let _e = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(2_000, &|| with(|s| s.cl.iter().any(|c| c.st == ClientState::Reading && c.born == 2_000)));
+        let now_reading = reading();
+        assert_eq!(now_reading.len(), 4, "at most four of one address's heads");
+        assert!(with(|s| s.cl[oldest].st != ClientState::Reading || s.cl[oldest].born == 2_000), "its oldest went");
+        drop(streams);
+        close_all();
+        // a full table of slow heads from many addresses: the oldest goes for a new connection
+        with(|s| {
+            for i in 0..MAX_CLIENTS {
+                s.cl[i] = Client { st: ClientState::Reading, fd: -1, reqlen: 3, t0: 4_000, born: 1_000, addr: Some(Ipv4Addr::new(10, 0, 0, i as u8)), ..Client::new() };
+            }
+            s.cl[7].born = 500;
+        });
+        let _f = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(5_000, &|| with(|s| s.cl.iter().any(|c| c.born == 5_000)));
+        assert_eq!(with(|s| (s.cl[7].born, s.cl[7].fd >= 0)), (5_000, true), "the oldest slow head made room");
+        close_all();
+        with(|s| s.listen = -1);
+        state_reset();
+    }
+
+    /// An early answer drains what follows only when the request's body is not all in; connections draining count
+    /// against their address as slow heads do, and a full table makes room with the oldest of them.
+    #[test]
+    fn only_an_unread_body_drains_and_draining_cannot_hold_the_table() {
+        use std::os::fd::AsRawFd;
+        state_reset();
+        link_ready(31);
+        // a refusal whose body came whole closes once it is out; one whose body is still to come drains
+        let (st, _) = link_handled(&sealed_head("/link/v2/library", &[0; 16], 1, 300), &[0u8; 300]);
+        assert_eq!(st, ClientState::Writing);
+        assert!(!with(|s| s.cl[0].drain), "nothing left to read");
+        let (st, out) = link_handled(&sealed_head("/link/v2/library", &[0; 16], 1, 70_000), &[0u8; 300]);
+        assert_eq!(st, ClientState::Writing, "{}", String::from_utf8_lossy(&out));
+        assert!(with(|s| s.cl[0].drain), "the rest of the body is read and dropped");
+        client_close(0);
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        l.set_nonblocking(true).expect("nonblocking");
+        let at = l.local_addr().expect("address");
+        with(|s| {
+            s.listen = l.as_raw_fd();
+            s.owners = HTTPD_SHARE;
+        });
+        let accept_until = |now: u32, done: &dyn Fn() -> bool| {
+            for _ in 0..400 {
+                accept_new(now);
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("a connection never reached the listen queue");
+        };
+        // one address: four draining, and a new connection from it closes the oldest
+        with(|s| {
+            for i in 0..4 {
+                s.cl[i] = Client { st: ClientState::Draining, fd: -1, t0: 1_000 + i as u32, born: 900 + i as u32, addr: Some(Ipv4Addr::LOCALHOST), ..Client::new() };
+            }
+        });
+        let _a = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(2_000, &|| with(|s| s.cl.iter().any(|c| c.st == ClientState::Reading && c.born == 2_000)));
+        assert_eq!(with(|s| s.cl.iter().filter(|c| c.st == ClientState::Draining).count()), 3, "at most four of one address's");
+        assert_ne!(with(|s| s.cl[0].st), ClientState::Draining, "its oldest went");
+        for i in 0..MAX_CLIENTS {
+            client_close(i);
+        }
+        // a full table, draining from many addresses: the oldest of them makes room
+        with(|s| {
+            for i in 0..MAX_CLIENTS {
+                s.cl[i] = Client { st: ClientState::Draining, fd: -1, t0: 3_000, born: 3_000, addr: Some(Ipv4Addr::new(10, 0, 1, i as u8)), ..Client::new() };
+            }
+            s.cl[5].t0 = 2_500;
+        });
+        let _b = std::net::TcpStream::connect(at).expect("connect");
+        accept_until(4_000, &|| with(|s| s.cl.iter().any(|c| c.born == 4_000)));
+        assert_eq!(with(|s| (s.cl[5].st, s.cl[5].born)), (ClientState::Reading, 4_000), "the oldest draining made room");
+        for i in 0..MAX_CLIENTS {
+            client_close(i);
+        }
+        with(|s| s.listen = -1);
+        state_reset();
+    }
+
+    /// While the link alone keeps the server only /link/ is answered: Share's pages, the fonts and Live view's
+    /// page are not there to reach.
+    #[test]
+    fn the_link_alone_answers_only_link_routes() {
+        let get = |owners: u32, path: &str| handled_as(owners, &format!("GET {path} HTTP/1.1\r\nHost: 10.0.0.2:8765\r\n\r\n"));
+        for path in ["/", "/api/list.json", "/font/a.woff2", "/live", "/icon.svg", "/nb/abc/1.png"] {
+            let out = get(HTTPD_LINK, path);
+            assert!(out.starts_with(b"HTTP/1.0 404 "), "{path}: {}", String::from_utf8_lossy(&out));
+        }
+        assert!(get(HTTPD_LINK, "/link/manifest").starts_with(b"HTTP/1.0 403 "), "the link's own: the 2.4 form refused");
+        assert!(get(HTTPD_LINK | HTTPD_LIVE, "/live").starts_with(b"HTTP/1.0 200 "), "Live view's own while it runs");
+        assert!(get(HTTPD_LINK | HTTPD_SHARE, "/icon.svg").starts_with(b"HTTP/1.0 200 "), "Share's while it is open");
+        // Live view for a paired computer alone: nothing outside /link/ without its token, from its address
+        httpd_live_for_link(true);
+        for path in ["/live", "/live/stream", "/icon.svg", "/font/a.woff2", "/"] {
+            let out = get(HTTPD_LINK | HTTPD_LIVE, path);
+            assert!(out.starts_with(b"HTTP/1.0 404 "), "{path}: {}", String::from_utf8_lossy(&out));
+        }
+        assert!(get(HTTPD_LINK | HTTPD_LIVE | HTTPD_SHARE, "/icon.svg").starts_with(b"HTTP/1.0 200 "), "Share open");
+        httpd_live_for_link(false);
+        assert!(get(HTTPD_LINK | HTTPD_LIVE, "/live").starts_with(b"HTTP/1.0 200 "), "Share's Live view");
+        state_reset();
+    }
+
+    /// The log never shows a folder's name, Live view's codes or a link's query, however the target is spelled: a link
+    /// folder face shows as `/link/folder/<name>/face.png`, the link's other routes without their query.
+    #[test]
+    fn the_log_leaves_names_and_codes_out() {
+        let shown = |raw: &str| String::from_utf8_lossy(logged_target(raw.as_bytes(), &target_read(raw.as_bytes(), false))).into_owned();
+        assert_eq!(shown("/folder/Work%20notes.zip"), "/folder/<name>.zip");
+        assert_eq!(shown("/live/pair?code=123456"), "/live/pair");
+        assert_eq!(shown("/nb/abc/2.png"), "/nb/abc/2.png");
+        assert_eq!(linkhttp::logged_route(b"/link/v2/page"), "/link/v2/page");
+        assert_eq!(linkhttp::logged_route(b"/link/Diary%20Secret"), "/link/(other)");
     }
 
     #[test]
@@ -3521,5 +4752,419 @@ mod tests {
         assert_eq!(sim_addrs(b"", &mut out, 4), 0);
         assert_eq!(sim_addrs(b"=1.1.1.1,x,y=,z=1.1.1,w=1.1.1.1", &mut out, 4), 1);
         assert_eq!(out[0].ifname.as_str(), "w");
+    }
+
+    // ---- the link (grimoire-link/2) ----
+
+    /// The tests' link state: the row on, randomness counting from `seed`, no file.
+    fn link_ready(seed: u64) {
+        let mut x = seed;
+        crate::link::test_ready(Box::new(move |b: &mut [u8]| {
+            for v in b.iter_mut() {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *v = (x >> 33) as u8;
+            }
+            true
+        }));
+    }
+
+    /// A computer paired through the real card and routes, with a live session.
+    fn link_paired(name: &str) -> crate::link::computer::Computer {
+        let mut c = crate::link::computer::Computer::new(name);
+        let now = now_ms();
+        crate::link::pair_card_open(now).expect("the card opens");
+        let a = crate::link::plain_route("/link/v2/pair/begin", c.begin().as_bytes(), now).expect("P1");
+        let m = c.reveal(&a).expect("P3");
+        crate::link::plain_route("/link/v2/pair/reveal", m.as_bytes(), now).expect("compare");
+        crate::link::plain_route("/link/v2/pair/confirm", c.confirm(true).as_bytes(), now).expect("P4");
+        assert!(crate::link::pair_confirm(now.wrapping_add(1500)));
+        crate::link::pair_card_close();
+        let (m, nc, e_c) = c.start(1);
+        let a = crate::link::plain_route("/link/v2/session/start", m.as_bytes(), now).expect("start");
+        let m = c.started(&a, &nc, &e_c).expect("keys");
+        crate::link::plain_route("/link/v2/session/confirm", m.as_bytes(), now).expect("confirm");
+        c
+    }
+
+    /// A /link request on connection 0 with the link holding the server, whole (head and body), handled.
+    fn link_handled(head: &str, body: &[u8]) -> (ClientState, Vec<u8>) {
+        let mut req = head.as_bytes().to_vec();
+        req.extend_from_slice(body);
+        with(|s| {
+            s.owners = HTTPD_LINK;
+            s.cl[0] = Client { st: ClientState::Reading, fd: -1, ..Client::new() };
+            s.cl[0].req[..req.len()].copy_from_slice(&req);
+            s.cl[0].reqlen = req.len();
+        });
+        handle_request(0);
+        with(|s| (s.cl[0].st, s.cl[0].out.data.clone()))
+    }
+
+    fn sealed_head(route: &str, sid: &[u8; 16], n: u32, len: usize) -> String {
+        format!("POST {route} HTTP/1.1\r\nHost: 10.0.0.2:8765\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nX-Link-Session: {}\r\nX-Link-Counter: {n}\r\n\r\n", crate::linkwire::hex(sid))
+    }
+
+    fn body_of(out: &[u8]) -> &[u8] {
+        &out[out.windows(4).position(|w| w == b"\r\n\r\n").map_or(out.len(), |i| i + 4)..]
+    }
+
+    /// Every /link request passes the gate of section 8.1 in its order, and the first rule that fails answers.
+    #[test]
+    fn link_requests_pass_the_gate_in_its_order() {
+        link_ready(1);
+        let plain = |extra: &str, path: &str, body: &str| {
+            let head = format!("POST {path} HTTP/1.1\r\nHost: 10.0.0.2:8765\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n", body.len());
+            let (_, out) = link_handled(&head, body.as_bytes());
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        // 0: the 2.4 form, any method
+        for line in ["GET /link/manifest HTTP/1.1", "POST /link/pair/begin?id=x HTTP/1.0", "OPTIONS /link/library HTTP/1.1"] {
+            let (_, out) = link_handled(&format!("{line}\r\nOrigin: x\r\n\r\n"), b"");
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with("HTTP/1.0 403 ") && out.ends_with(linkhttp::OLD_COMPUTER_TEXT), "{line}: {out}");
+        }
+        let (_, out) = link_handled("GET /link/v2/library HTTP/1.1\r\n\r\n", b"");
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.0 405 "));
+        assert!(plain("", "/link/v2/pair/begin?x=1", "{}").starts_with("HTTP/1.0 400 "));
+        assert!(plain("", "/link/v2/pair/b%65gin", "{}").starts_with("HTTP/1.0 400 "));
+        assert!(plain("", "/link/v3/pair/begin", "{}").ends_with("{\"error\":\"version\"}"));
+        assert!(plain("", "/link/v2/pair/start", "{}").ends_with("{\"error\":\"not-found\"}"));
+        assert!(plain("Host: 10.0.0.3\r\n", "/link/v2/pair/begin", "{}").ends_with("{\"error\":\"bad-request\"}"), "a header twice");
+        assert!(plain(" folded\r\n", "/link/v2/pair/begin", "{}").ends_with("{\"error\":\"bad-request\"}"));
+        for h in ["Origin: http://x\r\n", "Referer: http://x/\r\n", "Cookie: a=b\r\n", "Sec-Fetch-Mode: cors\r\n"] {
+            assert!(plain(h, "/link/v2/pair/begin", "{}").ends_with("{\"error\":\"browser\"}"), "{h}");
+        }
+        let (_, out) = link_handled("POST /link/v2/pair/begin HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n", b"{}");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"bad-request\"}"), "a name, not an address");
+        let (_, out) = link_handled("POST /link/v2/pair/begin HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n", b"{}");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"type\"}"));
+        let (_, out) = link_handled("POST /link/v2/pair/begin HTTP/1.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\n\r\n", b"{}");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"type\"}"), "no parameters");
+        let (_, out) = link_handled("POST /link/v2/pair/begin HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n", b"{}");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"length\"}"));
+        let big = format!("{{\"x\":\"{}\"}}", "a".repeat(1100));
+        assert!(plain("", "/link/v2/pair/begin", &big).ends_with("{\"error\":\"too-large\"}"));
+        let past = plain("", "/link/v2/pair/begin", &crate::link::computer::Computer::new("Laptop").begin());
+        assert!(past.ends_with("{\"error\":\"no-card\"}"), "past the gate: the route's own answer: {past}");
+        // sealed: the session and counter headers, each once
+        let (_, out) = link_handled("POST /link/v2/library HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n", b"");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"bad-request\"}"));
+        let (_, out) = link_handled(&sealed_head("/link/v2/library", &[1; 16], 1, 0).replace("X-Link-Counter: 1", "X-Link-Counter: 01"), b"");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"bad-request\"}"), "no leading zero");
+        let (_, out) = link_handled(&sealed_head("/link/v2/library", &[1; 16], 1, 0), b"");
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"no-session\"}"));
+        crate::link::link_set_enabled(false);
+        assert!(plain("", "/link/v2/pair/begin", "{}").ends_with("{\"error\":\"off\"}"), "the row off");
+        crate::link::test_reset();
+        state_reset();
+    }
+
+    /// A paired computer's requests are sealed both ways: the listing opens with its session's keys, a replay is
+    /// refused, a cover of no notebook is answered sealed at once, and a session ended closes nothing it was not given.
+    #[test]
+    fn a_paired_computer_reads_the_library_sealed() {
+        link_ready(2);
+        let mut c = link_paired("Laptop");
+        let (n, body) = c.request("/link/v2/library", "{}", &[]);
+        let (st, out) = link_handled(&sealed_head("/link/v2/library", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Writing);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.0 200 ") && text.contains("Content-Type: application/octet-stream") && !text.contains("Access-Control"), "{text}");
+        let (head, data) = c.answer(n, "/link/v2/library", body_of(&out)).expect("it opens");
+        assert_eq!(head, "{\"ok\":true,\"type\":\"application/json\"}");
+        let listing = String::from_utf8(data).expect("JSON");
+        assert!(listing.starts_with("{\"revision\":\"") && listing.contains("\"notebooks\":["), "{listing}");
+        // the same counter again
+        let (_, out) = link_handled(&sealed_head("/link/v2/library", &c.sid, n, body.len()), &body);
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"replay\"}"));
+        // a cover of no such notebook: sealed, at once, no render queued
+        let (n, body) = c.request("/link/v2/cover", "{\"notebook\":\"nothere\"}", &[]);
+        let (st, out) = link_handled(&sealed_head("/link/v2/cover", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Writing);
+        assert_eq!(c.answer(n, "/link/v2/cover", body_of(&out)).map(|a| a.0), Some("{\"ok\":false,\"error\":\"not-found\"}".to_string()));
+        // a head with a member the route does not take
+        let (n, body) = c.request("/link/v2/live/start", "{\"x\":1}", &[]);
+        let (_, out) = link_handled(&sealed_head("/link/v2/live/start", &c.sid, n, body.len()), &body);
+        assert_eq!(c.answer(n, "/link/v2/live/start", body_of(&out)).map(|a| a.0), Some("{\"ok\":false,\"error\":\"bad-request\"}".to_string()));
+        // live/start asks
+        let (n, body) = c.request("/link/v2/live/start", "{}", &[]);
+        let (_, out) = link_handled(&sealed_head("/link/v2/live/start", &c.sid, n, body.len()), &body);
+        assert_eq!(c.answer(n, "/link/v2/live/start", body_of(&out)).map(|a| a.0), Some("{\"ok\":true,\"state\":\"asking\"}".to_string()));
+        // session/end: answered, then the session is gone
+        let (n, body) = c.request("/link/v2/session/end", "{}", &[]);
+        let (_, out) = link_handled(&sealed_head("/link/v2/session/end", &c.sid, n, body.len()), &body);
+        assert_eq!(c.answer(n, "/link/v2/session/end", body_of(&out)).map(|a| a.0), Some("{\"ok\":true}".to_string()));
+        let (n, body) = c.request("/link/v2/library", "{}", &[]);
+        let (_, out) = link_handled(&sealed_head("/link/v2/library", &c.sid, n, body.len()), &body);
+        assert!(String::from_utf8_lossy(&out).ends_with("{\"error\":\"no-session\"}"));
+        crate::link::test_reset();
+        state_reset();
+    }
+
+    /// An events request is held until the listing's revision moves on or 25 s pass; a newer one of the same session
+    /// answers the older at once; a held connection of a session that ended closes.
+    #[test]
+    fn an_events_request_is_held_once_a_session() {
+        link_ready(3);
+        let mut c = link_paired("Laptop");
+        let rev = linkhttp::test_manifest_revision();
+        let (n, body) = c.request("/link/v2/events", &format!("{{\"revision\":\"{rev}\"}}"), &[]);
+        let (st, _) = link_handled(&sealed_head("/link/v2/events", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Held);
+        assert!(!linkhttp::link_held(0, now_ms()));
+        assert!(linkhttp::link_held(0, now_ms().wrapping_add(25_001)));
+        let out = with(|s| s.cl[0].out.data.clone());
+        assert_eq!(c.answer(n, "/link/v2/events", body_of(&out)).map(|a| a.0), Some(format!("{{\"ok\":true,\"revision\":\"{rev}\",\"changed\":false}}")));
+        // a revision the computer has not: answered at once
+        let (n, body) = c.request("/link/v2/events", "{\"revision\":\"old\"}", &[]);
+        let (st, out) = link_handled(&sealed_head("/link/v2/events", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Writing);
+        assert!(c.answer(n, "/link/v2/events", body_of(&out)).is_some_and(|a| a.0.ends_with("\"changed\":true}")));
+        // held, then its session ends: closed on the next check
+        let (n, body) = c.request("/link/v2/events", &format!("{{\"revision\":\"{rev}\"}}"), &[]);
+        let (st, _) = link_handled(&sealed_head("/link/v2/events", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Held);
+        crate::link::link_set_enabled(false);
+        link_sessions_check(false);
+        assert_eq!(with(|s| s.cl[0].st), ClientState::Free);
+        crate::link::test_reset();
+        state_reset();
+    }
+
+    /// The link's Live view token is its own: none of Share's sessions is taken, it is good from the address it was
+    /// issued to only, it watches only, and it goes with its session.
+    #[test]
+    fn a_link_live_token_is_its_own_and_goes_with_its_session() {
+        use std::os::fd::AsRawFd;
+        link_ready(4);
+        let c = link_paired("Laptop");
+        let peer = crate::link::PeerId(c.peer_id);
+        let tag = crate::link::session_of(&peer).expect("a session");
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        let _client = std::net::TcpStream::connect(l.local_addr().expect("address")).expect("connect");
+        let (conn, _) = l.accept().expect("accept");
+        pair_reset();
+        let at = |tok: &str| {
+            let req = format!("GET /live/stream HTTP/1.1\r\nCookie: a=b; {PAIR_COOKIE_NAME}={tok} \r\n\r\n");
+            with(|s| {
+                s.cur = 0;
+                s.cl[0] = Client { st: ClientState::Reading, fd: conn.as_raw_fd(), ..Client::new() };
+                s.cl[0].req[..req.len()].copy_from_slice(req.as_bytes());
+                s.cl[0].reqlen = req.len();
+            });
+        };
+        let scopes = |tok: &str| {
+            at(tok);
+            session_scopes()
+        };
+        let mut shared = String::new();
+        assert_eq!(pair_open(PAIR_LIVE, 0, &mut shared), PAIR_OK);
+        at("");
+        let mut tok = String::new();
+        assert!(link_live_open(peer, tag, &mut tok));
+        crate::link::live_token_issued(tag, peer, now_ms());
+        assert_eq!(tok.len(), PAIR_TOKEN_LEN);
+        assert_eq!(scopes(&shared), PAIR_LIVE, "Share's session stays");
+        assert_eq!(scopes(&tok), PAIR_LIVE, "from the address it was issued to");
+        // (Live view for this computer alone: its token from its address passes the gate, nothing else does)
+        with(|s| {
+            s.owners = HTTPD_LINK | HTTPD_LIVE;
+            s.live_for_link = true;
+        });
+        at(&tok);
+        handle_request(0);
+        assert!(!with(|s| s.cl[0].out.data.starts_with(b"HTTP/1.0 404 ")), "its token passes");
+        at(&shared);
+        handle_request(0);
+        assert!(with(|s| s.cl[0].out.data.starts_with(b"HTTP/1.0 404 ")), "Share's session does not, Share being shut");
+        with(|s| {
+            s.owners = 0;
+            s.live_for_link = false;
+            buf_free(&mut s.cl[0].out);
+        });
+        at(&tok);
+        assert_eq!(share_scopes(), 0, "not one of Share's");
+        with(|s| s.link_live.as_mut().expect("issued").ip = Ipv4Addr::new(10, 9, 9, 9));
+        assert_eq!(scopes(&tok), 0, "from another address");
+        with(|s| s.link_live.as_mut().expect("issued").ip = Ipv4Addr::LOCALHOST);
+        link_sessions_check(false);
+        assert_eq!(scopes(&tok), PAIR_LIVE, "its session lives");
+        assert_eq!(crate::link::forget(peer), Some(true));
+        link_sessions_check(false);
+        assert_eq!(scopes(&tok), 0, "its computer forgotten");
+        assert_eq!(scopes(&shared), PAIR_LIVE);
+        pair_reset();
+        crate::link::test_reset();
+        state_reset();
+    }
+
+    /// A render of a paired computer whose fork fails is answered busy, sealed, in the UI process: nothing is rendered
+    /// there.
+    #[test]
+    fn a_link_render_whose_fork_fails_is_answered_busy() {
+        use crate::paper::PAPER_BLANK;
+        use crate::store::*;
+        let dir = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("httpd-linkfork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("root");
+        store_init(dir.to_str().expect("root"));
+        let mut nb = NotebookInfo::default();
+        assert_eq!(store_create("Diary", "", PAPER_BLANK, &mut nb), 0);
+        link_ready(5);
+        let mut c = link_paired("Laptop");
+        let (n, body) = c.request("/link/v2/cover", &format!("{{\"notebook\":\"{}\"}}", nb.id.as_str()), &[]);
+        let (st, _) = link_handled(&sealed_head("/link/v2/cover", &c.sid, n, body.len()), &body);
+        assert_eq!(st, ClientState::Queued);
+        assert!(with(|s| s.cl[0].link_render.is_some()));
+        RENDER_FORK_FAILS.store(true, SeqCst);
+        let (mine, _theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+        with(|s| s.cl[0].fd = std::os::unix::io::IntoRawFd::into_raw_fd(mine));
+        start_renders();
+        let out = with(|s| s.cl[0].out.data.clone());
+        assert_eq!(c.answer(n, "/link/v2/cover", body_of(&out)).map(|a| a.0), Some("{\"ok\":false,\"error\":\"busy\"}".to_string()));
+        assert!(with(|s| s.cl[0].link_render.is_none()));
+        crate::link::test_reset();
+        state_reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The listing is made again only when the Library changed, and then reads only the notebooks that did; a cover is
+    /// rendered in a child, never in the UI process, and its sealed answer opens with the session's keys.
+    #[test]
+    fn link_reads_cost_one_notebook_and_covers_render_in_a_child() {
+        use crate::paper::PAPER_BLANK;
+        use crate::store::*;
+        let dir = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("httpd-linkreads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("root");
+        store_init(dir.to_str().expect("root"));
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let mut nb = NotebookInfo::default();
+            assert_eq!(store_create(&format!("Notebook {i}"), "", PAPER_BLANK, &mut nb), 0);
+            ids.push(nb.id.as_str().to_string());
+        }
+        link_ready(6);
+        let mut c = link_paired("Laptop");
+        let library = |c: &mut crate::link::computer::Computer| {
+            let (n, body) = c.request("/link/v2/library", "{}", &[]);
+            let (_, out) = link_handled(&sealed_head("/link/v2/library", &c.sid, n, body.len()), &body);
+            String::from_utf8(c.answer(n, "/link/v2/library", body_of(&out)).expect("it opens").1).expect("JSON")
+        };
+        let first = library(&mut c);
+        assert!(ids.iter().all(|id| first.contains(id.as_str())), "{first}");
+        let reads = linkhttp::manifest_reads();
+        assert_eq!(library(&mut c), first, "nothing changed");
+        assert_eq!(linkhttp::manifest_reads(), reads, "and nothing was read");
+        let mut nb = NotebookInfo::default();
+        assert_eq!(store_load_info(&ids[1], &mut nb), 0);
+        nb.name.set("Renamed");
+        assert_eq!(store_save_info(&mut nb), 0);
+        assert!(library(&mut c).contains("Renamed"));
+        assert_eq!(linkhttp::manifest_reads(), reads + 1, "one notebook read");
+        // a cover: queued here, rendered in a child, answered sealed on the connection
+        let (n, body) = c.request("/link/v2/cover", &format!("{{\"notebook\":\"{}\"}}", ids[0]), &[]);
+        let mut req = sealed_head("/link/v2/cover", &c.sid, n, body.len()).into_bytes();
+        req.extend_from_slice(&body);
+        let (mine, mut theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+        theirs.set_read_timeout(Some(std::time::Duration::from_secs(20))).expect("timeout");
+        with(|s| {
+            s.owners = HTTPD_LINK;
+            s.cl[0] = Client { st: ClientState::Reading, fd: std::os::unix::io::IntoRawFd::into_raw_fd(mine), ..Client::new() };
+            s.cl[0].req[..req.len()].copy_from_slice(&req);
+            s.cl[0].reqlen = req.len();
+        });
+        handle_request(0);
+        assert_eq!(with(|s| s.cl[0].st), ClientState::Queued);
+        start_renders();
+        assert!(with(|s| s.cl[0].out.data.is_empty() && s.cl[0].link_render.is_none()), "made in a child; the parent keeps no sealer");
+        let mut got = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut theirs, &mut got);
+        for i in 0..MAX_CHILDREN {
+            let pid = with(|s| std::mem::replace(&mut s.children[i], 0));
+            if pid > 0 {
+                // SAFETY: waitpid on the render child forked above.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            }
+        }
+        assert!(got.starts_with(b"HTTP/1.0 200 "), "{}", String::from_utf8_lossy(&got[..got.len().min(200)]));
+        let (head, png) = c.answer(n, "/link/v2/cover", body_of(&got)).expect("it opens");
+        assert_eq!(head, "{\"ok\":true,\"type\":\"image/png\"}");
+        assert!(png.starts_with(b"\x89PNG"));
+        with(|s| s.cl[0] = Client::new());
+        crate::link::test_reset();
+        state_reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A paired computer's PDF: offered, asked about on the Kindle, and only after Import its sealed body is taken,
+    /// checked and kept in import/; the answer says the name kept. A body before the yes is refused.
+    /// Share's upload is refused (409) while a paired computer's PDF is asked about, and waits (503) for the quiet
+    /// time after it ended without a body, as after its own.
+    #[test]
+    fn a_share_upload_waits_for_a_paired_computers_pdf() {
+        state_reset();
+        let dir = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("httpd-sharewait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("root");
+        crate::store::store_init(dir.to_str().expect("root"));
+        link_ready(9);
+        let mut c = link_paired("Laptop");
+        let ask = |c: &mut crate::link::computer::Computer, route: &str, head: &str| {
+            let (n, body) = c.request(route, head, &[]);
+            let (_, out) = link_handled(&sealed_head(route, &c.sid, n, body.len()), &body);
+            c.answer(n, route, body_of(&out)).map(|a| a.0).unwrap_or_default()
+        };
+        let offered = ask(&mut c, "/link/v2/push/offer", "{\"name\":\"Planner.pdf\",\"size\":4096}");
+        assert!(offered.starts_with("{\"ok\":true,\"transfer\":\""), "{offered}");
+        let id = offered["{\"ok\":true,\"transfer\":\"".len()..][..32].to_string();
+        with(|s| s.token = Some("tok".into()));
+        let upload = "POST /upload HTTP/1.1\r\nHost: 10.0.0.2:8765\r\nOrigin: http://10.0.0.2:8765\r\nX-Grimoire-Token: tok\r\nContent-Length: 4096\r\n\r\n%PDF-";
+        let out = handled_as(HTTPD_SHARE | HTTPD_LINK, upload);
+        assert!(out.starts_with(b"HTTP/1.0 409"), "{}", String::from_utf8_lossy(&out));
+        assert!(with(|s| s.cl[0].drain), "its body is still to come");
+        assert_eq!(ask(&mut c, "/link/v2/push/cancel", &format!("{{\"transfer\":\"{id}\"}}")), "{\"ok\":true,\"state\":\"cancelled\"}");
+        let out = handled_as(HTTPD_SHARE | HTTPD_LINK, upload);
+        assert!(out.starts_with(b"HTTP/1.0 503"), "{}", String::from_utf8_lossy(&out));
+        with(|s| s.cl[0] = Client::new());
+        crate::link::test_reset();
+        state_reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pushed_pdf_comes_only_after_the_yes_and_lands_in_import() {
+        let dir = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("httpd-linkpush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("root");
+        crate::store::store_init(dir.to_str().expect("root"));
+        link_ready(7);
+        let mut c = link_paired("Laptop");
+        let pdf = b"%PDF-1.4\n% a test file of the link\n%%EOF\n".to_vec();
+        let ask = |c: &mut crate::link::computer::Computer, route: &str, head: &str, data: &[u8]| {
+            let (n, body) = c.request(route, head, data);
+            let (_, out) = link_handled(&sealed_head(route, &c.sid, n, body.len()), &body);
+            c.answer(n, route, body_of(&out)).map(|a| a.0).unwrap_or_default()
+        };
+        let offered = ask(&mut c, "/link/v2/push/offer", &format!("{{\"name\":\"Planner.pdf\",\"size\":{}}}", pdf.len()), &[]);
+        assert!(offered.starts_with("{\"ok\":true,\"transfer\":\"") && offered.ends_with("\"state\":\"asking\"}"), "{offered}");
+        let id = offered["{\"ok\":true,\"transfer\":\"".len()..][..32].to_string();
+        let transfer = format!("{{\"transfer\":\"{id}\"}}");
+        // before the yes: no body
+        assert_eq!(ask(&mut c, "/link/v2/push/body", &transfer, &pdf), "{\"ok\":false,\"error\":\"bad-request\"}");
+        assert_eq!(ask(&mut c, "/link/v2/push/status", &transfer, &[]), "{\"ok\":true,\"state\":\"asking\"}");
+        let q = crate::link::push_question(now_ms()).expect("the question");
+        assert!(!crate::link::push_answer(q.serial, true, now_ms()), "not before its 1 s");
+        // (the link's clock is the real one: the question's 1 s passes)
+        std::thread::sleep(std::time::Duration::from_millis(crate::link::READY_MS as u64 + 50));
+        assert!(crate::link::push_answer(q.serial, true, now_ms()));
+        assert_eq!(ask(&mut c, "/link/v2/push/status", &transfer, &[]), "{\"ok\":true,\"state\":\"accepted\"}");
+        assert_eq!(ask(&mut c, "/link/v2/push/body", &transfer, &pdf), "{\"ok\":true,\"state\":\"done\",\"name\":\"Planner.pdf\"}");
+        assert_eq!(std::fs::read(dir.join("import").join("Planner.pdf")).expect("kept in import/"), pdf);
+        assert_eq!(with(|s| s.upload.st), UploadState::None);
+        with(|s| s.cl[0] = Client::new());
+        crate::link::test_reset();
+        state_reset();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

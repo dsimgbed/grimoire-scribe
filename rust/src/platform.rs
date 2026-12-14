@@ -118,6 +118,24 @@ pub trait Platform: Sync {
     fn sys_status(&self) -> crate::status::SystemStatus {
         crate::status::SystemStatus::default()
     }
+    /// sys_release_feed: where this platform's builds are announced (update.rs, `ReleaseFeed`), for a
+    /// system that has no updater Grimoire drives (`Services::updates` false): Settings > Updates then
+    /// checks that feed and says when a newer version is out. None (the default): no feed.
+    fn sys_release_feed(&self) -> Option<crate::update::ReleaseFeed> {
+        None
+    }
+    /// sys_opens_links: whether `sys_open_link` can hand an address to the system (a browser), asked
+    /// before a button that would open one is drawn. False (the default): Grimoire shows the address
+    /// and its QR code instead.
+    fn sys_opens_links(&self) -> bool {
+        false
+    }
+    /// sys_open_link: hands an https address to the system to open, without waiting for it. False when
+    /// it could not (the default: never), and Grimoire then shows the address and its QR code.
+    fn sys_open_link(&self, url: &str) -> bool {
+        let _ = url;
+        false
+    }
 }
 
 /// An in-tree platform: a unit type whose methods are its modules' functions. `$display`, `$input`
@@ -383,6 +401,18 @@ in_tree_platform!(
         #[inline]
         fn sys_status(&self) -> crate::status::SystemStatus {
             crate::sim_sdl::sys_status()
+        }
+        #[inline]
+        fn sys_release_feed(&self) -> Option<crate::update::ReleaseFeed> {
+            crate::sim_sdl::sys_release_feed()
+        }
+        #[inline]
+        fn sys_opens_links(&self) -> bool {
+            crate::sim_sdl::sys_opens_links()
+        }
+        #[inline]
+        fn sys_open_link(&self, url: &str) -> bool {
+            crate::sim_sdl::sys_open_link(url)
         }
     }
 );

@@ -12,6 +12,20 @@ move or delete it. Deleted notebooks go to `grimoire/trash`, so nothing is erase
 [Importing](Importing)). **Share** opens the export page (see [Getting Pages Off the
 Kindle](Exporting)). Two fingers swiped down over the Library open the Graph of all notebooks.
 
+Swipe one finger left across the covers for the Library's next page, and right for the previous one, as
+the arrows under them do. Files turns its pages the same way when you swipe across its list. These
+are the swipes that turn a notebook's pages, so **Settings > Gestures** sets them for all three. Set
+them to nothing and a swipe turns nothing there either; give them another action and the Library
+and Files do it where they have it (the Graph in the Library, Files and home in both), else nothing.
+A tap on a cover or a row, and a finger held on one, work as before; the pen, a palm and two fingers
+never turn the page there.
+
+**Landscape** in the New notebook sheet makes a notebook whose pages are wider than tall (2480x1860 on
+the Scribe 2022 and 2024), for writing with the Kindle held sideways: there the page fills the screen,
+and its paper, the Pages view, its PDF and PNG exports and Live view are all landscape, which suits a
+projector or a classroom board. A notebook keeps the shape it was made with; held upright, its page
+shows whole across the screen's width.
+
 ## The keyboard
 
 Names can have accents: the **áé** key opens a page of accented letters (enough for Spanish,
@@ -50,19 +64,38 @@ Templates and photos can become a page's paper; see [Importing](Importing).
 
 ## Pens
 
-Pencil, mechanical pencil, charcoal, ballpoint, Ink pen, marker, fountain pen, calligraphy pen
-and highlighter. The Ink pen, the default, is pressure-led: a hairline at a light touch, a full line
-pressed hard. Hold a pen on the toolbar for its sizes: a card of four widths in millimetres
+Pencil, mechanical pencil, charcoal, ballpoint, Ink pen, marker, Spray, calligraphy pen and
+highlighter, whose second tip is the Shader. The Ink pen, the default, is pressure-led: a
+hairline at a light touch, a full line pressed hard. Hold a pen on the toolbar for its sizes: a card of four widths in millimetres
 (the eraser's also has Whole strokes / Precise). Every pen's pressure and tilt response can be
 tuned in **Settings > Pen sensitivity**. The eraser takes away whole strokes, or set to
 **Precise** only what it touches; the eraser end of the Premium Pen works too.
 
 - **Charcoal** is grainy and crumbly, darker the harder you press; lay the pen low and it shades
   broad and soft with the side of the stick.
+- **The marker** draws a solid black line, with a slight pool where you rest the pen or slow
+  down. Hold its button for widths from 0.5 to 3.5 mm.
+- Holding a pen still adds nothing after its first touch, except the pens whose ink pools (the
+  marker and the Ink pen) and the Spray.
+- **The highlighter** keeps one even tone through a stroke, even where the stroke crosses or goes
+  back over itself (2.4); go over it with another stroke and the tone builds up.
 - **The calligraphy pen** is a broad-edge nib that sits at 90 degrees to the way the pen leans,
   like a real one: lean toward the bottom right (a right hand) and you get the classic 45 degree
   italic, thick going down to the right and hairline going up; lean toward the bottom left (a left
   hand) and the nib mirrors. Hold the pen upright and it keeps the 45 degree nib.
+- **The Spray** sprays soft dots that build up the longer you hold the pen in one place. It took
+  the fountain pen's place in 2.4: fountain pen strokes already in your notebooks look as they
+  always did, and a fountain pen you had picked or pinned is now the calligraphy pen. Hold its
+  button for its sizes and its five patterns: Blots (soft round dots), Mist (a fine haze),
+  Splatter (ink splats, some with a drip), Rings (hollow circles) and Flecks (short dashes along
+  your stroke). Mist is the default; a stroke keeps the pattern it was drawn with.
+- **The Shader** (2.4) lays a broad, soft, see-through gray for shading and tone. One pass is a
+  light gray; go over it with another stroke and the tone builds up, while one stroke that doubles
+  back on itself stays one even tone. Writing under it stays black. It is a tip of the highlighter:
+  hold the highlighter's button, and its card's second row has the highlighter's own edge and the
+  Shader. Once chosen, the highlighter draws with the Shader until you choose the edge again; the
+  Shader keeps its own sizes and pen settings. With white ink it erases as the highlighter's white
+  does.
 
 ## The floating toolbar
 
@@ -150,6 +183,29 @@ the view back. Grimoire's toasts show in the browser too.
 A small icon in the top right corner says it is on; **Stop** on its card turns it off, and it
 turns itself off after 10 minutes with nobody watching. Plain HTTP: use it on a network you trust.
 
+## Link to Napture
+
+[Napture](https://github.com/nebuff/Napture) is a desktop app that shows your Grimoire notebooks on a
+computer. **Settings > Link to Napture** (off by default) keeps the Kindle reachable for computers you
+paired, without the Share screen, while the Kindle is awake.
+
+To pair a computer, turn Link to Napture on, open **Settings > Pair a computer**, then pair with the
+Kindle in Napture. The Kindle and the computer each show a six-digit number. If they are the same,
+press **Confirm** on both; if not, press **Cancel**. A computer can pair only while this card is open.
+
+**Settings > Paired computers** lists the computers you paired, with when each paired and was last
+seen. **Forget** removes one; **Forget all** removes every one, after asking. It works with the link
+off too.
+
+A PDF sent from Napture waits for you: the Kindle asks whether to import it at a quiet moment (never
+in the middle of a stroke). **Import** adds it to the Library; **Decline** deletes it. When Napture
+asks to watch the screen, the Kindle asks every time; **Allow** starts Live view for that computer,
+which can only watch. While it watches, Live view's small icon shows, as it does for a browser:
+**Library > Share** opens Live view's card, and its **Stop** ends the watching at once.
+
+After pairing, everything the computer and the Kindle send each other is encrypted. What a computer
+started ends when you forget it, when you turn the link off, and when the Kindle sleeps.
+
 ## Wi-Fi networks
 
 **Settings > Wi-Fi** turns Wi-Fi on or off, says which network the Kindle is connected to, and
@@ -216,3 +272,23 @@ passcode.
   three), then Done. Each gets its own button under the pen button. From another tool, including
   the eraser, tap the top pen button once to select its pen and again to open the picker. If the
   button shows a grid, it opens the picker directly.
+
+## Stickers and pixel art
+
+- **Stickers** (2.4): select ink with the lasso and tap **Save sticker** in the selection's second row. A keyboard
+  opens at once to name the sticker, on the name it would take ("Sticker 3") already selected: type a name to replace
+  it, or tap **Done** to keep it. **Cancel** saves nothing. The tool picker's **Stickers** shows them as tiles; tap
+  one to place it in the middle of the page, selected to move, resize or turn. Five pixel art stickers come with
+  Grimoire (Apple, Eye, Flower Pot, Fountain Pen and Guitar); one you delete does not come back.
+- **Pixel art** (2.4): **New pixel art** in the Stickers sheet's header opens a grid to draw cell by cell, with the
+  16 grays and white, a pencil, an eraser, fill and a picker. Only the pen paints there: a finger or the side of your
+  hand on the grid changes nothing, so your hand can rest on the screen while you draw. Fingers still tap the
+  editor's buttons (tools, swatches, sizes, Undo, Close, Save sticker, Place), but not while the pen is near the
+  screen or for a moment after it lifts (under a second), so the palm coming off the last stroke presses nothing.
+  The pen taps the buttons at any time. A finger's **Place**, **Close** and **Clear** also need a plain tap on the
+  button: a hand sliding over one does not press it. **Save sticker** asks for a name, as above (on "Pixel art 1");
+  **Place** puts the piece on the page, selected.
+- **Your piece is kept.** The editor always opens on the piece you left, even after **Place**, **Save sticker**,
+  **Close** or a restart of Grimoire, so a Place by mistake costs nothing: undo it on the page and open the editor
+  again. To start a new piece, tap **Clear** (the broom beside Undo and Redo); Undo brings the old one back while the editor is open.
+  The piece is kept in `grimoire/pixel-draft.txt` (Undo's history is not, after a restart).

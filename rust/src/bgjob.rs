@@ -280,6 +280,7 @@ pub fn bg_poll_job(done_kind:Option<&mut i32>,mut done_id:Option<&mut FixedStr<S
         // SAFETY: waitpid on the child this module forked and has not reaped; WNOHANG, and the
         // status goes into our local.
         let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG) };
+        let wait_err = if r < 0 { errno() } else { 0 };
         if r == pid || r < 0 {
             // (a PDF import slice's exit status says more than done or failed: 2 = done, some pages blank;
             // 3 = more slices to run: its continuation is queued behind whatever ranks higher)
@@ -311,7 +312,7 @@ pub fn bg_poll_job(done_kind:Option<&mut i32>,mut done_id:Option<&mut FixedStr<S
                 bg_queue(kind, Some(id.as_str()), Some(dir.as_str()), job.dpi, false);
                 break; // (nothing finished: the notice and the progress record tell how far it is)
             }
-            qlog!("bg: %s pid %d %s", K_KIND_NAMES[kind as usize], pid, if ok { "done" } else { "FAILED" });
+            log_end(kind, pid, ok, r == pid, st, wait_err);
             if notify || is_pdf || kind == BgKind::GraphLayout || kind == BgKind::GraphLayoutAll {
                 result = if ok { 1 } else { -1 };
             }
@@ -330,6 +331,30 @@ pub fn bg_poll_job(done_kind:Option<&mut i32>,mut done_id:Option<&mut FixedStr<S
 }
 pub fn bg_poll() -> i32 {
     bg_poll_kind(None)
+}
+
+/// Why a child failed, as its FAILED line says it: the signal that ended it, else its exit status. `reaped`: waitpid
+/// gave its status `st`; else `wait_err` is why waitpid gave none.
+fn end_reason(reaped: bool, st: i32, wait_err: i32) -> String {
+    if !reaped {
+        cformat!("its end was not seen: %s", &strerror(wait_err))
+    } else if libc::WIFSIGNALED(st) {
+        cformat!("signal %d", libc::WTERMSIG(st))
+    } else if libc::WIFEXITED(st) {
+        cformat!("exit %d", libc::WEXITSTATUS(st))
+    } else {
+        cformat!("status %d", st)
+    }
+}
+
+// The line a finished child leaves: done, or FAILED and why. A child that ends without a word of its own (one whose
+// allocation goes over its address-space cap is aborted, childcaps.rs: signal 6) is never silent.
+fn log_end(kind: BgKind, pid: i32, ok: bool, reaped: bool, st: i32, wait_err: i32) {
+    if ok {
+        qlog!("bg: %s pid %d done", K_KIND_NAMES[kind as usize], pid);
+    } else {
+        qlog!("bg: %s pid %d FAILED (%s)", K_KIND_NAMES[kind as usize], pid, &end_reason(reaped, st, wait_err));
+    }
 }
 pub fn bg_busy() -> bool {
     with(|s| s.pid > 0 || s.extra_pid > 0 || !s.q.is_empty())
@@ -1137,6 +1162,19 @@ impl PreviewCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A failed child's line says why: the signal that ended it (an abort, as an allocation over the cap makes, is
+    // 6), else its exit status, else why its end was not seen. (wait(2)'s statuses, as Linux and macOS both encode
+    // them: a signal in the low seven bits, an exit status in the next byte. No child is forked for it: every fork in
+    // rust/src is listed with what its child does, test_sec_invariants.rs.)
+    #[test]
+    fn a_failed_child_says_why() {
+        assert_eq!(end_reason(true, libc::SIGABRT, 0), "signal 6");
+        assert_eq!(end_reason(true, libc::SIGKILL, 0), "signal 9");
+        assert_eq!(end_reason(true, 1 << 8, 0), "exit 1");
+        assert_eq!(end_reason(true, 4 << 8, 0), "exit 4");
+        assert_eq!(end_reason(false, 0, libc::ECHILD), format!("its end was not seen: {}", strerror(libc::ECHILD)));
+    }
 
     fn queued(id: &str, path: &str, notify: bool) -> Job {
         Job { kind: BgKind::PagePreviews, id: FixedStr::from_str(id), dir: FixedStr::from_str(path), dpi: 300.0, notify }

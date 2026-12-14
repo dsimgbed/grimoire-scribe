@@ -59,7 +59,7 @@ expect display.presents not -1
 pen down 815 826
 pen move 915 901
 wait 150
-expect display.presents is fast 10 640 1450 346
+expect display.presents is fast 10 640 1450 461
 expect editor.sel_box is 345 655 583 212
 pen move 1015 976
 wait 150

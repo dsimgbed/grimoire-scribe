@@ -1395,6 +1395,8 @@ pub struct WidgetFetch {
     cap: usize,
     started: std::time::Instant,
     finished: bool,
+    /// curl's exit status once it ended (0 until then; -1 for a child killed or stopped by a signal)
+    code: i32,
 }
 
 /// A fetch may take this long; after it the child is killed. (The timeout is ours, not curl's:
@@ -1492,7 +1494,7 @@ impl WidgetFetch {
             libc::fcntl(p[0], libc::F_SETFL, libc::fcntl(p[0], libc::F_GETFL, 0) | libc::O_NONBLOCK);
             libc::fcntl(e[0], libc::F_SETFL, libc::fcntl(e[0], libc::F_GETFL, 0) | libc::O_NONBLOCK);
         }
-        Ok(WidgetFetch { pid, fd: p[0], err_fd: e[0], data: Vec::with_capacity(cap.min(64 * 1024)), err: Vec::new(), cap, started: std::time::Instant::now(), finished: false })
+        Ok(WidgetFetch { pid, fd: p[0], err_fd: e[0], data: Vec::with_capacity(cap.min(64 * 1024)), err: Vec::new(), cap, started: std::time::Instant::now(), finished: false, code: 0 })
     }
 
     fn read_into(fd: i32, out: &mut Vec<u8>, cap: usize) {
@@ -1537,6 +1539,12 @@ impl WidgetFetch {
         }
     }
 
+    /// curl's exit status after `tick` gave a failure it ended with (6, 7 and 28: no host, no connection,
+    /// no answer in time); 0 before, and for a fetch this side stopped (too large, too slow).
+    pub fn exit_code(&self) -> i32 {
+        self.code
+    }
+
     /// None while curl runs, then its answer or the failure. The caller drops the fetcher after Some.
     pub fn tick(&mut self) -> Option<Result<Vec<u8>, String>> {
         if self.finished {
@@ -1565,6 +1573,7 @@ impl WidgetFetch {
         }
         self.finished = true;
         let code = if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { -1 };
+        self.code = code;
         if code != 0 {
             let detail = self.err_text();
             let base = if code == 28 {

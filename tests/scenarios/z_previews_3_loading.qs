@@ -12,15 +12,15 @@
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
 wait 3600
-# A notebook that opens on its dense page: the toast over the Library first (with the card's release), then the
-# page (the card's press shows first, a fast refresh of it)
+# A notebook that opens on its dense page: the toast over the Library first, then the page (the card shows no
+# pressed look, issue #469: nothing is refreshed at its touch, nor taken off at its lift)
 expect display.presents not -1
 tap library notebook.dense
 wait 300
 expect editor.page is 1
 expect editor.loading_toasts is 1
 expect toast is
-expect display.presents is fast 50 730 402 536, ui 50 730 1093 1630, full 0 0 1860 2480
+expect display.presents is ui 716 2250 427 110, full 0 0 1860 2480
 pentap panel library
 wait 1500
 tap library notebook.previews

@@ -32,7 +32,7 @@ expect editor.strokes is 1
 # White marker along a bar: the bar stays, as it does drawn afresh
 pentap panel tool-picker
 wait 200
-pentap 1425 878
+pentap editor picker.ink.1
 wait 200
 pentap panel picker.tool:marker
 wait 200

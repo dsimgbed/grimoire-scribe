@@ -37,7 +37,7 @@ expect penset.pad_ink is 0
 expect penset.pad_lighter is 0
 shot 03-whole-sample-erased
 tap 1708 498
-tap 1559 1440
+tap 1299 1440
 expect settings.eraser_mode is 1
 expect penset.pad_strokes is 32
 pen line 1000 580 1000 790 12 0.7 0.7

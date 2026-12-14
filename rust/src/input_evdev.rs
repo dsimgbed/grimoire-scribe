@@ -2123,6 +2123,10 @@ impl State {
             if kind == HidKind::None {
                 close_fd(fd);
                 hidkeys_node_none(&mut self.key_none, &path, &node);
+                // (Once a node: it is remembered and not opened again. The name can come over the radio.)
+                let mut shown = String::new();
+                hidkeys_name(&mut shown, FixedStr::<41>::CAP, &name);
+                qlog!("input: %s (%s) is no keyboard or controller", &path, &shown);
             } else {
                 let slot = slot as usize;
                 self.keys[slot] = KeyDev {
@@ -2368,7 +2372,8 @@ impl State {
                 && test_bit(&absb, ABS_X as usize)
                 && test_bit(&absb, ABS_PRESSURE as usize)
                 && test_bit(&keyb, BTN_TOOL_PEN as usize);
-            let touch = !pen && has_abs && test_bit(&absb, ABS_MT_POSITION_X as usize);
+            // (A keyboard's vendor values numbered into the multitouch codes are no panel: hidkeys_mt_position.)
+            let touch = !pen && has_abs && hidkeys_mt_position(&absb);
             // The power key is decided by its own rule (hidkeys_power), not by what makes a keyboard.
             let power = if !pen && !touch && has_key { hidkeys_power(&name_s, &keyb, &absb) } else { -1 };
             // Orientation: ABS_PRESSURE with the accelerometer's tiny code range (15..22), not a pen.

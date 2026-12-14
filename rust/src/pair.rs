@@ -220,6 +220,28 @@ pub fn pair_redeem(credential: &str, now: i64, tok: &mut String /* PAIR_TOKEN_LE
     })
 }
 
+/// A session for a computer the link has already authenticated (its signature says who it is):
+/// the same token redeeming a code would give, with these scopes, and the invitation is left
+/// alone. The oldest session goes when all four are taken, as a redemption's does.
+pub fn pair_open(scopes: u32, now: i64, tok: &mut String /* PAIR_TOKEN_LEN chars */) -> i32 {
+    tok.clear();
+    if scopes == 0 || (scopes & !(PAIR_LIVE | PAIR_SEND)) != 0 || !(0..=i64::MAX - PAIR_LIFETIME_S).contains(&now) {
+        return PAIR_WRONG;
+    }
+    with(|s| {
+        let mut t = [0u8; PAIR_TOKEN_LEN + 1];
+        if !random_token(&mut t) {
+            return PAIR_NO_ENTROPY;
+        }
+        *tok = text(&t);
+        let i = (s.next % PAIR_SESSIONS as u32) as usize;
+        s.next = s.next.wrapping_add(1);
+        s.sessions[i].token = t;
+        s.sessions[i].scopes = scopes;
+        PAIR_OK
+    })
+}
+
 /// The Cookie header's value, not a complete header line. Ambiguous/duplicate session cookies
 /// and malformed tokens refuse authentication. Comparisons inspect every token byte.
 pub fn pair_cookie_scopes(cookie: &str) -> u32 {
@@ -323,6 +345,22 @@ mod tests {
 
     // An invitation draws its code and QR token from the system's generator, and a new one rotates the
     // code.
+    // A session the link opens for its own page needs no code, and holds the scopes it was given
+    // until the activity stops (or the server does).
+    #[test]
+    fn the_link_opens_a_session_without_a_code() {
+        pair_reset();
+        let mut tok = String::new();
+        assert_eq!(pair_open(PAIR_LIVE, 0, &mut tok), PAIR_OK);
+        assert!(token_ok(tok.as_bytes()), "{tok:?}");
+        assert_eq!(pair_cookie_scopes(&format!("{PAIR_COOKIE_NAME}={tok}")), PAIR_LIVE);
+        // The invitation the Share screen shows is untouched: the two live side by side.
+        assert_eq!(pair_open(0, 0, &mut tok), PAIR_WRONG);
+        pair_forget(PAIR_LIVE);
+        assert_eq!(pair_cookie_scopes(&format!("{PAIR_COOKIE_NAME}={tok}")), 0);
+        pair_reset();
+    }
+
     #[test]
     fn an_invitation_draws_from_the_system() {
         pair_reset();

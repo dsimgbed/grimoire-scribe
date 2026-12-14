@@ -18,7 +18,7 @@ expect files.item.Scans is Scans
 tap library files.more.1
 wait 300
 expect files.card is folder
-expect files.card.rows is Open|Import 1 picture as notebook|Set as home|Rename|Delete|Cancel
+expect files.card.rows is Open|Import 1 picture as notebook|Set as home|Rename|Delete|Select|Cancel
 shot 01-folder-card
 tap library files.card.sethome
 wait 300
@@ -27,7 +27,7 @@ expect toast is
 expect settings.home is files/grimoire/photos/Scans
 tap library files.more.1
 wait 300
-expect files.card.rows is Open|Import 1 picture as notebook|Reset home to Notebooks|Rename|Delete|Cancel
+expect files.card.rows is Open|Import 1 picture as notebook|Reset home to Notebooks|Rename|Delete|Select|Cancel
 shot 02-folder-card-home
 tap library files.card.rename
 wait 300

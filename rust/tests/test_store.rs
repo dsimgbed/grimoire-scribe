@@ -776,14 +776,182 @@ fn panel_tools() {
     );
     check!(settings_load(&mut s) == 0 && s.npins == 3 && s.pins[2] == TOOL_CALLIGRAPHY);
     // Written by hand with spaces, and with nothing between commas.
-    let spaced = "panel_tools= fountain ,, marker,\n";
+    let spaced = "panel_tools= spray ,, marker,\n";
     check!(write_file_atomic(&path, spaced.as_bytes()) == 0);
     check!(
         settings_load(&mut t) == 0
             && t.npins == 2
-            && t.pins[0] == TOOL_FOUNTAIN
+            && t.pins[0] == TOOL_SPRAY
             && t.pins[1] == TOOL_MARKER
     );
+    unlink(&path);
+}
+
+// Saved pens (2.4, #397): the pen in use saved under a name; picked, it is written into its tool's own pen feel
+// and white ink, and it shows as the pen in use while those still match; renamed, deleted (unpinned with it), and
+// pinned in the panel's places the pinned tools leave. settings.ini keeps each as saved_pen.<n>.* lines and the pins
+// as panel_saved_pens, read back the same.
+fn saved_pens() {
+    let path = format!("{}/settings.ini", store_root());
+    let mut s = Settings::default();
+    settings_default(&mut s);
+    // The eraser in use is no pen to save.
+    s.current_tool = TOOL_ERASER;
+    check!(settings_saved_add(&mut s, "Nope").is_none() && settings_saved_count(&s) == 0);
+    // A tuned pencil, then a white marker.
+    s.current_tool = TOOL_PENCIL;
+    s.tools[TOOL_PENCIL.0 as usize].size_max_mm = 0.35;
+    s.tools[TOOL_PENCIL.0 as usize].grain = 0.9;
+    check!(settings_saved_add(&mut s, "2H sketch") == Some(1));
+    check!(settings_saved_in_use(&s, 1));
+    s.current_tool = TOOL_MARKER;
+    s.white = true;
+    s.tools[TOOL_MARKER.0 as usize].opacity_max = 0.5;
+    check!(settings_saved_add(&mut s, "Gray marker") == Some(2));
+    check!(settings_saved_count(&s) == 2 && s.saved[0].name == "2H sketch" && s.saved[1].tool == TOOL_MARKER && s.saved[1].white);
+    check!(!settings_saved_in_use(&s, 1) && settings_saved_in_use(&s, 2));
+    // The pencil tuned on in Pen feel: the saved pen stays as it was saved, and is no longer the pen in use there.
+    s.current_tool = TOOL_PENCIL;
+    s.white = false;
+    s.tools[TOOL_PENCIL.0 as usize].size_max_mm = 1.0;
+    check!(!settings_saved_in_use(&s, 1));
+    check_near!(s.saved[0].params.size_max_mm, 0.35f32, 1e-6);
+    // Picked: the pencil's own pen feel is the saved pen's again, black ink, the pencil on the tool button.
+    s.draw_tool = TOOL_INK_PEN;
+    check!(settings_saved_pick(&mut s, 1) && settings_saved_in_use(&s, 1));
+    check_near!(s.tools[TOOL_PENCIL.0 as usize].size_max_mm, 0.35f32, 1e-6);
+    check!(s.current_tool == TOOL_PENCIL && s.draw_tool == TOOL_PENCIL && !s.white);
+    // The marker picked: white ink on; the pencil's settings stay.
+    check!(settings_saved_pick(&mut s, 2) && s.white && s.current_tool == TOOL_MARKER);
+    check_near!(s.tools[TOOL_PENCIL.0 as usize].size_max_mm, 0.35f32, 1e-6);
+    check!(!settings_saved_pick(&mut s, 7) && !settings_saved_rename(&mut s, 7, "x") && !settings_saved_delete(&mut s, 7));
+    // Pins share the panel's three places with the tools': two tools and one saved pen fill them.
+    check!(settings_toggle_pin(&mut s, TOOL_HIGHLIGHTER) && settings_toggle_pin(&mut s, TOOL_FOUNTAIN));
+    check!(settings_toggle_saved_pin(&mut s, 2) && settings_saved_pinned(&s, 2) && settings_pins_total(&s) == 3);
+    check!(!settings_toggle_saved_pin(&mut s, 1) && !settings_toggle_pin(&mut s, TOOL_MARKER));
+    check!(!settings_toggle_saved_pin(&mut s, 9)); // (no such pen)
+    // A pinned saved pen picked keeps the tool button's pen.
+    s.draw_tool = TOOL_INK_PEN;
+    check!(settings_saved_pick(&mut s, 2) && s.draw_tool == TOOL_INK_PEN);
+    // Written and read back: the same pens, numbers, names, pen feel and pins.
+    check!(settings_saved_rename(&mut s, 1, "HB, sketch = soft"));
+    check!(settings_save(&s) == 0);
+    let t = read_file(&path).unwrap_or_default();
+    check!(has_pins_line(&path, "saved_pen.1.name=HB, sketch = soft") && has_pins_line(&path, "saved_pen.1.tool=pencil"));
+    check!(has_pins_line(&path, "saved_pen.1.size_max_mm=0.3500") && has_pins_line(&path, "saved_pen.1.grain=0.9000"));
+    check!(has_pins_line(&path, "saved_pen.2.tool=marker") && has_pins_line(&path, "saved_pen.2.white=1"));
+    // (the marker's current tip: real ink's since 2.4, #388)
+    check!(has_pins_line(&path, &format!("saved_pen.2.tip={}", brush_tip_current(TOOL_MARKER))) && has_pins_line(&path, "panel_saved_pens=2"));
+    check!(find(&t, "saved_pen.1.").is_some() && find(&t, "saved_pen.1.") < find(&t, "saved_pen.2."));
+    let mut back = Settings::default();
+    check!(settings_load(&mut back) == 0 && settings_saved_count(&back) == 2);
+    check!(back.saved[..2] == s.saved[..2] && back.nsaved_pins == 1 && back.saved_pins[0] == 2);
+    check!(settings_saved_in_use(&back, 2));
+    // Deleted: unpinned with it, the other keeps its number; a new pen takes the smallest free number.
+    check!(settings_saved_delete(&mut back, 2) && back.nsaved_pins == 0 && settings_saved_count(&back) == 1);
+    check!(back.saved[0].id == 1 && settings_saved_find(&back, 2).is_none());
+    back.current_tool = TOOL_CALLIGRAPHY;
+    check!(settings_saved_add(&mut back, "Broad") == Some(2) && back.saved[1].tip == brush_tip_current(TOOL_CALLIGRAPHY));
+    check!(settings_save(&back) == 0 && !has_pins_line(&path, "saved_pen.2.tool=marker") && has_pins_line(&path, "saved_pen.2.tool=calligraphy"));
+    // No pin: no panel_saved_pens line.
+    check!(find(&read_file(&path).unwrap_or_default(), "panel_saved_pens").is_none());
+    // At most SAVED_PENS_MAX.
+    while settings_saved_count(&back) < SAVED_PENS_MAX {
+        check!(settings_saved_add(&mut back, "More").is_some());
+    }
+    check!(settings_saved_add(&mut back, "One too many").is_none());
+    // A name is one line, cut at a character's start within SAVED_PEN_NAME_LEN - 1 bytes.
+    let long = format!("{}ñ\nmore", "a".repeat(SAVED_PEN_NAME_LEN - 2));
+    check!(settings_saved_rename(&mut back, 1, &long) && back.saved[0].name.len() == SAVED_PEN_NAME_LEN - 2);
+    check!(settings_saved_rename(&mut back, 1, "one\ntwo") && back.saved[0].name == "one two");
+    unlink(&path);
+}
+
+// A saved pen holding the Shader (2.4, #397 with #400): saved while the Highlighter's Shader tip is the pen in use, it
+// records tool 12 (settings.ini `saved_pen.N.tool=shader`, the Shader's own pen feel) and reads back the same. Picked
+// while the Highlighter is at its edge, it makes the Shader the Highlighter's tip again (settings_highlighter_tip_set:
+// the pen in use, the tool button and a pinned Highlighter) with its saved feel, and is the pen in use; a saved
+// Highlighter picked then gives the edge back. Its cell shows the Shader (its icon and, unnamed, its name).
+fn saved_pen_holds_the_shader() {
+    let path = format!("{}/settings.ini", store_root());
+    let mut s = Settings::default();
+    settings_default(&mut s);
+    check!(saved_pen_tool_ok(TOOL_SHADER) && saved_pen_tool_ok(TOOL_HIGHLIGHTER) && !saved_pen_tool_ok(TOOL_ERASER));
+    settings_highlighter_tip_set(&mut s, TOOL_SHADER);
+    s.current_tool = settings_tool_pen(&s, TOOL_HIGHLIGHTER);
+    s.draw_tool = s.current_tool;
+    s.tools[TOOL_SHADER.0 as usize].size_max_mm = 9.0;
+    check!(s.current_tool == TOOL_SHADER);
+    check!(settings_saved_add(&mut s, "Wash") == Some(1));
+    check!(s.saved[0].tool == TOOL_SHADER && s.saved[0].tip == brush_tip_current(TOOL_SHADER) && settings_saved_in_use(&s, 1));
+    check!(settings_saved_value(&s, 1, "tool").as_deref() == Some("shader"));
+    // The edge again, a pinned Highlighter, another pen in use and on the tool button.
+    settings_highlighter_tip_set(&mut s, TOOL_HIGHLIGHTER);
+    s.current_tool = TOOL_HIGHLIGHTER;
+    check!(settings_saved_add(&mut s, "Edge") == Some(2));
+    check!(settings_toggle_pin(&mut s, TOOL_HIGHLIGHTER) && s.pins[0] == TOOL_HIGHLIGHTER);
+    s.current_tool = TOOL_PENCIL;
+    s.draw_tool = TOOL_PENCIL;
+    s.tools[TOOL_SHADER.0 as usize].size_max_mm = 5.0;
+    check!(!settings_saved_in_use(&s, 1) && settings_tool_pen(&s, TOOL_HIGHLIGHTER) == TOOL_HIGHLIGHTER);
+    // Picked: the Shader is the Highlighter's tip again, everywhere the Highlighter is, and the pen in use.
+    check!(settings_saved_pick(&mut s, 1));
+    check!(s.highlighter_tip == 1 && settings_tool_pen(&s, TOOL_HIGHLIGHTER) == TOOL_SHADER && s.pins[0] == TOOL_SHADER);
+    check!(s.current_tool == TOOL_SHADER && settings_saved_in_use(&s, 1) && !settings_saved_in_use(&s, 2));
+    check_near!(s.tools[TOOL_SHADER.0 as usize].size_max_mm, 9.0f32, 1e-6);
+    // (the pinned Highlighter shows it: the tool button keeps its pen)
+    check!(s.draw_tool == TOOL_PENCIL);
+    // The saved Highlighter: its edge back.
+    check!(settings_saved_pick(&mut s, 2) && s.highlighter_tip == 0 && s.current_tool == TOOL_HIGHLIGHTER && s.pins[0] == TOOL_HIGHLIGHTER);
+    // Written and read back: tool=shader, the same pen.
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "saved_pen.1.tool=shader") && has_pins_line(&path, "saved_pen.1.size_max_mm=9.0000"));
+    let mut back = Settings::default();
+    check!(settings_load(&mut back) == 0 && settings_saved_count(&back) == 2 && back.saved[..2] == s.saved[..2]);
+    check!(settings_saved_pick(&mut back, 1) && back.current_tool == TOOL_SHADER && back.highlighter_tip == 1);
+    // Its cell: the Shader's icon, and its name for a pen saved unnamed.
+    check!(ui_tool_icon(back.saved[0].tool.0) == IconKind::Shader);
+    let mut unnamed = back.saved[0];
+    unnamed.name = Default::default();
+    check!(savedpens_label(&unnamed) == tool_label(TOOL_SHADER));
+    unlink(&path);
+}
+
+// A saved Spray (2.4, #397 with #389): its tip is its pattern, settings.ini's spray_pattern when it was saved, and a
+// pick applies it: spray_pattern and the pattern new Spray strokes take (brush_spray_pattern), so a stroke drawn then
+// sprays it. While another pattern is chosen it is not the pen in use. A tip this build has no pattern for (a later
+// version's, or a hand-written line) is kept and changes nothing at a pick.
+fn saved_spray_applies_its_pattern() {
+    let path = format!("{}/settings.ini", store_root());
+    let was = brush_spray_pattern();
+    let mut s = Settings::default();
+    settings_default(&mut s);
+    s.current_tool = TOOL_SPRAY;
+    s.spray_pattern = TIP_SPRAY_RINGS;
+    brush_spray_pattern_set(TIP_SPRAY_RINGS);
+    check!(settings_saved_add(&mut s, "Rings") == Some(1) && s.saved[0].tip == TIP_SPRAY_RINGS && settings_saved_in_use(&s, 1));
+    s.spray_pattern = TIP_SPRAY_FLECKS;
+    brush_spray_pattern_set(TIP_SPRAY_FLECKS);
+    check!(settings_saved_add(&mut s, "Flecks") == Some(2) && s.saved[1].tip == TIP_SPRAY_FLECKS);
+    check!(!settings_saved_in_use(&s, 1) && settings_saved_in_use(&s, 2));
+    // Picked from another pen: the pattern is Rings again, in the settings and for the next stroke.
+    s.current_tool = TOOL_PENCIL;
+    check!(settings_saved_pick(&mut s, 1) && s.current_tool == TOOL_SPRAY);
+    check!(s.spray_pattern == TIP_SPRAY_RINGS && brush_spray_pattern() == TIP_SPRAY_RINGS);
+    check!(settings_saved_in_use(&s, 1) && !settings_saved_in_use(&s, 2));
+    let mut stroke = stroke_new(TOOL_SPRAY, &s.tools[TOOL_SPRAY.0 as usize], 5);
+    stroke_mark_tip(&mut stroke);
+    check!(stroke_tip(&stroke) == TIP_SPRAY_RINGS);
+    // Written and read back: the pattern and each pen's tip.
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "spray_pattern=rings"));
+    check!(has_pins_line(&path, &format!("saved_pen.1.tip={}", TIP_SPRAY_RINGS)) && has_pins_line(&path, &format!("saved_pen.2.tip={}", TIP_SPRAY_FLECKS)));
+    let mut back = Settings::default();
+    check!(settings_load(&mut back) == 0 && back.saved[..2] == s.saved[..2]);
+    check!(settings_saved_pick(&mut back, 2) && back.spray_pattern == TIP_SPRAY_FLECKS && brush_spray_pattern() == TIP_SPRAY_FLECKS);
+    // A tip with no pattern here: the pattern stays, and the pen is in use whatever it is.
+    back.saved[0].tip = 9;
+    check!(settings_saved_pick(&mut back, 1) && back.spray_pattern == TIP_SPRAY_FLECKS && brush_spray_pattern() == TIP_SPRAY_FLECKS);
+    check!(settings_saved_in_use(&back, 1));
+    brush_spray_pattern_set(was);
     unlink(&path);
 }
 
@@ -800,7 +968,8 @@ fn before_eraser() {
     s.before_eraser = TOOL_MARKER.0;
     check!(settings_save(&s) == 0 && has_pins_line(&path, "before_eraser=7"));
     check!(settings_load(&mut t) == 0 && t.before_eraser == TOOL_MARKER.0);
-    let odd = ["12", "3", "pencil", "4x", ""];
+    // (13 is the first pen no version has: 12 is 2.4's Shader, issue #400)
+    let odd = ["13", "3", "pencil", "4x", ""];
     for i in 0..odd.len() {
         let f = format!("before_eraser={}\n", odd[i]);
         check!(write_file_atomic(&path, f.as_bytes()) == 0);
@@ -1033,14 +1202,15 @@ fn fresh_settings_are_solid_and_small() {
     let mut s = Settings::default();
     settings_default(&mut s);
     check!(s.ink_edges == 1 && s.status_size == 0 && s.status_on && s.status_in_notebooks);
+    check!(s.gray_ink == GrayInk::Dots as i32); // (Gray ink at Dots, 2.4, #418)
     let mut t = Settings::default();
     check!(settings_load(&mut t) != 0 && !exists(&path));
-    check!(t.ink_edges == 1 && t.status_size == 0 && t.status_on && t.status_in_notebooks);
+    check!(t.ink_edges == 1 && t.status_size == 0 && t.status_on && t.status_in_notebooks && t.gray_ink == GrayInk::Dots as i32);
     check!(t.version == SETTINGS_VERSION && SETTINGS_VERSION == 6);
     check!(settings_save(&t) == 0 && has_pins_line(&path, "status_size=0") && has_pins_line(&path, "settings_version=6"));
-    check!(read_file(&path).is_some_and(|f| find(&f, "ink_edges").is_none()));
+    check!(read_file(&path).is_some_and(|f| find(&f, "ink_edges").is_none() && find(&f, "gray_ink").is_none()));
     let mut u = Settings::default();
-    check!(settings_load(&mut u) == 0 && u.ink_edges == 1 && u.status_size == 0);
+    check!(settings_load(&mut u) == 0 && u.ink_edges == 1 && u.status_size == 0 && u.gray_ink == GrayInk::Dots as i32);
     unlink(&path);
 }
 
@@ -1131,14 +1301,219 @@ fn the_fineliner_moves_to_the_ink_pen() {
         let s = load(&format!("panel_tools={pins}\n"));
         check!(s.npins == 2 && s.pins[..2] == want);
     }
-    let s = load("settings_version=4\ncurrent_tool=2\ndraw_tool=5\nbefore_eraser=0\npanel_tools=highlighter\n");
-    check!(s.current_tool == TOOL_BALLPOINT && s.draw_tool == TOOL_FOUNTAIN && s.before_eraser == TOOL_PENCIL.0);
+    let s = load("settings_version=4\ncurrent_tool=2\ndraw_tool=7\nbefore_eraser=0\npanel_tools=highlighter\n");
+    check!(s.current_tool == TOOL_BALLPOINT && s.draw_tool == TOOL_MARKER && s.before_eraser == TOOL_PENCIL.0);
     check!(s.npins == 1 && s.pins[0] == TOOL_HIGHLIGHTER);
     let s = load("settings_version=6\ncurrent_tool=6\npanel_tools=fineliner\n");
     check!(s.current_tool == TOOL_INK_PEN && s.npins == 1 && s.pins[0] == TOOL_INK_PEN);
     unlink(&path);
     let mut f = Settings::default();
     check!(settings_load(&mut f) != 0 && f.current_tool == TOOL_INK_PEN && f.draw_tool == TOOL_INK_PEN);
+}
+
+// The Spray took the fountain pen's place in the picker (2.4, #388), and the fountain pen is offered nowhere since: at
+// every load, a pen in use, tool button's pen, pen before the eraser or a pin that is the fountain pen is the
+// Calligraphy pen instead (a pin in its place, or gone where the Calligraphy pen is pinned already), whatever the file's
+// version; the fountain pen's pen feel stays in the file, other pens stay, a second load changes nothing and a second
+// save writes the same file. The Spray is kept as it was saved.
+// The Spray's pattern (2.4, #389): settings.ini spray_pattern= by name, no line at Mist; a name this build does not
+// have is Mist, the default, and is written back as it was.
+fn the_spray_pattern_is_kept_by_name() {
+    let path = format!("{}/settings.ini", store_root());
+    let mut s = Settings::default();
+    check!(write_file_atomic(&path, b"settings_version=6\nspray_pattern=rings\n") == 0);
+    check!(settings_load(&mut s) == 0 && s.spray_pattern == TIP_SPRAY_RINGS);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "spray_pattern=rings"));
+    s.spray_pattern = TIP_SPRAY_MIST;
+    check!(settings_save(&s) == 0 && !String::from_utf8_lossy(&read_file(&path).unwrap_or_default()).contains("spray_pattern"));
+    check!(write_file_atomic(&path, b"settings_version=6\nspray_pattern=zigzag\n") == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.spray_pattern == TIP_SPRAY_MIST);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "spray_pattern=zigzag"));
+    // (Blots, no longer the default, is a line of its own)
+    s.spray_pattern = TIP_SPRAY_BLOTS;
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "spray_pattern=blots"));
+    unlink(&path);
+}
+
+// Link to Napture (2.4): settings.ini link_on=1 only while it is on, after every older key (a version that reads the
+// file's head as it was written finds it unchanged); off, no line, even where the file had link_on=0.
+fn link_on_key() {
+    let path = format!("{}/settings.ini", store_root());
+    let saved = |s: &Settings| {
+        check!(settings_save(s) == 0);
+        String::from_utf8_lossy(&read_file(&path).unwrap_or_default()).into_owned()
+    };
+    let mut s = Settings::default();
+    check!(write_file_atomic(&path, b"settings_version=6\n") == 0 && settings_load(&mut s) == 0 && !s.link_on);
+    check!(!saved(&s).contains("link_on"));
+    s.link_on = true;
+    let t = saved(&s);
+    let (at, older) = (t.find("\nlink_on=1\n"), t.find("\nrecent_apps="));
+    check!(at.is_some() && older.is_some_and(|o| Some(o) < at));
+    let mut s = Settings::default();
+    check!(write_file_atomic(&path, b"settings_version=6\nlink_on=0\n") == 0 && settings_load(&mut s) == 0 && !s.link_on);
+    check!(!saved(&s).contains("link_on"));
+    unlink(&path);
+}
+
+// The Highlighter's tip (2.4, #400): settings.ini highlighter_tip= by name, no line at its edge; a name this build does
+// not have is the edge, written back as it was. The Shader in use, on the tool button, pinned or before the eraser,
+// as a test build of 2.4 saved it when the Shader was a pen of its own (current_tool=12, panel_tools=shader, no
+// highlighter_tip line), loads as the Highlighter with its Shader tip, every one of those places kept; with both the
+// Highlighter and the Shader pinned, one pin is left. The Shader's own pen feel (shader.*) stays its own, apart from
+// the highlighter's. Its edge picked again, those places are the Highlighter's.
+fn the_highlighters_tip_is_kept() {
+    let path = format!("{}/settings.ini", store_root());
+    let load = |text: &str| {
+        let mut s = Settings::default();
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0);
+        s
+    };
+    let text = |s: &Settings| {
+        check!(settings_save(s) == 0);
+        String::from_utf8_lossy(&read_file(&path).unwrap_or_default()).into_owned()
+    };
+    // (a fresh file: the edge, no line)
+    let s = load("settings_version=6\n");
+    check!(s.highlighter_tip == 0 && settings_tool_pen(&s, TOOL_HIGHLIGHTER) == TOOL_HIGHLIGHTER);
+    check!(settings_tool_pen(&s, TOOL_SHADER) == TOOL_HIGHLIGHTER && settings_tool_pen(&s, TOOL_MARKER) == TOOL_MARKER);
+    check!(!text(&s).contains("highlighter_tip"));
+    // (by name; the pen in use from before the eraser follows)
+    let s = load("settings_version=6\nhighlighter_tip=shader\ncurrent_tool=3\nbefore_eraser=4\n");
+    check!(s.highlighter_tip == 1 && settings_tool_pen(&s, TOOL_HIGHLIGHTER) == TOOL_SHADER && s.before_eraser == TOOL_SHADER.0);
+    check!(text(&s).contains("\nhighlighter_tip=shader\n") && text(&s).contains("\nbefore_eraser=12\n"));
+    let s = load("settings_version=6\nhighlighter_tip=fan\n");
+    check!(s.highlighter_tip == 0 && text(&s).contains("\nhighlighter_tip=fan\n"));
+    // A test build's Shader, a pen of its own: in use, on the tool button, pinned, before the eraser, its own feel
+    let s = load("settings_version=6\ncurrent_tool=12\ndraw_tool=12\nbefore_eraser=12\npanel_tools=shader,marker\n\
+                  shader.size_max_mm=8.0000\nhighlighter.size_max_mm=4.0000\n");
+    check!(s.highlighter_tip == 1 && s.current_tool == TOOL_SHADER && s.draw_tool == TOOL_SHADER && s.before_eraser == TOOL_SHADER.0);
+    check!(s.npins == 2 && s.pins[0] == TOOL_SHADER && s.pins[1] == TOOL_MARKER);
+    check!(s.tools[TOOL_SHADER.0 as usize].size_max_mm == 8.0 && s.tools[TOOL_HIGHLIGHTER.0 as usize].size_max_mm == 4.0);
+    let saved = text(&s);
+    check!(saved.contains("\ncurrent_tool=12\n") && saved.contains("\ndraw_tool=12\n") && saved.contains("\npanel_tools=shader,marker\n"));
+    check!(saved.contains("\nhighlighter_tip=shader\n") && saved.contains("\nshader.size_max_mm=8.0000\n"));
+    check!(saved.contains("\nhighlighter.size_max_mm=4.0000\n"));
+    let again = load(&saved);
+    check!(again == s && text(&again) == saved);
+    // (the Shader pinned and in use with the Highlighter on the tool button: the pen in use names the tip)
+    let s = load("settings_version=6\ncurrent_tool=12\ndraw_tool=4\npanel_tools=shader\n");
+    check!(s.highlighter_tip == 1 && s.current_tool == TOOL_SHADER && s.draw_tool == TOOL_SHADER && s.pins[0] == TOOL_SHADER);
+    // (the Highlighter in use, the Shader pinned: the edge, and the pin the Highlighter's; both pinned: one pin)
+    let s = load("settings_version=6\ncurrent_tool=4\npanel_tools=shader,pencil\n");
+    check!(s.highlighter_tip == 0 && s.npins == 2 && s.pins[0] == TOOL_HIGHLIGHTER && s.pins[1] == TOOL_PENCIL);
+    let s = load("settings_version=6\ncurrent_tool=0\ndraw_tool=0\npanel_tools=highlighter,shader,marker\n");
+    check!(s.highlighter_tip == 0 && s.npins == 2 && s.pins[0] == TOOL_HIGHLIGHTER && s.pins[1] == TOOL_MARKER);
+    let s = load("settings_version=6\ncurrent_tool=0\ndraw_tool=0\npanel_tools=shader,highlighter\n");
+    check!(s.highlighter_tip == 1 && s.npins == 1 && s.pins[0] == TOOL_SHADER);
+    check!(text(&s).contains("\npanel_tools=shader\n"));
+    // Its edge picked again
+    let mut s = load("settings_version=6\ncurrent_tool=12\ndraw_tool=12\npanel_tools=shader\n");
+    settings_highlighter_tip_set(&mut s, TOOL_HIGHLIGHTER);
+    check!(s.highlighter_tip == 0 && s.current_tool == TOOL_HIGHLIGHTER && s.draw_tool == TOOL_HIGHLIGHTER && s.pins[0] == TOOL_HIGHLIGHTER);
+    let saved = text(&s);
+    check!(!saved.contains("highlighter_tip") && saved.contains("\ncurrent_tool=4\n") && saved.contains("\npanel_tools=highlighter\n"));
+    // The pen button's highlighter is the Highlighter with its tip in use
+    let mut s = load("settings_version=6\ncurrent_tool=0\nside_button=2\n");
+    check!(pen_stroke(&s, false, true) == PenStroke { act: PenAct::Ink, tool: TOOL_HIGHLIGHTER });
+    settings_highlighter_tip_set(&mut s, TOOL_SHADER);
+    check!(pen_stroke(&s, false, true) == PenStroke { act: PenAct::Ink, tool: TOOL_SHADER });
+    check!(pen_stroke(&s, false, false) == PenStroke { act: PenAct::Ink, tool: TOOL_PENCIL });
+    unlink(&path);
+}
+
+// The marker's pen feel at 2.3's defaults, as 2.3 saved it, loads as real ink's defaults (2.4, #388), and stays so
+// saved and loaded again; so do the first real-ink test builds' defaults and 2.4.0-beta.1's; a 2.3 marker changed in
+// one value (a size) loads as it was saved, and a beta.1 one changed in its widths alone keeps them and takes real
+// ink's feel.
+fn an_untouched_marker_gets_real_ink() {
+    let path = format!("{}/settings.ini", store_root());
+    let old = "marker.size_min_mm=1.0000\nmarker.size_max_mm=1.0000\nmarker.opacity_min=0.9100\nmarker.opacity_max=1.0000\n\
+               marker.pressure_floor=0.0100\nmarker.pressure_ceiling=1.0000\nmarker.pressure_gamma=1.0000\nmarker.tilt_min_deg=0.0000\n\
+               marker.tilt_max_deg=75.0000\nmarker.tilt_size=1.5000\nmarker.tilt_opacity=0.0000\nmarker.grain=0.1500\nmarker.smoothing=0.5000\n";
+    let mut want = ToolParams::default();
+    tool_params_default(TOOL_MARKER, &mut want);
+    check!(write_file_atomic(&path, format!("settings_version=6\n{old}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.tools[TOOL_MARKER.0 as usize] == want);
+    check!(settings_save(&s) == 0);
+    let mut again = Settings::default();
+    check!(settings_load(&mut again) == 0 && again.tools[TOOL_MARKER.0 as usize] == want);
+    // (the first real-ink test builds' defaults move too)
+    let test = old
+        .replace("marker.size_min_mm=1.0000", "marker.size_min_mm=0.7000")
+        .replace("marker.size_max_mm=1.0000", "marker.size_max_mm=1.4000")
+        .replace("marker.opacity_min=0.9100", "marker.opacity_min=0.5000")
+        .replace("marker.opacity_max=1.0000", "marker.opacity_max=0.9000");
+    check!(write_file_atomic(&path, format!("settings_version=6\n{test}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.tools[TOOL_MARKER.0 as usize] == want);
+    let mine = old.replace("marker.size_max_mm=1.0000", "marker.size_max_mm=1.4000");
+    check!(write_file_atomic(&path, format!("settings_version=6\n{mine}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0);
+    let m = &s.tools[TOOL_MARKER.0 as usize];
+    check!((m.size_max_mm - 1.4).abs() < 1e-6 && (m.opacity_min - 0.91).abs() < 1e-6 && (m.size_min_mm - 1.0).abs() < 1e-6);
+    // 2.4.0-beta.1's defaults move whole to the solid line's (the owner's rulings of 2026-12-08); its feel with a width
+    // picked (a quick size chip of its: 1.3 mm, the min at its ratio) moves too, the widths kept; its feel changed in
+    // one value more (a darkness) stays whole
+    let beta = old
+        .replace("marker.size_min_mm=1.0000", "marker.size_min_mm=0.4000")
+        .replace("marker.size_max_mm=1.0000", "marker.size_max_mm=0.9000")
+        .replace("marker.opacity_min=0.9100", "marker.opacity_min=0.4500")
+        .replace("marker.opacity_max=1.0000", "marker.opacity_max=0.8500");
+    check!(write_file_atomic(&path, format!("settings_version=6\n{beta}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.tools[TOOL_MARKER.0 as usize] == want);
+    check!((want.size_min_mm - 0.9).abs() < 1e-6 && (want.size_max_mm - 1.2).abs() < 1e-6 && (want.opacity_min - 0.9).abs() < 1e-6);
+    let picked = beta.replace("marker.size_min_mm=0.4000", "marker.size_min_mm=0.5800").replace("marker.size_max_mm=0.9000", "marker.size_max_mm=1.3000");
+    check!(write_file_atomic(&path, format!("settings_version=6\n{picked}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0);
+    let m = s.tools[TOOL_MARKER.0 as usize];
+    check!((m.size_min_mm - 0.58).abs() < 1e-6 && (m.size_max_mm - 1.3).abs() < 1e-6);
+    check!(ToolParams { size_min_mm: want.size_min_mm, size_max_mm: want.size_max_mm, ..m } == want);
+    let tuned = picked.replace("marker.opacity_max=0.8500", "marker.opacity_max=0.7000");
+    check!(write_file_atomic(&path, format!("settings_version=6\n{tuned}").as_bytes()) == 0);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) == 0);
+    let m = &s.tools[TOOL_MARKER.0 as usize];
+    check!((m.size_max_mm - 1.3).abs() < 1e-6 && (m.opacity_min - 0.45).abs() < 1e-6 && (m.opacity_max - 0.7).abs() < 1e-6 && (m.grain - 0.15).abs() < 1e-6);
+    unlink(&path);
+}
+
+fn the_fountain_pen_moves_to_the_calligraphy_pen() {
+    let path = format!("{}/settings.ini", store_root());
+    let load = |text: &str| {
+        let mut s = Settings::default();
+        check!(write_file_atomic(&path, text.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0);
+        s
+    };
+    let s = load("settings_version=6\ncurrent_tool=5\ndraw_tool=5\nbefore_eraser=5\npanel_tools=fountain,marker\nfountain.size_max_mm=1.2000\n");
+    check!(s.current_tool == TOOL_CALLIGRAPHY && s.draw_tool == TOOL_CALLIGRAPHY && s.before_eraser == TOOL_CALLIGRAPHY.0);
+    check!(s.npins == 2 && s.pins[0] == TOOL_CALLIGRAPHY && s.pins[1] == TOOL_MARKER);
+    check!((s.tools[TOOL_FOUNTAIN.0 as usize].size_max_mm - 1.2).abs() < 1e-6);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "current_tool=9") && has_pins_line(&path, "draw_tool=9"));
+    check!(has_pins_line(&path, "before_eraser=9") && has_pins_line(&path, "panel_tools=calligraphy,marker"));
+    check!(has_pins_line(&path, "fountain.size_max_mm=1.2000"));
+    let saved = read_file(&path).unwrap_or_default();
+    let mut again = Settings::default();
+    check!(settings_load(&mut again) == 0 && again.current_tool == TOOL_CALLIGRAPHY && again.npins == 2);
+    check!(settings_save(&again) == 0 && read_file(&path).unwrap_or_default() == saved);
+    for (pins, want) in [("marker,calligraphy,fountain", [TOOL_MARKER, TOOL_CALLIGRAPHY]), ("fountain,calligraphy,marker", [TOOL_CALLIGRAPHY, TOOL_MARKER])] {
+        let s = load(&format!("panel_tools={pins}\n"));
+        check!(s.npins == 2 && s.pins[..2] == want);
+    }
+    let s = load("settings_version=3\ncurrent_tool=5\npanel_tools=fountain\n");
+    check!(s.current_tool == TOOL_CALLIGRAPHY && s.npins == 1 && s.pins[0] == TOOL_CALLIGRAPHY);
+    let s = load("settings_version=6\ncurrent_tool=11\ndraw_tool=11\nbefore_eraser=11\npanel_tools=spray\n");
+    check!(s.current_tool == TOOL_SPRAY && s.draw_tool == TOOL_SPRAY && s.before_eraser == TOOL_SPRAY.0);
+    check!(s.npins == 1 && s.pins[0] == TOOL_SPRAY);
+    check!(settings_save(&s) == 0 && has_pins_line(&path, "current_tool=11") && has_pins_line(&path, "panel_tools=spray"));
+    unlink(&path);
 }
 
 // Version 5's status bar moves run once, in a file before version 5: a file a 2.3 build saved at version 5 keeps the
@@ -1714,6 +2089,9 @@ fn test_store() {
     run!(settings_upgrade_quick_size_pairs);
     run!(pen_defaults_from_device);
     run!(panel_tools);
+    run!(saved_pens);
+    run!(saved_pen_holds_the_shader);
+    run!(saved_spray_applies_its_pattern);
     run!(before_eraser);
     run!(status_corner_keys);
     run!(shape_preferences_and_retired_bar_migration);
@@ -1728,6 +2106,11 @@ fn test_store() {
     run!(settings_from_2_2_are_solid_and_small);
     run!(status_bar_on_once_after_2_2);
     run!(the_fineliner_moves_to_the_ink_pen);
+    run!(the_fountain_pen_moves_to_the_calligraphy_pen);
+    run!(an_untouched_marker_gets_real_ink);
+    run!(the_spray_pattern_is_kept_by_name);
+    run!(the_highlighters_tip_is_kept);
+    run!(link_on_key);
     run!(version_5_moves_run_once);
     run!(the_fineliner_moves_at_every_load);
     run!(whatsnew_due_after_every_update);

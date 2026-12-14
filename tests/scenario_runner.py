@@ -270,6 +270,7 @@ def data_root(t):
 def prepare(t, port, log):
     """Makes the run's data root as the Makefile's loop did; False (the reason logged) on failure."""
     shutil.rmtree(t.root, ignore_errors=True)
+    shutil.rmtree(t.root + '.state', ignore_errors=True)
     shutil.rmtree(t.shots, ignore_errors=True)
     if t.from_root:
         src = os.path.join(os.path.dirname(t.root), t.from_root)
@@ -323,8 +324,11 @@ def execute(t, args, port, hooks):
             msgs.append(t.message)
         else:
             env = {k: v for k, v in os.environ.items() if k not in hooks}
+            # ("{state}" in a # env: value is the run's own folder for Grimoire's private state, beside its root, as an
+            # absolute path (Grimoire refuses any other): GRIMOIRE_STATE={state} gives the run the folder the link keeps
+            # its pairings in, made afresh each run)
             for k, v in t.env:
-                env[k] = v
+                env[k] = v.replace('{state}', os.path.abspath(t.root + '.state'))
             env.update(GRIMOIRE_ROOT=data_root(t), GRIMOIRE_SCRIPT=t.script, GRIMOIRE_SHOTS=t.shots)
             if t.storage:
                 env['GRIMOIRE_STORAGE'] = t.root

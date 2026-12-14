@@ -571,7 +571,8 @@ fn ink_after_erasing_is_untouched() {
             }
             core += 1;
             differ += (a.px[(y * W + x) as usize] != b.px[(y * W + x) as usize]) as i64;
-            dark += (b.px[(y * W + x) as usize] < 100) as i64;
+            // (inked, not only near black: real ink's marker is a gray of dots)
+            dark += (b.px[(y * W + x) as usize] < 200) as i64;
         }
     }
     check!(core > 50000 && dark > 1500 && differ == 0);
@@ -609,7 +610,13 @@ fn white_textures_are_deterministic() {
         }
         let w = white(ToolKind(t), 100.0, 330.0, 800.0, 420.0, 60.0, 0.6, 1.0, 30.0, 25.0, 0x00C0FFEE + t as u32);
         // (white ink with the Ink pen has the fineliner's texture, the look it draws with)
-        let tex = if ToolKind(t) == TOOL_INK_PEN { TOOL_FINELINER } else { ToolKind(t) };
+        // (and with the Spray the marker's, and with the Shader the highlighter's, as their strokes are in page files)
+        let tex = match ToolKind(t) {
+            TOOL_INK_PEN => TOOL_FINELINER,
+            TOOL_SPRAY => TOOL_MARKER,
+            TOOL_SHADER => TOOL_HIGHLIGHTER,
+            t => t,
+        };
         check!(stroke_render_tool(&w) == tex);
         check!(w.seed >> 24 == if tex == TOOL_ERASER { 0 } else { tex.0 as u32 + 1 });
         let mut restored = false;
@@ -958,14 +965,22 @@ fn compaction_drops_only_what_changes_nothing() {
 // The compaction rule the slow way: in stroke order, ink first, then erase strokes, a stroke on the
 // page is marked when the page and its ink layer, drawn whole without it and the strokes marked
 // before it, are what they are without those alone. Only ink a later erase stroke's bbox reaches
-// is a candidate. Under both Ink edges settings (2.3, #320): a stroke is marked only when that holds
-// under each.
+// is a candidate. Under both Ink edges settings (2.3, #320) and both Gray ink settings (2.4, #418), the four looks
+// together: a stroke is marked only when that holds under each.
 fn droppable_slowly(p: &Page, drop: &mut [bool]) -> i32 {
-    droppable_slowly_under(p, drop, &[InkEdges::Smooth, InkEdges::Solid])
+    droppable_slowly_under(p, drop, &LOOKS)
 }
 
-// The same, under the settings given.
-fn droppable_slowly_under(p: &Page, drop: &mut [bool], edges: &[InkEdges]) -> i32 {
+// The four looks of the two ink settings.
+const LOOKS: [InkLook; 4] = [
+    InkLook::SMOOTH,
+    InkLook { edges: InkEdges::Solid, gray: GrayInk::Smooth },
+    InkLook { edges: InkEdges::Smooth, gray: GrayInk::Dots },
+    InkLook { edges: InkEdges::Solid, gray: GrayInk::Dots },
+];
+
+// The same, under the looks given.
+fn droppable_slowly_under(p: &Page, drop: &mut [bool], edges: &[InkLook]) -> i32 {
     let mut n = 0;
     let mut any = false;
     for i in 0..p.strokes.len() {
@@ -987,7 +1002,7 @@ fn droppable_slowly_under(p: &Page, drop: &mut [bool], edges: &[InkEdges]) -> i3
         for l in 0..2 {
             canvas_init(&mut c[l], p.w, p.h);
         }
-        ink_edges_as(e, || {
+        ink_look_as(e, || {
             page_render(&mut c[0], p, all, DPI);
             page_render_layers(&mut c[1], p, all, DPI, PAGE_LAYER_INK);
         });
@@ -1010,7 +1025,7 @@ fn droppable_slowly_under(p: &Page, drop: &mut [bool], edges: &[InkEdges]) -> i3
             let v = page_without(p, drop);
             let mut same = true;
             for (k, &e) in edges.iter().enumerate() {
-                ink_edges_as(e, || {
+                ink_look_as(e, || {
                     page_render(&mut without[0], &v, all, DPI);
                     canvas_fill(&mut without[1], all, 255);
                     page_render_layers(&mut without[1], &v, all, DPI, PAGE_LAYER_INK);
@@ -1162,16 +1177,16 @@ fn compaction_keeps_what_solid_shows() {
     let nf = page_droppable(&p, DPI, &mut fast);
     check!(nf == droppable_slowly(&p, &mut slow) && fast == slow);
     check!(!fast[0]);
-    droppable_slowly_under(&p, &mut smooth_only, &[InkEdges::Smooth]);
+    droppable_slowly_under(&p, &mut smooth_only, &[InkLook::SMOOTH]);
     check!(smooth_only[0]);
-    // without what it marked, the page draws the same under either setting
+    // without what it marked, the page draws the same under every look
     let v = page_without(&p, &fast);
-    for e in [InkEdges::Smooth, InkEdges::Solid] {
+    for e in LOOKS {
         let (mut a, mut b) = (Canvas::default(), Canvas::default());
         canvas_init(&mut a, p.w, p.h);
         canvas_init(&mut b, p.w, p.h);
         let all = Rect { x: 0, y: 0, w: p.w, h: p.h };
-        ink_edges_as(e, || {
+        ink_look_as(e, || {
             page_render(&mut a, &p, all, DPI);
             page_render(&mut b, &v, all, DPI);
         });
@@ -1444,7 +1459,12 @@ fn beta_opens_erase_strokes() {
         check!(beta_format::beta_page_deserialize(&d, &mut bp) == 0);
         check!(bp.strokes.len() == pg.strokes.len());
         for i in 0..bp.strokes.len().min(pg.strokes.len()) {
-            let on_page = if pg.strokes[i].tool == TOOL_INK_PEN { TOOL_FINELINER } else { pg.strokes[i].tool };
+            let on_page = match pg.strokes[i].tool {
+                TOOL_INK_PEN => TOOL_FINELINER,
+                TOOL_SPRAY => TOOL_MARKER, // (issue #388)
+                TOOL_SHADER => TOOL_HIGHLIGHTER, // (issue #400)
+                t => t,
+            };
             check!(bp.strokes[i].tool == on_page.0 as u8 && bp.strokes[i].seed == pg.strokes[i].seed);
         }
         let mut d2: Vec<u8> = Vec::new();
@@ -1460,7 +1480,14 @@ fn beta_opens_erase_strokes() {
         if let Some(q) = q {
             // (its re-save writes 0 0 0 in the ext bytes: an Ink pen stroke comes back as a fineliner one with the
             // same parameters, which draws the same, as the renders below show)
-            let look = |s: &Stroke| if stroke_render_tool(s) == TOOL_INK_PEN { TOOL_FINELINER } else { stroke_render_tool(s) };
+            // (a Spray stroke comes back as a marker one: the beta knows no marker variants, and draws it as a marker;
+            // a Shader stroke as a highlighter one, the same way)
+            let look = |s: &Stroke| match stroke_render_tool(s) {
+                TOOL_INK_PEN => TOOL_FINELINER,
+                TOOL_SPRAY => TOOL_MARKER,
+                TOOL_SHADER => TOOL_HIGHLIGHTER,
+                t => t,
+            };
             for i in 0..q.strokes.len().min(pg.strokes.len()) {
                 check!(q.strokes[i].seed == pg.strokes[i].seed);
                 check!(look(&q.strokes[i]) == look(&pg.strokes[i]));
@@ -1522,7 +1549,9 @@ fn reader_and_rescale_know_the_texture() {
         tool_params_default(ToolKind(t), &mut prm);
         prm.grain = 1.0;
         let mut s = stroke_new(TOOL_ERASER, &prm, erase_seed(ToolKind(t), 3 + t as u32));
-        wave_points(&mut s, (60 + t * 85) as f32, 100.0, (90 + t * 85) as f32, 1100.0, 20.0, 0.5, 1.0, 80.0, 10.0);
+        // (65 px apart, so all thirteen tools' strokes fit the half page's 930: the Spray, issue #388, is the twelfth,
+        // the Shader, issue #400, the thirteenth)
+        wave_points(&mut s, (60 + t * 65) as f32, 100.0, (90 + t * 65) as f32, 1100.0, 20.0, 0.5, 1.0, 80.0, 10.0);
         page_add(&mut half, s);
     }
     check!(store_save_page(&nb, 0, &half) == 0);

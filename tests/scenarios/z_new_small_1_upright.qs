@@ -21,7 +21,7 @@ expect library.ui_at.398.1722 is
 expect library.ui_at.701.1722 is
 expect library.ui_at.1005.1722 is
 # the paper tiles where they were, six to a row, the name rows under them
-expect library.ui_at.196.460 is paper.5
+expect library.ui_at.196.460 is paper.0
 expect library.ui_at.1206.1120 is
 expect library.ui_at.1143.1418 is new.rename
 tap library create

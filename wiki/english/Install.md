@@ -7,6 +7,9 @@ files tapped from the Library). Current Scribe jailbreaks (Vera, SpiderCat, Wint
 Sanctuary) all do; see [kindlemodding.org](https://kindlemodding.org) to jailbreak. On an older
 jailbreak with no scriptlets, you can open Grimoire from KOReader instead (see [KOReader](KOReader)).
 
+<sub>On a Supernote Manta (stable) or Supernote Nomad (included, not yet considered stable), install
+[Grimoire for Supernote](https://github.com/grimoire-notes/grimoire-supernote) by its own steps.</sub>
+
 ## From the release zip
 
 1. Download `Grimoire-<version>.zip` from the

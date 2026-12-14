@@ -1315,9 +1315,9 @@ fn make_page_template(dest: &str, src: &str, index: i32, key: u64, dpi: f32) -> 
         return -1;
     }
     bgimage_take_missing(); // (what drew white before)
-    // (with Ink edges at Smooth whatever the setting, as an export draws: the picture is a file, the paper of
-    // pages drawn under either setting, 2.3, #320)
-    ink_edges_as(InkEdges::Smooth, || page_render(&mut c, &page, Rect::new(0, 0, page.w, page.h), dpi));
+    // (with Ink edges and Gray ink at Smooth whatever the settings, as an export draws: the picture is a file, the
+    // paper of pages drawn under any setting, 2.3, #320; 2.4, #418)
+    ink_look_as(InkLook::SMOOTH, || page_render(&mut c, &page, Rect::new(0, 0, page.w, page.h), dpi));
     if bgimage_take_missing() {
         qlog!("templates: %s: the page's paper picture is missing; no template made", dest);
         return -1;
@@ -2272,21 +2272,27 @@ pub fn import_kindle_notebooks(dpi: f32) -> KindleImport {
 }
 
 // A Kindle Scribe notebook: the folder's `nbk` (nbk.rs) read into one page of ink per page of the Scribe's,
-// scaled to the device's page. Built in notebooks/.import-<id>/ and renamed into place only once whole.
+// scaled to the device's page. Built in notebooks/.import-<id>/ and renamed into place only once whole. The
+// file is held once (its buffer becomes the database) and its pages are read one at a time, each written and let
+// go of before the next (issue #467: a notebook read whole, with copies of its rows and every page's ink at once,
+// took over five times the file's size, more than the child's address space may grow on the Kindle).
+//
+// Each page keeps its layout (issue #480): the drawing of the Scribe template it was written on, drawn once per
+// layout into an image paper's picture (nbkpaper.rs, role 0, a template: a page added after it gets it too). A
+// layout that does not read, or one the notebook does not hold, leaves its pages blank and is counted in the log.
 fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 {
     let Some(data) = read_source(nbk_path, nbk::NBK_MAX_BYTES) else {
         qlog!("import: %s: its Kindle notebook cannot be read; nothing imported", id);
         return IMPORT_REFUSED;
     };
-    let book = match nbk::nbk_notebook(&data) {
+    let mut book = match nbk::nbk_open(data) {
         Ok(b) => b,
         Err(why) => {
             qlog!("import: %s: %s; nothing imported", id, why);
             return IMPORT_REFUSED;
         }
     };
-    drop(data);
-    let n = book.pages.len();
+    let n = book.page_count();
     if n == 0 || n > STORE_MAX_PAGES {
         qlog!("import: %s: %s page(s) in its Kindle notebook; nothing imported", id, if n != 0 { "more than 2000" } else { "no" });
         return IMPORT_REFUSED;
@@ -2300,6 +2306,10 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
     if dpi <= 50.0 {
         dpi = 300.0; // (a background child has the device's dpi set before the scan; this is no guess for a test)
     }
+    let mut bgdir = String::new();
+    csnprintf!(&mut bgdir, 800, "%s/bg", &work);
+    let mut ix = BgIndex::default();
+    let mut layouts = NbkLayouts::default();
     let rc = 'out: {
         if mkdir_p(&work) != 0 {
             qlog!("import: %s: notebooks/ cannot be written (%s); nothing imported", id, &strerror(errno()));
@@ -2307,9 +2317,27 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
         }
         qlog!("import: %s: %d page(s) of a Kindle notebook, for %dx%d pages", id, n, pw, ph);
         let mut pids: Vec<u32> = Vec::with_capacity(n);
-        for (i, pg) in book.pages.iter().enumerate() {
+        let mut papers: Vec<PaperKind> = Vec::with_capacity(n);
+        let mut strokes = 0;
+        for i in 0..n {
+            let pg = match book.page(i) {
+                Ok(pg) => pg,
+                Err(why) => {
+                    qlog!("import: %s: %s; nothing imported", id, why);
+                    break 'out IMPORT_REFUSED;
+                }
+            };
+            strokes += pg.strokes.len();
             let pid = i as u32 + 1;
-            let mut page = page_new(pw, ph, PAPER_BLANK);
+            let mut picture = None;
+            let paper = match layouts.paper(&mut book, &pg, pw, ph, &bgdir, &mut ix, i == 0, &mut picture) {
+                Ok(p) => p,
+                Err(why) => {
+                    qlog!("import: %s: page %d of %d: %s; nothing imported", id, i + 1, n, why);
+                    break 'out IMPORT_RETRY;
+                }
+            };
+            let mut page = page_new(pw, ph, paper);
             page.nb.set_bytes(id.as_bytes());
             let sx = pw as f64 / pg.canvas_w.max(1.0);
             let sy = ph as f64 / pg.canvas_h.max(1.0);
@@ -2329,17 +2357,29 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
                     page_add(&mut page, s);
                 }
             }
+            drop(pg); // (its ink is the page's now)
             if i == 0 {
-                // the Library's thumbnail: page 1 as page_render_thumb makes it
+                // the Library's thumbnail: page 1 as page_render_thumb makes it, on its layout's picture when
+                // it has one (the notebook is not in place yet, so its paper is drawn from the picture here)
                 let mut thumb = Canvas::default();
                 let mut tp = String::new();
                 csnprintf!(&mut tp, 900, "%s/thumb.pgm", &work);
                 if canvas_init(&mut thumb, pw / 3, ph / 3) == 0 {
-                    page_render_thumb(&mut thumb, &page, dpi);
+                    match picture.take() {
+                        // (the picture is one byte a pixel of the page's size: it becomes the canvas, no copy made)
+                        Some(pic) if pic.ch == 1 && pic.w == pw && pic.h == ph => {
+                            let mut full = Canvas { px: pic.px, w: pw, h: ph, stride: pw, clip: Rect { x: 0, y: 0, w: pw, h: ph } };
+                            page_render_layers(&mut full, &page, Rect { x: 0, y: 0, w: pw, h: ph }, dpi, PAGE_LAYER_INK);
+                            canvas_downsample(&mut thumb, &full);
+                            canvas_free(&mut full);
+                        }
+                        _ => page_render_thumb(&mut thumb, &page, dpi),
+                    }
                     store_write_pgm(&tp, &thumb);
                 }
                 canvas_free(&mut thumb);
             }
+            drop(picture);
             let written = store_write_page_in(&work, pid, &page);
             page_free(page);
             if written != 0 {
@@ -2347,7 +2387,9 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
                 break 'out IMPORT_RETRY;
             }
             pids.push(pid);
+            papers.push(paper);
         }
+        layouts.log(id, &book);
         let mut nb = NotebookInfo::default();
         nb.id.set(id);
         let folder_name = src.rfind('/').map_or(src, |s| &src[s + 1..]);
@@ -2357,7 +2399,7 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
             .and_then(|b| String::from_utf8(b).ok())
             .map(|t| clean_title(&t))
             .unwrap_or_default();
-        let own_title = clean_title(&book.title);
+        let own_title = clean_title(book.title());
         let given = if !catalog_title.is_empty() {
             catalog_title.as_str()
         } else if !own_title.is_empty() {
@@ -2370,15 +2412,18 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
         let mut cut = FixedStr::<STORE_NAME_LEN>::new();
         copy_name(&mut cut, given);
         nb.name.set_cut(&crate::pdfimport::unique_import_name(cut.as_str(), &all));
-        nb.paper = PAPER_BLANK;
+        // (pages added to it get the notebook's own layout, when it was drawn for a page)
+        nb.paper = layouts.drawn_paper(book.default_layout()).unwrap_or(PAPER_BLANK);
         nb.created = wall_time();
         nb.modified = nb.created;
-        nb.page_ids = pids;
         nb.next_page_id = n as u32 + 1;
         nb.page_w = pw;
         nb.page_h = ph;
-        // notebook.ini last: a folder holding it is whole (import_leftovers).
-        if store_write_info_in(&work, &nb) != 0 {
+        // the pictures' ids and the pages on them, then notebook.ini last: a folder holding it is whole
+        // (import_leftovers)
+        let pictures = !ix.e.is_empty() && (bgindex_save(&bgdir, &ix) != 0 || store_write_pages_list_in(&bgdir, &pids, &papers) != 0);
+        nb.page_ids = pids;
+        if pictures || store_write_info_in(&work, &nb) != 0 {
             qlog!("import: %s: its notebook files could not be written; nothing imported", id);
             break 'out IMPORT_RETRY;
         }
@@ -2389,14 +2434,124 @@ fn build_nbk_notebook(id: &str, src: &str, final_: &str, nbk_path: &str) -> i32 
         let mut notebooks = String::new();
         root_path("notebooks", &mut notebooks, 600);
         sync_dir(&notebooks);
-        qlog!("import: notebook %s made of %d page(s), %d stroke(s) of a Kindle notebook", id, n, book.strokes);
+        qlog!("import: notebook %s made of %d page(s), %d stroke(s) of a Kindle notebook", id, n, strokes);
         finish_source(src, id);
         IMPORT_DONE
     };
     if rc != IMPORT_DONE {
         remove_work(&work);
     }
+    bgindex_free(&mut ix);
     rc
+}
+
+/// The most drawings one import makes of a notebook's layouts (a layout for each page canvas it is on): a
+/// notebook of the Scribe's own uses one or two.
+const NBK_MAX_DRAWINGS: usize = 16;
+
+/// A Kindle notebook's layouts as its import draws them: each (template, canvas) drawn once, its paper or
+/// why it was not (and whether it read), and how many pages each left blank; what all the drawings may
+/// still cost together (nbkpaper.rs).
+#[derive(Default)]
+struct NbkLayouts {
+    drawn: Vec<(nbk::NbkTemplate, u64, u64, Result<PaperKind, &'static str>, bool)>,
+    /// pages on a layout the notebook names but does not hold
+    missing: usize,
+    /// pages on each layout drawn, and on each that was not (by drawn's index)
+    pages: Vec<usize>,
+    /// pages on a layout past the NBK_MAX_DRAWINGS drawn
+    past: usize,
+    budget: crate::nbkpaper::NbkPaintBudget,
+}
+
+impl NbkLayouts {
+    /// Page pg's paper: blank, or the image paper of its layout, drawn now if no page before had it (its
+    /// picture written to bgdir under its id in ix, and handed back in `keep` when asked for, for the
+    /// thumbnail). An error only when a picture cannot be written or the memory is not there: a layout
+    /// that does not read leaves the page blank.
+    #[allow(clippy::too_many_arguments)]
+    fn paper(&mut self, book: &mut nbk::NbkDoc, pg: &nbk::NbkPage, pw: i32, ph: i32, bgdir: &str, ix: &mut BgIndex, want: bool, keep: &mut Option<BgPicture>) -> Result<PaperKind, &'static str> {
+        let t = match pg.layout {
+            nbk::NbkLayoutRef::Plain => return Ok(PAPER_BLANK),
+            nbk::NbkLayoutRef::Missing => {
+                self.missing += 1;
+                return Ok(PAPER_BLANK);
+            }
+            nbk::NbkLayoutRef::At(t) => t,
+        };
+        let (cw, ch) = (pg.canvas_w.to_bits(), pg.canvas_h.to_bits());
+        if let Some(k) = self.drawn.iter().position(|d| (d.0, d.1, d.2) == (t, cw, ch)) {
+            self.pages[k] += 1;
+            return Ok(self.drawn[k].3.unwrap_or(PAPER_BLANK));
+        }
+        if self.drawn.len() >= NBK_MAX_DRAWINGS {
+            self.past += 1;
+            return Ok(PAPER_BLANK);
+        }
+        let (made, read) = match book.layout(t) {
+            Ok(l) => (crate::nbkpaper::layout_picture(&l, pg.canvas_w, pg.canvas_h, pw, ph, &mut self.budget), true),
+            Err(why) => (Err(why), false),
+        };
+        let got = match made {
+            Ok(pic) => {
+                let mut pid = 0u32;
+                let mut added = false;
+                if mkdir_p(bgdir) != 0 {
+                    return Err("notebooks/ cannot be written");
+                }
+                if bgindex_claim(ix, bgdir, bgimage_key(&pic), &mut pid, &mut added) != 0 {
+                    return Err("out of memory");
+                }
+                if added {
+                    let mut file = String::new();
+                    bgimage_file(bgdir, pid, &mut file, 900);
+                    if bgimage_write_png(&file, &pic) != 0 {
+                        return Err("a picture could not be written");
+                    }
+                }
+                if want {
+                    *keep = Some(pic);
+                }
+                Ok(paper_image(PAPER_ROLE_TEMPLATE, pid))
+            }
+            Err(why) if why == crate::nbkpaper::NBK_PAPER_MEMORY => return Err(why),
+            Err(why) => Err(why),
+        };
+        self.drawn.push((t, cw, ch, got, read));
+        self.pages.push(1);
+        Ok(got.unwrap_or(PAPER_BLANK))
+    }
+
+    /// The paper layout r was drawn as for some page, if it was.
+    fn drawn_paper(&self, r: nbk::NbkLayoutRef) -> Option<PaperKind> {
+        let nbk::NbkLayoutRef::At(t) = r else { return None };
+        self.drawn.iter().find_map(|d| if d.0 == t { d.3.ok() } else { None })
+    }
+
+    /// Logs the pages on layouts drawn and how many layouts those are, and the pages each layout that was
+    /// not drawn left blank (counts and the layout's own name only).
+    fn log(&self, id: &str, book: &nbk::NbkDoc) {
+        let ok: Vec<usize> = (0..self.drawn.len()).filter(|&k| self.drawn[k].3.is_ok()).collect();
+        if !ok.is_empty() {
+            let pages: usize = ok.iter().map(|&k| self.pages[k]).sum();
+            // (a layout drawn for pages of two canvases is one layout)
+            let n = ok.iter().enumerate().filter(|&(i, &k)| !ok[..i].iter().any(|&j| self.drawn[j].0 == self.drawn[k].0)).count();
+            qlog!("import: %s: %d page(s) keep their layout, %d layout(s) drawn", id, pages, n);
+        }
+        for (k, d) in self.drawn.iter().enumerate() {
+            match d.3 {
+                Err(why) if d.4 => qlog!("import: %s: %d page(s) left blank: layout %s is not drawn (%s)", id, self.pages[k], &book.layout_name(d.0), why),
+                Err(why) => qlog!("import: %s: %d page(s) left blank: layout %s does not read (%s)", id, self.pages[k], &book.layout_name(d.0), why),
+                Ok(_) => {}
+            }
+        }
+        if self.missing > 0 {
+            qlog!("import: %s: %d page(s) left blank: their layout is not in the notebook", id, self.missing);
+        }
+        if self.past > 0 {
+            qlog!("import: %s: %d page(s) left blank: past the %d layout drawings an import makes", id, self.past, NBK_MAX_DRAWINGS as i32);
+        }
+    }
 }
 
 // The import itself, under the lock. A failed one leaves no notebook, and the folder as it was.

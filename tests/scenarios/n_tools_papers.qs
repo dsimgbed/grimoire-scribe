@@ -21,7 +21,7 @@ expect editor.modal is tools
 pentap 872 727
 wait 200
 expect editor.modal is none
-expect editor.tool is fountain
+expect editor.tool is spray
 pen curve 300 600 40 70 0.7 4
 pentap panel tool-picker
 pentap 1504 561

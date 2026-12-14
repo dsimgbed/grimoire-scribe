@@ -288,6 +288,8 @@ pub fn bt_stop() {
 /// it waiting, for as long as the helper takes to listen).
 #[allow(deprecated)]
 fn request_child(path: &str, host: FixedStr<64>, port: i32) -> ! {
+    // (it runs on without an exec and takes no child_caps_apply: the link's secrets go first, as in every child)
+    crate::link::wipe_in_child(crate::link::Keep::Nothing);
     // SAFETY: this whole function runs in the forked child, on descriptors and buffers it owns:
     // each call gets valid pointers and lengths from locals, and every path ends in _exit.
     unsafe {

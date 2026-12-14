@@ -8,8 +8,8 @@
 # places, and the bar where it was at the first move (2.1.0: the bar goes while the box moves, and comes back
 # at the lift): they count toward editor.wear, and past a quarter of the screen, once the pen has gone, one
 # Clean refresh would wipe their traces (z_refresh_2_erase cleans the erasers' that way). Before 2.1.0 the bar
-# went round with the box, 384 thousandths of the screen on this drag, and a Clean followed; the outline alone
-# wears 57, so none does now. Delete takes the ink off by a grayscale refresh, which drives every pixel it
+# went round with the box, 384 thousandths of the screen on this drag, and a Clean followed; the outline and
+# the bar where it was wear 94 (58 before the bar's second row, the turns', issue #375), so none does now. Delete takes the ink off by a grayscale refresh, which drives every pixel it
 # changes: nothing left on the panel and nothing more to clean.
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 clock 1700000000
@@ -68,21 +68,21 @@ pen move 500 750
 wait 100
 # the page's gray rules where the outline went (and the bar was), drawn back by DU: dithered for now
 expect display.stale.0.300.1650.2100 not 0
-expect editor.wear is 58
+expect editor.wear is 94
 expect display.presents not -1
 pen up 500 750
 wait 300
 # nothing moved, and all of the way drawn again in grays; the lift counts the outline's newest place as DU
-# wear the grays cannot wipe (#52), one more than the drag's 58
+# wear the grays cannot wipe (#52), 96 after the drag's 94
 expect editor.undo_kind is add
 expect display.presents is ui 10 619 1450 1174
 expect display.stale.0.300.1650.2100 is 0
-expect editor.wear is 59
+expect editor.wear is 96
 # the pen gone: under a quarter of the screen worn, no Clean
 pen leave
 wait 400
 expect display.presents is
-expect editor.wear is 59
+expect editor.wear is 96
 # Delete: its press answers at once on the button (a fast one, as a panel button's), then one grayscale
 # refresh of the page, nothing left over and nothing to clean.
 tap panel select.delete
@@ -90,5 +90,5 @@ wait 300
 expect editor.strokes is 0
 expect display.presents has ui 10 220 1822 2220
 expect display.stale.0.300.1650.2100 is 0
-expect editor.wear is 59
+expect editor.wear is 96
 expect editor.layers is ok

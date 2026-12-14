@@ -15,6 +15,11 @@ const SOLID_PENS: [ToolKind; 6] = [TOOL_BALLPOINT, TOOL_FINELINER, TOOL_FOUNTAIN
 fn params(t: ToolKind) -> ToolParams {
     let mut p = ToolParams::default();
     tool_params_default(t, &mut p);
+    // (a marker stroke of its first tip carries the marker's parameters before real ink, issue #388: its new strokes
+    // have TIP_MARKER_INK and the new defaults; test_real_ink.rs draws those)
+    if t == TOOL_MARKER {
+        pre24_marker(&mut p);
+    }
     p
 }
 
@@ -170,13 +175,16 @@ fn solid_widths_are_the_ones_judged() {
     }
 }
 
-// The rule at the defaults: exactly the ballpoint, fineliner, fountain pen, marker, calligraphy pen and ink pen; a pen turned
-// down to a light gray, a colour of a palette, the pencils, charcoal, the highlighter (either tip) and the eraser never.
+// The rule at the defaults: exactly the ballpoint, fineliner, fountain pen, marker (either tip), calligraphy pen and
+// ink pen; a pen turned down to a light gray, a colour of a palette, the pencils, charcoal, the highlighter (either
+// tip), the eraser and pixel art's cells (the ballpoint's tip 1, issue #406, which the per-stroke gate leaves out since
+// #418) never.
 fn the_rule_takes_the_solid_pens() {
     for t in 0..TOOL_COUNT as i32 {
         let t = ToolKind(t);
         for tip in [TIP_FIRST, TIP_HIGHLIGHTER_VERTICAL] {
-            check!(brush_ink_solid(t, tip, &params(t), 0) == SOLID_PENS.contains(&t));
+            // (real ink's marker, its tip 1, is 2.3's solid line since the owner's pick of 2026-12-08: Solid as tip 0)
+            check!(brush_ink_solid(t, tip, &params(t), 0) == (SOLID_PENS.contains(&t) && !brush_cells(t, tip)));
         }
         check!(!brush_ink_solid(t, TIP_FIRST, &params(t), 1));
     }
@@ -287,7 +295,8 @@ fn the_other_tools_draw_as_smooth() {
 // leaves nothing either way.
 fn erasing_a_solid_stroke_leaves_no_rim() {
     let (w, h) = (260, 120);
-    for t in SOLID_PENS {
+    // (new marker strokes get real ink's tip, never Solid: test_real_ink has white ink taking its dots out whole)
+    for t in SOLID_PENS.into_iter().filter(|&t| t != TOOL_MARKER) {
         let line = |seed: u32, tool: ToolKind, prm: &ToolParams| {
             let mut s = stroke_new(tool, prm, seed);
             stroke_mark_tip(&mut s);

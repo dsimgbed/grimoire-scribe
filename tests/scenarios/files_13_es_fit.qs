@@ -21,7 +21,7 @@ tap library files.item.Templates
 wait 300
 tap library files.item.Grid.png
 wait 300
-expect files.card.rows is Usar como foto|Renombrar|Borrar|Cancelar
+expect files.card.rows is Usar como foto|Renombrar|Borrar|Seleccionar|Cancelar
 shot 02-card
 tap library files.card.rename
 wait 300
@@ -98,7 +98,7 @@ waitfor files.sub.3 has 2 KB,
 shot 09-trash
 tap library files.row.1
 wait 300
-expect files.card.rows is Restaurar|Cancelar
+expect files.card.rows is Restaurar|Seleccionar|Cancelar
 shot 10-trash-card
 tap library files.card.restore
 wait 300
@@ -120,7 +120,7 @@ wait 300
 tap library files.item.Lines.png
 wait 300
 expect files.card is picture
-expect files.card.rows is Usar como foto|Renombrar|Borrar|Cancelar
+expect files.card.rows is Usar como foto|Renombrar|Borrar|Seleccionar|Cancelar
 shot 13-card-sideways
 tap library files.card.trash
 wait 500
@@ -146,7 +146,7 @@ wait 300
 tap library files.item.beach.jpg
 wait 300
 expect files.card is picture
-expect files.card.rows is Usar como plantilla|Renombrar|Borrar|Cancelar
+expect files.card.rows is Usar como plantilla|Renombrar|Borrar|Seleccionar|Cancelar
 shot 15-photo-card-sideways
 tap library files.card.cancel
 wait 200

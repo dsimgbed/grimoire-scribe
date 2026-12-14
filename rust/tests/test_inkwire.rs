@@ -30,7 +30,7 @@ fn pen_stroke_follows_the_settings() {
     check!(pen_stroke(&s, true, false).act == PenAct::Whole);
     p = pen_stroke(&s, false, true);
     check!(p.act == PenAct::Ink && p.tool == TOOL_HIGHLIGHTER);
-    for mode in 0..2 {
+    for mode in 0..3 {
         for white in 0..2 {
             for side in 0..4 {
                 for cur in 0..TOOL_COUNT as i32 {
@@ -39,7 +39,12 @@ fn pen_stroke_follows_the_settings() {
                     s.side_button = side;
                     s.current_tool = ToolKind(cur);
                     s.draw_tool = TOOL_CHARCOAL;
-                    let eraser = if mode != 0 { PenAct::Precise } else { PenAct::Whole };
+                    // (2, Area, since 2.4: the loop, no stroke)
+                    let eraser = match mode {
+                        1 => PenAct::Precise,
+                        2 => PenAct::Area,
+                        _ => PenAct::Whole,
+                    };
                     let pen = if ToolKind(cur) == TOOL_ERASER { TOOL_CHARCOAL } else { ToolKind(cur) };
                     // The eraser end erases, whatever else.
                     for b in 0..2 {
@@ -141,8 +146,9 @@ fn eraser_size_follows_the_zoom() {
     }
 }
 
-// The new keys and side_button's fourth value go through settings.ini as they are; a value past
-// what this version has is used as the nearest one and written back as it was.
+// The new keys and side_button's fourth value go through settings.ini as they are, and eraser_mode's
+// third (2, Area, 2.4); a value past what this version has is used as the nearest one and written back
+// as it was.
 fn settings_round_trip() {
     let path = cformat!("%s/settings.ini", &store_root());
     let mut s = Settings::default();
@@ -154,12 +160,16 @@ fn settings_round_trip() {
     check!(settings_save(&s) == 0);
     let mut b = Settings::default();
     check!(settings_load(&mut b) == 0 && b.eraser_mode == 1 && b.white && b.side_button == 3);
-    let newer = "eraser_mode=2\nwhite=2\nside_button=5\n";
+    s.eraser_mode = 2;
+    check!(settings_save(&s) == 0);
+    check!(settings_load(&mut b) == 0 && b.eraser_mode == 2);
+    check!(settings_save(&b) == 0 && settings_load(&mut b) == 0 && b.eraser_mode == 2);
+    let newer = "eraser_mode=3\nwhite=2\nside_button=5\n";
     check!(write_file_atomic(&path, newer.as_bytes()) == 0);
-    check!(settings_load(&mut b) == 0 && b.eraser_mode == 1 && b.white && b.side_button == 3);
+    check!(settings_load(&mut b) == 0 && b.eraser_mode == 2 && b.white && b.side_button == 3);
     check!(settings_save(&b) == 0);
     let t = read_file(&path).map(|t| String::from_utf8_lossy(&t).into_owned());
-    check!(t.as_deref().is_some_and(|t| t.contains("\neraser_mode=2\n") && t.contains("\nwhite=2\n") && t.contains("\nside_button=5\n")));
+    check!(t.as_deref().is_some_and(|t| t.contains("\neraser_mode=3\n") && t.contains("\nwhite=2\n") && t.contains("\nside_button=5\n")));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -485,20 +495,22 @@ fn compaction_leaves_what_it_cannot_write() {
     check!(store_delete(nb.id.as_str()) == 0);
 }
 
-// A tip variant this version knows (the vertical highlighter's, ext[2] = 1) is no newer data: such
-// a page is compacted like any other, and its strokes keep their tip. A variant it does not know
-// (2 on the highlighter) leaves the page as it is.
+// A tip variant this version knows (the vertical highlighter's, ext[2] = 1, and since 2.4 the flat one, 2) is no
+// newer data: such a page is compacted like any other, and its strokes keep their tip. A variant it does not know
+// (4 on the highlighter: 3 is the Shader's since 2.4, issue #400, which reads as a Shader stroke) leaves the page as it
+// is.
 fn known_tips_are_compacted() {
-    for unknown in 0..2 {
+    // (the tip new highlighter strokes record; a variant this version does not know, 4; and the edge laid flat that a
+    // turned lasso selection gives, 2.4, issue #375, which it knows)
+    for (case, tip) in [TIP_HIGHLIGHTER_VERTICAL, TIP_HIGHLIGHTER_SHADER + 1, TIP_HIGHLIGHTER_HORIZONTAL].into_iter().enumerate() {
+        let unknown = (case == 1) as i32;
         let mut nb = NotebookInfo::default();
         check!(store_create("Tips", "", PAPER_MEDIUM, &mut nb) == 0);
         let mut p = erased_page(PAPER_MEDIUM);
         let mut hl = line(TOOL_HIGHLIGHTER, 300.0, 1900.0, 1400.0, 1920.0, 0.8, 19);
         stroke_mark_tip(&mut hl);
         check!(stroke_tip(&hl) == TIP_HIGHLIGHTER_VERTICAL);
-        if unknown != 0 {
-            hl.ext[2] = 2;
-        }
+        hl.ext[2] = tip;
         page_add(&mut p, hl);
         check!(store_save_page(&nb, 0, &p) == 0);
         let path = page_path(&nb, 0);
@@ -514,7 +526,7 @@ fn known_tips_are_compacted() {
         check!(store_read_page(&nb, 0, &mut back) == 0 && back.as_ref().is_some_and(|b| !b.strokes.is_empty()));
         if let Some(b) = &back {
             if let Some(last) = b.strokes.last() {
-                check!(last.tool == TOOL_HIGHLIGHTER && last.ext[2] == (if unknown != 0 { 2 } else { TIP_HIGHLIGHTER_VERTICAL }));
+                check!(last.tool == TOOL_HIGHLIGHTER && last.ext[2] == tip);
             }
         }
         if let Some(b) = back {

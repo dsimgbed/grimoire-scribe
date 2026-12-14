@@ -1,5 +1,7 @@
 # settings: status_mode=1
 # settings: ink_edges=solid
+# settings: gray_ink=smooth
+# (Gray ink at Smooth, 2.4, #418: the highlights in grays, as this scenario reads them)
 # Ink edges at Solid (2.3, #320), a highlighted ballpoint word in a view that is not 1:1. The highlighter goes over
 # the word three times, 2 px apart, which leaves a band darker than mid-gray everywhere (display.dark over its middle
 # is the rect's whole area). Sideways (the page fitted, three quarters of its size) and pinched in, the band stays so:

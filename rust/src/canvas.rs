@@ -355,6 +355,24 @@ pub fn canvas_fill_dither(c: &mut Canvas, r: Rect) {
     }
 }
 
+/// canvas_fill_dither as an overlay that only darkens: the checker's black squares over r, its white ones leaving
+/// what is there, so ink under it stays ink (Symmetry's guide, issue #401). Only 0 is written: a 1-bit refresh shows
+/// it as it is, and a grayscale one takes it off clean. Clipped like canvas_fill.
+pub fn canvas_darken_dither(c: &mut Canvas, r: Rect) {
+    let b = rect_intersect(rect_intersect(r, c.clip), Rect { x: 0, y: 0, w: c.w, h: c.h });
+    if rect_is_empty(b) {
+        return;
+    }
+    for y in b.y..b.y + b.h {
+        let row = (y * c.stride) as usize;
+        for x in b.x..b.x + b.w {
+            if (x.div_euclid(DITHER_CELL) + y.div_euclid(DITHER_CELL)) & 1 == 0 {
+                c.px[row + x as usize] = 0;
+            }
+        }
+    }
+}
+
 /// A rectangle outlined by a dithered band (canvas_fill_dither) `thick` px wide inside r, continuous and
 /// with square corners, over a white halo of `halo` px on both sides of every edge so it reads over ink
 /// and rules alike: the link areas' outline (2.0.0-rc.12; it was canvas_dash_rect's fine dots). Only 0
@@ -1034,6 +1052,211 @@ pub fn tile_mask_run(m: &TileMask, y: i32, x0: i32, x1: i32) -> Option<(i32, i32
     Some((from, x1.min(tx * MASK_TILE)))
 }
 
+/// The block a live brush's solid shadow keeps (brush.rs SolidShadow; its SHADOW_TILE): at a stroke's first touch of a
+/// block the brush copies the whole block from its canvas, aligned to the page and whatever its clip or mask, and from
+/// then on works out a solid stroke's deposit, the Shader's wash and the solid erase against that copy. So a canvas filled
+/// lazily under a live brush must be valid in whole blocks of SHADOW_TILE px before the stroke first reaches them: a
+/// MASK_TILE filled later inside a block already copied leaves the copy holding what was there before
+/// (tile_mask_round_blocks gives the blocks a mask meets). It must equal brush.rs's own constant.
+pub const SHADOW_TILE: i32 = 64;
+
+// The marked tiles' bounds worked out again from the tiles, and the sums sealed: after the tiles change all at once.
+fn tile_mask_refresh(m: &mut TileMask) {
+    let (mut x0, mut y0, mut x1, mut y1) = (m.cols, m.rows, -1, -1);
+    for ty in 0..m.rows {
+        let row = &m.on[(ty * m.cols) as usize..][..m.cols as usize];
+        if let (Some(a), Some(b)) = (row.iter().position(|&t| t), row.iter().rposition(|&t| t)) {
+            (x0, x1) = (x0.min(a as i32), x1.max(b as i32));
+            (y0, y1) = (y0.min(ty), ty);
+        }
+    }
+    m.bounds = if x1 < 0 {
+        RECT_EMPTY
+    } else {
+        let t = Rect { x: x0 * MASK_TILE, y: y0 * MASK_TILE, w: (x1 - x0 + 1) * MASK_TILE, h: (y1 - y0 + 1) * MASK_TILE };
+        rect_intersect(t, Rect { x: 0, y: 0, w: m.w, h: m.h })
+    };
+    tile_mask_seal(m);
+}
+
+// dst's tiles each set from its own and src's by f, then sealed. Masks of two sizes: false, dst as it was.
+fn tile_mask_combine(dst: &mut TileMask, src: &TileMask, f: impl Fn(bool, bool) -> bool) -> bool {
+    if (dst.w, dst.h) != (src.w, src.h) {
+        return false;
+    }
+    for (d, &s) in dst.on.iter_mut().zip(&src.on) {
+        *d = f(*d, s);
+    }
+    tile_mask_refresh(dst);
+    true
+}
+/// Marks in dst every tile src marks too (dst or src), sealed. False, and dst as it was, for masks of two sizes.
+pub fn tile_mask_or(dst: &mut TileMask, src: &TileMask) -> bool {
+    tile_mask_combine(dst, src, |d, s| d | s)
+}
+/// Keeps in dst only the tiles src marks too (dst and src), sealed. False, and dst as it was, for masks of two sizes.
+pub fn tile_mask_and(dst: &mut TileMask, src: &TileMask) -> bool {
+    tile_mask_combine(dst, src, |d, s| d & s)
+}
+/// Takes out of dst the tiles src marks (dst and not src), sealed. False, and dst as it was, for masks of two sizes.
+pub fn tile_mask_andnot(dst: &mut TileMask, src: &TileMask) -> bool {
+    tile_mask_combine(dst, src, |d, s| d & !s)
+}
+/// Whether any tile is marked.
+pub fn tile_mask_any(m: &TileMask) -> bool {
+    !rect_is_empty(m.bounds)
+}
+/// No tile marked, sealed.
+pub fn tile_mask_clear(m: &mut TileMask) {
+    m.on.fill(false);
+    m.bounds = RECT_EMPTY;
+    tile_mask_seal(m);
+}
+/// Marks every tile of each SHADOW_TILE block (aligned to the canvas's top left, as the page's) that has a marked tile,
+/// sealed: what a canvas filled lazily under a live brush must hold valid (SHADOW_TILE).
+pub fn tile_mask_round_blocks(m: &mut TileMask) {
+    let k = (SHADOW_TILE / MASK_TILE) as usize;
+    let (cols, rows) = (m.cols as usize, m.rows as usize);
+    for by in (0..rows).step_by(k) {
+        for bx in (0..cols).step_by(k) {
+            let (ys, xs) = (by..(by + k).min(rows), bx..(bx + k).min(cols));
+            if ys.clone().any(|ty| m.on[ty * cols..][xs.clone()].iter().any(|&t| t)) {
+                for ty in ys {
+                    m.on[ty * cols..][xs.clone()].fill(true);
+                }
+            }
+        }
+    }
+    tile_mask_refresh(m);
+}
+
+/// The pixels of r (on the canvas) in m's marked tiles, as rects that do not overlap: row band by row band of tiles, each
+/// band's runs of marked tiles left to right (tile_mask_run). What a masked drawing draws, and a masked copy copies.
+pub fn tile_mask_runs(m: &TileMask, r: Rect) -> TileRuns<'_> {
+    let r = rect_intersect(r, rect_intersect(m.bounds, Rect { x: 0, y: 0, w: m.w, h: m.h }));
+    TileRuns { m, r, y: r.y, x: r.x }
+}
+/// tile_mask_runs' rects, one at a time.
+pub struct TileRuns<'m> {
+    m: &'m TileMask,
+    r: Rect,
+    /// the band's top, and where in it the next run is looked for
+    y: i32,
+    x: i32,
+}
+impl Iterator for TileRuns<'_> {
+    type Item = Rect;
+    fn next(&mut self) -> Option<Rect> {
+        while !rect_is_empty(self.r) && self.y < self.r.y + self.r.h {
+            let h = ((self.y / MASK_TILE + 1) * MASK_TILE).min(self.r.y + self.r.h) - self.y;
+            if let Some((a, b)) = tile_mask_run(self.m, self.y, self.x, self.r.x + self.r.w) {
+                self.x = b;
+                return Some(Rect { x: a, y: self.y, w: b - a, h });
+            }
+            self.y += h;
+            self.x = self.r.x;
+        }
+        None
+    }
+}
+
+/// Copies onto dst the pixels of src in the tiles mask marks (dst, src and the mask of one size; within dst's clip):
+/// the syncs of canvases drawn in tiles.
+pub fn canvas_copy_tiles(dst: &mut Canvas, src: &Canvas, mask: &TileMask) {
+    if (dst.w, dst.h) != (src.w, src.h) || (mask.w, mask.h) != (src.w, src.h) {
+        return;
+    }
+    for q in tile_mask_runs(mask, dst.clip) {
+        canvas_blit(dst, src, q, q.x, q.y);
+    }
+}
+
+/// A canvas's pixels kept by tile (MASK_TILE px, as TileMask's), each tile only once something is put in it: a copy of
+/// the parts of a page that are needed, without a canvas of its whole size.
+#[derive(Clone, Debug, Default)]
+pub struct TileStore {
+    /// the canvas's size
+    pub w: i32,
+    pub h: i32,
+    cols: i32,
+    /// per tile, row after row: its MASK_TILE x MASK_TILE pixels, or None
+    tiles: Vec<Option<Box<[u8]>>>,
+    /// the tiles held
+    held: usize,
+}
+/// A store of no tiles for a w x h canvas, or None when the memory is not there.
+pub fn tile_store_new(w: i32, h: i32) -> Option<TileStore> {
+    let (cols, rows) = ((w.max(0) + MASK_TILE - 1) / MASK_TILE, (h.max(0) + MASK_TILE - 1) / MASK_TILE);
+    let mut tiles = Vec::new();
+    tiles.try_reserve_exact(cols as usize * rows as usize).ok()?;
+    tiles.resize(cols as usize * rows as usize, None);
+    Some(TileStore { w, h, cols, tiles, held: 0 })
+}
+/// Copies src's pixels over r (src of the store's size) into the store, taking the tiles r meets that it does not hold
+/// yet (their pixels outside r 255 until put). False when the memory for a tile is not there: then the tiles taken so
+/// far hold what was put.
+pub fn tile_store_put(st: &mut TileStore, src: &Canvas, r: Rect) -> bool {
+    let r = rect_intersect(r, Rect { x: 0, y: 0, w: st.w.min(src.w), h: st.h.min(src.h) });
+    if rect_is_empty(r) {
+        return true;
+    }
+    let t = MASK_TILE as usize;
+    for ty in r.y / MASK_TILE..=(r.y + r.h - 1) / MASK_TILE {
+        for tx in r.x / MASK_TILE..=(r.x + r.w - 1) / MASK_TILE {
+            let slot = &mut st.tiles[(ty * st.cols + tx) as usize];
+            if slot.is_none() {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(t * t).is_err() {
+                    return false;
+                }
+                v.resize(t * t, 255u8);
+                *slot = Some(v.into_boxed_slice());
+                st.held += 1;
+            }
+            let Some(tile) = slot.as_deref_mut() else { continue };
+            let q = rect_intersect(r, Rect { x: tx * MASK_TILE, y: ty * MASK_TILE, w: MASK_TILE, h: MASK_TILE });
+            for y in q.y..q.y + q.h {
+                let from = (y * src.stride + q.x) as usize;
+                let to = (y - ty * MASK_TILE) as usize * t + (q.x - tx * MASK_TILE) as usize;
+                tile[to..to + q.w as usize].copy_from_slice(&src.px[from..from + q.w as usize]);
+            }
+        }
+    }
+    true
+}
+/// Copies onto dst (a canvas of the store's size, within its clip) the pixels of r in the tiles the store holds.
+pub fn tile_store_get(st: &TileStore, dst: &mut Canvas, r: Rect) {
+    let r = rect_intersect(rect_intersect(r, dst.clip), Rect { x: 0, y: 0, w: st.w.min(dst.w), h: st.h.min(dst.h) });
+    if rect_is_empty(r) {
+        return;
+    }
+    let t = MASK_TILE as usize;
+    for ty in r.y / MASK_TILE..=(r.y + r.h - 1) / MASK_TILE {
+        for tx in r.x / MASK_TILE..=(r.x + r.w - 1) / MASK_TILE {
+            let Some(tile) = st.tiles[(ty * st.cols + tx) as usize].as_deref() else { continue };
+            let q = rect_intersect(r, Rect { x: tx * MASK_TILE, y: ty * MASK_TILE, w: MASK_TILE, h: MASK_TILE });
+            for y in q.y..q.y + q.h {
+                let to = (y * dst.stride + q.x) as usize;
+                let from = (y - ty * MASK_TILE) as usize * t + (q.x - tx * MASK_TILE) as usize;
+                dst.px[to..to + q.w as usize].copy_from_slice(&tile[from..from + q.w as usize]);
+            }
+        }
+    }
+}
+/// Whether the store holds the tile of pixel (x, y).
+pub fn tile_store_holds(st: &TileStore, x: i32, y: i32) -> bool {
+    x >= 0 && y >= 0 && x < st.w && y < st.h && st.tiles[(y / MASK_TILE * st.cols + x / MASK_TILE) as usize].is_some()
+}
+/// The bytes of the tiles the store holds.
+pub fn tile_store_bytes(st: &TileStore) -> usize {
+    st.held * (MASK_TILE * MASK_TILE) as usize
+}
+/// Lets every tile go.
+pub fn tile_store_clear(st: &mut TileStore) {
+    st.tiles.fill(None);
+    st.held = 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,6 +1460,20 @@ mod tests {
         canvas_dither_poly(&mut b, &pts[1..], 4, 0);
         assert!(a.px == b.px);
         assert!(a.px.iter().all(|&v| v == 0 || v == 255));
+    }
+
+    #[test]
+    fn the_darkening_dither_keeps_ink_and_blackens_only_the_checkers_black_squares() {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 8, 4), 0);
+        canvas_fill(&mut c, Rect { x: 0, y: 0, w: 8, h: 4 }, 255);
+        canvas_fill(&mut c, Rect { x: 2, y: 0, w: 2, h: 2 }, 0); // ink where the checker is white
+        canvas_fill(&mut c, Rect { x: 4, y: 0, w: 2, h: 2 }, 120); // gray where it is black
+        canvas_set_clip(&mut c, Rect { x: 0, y: 0, w: 7, h: 4 });
+        canvas_darken_dither(&mut c, Rect { x: -3, y: 0, w: 20, h: 4 });
+        let row = |y: usize| c.px[y * 8..y * 8 + 8].to_vec();
+        assert_eq!(row(0), [0, 0, 0, 0, 0, 0, 255, 255]); // (the last column is outside the clip)
+        assert_eq!(row(2), [255, 255, 0, 0, 255, 255, 0, 255]);
     }
 
     #[test]

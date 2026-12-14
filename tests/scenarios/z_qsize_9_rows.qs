@@ -68,11 +68,11 @@ expect screen is editor
 expect editor.tool is pencil
 key 313 0 1
 wait 100
-expect settings.pencil.size_max_mm is 0.5000
-expect toast is Size: 0.5 mm
+expect settings.pencil.size_max_mm is 0.4500
+expect toast is Size: 2B
 key 312 0 1
 wait 100
 key 312 0 1
 wait 100
-expect settings.pencil.size_max_mm is 0.2500
-expect toast is Size: 0.25 mm
+expect settings.pencil.size_max_mm is 0.2800
+expect toast is Size: 2H

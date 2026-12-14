@@ -87,7 +87,7 @@ waitbg
 wait 300
 expect library.items is 3
 expect library.card.3.name is Scans
-expect storage.names.documents/Scans is notes.txt|page-1.png|page-10.png|page-2.jpg
+expect storage.names.documents/Scans is notes.bin|page-1.png|page-10.png|page-2.jpg
 expect storage.names.documents is Books|Planner.pdf|Scans|notes.txt
 tap library add
 tap library add.new-notebook

@@ -15,7 +15,7 @@ wait 500
 tap library files.item.2027_Planner.pdf
 wait 300
 expect files.card is pdf
-expect files.card.rows has Rename|Delete|Cancel
+expect files.card.rows has Rename|Delete|Select|Cancel
 tap library files.card.rename
 wait 200
 expect toast is Importing now.

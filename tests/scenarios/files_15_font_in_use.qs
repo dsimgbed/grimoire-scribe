@@ -28,7 +28,7 @@ tap library files.item.GrimoireTest-Regular.ttf
 wait 300
 expect files.card is font
 expect files.card.details has Font, Grimoire Test,
-expect files.card.rows is Rename|Delete|Cancel
+expect files.card.rows is Rename|Delete|Select|Cancel
 tap library files.card.trash
 wait 300
 expect toast is Font in use.

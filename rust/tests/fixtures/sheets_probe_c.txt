@@ -5,14 +5,14 @@ grid 2 cols 6 rows 3 tw 248 th 330 cell 430
 grid 3 cols 6 rows 3 tw 249 th 332 cell 432
 grid 4 cols 6 rows 3 tw 192 th 256 cell 356
 grid 5 cols 6 rows 3 tw 196 th 261 cell 361
-labels en gothic b4e5645e74cbbbb6
-labels en classic 99ba15b8bddf3ec4
-labels es gothic 4a76e4caaa2f9d40
-labels es classic e24c326679a45f8b
-labels ja gothic 360768ee67c998aa
-labels ja classic 5384fdc5d29e2384
-labels pl gothic 01c0395c4c17b495
-labels pl classic 81b23712cf26f6de
+labels en gothic 966b3d51149ed8ae
+labels en classic c3f74e0d5be23c6c
+labels es gothic d62c0ae24e62ed50
+labels es classic c14a4b43f7441793
+labels ja gothic f23d623ee9059ece
+labels ja classic 189f2d1dd6b8b194
+labels pl gothic 5a6db753be1468cd
+labels pl classic 2bb940f6e6c94b56
 == music
 music pg L0 rect 60 217 1740 1827 systems 5 hash fdb27b1c8f8fb58a
 music pg L1 rect 60 217 1740 1827 systems 2 hash abc74dcb6e69db4b

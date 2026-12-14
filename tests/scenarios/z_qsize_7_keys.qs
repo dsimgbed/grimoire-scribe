@@ -24,17 +24,18 @@ expect settings.pencil.size_max_mm is 0.3500
 # Shift+]: the next chip up, said in a toast; no history step
 key 27 2
 wait 100
-expect settings.pencil.size_max_mm is 0.5000
-expect settings.pencil.size_min_mm is 0.1900
-expect toast is Size: 0.5 mm
+expect settings.pencil.size_max_mm is 0.4500
+expect settings.pencil.size_min_mm is 0.1600
+expect settings.pencil.opacity_min is 0.9200
+expect toast is Size: 2B
 expect editor.undo_kind is
 key 27 2
 wait 100
-expect toast is Size: 0.7 mm
+expect toast is Size: 4B
 key 27 2
 wait 100
-expect settings.pencil.size_max_mm is 1.0000
-expect toast is Size: 1 mm
+expect settings.pencil.size_max_mm is 0.7000
+expect toast is Size: 6B
 # Pressed again and again at the largest: the size stays, the toast still says it
 key 27 2
 wait 50
@@ -42,8 +43,8 @@ key 27 2
 wait 50
 key 27 2
 wait 100
-expect settings.pencil.size_max_mm is 1.0000
-expect toast is Size: 1 mm
+expect settings.pencil.size_max_mm is 0.7000
+expect toast is Size: 6B
 # Shift+[ down to the smallest and past it
 key 26 2
 wait 50
@@ -57,8 +58,8 @@ key 26 2
 wait 50
 key 26 2
 wait 100
-expect settings.pencil.size_max_mm is 0.2500
-expect toast is Size: 0.25 mm
+expect settings.pencil.size_max_mm is 0.2800
+expect toast is Size: 2H
 # The toast goes after its 1.2 s
 wait 1500
 expect toast is
@@ -93,7 +94,7 @@ wait 100
 key 26 2
 wait 100
 expect toast is
-expect settings.pencil.size_max_mm is 0.2500
+expect settings.pencil.size_max_mm is 0.2800
 expect settings.eraser.size_max_mm is 12.0000
 key 1 0
 wait 100
@@ -101,4 +102,4 @@ expect editor.select is off
 key 27 2
 wait 100
 expect settings.pencil.size_max_mm is 0.3500
-expect toast is Size: 0.35 mm
+expect toast is Size: HB

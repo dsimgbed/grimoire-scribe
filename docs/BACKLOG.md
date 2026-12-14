@@ -4,6 +4,332 @@ Work that was decided, deferred or found but not done yet. Keep this current: wh
 move it to "Done" with the version; when something is deferred, add it here with who decided and
 why. Newest decisions first within each section.
 
+## Gray ink (2.4, issue #418): what waits, and what is for the owner
+
+Built on branch 418-dots: Settings > Pen > Gray ink, Dots (the default) or Smooth; with Dots every stroke Ink edges
+does not draw Solid is page-fixed black dots with no second pass, but ink feel's (the wet Ink pen, the Spray) and
+pixel art's cells (the owner's rulings of 2026-12-07; docs/DESIGN.md, Brush model, Gray ink). Waiting:
+
+- **Strokes over strokes**: decided by the owner on 2026-12-07 ("let overlaps build up darker") and built in round 4
+  of the 2.4 merge: each stroke has its dots on one of seven screens (brush.rs `dots_screen`, from its seed), so
+  strokes of a gray crossing build up as Smooth's do. One pair of strokes in seven shares a screen and
+  crosses as before. For the owner's eye on a Scribe: the six screens besides the first are a little less even than
+  it (a dot touches another now and then).
+- **Not tried on a Scribe**: the dot density of light washes and highlights, and how Dots reads over handwriting at
+  100% and zoomed out (the `solid_edges` pass keeps a dot's page pixel black at a zoom out), are for the owner's eye.
+- **Pixel art's cells** (#406) are left out by the gate's ballpoint tip 1 here; at the merge with 406-pixel-editor its
+  `brush_cells` and this test meet in `brush_ink_solid` and test_ink_edges (keep one check).
+- **What's new**: docs/whatsnew/2.4.0.md has the Gray ink note alone, a draft for the release's list.
+- **Polish and Japanese**: the six new texts wait for their translator.
+
+## The Shader (2.4, issue #400): what waits, and what is for the owner
+
+Built: the Shader, the highlighter's second tip on the screens (the owner, 2026-12-07: "shader as a highlighter
+tip"; the highlighter's sizes card, its second row; settings.ini `highlighter_tip`), a tool of its own in memory
+(TOOL_SHADER, 12; the highlighter's tip variant 3 in page files), its wash (brush.rs `stamp_wash`: a multiply of what
+was there before the stroke, dithered onto the panel's grays, the darker of the two kept, so a stroke never darkens
+itself), its own five quick sizes and Pen feel (shown on the Highlighter's tab) and `tool:shader` (docs/DESIGN.md,
+Brush model and Quick sizes; docs/FORMAT.md, Tip variants). The tool picker is nine pens in three rows again.
+Waiting:
+
+- **White ink with the Shader** draws the highlighter's white (its texture and its vertical edge), as the Spray's
+  draws the marker's: an erase stroke names its texture by a page tool id. A soft round white wash would need the
+  highlighter's variant 3 on erase strokes as well, and older versions would draw those with the highlighter's
+  edge. Kept as the highlighter's for now (the integrator, 2026-12-07): owner to confirm.
+- **No row in Buttons for `tool:shader`** (deferred, the integrator, 2026-12-07): the Tools group has twelve rows,
+  GROUP_ROWS_MAX, the most that keep each row 10 mm tall sideways on the Scribe's screen. `tool:shader` is bound by
+  name in shortcuts.ini, as `quick-size` is; `tool:highlighter` and key 9 pick the highlighter with its tip in use.
+- **The highlighter's flat edge** (open, 2026-12-07): the highlighter's horizontal tip (variant 2) comes only from a
+  lasso turn (#375); its card offers the edge it draws new strokes with and the Shader. A third chip for the flat
+  edge would be small (HIGHLIGHTER_TIPS, the card's row); for the owner.
+- **Live view** (the browser) draws a Shader stroke's live ink with the highlighter's look while it is drawn (it knows
+  the page files' tools, editor.rs `editor_live_style`); the page it settles to is the wash. A wash of its own there
+  waits.
+- **Not tried on a Scribe**: the wash's dither and its single-pass gray (about 190 light, 174 pressed, of 255) were
+  judged on the simulated 16-gray panel and in renders (tests in brush.rs); how it reads on the panel, and whether
+  the default opacity (0.24 to 0.32) suits shading over handwriting, is for the owner's eye.
+
+## Tools audit (issue #392, the owner, 2026-12-06): open
+
+The owner asked for an audit of the tools as a feature: which overlap, and what other e-ink drawing and note apps
+offer that Grimoire lacks. The survey is done (several note and drawing apps on e-ink readers and tablets);
+decisions are the owner's. Found:
+
+- **Overlap:** Pencil, Mechanical pencil and Charcoal reach most of each other through Pen feel; Ink pen and
+  Ballpoint are both pressure-led round tips. With the Fineliner retired there is no selectable even-width pen,
+  the most common pen elsewhere. Marker, Highlighter and Spray do not overlap.
+- **Missing, most common first:** layers; saved pens (#397); a translucent shader or wash; lasso restyle (#398);
+  an Area mode for the eraser (#399); filled shapes and a fill bucket; speed response; symmetry; smudge; eraser
+  presets; paper types that change a brush's feel. Already in, though the survey listed them: Smart shapes (lines,
+  polygons, ellipses, arrows, polylines, arcs, angle and grid snap), lasso resize (#37) and turns (#375), the
+  exact-area lasso, Clear page, the side button and the eraser end.
+- **Waiting for the owner:** layers, fill and smudge (each changes the page format), and the overlap questions
+  (an even-width pen in the picker again; merging the pencil variants).
+- **Ahead:** five spray patterns, the pooling marker, tilt-led calligraphy, and the pressure and tilt curves.
+
+## Pencil grades (2.4, issue #393): done on its branch, waits for the device
+
+The Pencil's chips are grades (2H, HB, 2B, 4B, 6B; DESIGN.md, "Quick sizes"). The grade table's values are first
+picks, the owner's to tune on the Scribe and the Manta; the mechanical pencil keeps lead widths. Not decided: more
+grades (4H, 8B) past the card's five chips.
+
+## Saved pens (2.4, issue #397): what waits, and what is for the owner
+
+Built: Save pen, a tap to pick, a hold for Rename, Delete and Done, Pin mode's pins sharing the toolbar's three
+places, settings.ini's `saved_pen.<n>.<field>` and `panel_saved_pens` lines (docs/DESIGN.md, "Saved pens").
+Decided by lane #397, the owner to confirm:
+
+- **A pick writes into the tool's own pen feel** (the issue's simple write), so there is no Save over: a saved pen
+  tuned on in Pen feel is saved again as a new pen (and the old one deleted). Save over in the hold's header
+  (Rename, Delete, Save over, Done) is the obvious addition if it is missed.
+- **Delete asks nothing.** A saved pen is a few numbers and the tool keeps its own settings; a question would make
+  the hold's three buttons four steps. There is no undo of a delete.
+- **The cap is 12**, three rows of the picker. More would need the picker to scroll or a sheet of its own.
+- **The picker on a short screen** (found merging the 2.4 lanes, 2026-12-07; the owner chose a section that scrolls
+  the same day). Built in round 3 of the merge: on a screen too short for every row the section shows the whole rows
+  that fit and scrolls by a drag over them (docs/DESIGN.md, Saved pens). With #400's pens three rows of three again
+  the picker is 998 px tall with no saved pen and 1,376 with twelve, so the 1404x1872 screen shows every row sideways
+  too (1,384 px inside its margins): the scrolling shows on shorter screens (z_saved_pens_4_scroll_short, 1264x1680
+  sideways: one row of three).
+- **The tip**: a saved Spray's pattern (its `tip`) is applied at the pick, and a saved Shader picks the Shader as the
+  Highlighter's tip (the integrator, 2026-12-07, round 3); for the other tools it is recorded only, as this build has
+  no other per-tool tip choice. A later tip choice would read the saved `tip` and apply it at the pick.
+- **Next and previous tool go by the tools alone**: the pinned saved pens are not among the pens they step
+  through (`panel_step`), nor the picker's own next and previous. Stepping through them would have to pick a
+  saved pen (write its pen feel) on every step.
+- **No quick sizes on a pinned saved pen**: a hold on its button does nothing. Its card would write the tool's
+  width, which unlights the saved pen at once.
+- **No action or key for a saved pen** (Settings > Shortcuts, gestures): a `saved-pen-N` action would need a
+  stable way to name a pen across renames; the number is that, but nothing shows it.
+- **One lit button**: while a pinned saved pen is the pen in use, the tool button and a pinned tool of the same
+  tool draw plain, and the tool button's first tap picks its own pen (which for the same tool is already in use,
+  so it opens the picker). Lighting both was the other choice.
+- **Spanish, Japanese and Polish** for the new texts (Saved pens, Save pen, the two keyboard titles, the two
+  toasts; Rename, Delete and Done are translated already): in English until they are translated.
+- **Not run on a Scribe**: the hold on a cell, the keyboard over the picker, and the toolbar button's name at
+  its small size.
+## Pixel art (2.4, issue #406): what waits
+
+Built (lane 1): cell strokes (the ballpoint's tip variant 1, docs/FORMAT.md, Cell strokes) on one grid of the page,
+the pixel editor as a sheet over the whole screen (16, 32, 64 and Custom 8 to 128 each way; the 16 grays and white;
+pencil, eraser, fill, picker; Undo and Redo of 100 gestures; Clear; crop or pad around the centre with a question),
+Save sticker ("Pixel art N") and Place (fitted, selected, one undo step; refused on a read-only page), New pixel art in
+the Stickers sheet's header and the action `pixel` (docs/DESIGN.md, Pixel art). The owner's rulings of 2026-12-07 are
+built as given, and so are the owner's answers to lane 1's questions the same day: gray cells are opaque (a white base
+under every painted run), white cells are solid white even on lined paper, a sticker's box takes the white cells, a
+finger paints while the pen is away (reversed by the owner on 2.4.0-beta.1, #431: only the pen paints, "palm
+rejection or just off for hand inputs"), the piece is kept between openings, Place and Save sticker fit 80% of the view,
+a resize steps in whole cells (mixed sizes refused), and Apply pen changes the gray alone. Waiting (lane 2):
+
+- **Line and rectangle** tools in the editor.
+- **Mirror** drawing (left and right, top and bottom).
+- **Edit pixels** on a placed piece: a selection of cell strokes of one size back into the editor.
+- **A pixel grid paper**: the page's cell grid shown as a paper, so a piece's place can be seen before Place.
+- **A package capability**: pixel art in packages (a palette, a starter piece, a catalog kind).
+- **The drag preview**: a drag shows the piece where the pen has it, by whole pixels; at the lift it is drawn on the
+  page's grid, so it can land up to a cell away from the preview. Snapping the preview to cells would show the
+  landing.
+- **Across restarts**: the piece in the editor lasts while Grimoire runs (a restart starts an empty grid).
+- **The share studio's layers** (to check): the studio recolours paper and ink apart (`?layer=ink` on white, the paper
+  put back under it), so the paper's lines may show through white cells there, as through any white ink.
+- **At the merge**: `pixel` is action 111, leaving 110 to #401's `symmetry`; the Menus group has 10 Buttons rows now
+  (the cap is 12). K_RENDER_FINGERPRINT was 0x8b30_ce52_91ef_6bb2 on the lane (the sample page is on white paper, so
+  solid white cells did not move it); merged with the other 2.4 lanes it is 0xf4ad_2f70_c60e_168e (round 3 of the
+  integration, recorded with `GRIMOIRE_GOLDEN_PRINT=1`). select.rs and lasso.rs changes sit beside #408's layers: `sel_member` replaces
+  `stroke_is_ink` in the two ids filters after a place, and lasso.rs `stroke_is_content` (ink and white runs)
+  replaces it where the lasso selects (`lasso_enclosed`, `lasso_cut_plan`, lasso_live.rs); `Erasers`,
+  `lasso_carried` and page.rs compaction leave white runs out. stickers.rs: `sticker_shows` (content, markers aside)
+  makes the sticker box and the read's box check. editor.rs: the stroke eraser (`erase_segment`,
+  `touches_visible_ink`, `own_ink_shows`, the new `cover_taken`) takes white runs; a branch that changes the eraser
+  (#399's Area) merges beside it.
+- **Spanish, Japanese and Polish** for the new strings: in English there until they are translated (`make l10n` was
+  not run on this branch).
+
+## Stickers (2.4, issue #403): what waits
+
+Built: Save sticker in the selection's bar (its second row), the sticker library in `grimoire/stickers` (docs/FORMAT.md,
+Stickers), the tool picker's Stickers and its sheet of tiles with previews, a tap placing a sticker centred and
+selected in one undo step, and the sheet as the place the library is kept: its header counts the stickers and has
+Edit, which chooses tiles to rename (on the keyboard) or delete (to Grimoire's trash, asking first for more than one)
+(docs/DESIGN.md, Stickers). The owner's rulings of 2026-12-07: 500 stickers and 4 MiB a sticker (the clipboard's 20,000
+strokes stay, which the 128 x 128 pixel art of #406 fits); the bar's second row at six buttons as built (Classic at
+37.5 px); Files keeps sticker files out of its default list (a collection, not a folder of files: All files shows
+them); a sticker is saved at once as "Sticker N", renamed on the sheet. Waiting:
+
+- **Sticker packs** (the owner's direction, 2026-12-07: "a great community function"; for a later issue): share and
+  install sets of stickers through the Package Store catalog (a package kind of its own, or a widget/app package's
+  assets), import and export over Wi-Fi share.
+- **Built-in stickers**, shipped with Grimoire, beside the owner's.
+- **Ordering, favourites and sections**: the library is newest first by file time; no manual order, pinning,
+  favourites or sections.
+- **A preview cache on disk**: previews are drawn again each time the sheet opens, one a tick (fast for small
+  stickers; a dense one takes longer).
+- **A bindable action** (a shortcut, a gesture or a pen button to open the sheet or save a sticker).
+- **A button in the bar's first row** for Save sticker, or one on the panel.
+- **At the merge**: Owner::Stickers is 25, as #409's Owner::SavedName: whichever merges second renumbers its own (a
+  discriminant given twice does not compile, and owner_name's list grows by one each). P_PICK_STICKERS is 90, clear of
+  #409's 67 to 72 and #401's 80.
+- **Spanish, Japanese and Polish** for the new strings: in English there until they are translated (`make l10n` was
+  not run on this branch).
+
+## The eraser's Area mode (2.4, issue #399): what waits, and what is for the owner
+
+Built: `eraser_mode` 2, Area, on the eraser's sizes card, Pen feel's Eraser row, Settings' eraser list and the
+`eraser-mode` action's cycle; a contact the eraser mode applies to draws a loop with the lasso's live preview, and
+the lift erases what it encloses as the exact-area lasso's Delete does, one undo step (docs/DESIGN.md, "The
+eraser's Area mode"). Waiting:
+
+- **For the owner: what goes with the ink.** Area is the exact-area lasso's Delete, so it takes what that Delete
+  takes: the links whose areas the loop carries (their records go with the step and come back with its undo), and
+  not the erase strokes over the ink taken (they stay, erasing nothing, until compaction leaves them out). Erasing
+  a link along with its ink matches Delete; a loop that should keep the links would need its own rule.
+- **Pen feel's pad tries Area as whole strokes**: a loop on the practice pad would need the lasso's preview and
+  Delete on the pad's own strokes. The row's note says so.
+- **Not run on a Scribe**: the loop's preview refreshes and the lift's one Ui refresh are the lasso's, measured in
+  the headless runner only (tests/scenarios/z_eraser_area_1_loop.qs). A pen-drawn loop on the device, its feel and
+  its refreshes, wait for the device check.
+- **Spanish, Japanese and Polish** for the new texts ("Area" in the card and Pen feel, "Takes away what a loop goes
+  around" in Settings, the pad's note): in English there until they are translated (`make l10n` not run here).
+
+## Symmetry (2.4, issue #401): what waits, and what is for the owner
+
+Built: the four modes (settings.ini `symmetry`, one for every notebook), the `symmetry` action with its toast, the
+tool picker's Symmetry row, the copies drawn at the lift in one undo step, the screen-only guide, Shape the last
+stroke over a stroke and its copies (docs/DESIGN.md, "Symmetry"). Waiting, by the lane (2026-12-07):
+
+- Live copies. The copies go out at the lift, never with the stroke's frames (the reason is in DESIGN.md). Showing
+  them live without slowing the pen would need the copies' frames kept apart from the stroke's (more than one dirty
+  rect between flushes, or a second flush in the pen's batch) and their brushes off the pen's path; measured on the
+  Kindle first (only the headless runner's numbers exist: 23 ms for three copies of a 300-point charcoal stroke).
+- The owner decides: one mode for every notebook (as built) or one a notebook (notebook.ini); the guide's look (a
+  4 px band of the link outlines' 2 px checker, dashes 36 on and 24 off); whether Symmetry wants a toolbar button
+  or pin beside the picker's row; and a mirror about a line other than the page's middle (a movable axis, or the
+  centre of the view when zoomed), which would need the line kept and drawn and is not built.
+- Live view's quick ink (the browser's early frames of a stroke) shows the stroke alone until the copies' tiles
+  arrive with the lift's refreshes; nothing is wrong in the stream, the copies are only later there.
+- The lasso's Select mode and link making draw no copies by design (only ink and white ink are mirrored); a pasted
+  or moved selection is not mirrored either.
+
+## Text notes (2.4, issue #405, Phase 0): what waits, and what is for the owner
+
+Built: the text note screen, a paired keyboard's keys on it with held keys repeating (Alt word keys and Meta line
+keys since 2.4.0-beta.1), undo and redo (`History`, 1 MiB, dropped at close), the on-screen keyboard as a
+line to compose, taps, pen selection and swipes, Files' text rows and New text note in `grimoire/notes`, basic
+markdown as typed, atomic saves, and line-by-line fast refreshes with a settle (docs/DESIGN.md, "Text notes").
+
+- **Owner to confirm: the paired keyboard is read while a note is open even with Settings > Shortcuts off**, the
+  setting given back as the note is left (no shortcut acts meanwhile). Taken so a note can be typed into without
+  turning shortcuts on; the alternative is to type only with Shortcuts on, as every other keyboard of Grimoire's.
+- **Owner to confirm: what the on-screen keyboard's Done does** on a note. Taken: the line goes in at the caret with
+  a line break, and the keyboard stays up, empty, for the next line; Cancel, Esc and the header's button close it,
+  putting in what is still on its line. A relay mode (each key sent to the note as typed) is not built.
+- **Owner to confirm: New text note is Files' header button (a plus)**, the notes made in `grimoire/notes`, named
+  `Note YYYY-MM-DD.md`. The Notes place shows in Files' root once that folder is there.
+- **Files' Show chip** still says "PDFs, pictures, fonts" while text files are listed with them: a new text would
+  need translating, so the words wait for the translators' next round.
+- **Not built (Phase 0's scope)**: italic (no built-in family has an italic face);
+  relay typing from the on-screen keyboard; text boxes on a page; the lasso on text; replace in a note (Find is
+  built, #453); exporting a note; links from a note; renaming a note from its screen (Files' card renames it);
+  a numbered list renumbered as items move; quotes; strikethrough and links styled; setext headings; Find from the
+  screen without a paired keyboard (Ctrl+F opens it).
+- **A note opened from a folder outside Grimoire's** is read only (the storage outside Grimoire's folders stays read
+  only, D26; in documents, since 2.4, Files renames and deletes but never changes what a file holds). Editing the
+  Kindle's own documents would need that rule changed.
+- **Large notes**: a 256 KiB note in one paragraph is laid out whole after each edit in it (the layout is kept per
+  paragraph); not timed on a Scribe. docs/TESTING.md has no device check for text notes yet.
+- **Spanish, Japanese and Polish** for the new texts: in English until they are translated.
+
+## Layers (#408): L0 and S0 built, what waits
+
+Built (L0, branch `408-layers`, dark): the page format and the renderer of user layers (docs/FORMAT.md, "User
+layers"). No editor path makes a layer yet; every page without layers is written and drawn byte for byte as before.
+
+Built (S0, the render API the editor's layers need, from the speed design of 2026-12-07): page_render_span (strokes
+first..end, a mask from any first, the paper past 0, kept pieces, strokes left out, any number of captures, each
+copying only the mask's tiles); rooms by span for every floor; PieceCache (owned, keyed by address and a key that
+tells a reused address apart, cut in slices with tile marks, its span chosen); LayerRun.opacity and the opacity rule
+in FORMAT.md; SHADOW_TILE, the TileMask sets and runs, canvas_copy_tiles and TileStore (canvas.rs); page_stack_into.
+The pointwise contract is a test now (test_layers pointwise_contract): every tool and tip, white ink and the eraser,
+both Ink edges. A tool that reads its neighbours (a smudge, a blur, a fill) breaks tile redraws, pieces, undo patches
+and the editor's layers alike, and fails it.
+
+Owner rulings (2026-12-07):
+
+- **Per page**, not per notebook.
+- **White ink paints, the eraser erases.** The owner: "the erasing should actually be intuitive for both - don't draw
+  white where white wasn't chosen by the user." In a layer the precise eraser is scoped to the layer's floor
+  (ext[1] = g) and reveals the layers below; white ink is written unscoped (ext[1] = 0) at the layer's insertion
+  point and paints the paper over everything below it. The Area and stroke erasers take the layer's scope later.
+- **Hidden layers show in older versions** (no critical chunk).
+- **Exports show the visible layers only**, for now.
+- **16 layers per page** (LAYERS_MAX). The owner: "16 per page - but it has to be fast without sacrificing quality -
+  get this underlying logic of layers really figured out here." So render memory does not grow with the layers
+  (below), and at least 239 of the 255 floors stay for the lasso's groups.
+- **Opacity is wanted**: `layr` keeps an opacity byte (255 = opaque, the only value written). Its rule is fixed in
+  FORMAT.md (17 levels by a screen fixed to the page, a pixel the layer leaves as it was unchanged); drawing it is a
+  later phase.
+
+Owner to confirm (built as the design recommended):
+
+- Hiding and naming a layer stay outside undo (L1).
+- Clear page clears every layer (L1).
+- A layer's name holds at most 48 bytes of UTF-8.
+- A `layr` chunk this version cannot read keeps the page writable, its layers shown and unnamed, and refuses hiding,
+  naming and moving the bottom layer on it; no landing marker is written there.
+- A hidden bottom layer alone takes a landing marker (a one-layer page then has one marker stroke and a chunk).
+- Merging two layers of different visibility: refuse, or give the merged layer one visibility and draw it again (the
+  speed design's question; page_layer_merge_down keeps the pixels only for two layers both shown or both hidden).
+- Undo of a step on another layer: whether it makes that layer the active one (the editor's caches handle both).
+- The opacity rule's reading: the design asked for 17-step levels with the Shader's dither; FORMAT.md quantises the
+  opacity (k sixteenths of the way from floor to layer) rather than the gray, which keeps a pixel between its floor and
+  the layer and leaves it as it was where the layer drew nothing.
+
+Memory and time (rust/tests/test_layers.rs):
+
+- Before L0, render_from reserved a room per floor up front: N layers each erased across a 1860 x 2480 page took N
+  copies of about 4.6 MB (74 MB at 16). Now every copy (the paper's, every floor's, flagged or not) takes turns in
+  rooms by the span it is needed over, from where it is taken to the last stroke that restores toward it, and past two
+  canvases at once the region is drawn in halves. On a 400 x 400 page with an erase across every layer: 157,609 bytes
+  for 1, 2 and 16 layers, and for the 16 merged down into one; a lasso group erasing inside a layer's span adds its own
+  8,109 bytes in both (one after it adds nothing); white ink above the bottom layer needs a second room, 315,218 bytes
+  for 2 layers and for 16; six groups inside one another, each erased across the page, 240,000 (under two canvases,
+  320,000). Every case draws as the renderer of a room per floor does.
+- `layers_bench` (ignored; `cargo test --release --test test_layers -- --ignored --nocapture layers_bench`), on the
+  Mac: a dense page of 2,400 strokes and 66,766 points with erase strokes throughout, best of 9, each page timed in
+  turn with the same strokes unlayered (after S0). 1 layer -0.1%; 4 layers -1.1%; 8 layers -1.4%; 16 layers -1.4%;
+  with one layer hidden, against the same strokes without it: 4 layers -0.9%, 8 layers -0.8%, 16 layers -0.8%. Rooms
+  9.23 MB for 4 to 16 layers against 4.61 MB unlayered (its white ink sits in every layer, so the paper copy lasts to
+  the end). With the white ink past the first sixteenth of the strokes made precise eraser (so none above the bottom
+  layer): 4.61 MB for 1 to 16 layers, and 4 to 16 layers 3.7% to 6.1% faster than unlayered.
+  Not run on a Scribe.
+
+Waiting:
+
+- **The insertion seam**: the editor's add paths (draw_end_stroke, add_placed, the history pushes) put strokes at
+  page_insertion_point, after the wave of #394 and #397 to #401 merges. Then L1: the layers panel, the active layer
+  (session state), add, delete, hide, rename, reorder (page_layers_give_bottom_marker, page_layers_drop_first_marker)
+  and merge down (page_layer_merge_down).
+- **Rename the floor identifiers** in code (stroke_layer, page_layered, layers_in_use, FLOOR_LAYERS) to say floor,
+  after the same wave.
+- **The editor's side (S1 on)**: live ink into the canvas at the insertion point and a masked replay of the shown
+  layers above it, from kept pieces, the active layer's floor captured on the way: page_render_span, its captures and
+  PieceCache are ready; nothing calls them yet. A canvas filled lazily under a live brush must be valid in whole
+  SHADOW_TILE blocks (tile_mask_round_blocks).
+- **SHADOW_TILE twice**: canvas.rs's must equal brush.rs's private one; brush.rs can take canvas.rs's once the brush
+  lanes (#388, #389, #400) merge.
+- **The renderer fingerprint**: L0 recorded 0x81ce_36ca_8b86_5ca9 (0x10fd_e49b_953d_b1cd with the hidden layer
+  drawn); with the other 2.4 lanes merged (the integration branch, 2026-12-07) it is 0xf4ad_2f70_c60e_168e
+  (0x9a43_4840_f2f6_80c5 before #406's cells), to be recorded again if the merges into main draw otherwise.
+- **Drawing opacity** by FORMAT.md's rule (layer_opacity_blend): the layer's floor kept in a room from its marker to
+  the layer's end, the blend at the layer's end over the pixels its strokes reached.
+- **Links in hidden layers**: nav.rs makes a link's box from its ink whatever layer it is in, so a link whose ink is
+  hidden still answers a tap. L1 decides.
+- **The lasso across layers** (one layer or every layer) and its moved ink's layer: L1 decides; today the lasso is
+  unaware of layers.
+- **Compaction of layered pages** waits with compaction of floors (a page with floors is left as it is).
+- **A second `layr` chunk** is carried as it was and not read; no writer makes one.
+- **Device check**: memory and time of a 16-layer page on a Scribe.
+
 ## Files' Empty trash (2.3, issue #330): what waits
 
 Built: the Trash place's Empty trash chip, its question (how many entries and how much space), the background job that
@@ -1199,6 +1525,25 @@ Decided by the lane B3 design (docs/beta2/PIXEL-LASSO.md, 2026-11-03) and its bu
   scoped group flat, as 1.1 to 2.0.0-beta.1 do.
 - **Enclosure tuning on real handwriting**: half the visible spine, 1.5 mm short-stroke rule; tested on
   synthetic strokes only.
+
+## Lasso Apply pen (2.4, issue #398): deferred (decided by its builder, 2026-12-07, owner to confirm)
+
+Built: Apply pen, the first button of a selection's second row (docs/DESIGN.md, Apply pen). Waiting:
+
+- **Restyling in place in the stroke order.** Apply pen is a move by zero, so the restyled ink goes to the end of
+  the page's order with its carried erasing, as a moved word does: it can now cover ink drawn after it, and erasing
+  drawn later over it is copied with it. Keeping each stroke where it was in the order would need an undo step that
+  replaces many strokes at their places (today's replace step holds one shape snap) and a cut's pieces put back
+  where the cut stroke was.
+- **Erasing made for a narrower stroke**: a wider pen shows past the white ink that trimmed the old stroke (that ink
+  was never there to erase). Widening the erasing with the ink would be a guess at what the writer meant.
+- **The colour byte** (ext[0]) is kept: the pen in use has no colour to give. When pens carry a colour, Apply pen
+  should take it too.
+- **Saved pens (issue #397)**: `restyle_pen` takes the pen a stroke drawn now would take (`pen_drawing_tool`, its
+  feel from settings). If saved pens change where a new stroke finds its feel, `restyle_pen` must follow.
+- **A key or Buttons row for Apply pen**: it has no action id; a tap on the bar only.
+- **Not run on a Scribe**: the time Apply pen takes on a dense selection (it costs what a move by zero costs, the
+  old place redrawn and the new ink put down) and the greyed button's look on the panel.
 
 ## In progress
 

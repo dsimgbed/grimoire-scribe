@@ -34,8 +34,8 @@ expect files.drawn is Sub|b.pdf|c.png|a.pdf|d.ttf
 tap library files.show
 waitfor files.sorting is 0
 expect files.show is all
-expect files.order is Sub|e.txt|b.pdf|c.png|a.pdf|d.ttf|f.pdf
-expect files.drawn is Sub|e.txt|b.pdf|c.png|a.pdf|d.ttf|f.pdf
+expect files.order is Sub|e.bin|b.pdf|c.png|a.pdf|d.ttf|f.pdf
+expect files.drawn is Sub|e.bin|b.pdf|c.png|a.pdf|d.ttf|f.pdf
 expect files.kind.2 is other
 expect files.kind.7 is link
 expect files.sub.7 is link, not followed
@@ -43,8 +43,8 @@ shot 02-size-all
 tap library files.sort
 waitfor files.sorting is 0
 expect files.sort is name
-expect files.order is Sub|a.pdf|b.pdf|c.png|d.ttf|e.txt|f.pdf
-expect files.drawn is Sub|a.pdf|b.pdf|c.png|d.ttf|e.txt|f.pdf
+expect files.order is Sub|a.pdf|b.pdf|c.png|d.ttf|e.bin|f.pdf
+expect files.drawn is Sub|a.pdf|b.pdf|c.png|d.ttf|e.bin|f.pdf
 tap library files.item.f.pdf
 wait 200
 expect files.card is

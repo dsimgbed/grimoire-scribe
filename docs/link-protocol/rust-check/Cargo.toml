@@ -1,0 +1,23 @@
+# Checks docs/link-protocol/vectors.json with the crates the Kindle side will use (LINK-PROTOCOL.md,
+# section 12), at the versions pinned there. Standalone: not part of the app's build.
+#   cargo run --locked --release -- check ../vectors.json
+[package]
+name = "link-vectors-check"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.97"
+publish = false
+license = "GPL-3.0-or-later"
+
+[workspace]
+
+[dependencies]
+sha2 = { version = "=0.11.1", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes"] }
+x25519-dalek = { version = "=3.0.0", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+
+[profile.release]
+opt-level = 2

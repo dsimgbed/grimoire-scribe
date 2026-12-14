@@ -23,7 +23,7 @@ expect files.place is documents
 tap library files.more.1
 wait 300
 expect files.card is folder
-expect files.card.rows has |Usar como inicio|Cancelar
+expect files.card.rows has |Usar como inicio|Renombrar|Borrar|Seleccionar|Cancelar
 shot 02-folder-card
 tap library files.card.cancel
 wait 300

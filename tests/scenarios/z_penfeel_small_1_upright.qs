@@ -78,12 +78,17 @@ expect penset.rows is 2
 expect penset.page is 1/1
 expect penset.clash is
 expect penset.ui_at.1289.1782 is
-expect penset.ui_at.1164.1316 is eraser.1
-tap 1164 1316
+expect penset.ui_at.975.1316 is eraser.1
+tap 975 1316
 wait 100
 expect settings.eraser_mode is 1
 expect penset.clash is
 shot 04-eraser-precise
+expect penset.ui_at.1227.1316 is eraser.2
+tap 1227 1316
+wait 100
+expect settings.eraser_mode is 2
+expect penset.clash is
 expect penset.ui_at.786.1316 is eraser.0
 tap 786 1316
 wait 100

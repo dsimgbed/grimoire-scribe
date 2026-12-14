@@ -61,6 +61,19 @@ TEST(helper_answers_are_read_safely) {
     CHECK(btapi_parse("[1]", 3, &r) < 0 && btapi_parse("{", 1, &r) < 0);
     CHECK(btapi_address_ok("AA:bb:01:23:45:67") && !btapi_address_ok("AA:bb:01:23:45:6") &&
           !btapi_address_ok("AA-bb-01-23-45-67") && !btapi_address_ok("AA:bb:01:23:45:6g"));
+    // A public address as the helper writes it, "/P" after it: kept whole (rust/tests/test_btapi.rs).
+    CHECK(btapi_address_ok("02:00:5E:10:20:40/P") && !btapi_address_ok("02:00:5E:10:20:40/R") &&
+          !btapi_address_ok("02:00:5E:10:20:40/") && !btapi_address_ok("02:00:5E:10:20:40/PP") &&
+          !btapi_address_ok("02:00:5E:10:20:4/P"));
+    const char *pub = "{\"ok\": true, \"devices\": [{\"address\": \"02:00:5E:10:20:40/P\", \"name\": \"Keyboard\", "
+                      "\"protocol\": \"ble\"}, {\"address\": \"F1:22:33:44:55:66\", \"name\": \"Remote\", \"protocol\": \"ble\"}]}";
+    CHECK(btapi_parse(pub, strlen(pub), &r) == 0 && r.ndev == 2);
+    CHECK(!strcmp(r.dev[0].address, "02:00:5E:10:20:40/P") && !strcmp(r.dev[1].address, "F1:22:33:44:55:66"));
+    CHECK(btapi_same_address("02:00:5e:10:20:40", "02:00:5E:10:20:40/P") &&
+          !btapi_same_address("02:00:5E:10:20:41", "02:00:5E:10:20:40/P"));
+    const char *live = "{\"daemon_running\": true, \"devices\": [{\"address\": \"02:00:5E:10:20:40\", \"protocol\": \"ble\", "
+                       "\"name\": \"Keyboard\"}], \"connections\": [{\"address\": \"02:00:5E:10:20:40/P\", \"hid_ready\": true}]}";
+    CHECK(btapi_parse(live, strlen(live), &r) == 0 && r.ndev == 1 && r.dev[0].connected);
 }
 
 // (By the clock, not by turns: on a loaded machine the turns run long. A request's child ends within
@@ -107,7 +120,12 @@ TEST(the_client_asks_one_question_at_a_time) {
     sleep_ms(1100);
     CHECK(bt_request("/scan-status") && wait_event(&r) == BT_EV_REPLY && r.ndev == 2);
     CHECK(!strcmp(r.dev[1].name, "Stick? ?"));
-    CHECK(bt_request("/pair?addr=02:00:5E:10:20:30&protocol=classic") && wait_event(&r) == BT_EV_REPLY);
+    CHECK(!strcmp(r.dev[0].address, "02:00:5E:10:20:30/P") && !r.dev[0].classic);  // public, BLE: the mark kept
+    // Asked for without its "/P", a BLE device at a public address does not pair; with it, it does.
+    CHECK(bt_request("/pair?addr=02:00:5E:10:20:30&protocol=ble") && wait_event(&r) == BT_EV_REPLY);
+    sleep_ms(900);
+    CHECK(bt_request("/pair-status") && wait_event(&r) == BT_EV_REPLY && !r.ok);
+    CHECK(bt_request("/pair?addr=02:00:5E:10:20:30/P&protocol=ble") && wait_event(&r) == BT_EV_REPLY);
     sleep_ms(900);
     CHECK(bt_request("/pair-status") && wait_event(&r) == BT_EV_REPLY && r.ok);
     CHECK(bt_request("/status") && wait_event(&r) == BT_EV_REPLY && r.ndev == 1 && r.dev[0].connected);
