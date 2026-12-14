@@ -101,6 +101,7 @@ pub mod lasso; // lasso select, copy, cut, paste, move (the pure part)
 pub mod lasso_live; // the lasso's live selection preview (the pure part)
 pub mod clipboard; // root/clipboard.qpg
 pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, issue #403)
+pub mod snip; // fork: Snip
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;
@@ -265,6 +266,7 @@ pub mod prelude {
     pub use crate::lasso_live::*;
     pub use crate::clipboard::*;
     pub use crate::stickers::*;
+    pub use crate::snip::*; // fork: Snip
     pub use crate::linkoutline::*;
     pub use crate::light::*;
     pub use crate::linkbar::*;
