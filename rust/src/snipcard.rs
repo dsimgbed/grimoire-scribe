@@ -37,6 +37,8 @@ pub struct SnipCard {
     pub pressed_id: i32,
     /// `(screen_w, page_top, page_bottom, header_h)` from the last layout; `(0, 0, 0, 0)` if manual.
     pub(crate) layout_key: (i32, i32, i32, i32),
+    /// Tick time (ms) the pinned file was last checked to still exist (`card_verify`).
+    pub(crate) checked_at: u32,
     btn_source: Rect,
     btn_side: Rect,
     btn_close: Rect,

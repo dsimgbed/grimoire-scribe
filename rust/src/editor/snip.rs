@@ -33,6 +33,8 @@ pub(crate) struct SnipState {
     pub mode: SnipMode,
     /// Page id the mode began on.
     pub page: u32,
+    /// Id of the notebook the mode began in (page ids count from 1 in every notebook).
+    notebook: String,
     /// Current snip box in screen pixels.
     pub box_: Rect,
     /// Drag start corner in screen pixels.
@@ -123,13 +125,13 @@ fn overlay_rect(a: &App) -> Rect {
     rect_union(bx, s.snip.bar)
 }
 
-/// Whether Snip mode is stale (another sheet is up, the open page changed, or the screen turned).
+/// Whether Snip mode is stale (another sheet is up, the open page or notebook changed, or the screen turned).
 fn snip_is_stale(a: &App) -> bool {
     let s = ed_ref(a);
     if matches!(s.snip.mode, SnipMode::Off | SnipMode::Saving) {
         return false;
     }
-    let page_gone = !s.open || s.open_pid() != s.snip.page;
+    let page_gone = !s.open || s.open_pid() != s.snip.page || s.nb.id.as_str() != s.snip.notebook;
     let turned = s.snip.screen != (a.w, a.h);
     sheet_open(s) || page_gone || turned
 }
@@ -187,6 +189,7 @@ pub(super) fn snip_mode_enter(a: &mut App) {
     }
     s.snip.mode = SnipMode::Armed;
     s.snip.page = pid;
+    s.snip.notebook = s.nb.id.as_str().to_string();
     s.snip.screen = (aw, ah);
     s.snip.box_ = RECT_EMPTY;
     s.snip.bar = RECT_EMPTY;
@@ -661,6 +664,10 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
     if snip_hold_tick(a, now) {
         return;
     }
+    if ed_ref(a).open && ed_ref(a).snip.card.pin.is_some() && now.wrapping_sub(ed_ref(a).snip.card.checked_at) >= CARD_CHECK_MS {
+        ed(a).snip.card.checked_at = now;
+        card_verify(a);
+    }
     let ready = {
         let s = ed_ref(a);
         s.snip.mode == SnipMode::Saving && s.owner == Owner::None
@@ -966,8 +973,22 @@ pub(super) fn card_unpin(a: &mut App) {
 
 /// Moves the pinned card between the top and bottom of the page area and persists the choice.
 fn card_flip_side(a: &mut App) {
+    let Some((old, new_band)) = card_flip_layout(a) else { return };
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Ui);
+    }
+    if !rect_is_empty(new_band) {
+        compose(a, new_band);
+        app_invalidate(a, new_band, RefreshMode::Ui);
+    }
+}
+
+/// Flips the pinned card to the other side, saves the choice and lays it out, without composing or
+/// refreshing. Returns the old and the new band, or None with no card.
+fn card_flip_layout(a: &mut App) -> Option<(Rect, Rect)> {
     let old = ed_ref(a).snip.card.band;
-    let Some(mut pin) = ed_ref(a).snip.card.pin.clone() else { return };
+    let mut pin = ed_ref(a).snip.card.pin.clone()?;
     pin.bottom = !pin.bottom;
     snip_pin_save(Some(&pin));
     let (aw, (pt, pb), hh) = (a.w, card_page_span(a), card_header_h());
@@ -977,15 +998,7 @@ fn card_flip_side(a: &mut App) {
         c.pressed_id = 0;
         crate::snipcard::card_layout(c, aw, pt, pb, hh);
     }
-    let new_band = ed_ref(a).snip.card.band;
-    if !rect_is_empty(old) {
-        compose(a, old);
-        app_invalidate(a, old, RefreshMode::Ui);
-    }
-    if !rect_is_empty(new_band) {
-        compose(a, new_band);
-        app_invalidate(a, new_band, RefreshMode::Ui);
-    }
+    Some((old, ed_ref(a).snip.card.band))
 }
 
 /// Loads the persisted pin on first use, verifies its file still exists, rescales its picture,
@@ -1022,31 +1035,58 @@ pub(super) fn card_relayout(a: &mut App) {
     }
 }
 
+/// How long between checks that the pinned file still exists (ms).
+const CARD_CHECK_MS: u32 = 2000;
+
+/// Drops the pinned card when its file is gone (renamed or deleted in Files, or by hand on a PC): the pin
+/// file is cleared, with no toast, and the card's old band is composed away and refreshed so no ghost stays.
+/// This is the only place the card looks at the disk after it was laid out; `card_draw` runs for every pen
+/// sample (compose) and must not.
+pub(super) fn card_verify(a: &mut App) {
+    let Some(pin) = a.ed.as_deref().and_then(|s| s.snip.card.pin.clone()) else { return };
+    let path = format!("{}/{}", snips_dir(), pin.file);
+    if std::fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file()) {
+        return;
+    }
+    let old = ed_ref(a).snip.card.band;
+    card_clear_state(&mut ed(a).snip.card);
+    snip_pin_save(None);
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Ui);
+    }
+}
+
 /// Draws the pinned card inside `compose` (below widgets, panel, menus and the status bar).
 pub(super) fn card_draw(a: &mut App, r: Rect) {
     if a.ed.is_none() {
         return;
     }
-    let (needs_relayout, missing_file) = {
+    // Compose runs for every pen sample: no file access here (`card_verify` does that, from the tick), and
+    // the layout is looked at only when the rect being composed reaches the band.
+    let needs_relayout = {
         let s = ed_ref(a);
         if !s.snip.card.loaded {
-            (true, false)
-        } else if let Some(pin) = s.snip.card.pin.as_ref().filter(|_| s.snip.card.layout_key != (0, 0, 0, 0)) {
-            let path = format!("{}/{}", snips_dir(), pin.file);
-            let missing = !std::fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file());
+            true
+        } else if s.snip.card.pin.is_some()
+            && s.snip.card.layout_key != (0, 0, 0, 0)
+            && rect_overlaps(r, s.snip.card.band)
+        {
             let (pt, pb) = card_page_span(a);
-            (s.snip.card.layout_key != (a.w, pt, pb, card_header_h()), missing)
+            s.snip.card.layout_key != (a.w, pt, pb, card_header_h())
         } else {
-            (false, false)
+            false
         }
     };
-    if missing_file {
-        card_clear_state(&mut ed(a).snip.card);
-        snip_pin_save(None);
-        return;
-    }
     if needs_relayout {
+        let old = ed_ref(a).snip.card.band;
         card_relayout(a);
+        // The file was gone at the relayout: the card is dropped, and what it covered outside `r` is
+        // composed away too, so no ghost stays.
+        if ed_ref(a).snip.card.pin.is_none() && !rect_is_empty(old) && rect_intersect(old, r) != old {
+            compose(a, old);
+            app_invalidate(a, old, RefreshMode::Ui);
+        }
     }
     let App { screen, ed, .. } = a;
     if let Some(s) = ed.as_deref() {
@@ -1227,6 +1267,9 @@ pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
     if !open_external_page(a, &m.nb, m.page, true) {
         return false;
     }
+    // The page opened (and refreshed) as it does. Scroll the area into view, and refresh again only when the
+    // view moved or the card changed sides: one more refresh, not one per step.
+    let view0 = (ed_ref(a).ox, ed_ref(a).oy);
     snip_bring_into_view(a, m.rect);
     // A page opens fitted, which cannot scroll: a snipped area under the card (the top of a page, the card on
     // top) stays covered. The card goes to the other side then, as its Top / Bottom button does.
@@ -1234,9 +1277,18 @@ pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
         let s = ed_ref(a);
         (s.snip.card.pin.is_some(), s.snip.card.band)
     };
+    let mut bands = None;
     if pinned && rect_overlaps(snip_rect_on_screen(ed_ref(a), m.rect), band) {
-        card_flip_side(a);
+        bands = card_flip_layout(a);
         snip_bring_into_view(a, m.rect);
+    }
+    if (ed_ref(a).ox, ed_ref(a).oy) != view0 {
+        snip_compose_all(a);
+    } else if let Some((old, new_band)) = bands {
+        for r in [old, new_band].into_iter().filter(|r| !rect_is_empty(*r)) {
+            compose(a, r);
+            app_invalidate(a, r, RefreshMode::Ui);
+        }
     }
     ed(a).snip.go_rect = m.rect;
     true
@@ -1255,19 +1307,23 @@ fn snip_rect_on_screen(s: &EditorState, r: Rect) -> Rect {
 }
 
 /// Scrolls the view, at its zoom, so the page rect `r` shows with its top-left 10 mm inside the page
-/// area, when it is not wholly inside it now. The page area is the screen below the status bar, less
-/// the pinned card's band.
+/// area, when it is not wholly inside it now. The page area is the screen below the status bar (when
+/// it is shown), less the pinned card's band. Nothing is composed: the caller refreshes, once.
 fn snip_bring_into_view(a: &mut App, r: Rect) {
     if rect_is_empty(r) || !ed_ref(a).open {
         return;
     }
-    let (mut top, mut bottom) = (status_reserved(a), a.h);
-    let band = ed_ref(a).snip.card.band;
+    let (mut top, mut bottom) = (card_page_span(a).0, a.h);
+    // The card's side is its own state (a top card docks under the bar, a bottom one at the screen's end).
+    let (pinned_bottom, band) = {
+        let c = &ed_ref(a).snip.card;
+        (c.pin.as_ref().is_some_and(|p| p.bottom), c.band)
+    };
     if !rect_is_empty(band) {
-        if band.y <= top {
-            top = top.max(band.y + band.h);
-        } else {
+        if pinned_bottom {
             bottom = bottom.min(band.y);
+        } else {
+            top = top.max(band.y + band.h);
         }
     }
     let area = Rect { x: 0, y: top, w: a.w, h: (bottom - top).max(1) };
@@ -1281,6 +1337,17 @@ fn snip_bring_into_view(a: &mut App, r: Rect) {
     s.ox = r.x as f32 - (area.x as f32 + margin) / s.zoom;
     s.oy = r.y as f32 - (area.y as f32 + margin) / s.zoom;
     view_clamp(a);
+}
+
+thread_local! {
+    /// Whole-screen composes Go to source asked for (tests count them: one refresh per jump, none when the view held).
+    #[cfg(test)]
+    static SNIP_FULL_COMPOSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn snip_compose_all(a: &mut App) {
+    #[cfg(test)]
+    SNIP_FULL_COMPOSES.with(|c| c.set(c.get() + 1));
     compose_all(a, RefreshMode::Ui);
 }
 
@@ -1597,6 +1664,32 @@ mod tests {
         snip_tick(&mut a, 3000);
         assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
         assert!(a.toast.as_str().is_empty());
+    }
+
+    #[test]
+    fn leaving_the_notebook_ends_the_mode_even_on_the_same_page_id() {
+        with_temp_root("mode-switch", |_| {
+            let (mut a, nb_a, nb_b) = source_app();
+            // Page ids count from 1 in every notebook, so both open on the same id.
+            assert_eq!(nb_a.page_ids[0], nb_b.page_ids[0]);
+            snip_mode_enter(&mut a);
+            assert!(snip_down(&mut a, &down(150.0, 250.0), true));
+            snip_pointer(&mut a, 1, &mov(450.0, 550.0));
+            snip_pointer(&mut a, 2, &up(450.0, 550.0));
+            assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
+            let (bx, bar) = (ed_ref(&a).snip.box_, ed_ref(&a).snip.bar);
+            assert!(!rect_is_empty(bx) && !rect_is_empty(bar));
+
+            editor_open_notebook_at(&mut a, nb_a.id.as_str(), nb_a.page_ids[0], false);
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_a.id.as_str());
+            assert_eq!(ed_ref(&a).open_pid(), nb_b.page_ids[0], "the same page id");
+            snip_tick(&mut a, 1000);
+            let s = ed_ref(&a);
+            assert_eq!(s.snip.mode, SnipMode::Off);
+            assert!(rect_is_empty(s.snip.box_) && rect_is_empty(s.snip.bar));
+            let ink = |r: Rect| (r.y..r.y + r.h).any(|y| (r.x..r.x + r.w).any(|x| a.screen.px[(y * a.screen.stride + x) as usize] < 255));
+            assert!(!ink(bar), "the bar is composed away");
+        });
     }
 
     #[test]
@@ -2168,17 +2261,61 @@ mod tests {
             assert!(!root.join(SNIP_PIN_FILE).exists());
             assert!(!a.toast_visible);
 
-            // Also dropped silently on the next card_draw if removed while loaded (e.g. from Files).
+            // Removed while loaded (from Files, by hand): composing never touches the disk, so the card
+            // survives any compose, drawn or not; the next check drops it.
             let file2 = write_test_snip(240, 160);
             card_pin(&mut a, &file2);
             assert!(ed_ref(&a).snip.card.pin.is_some());
+            let band = ed_ref(&a).snip.card.band;
             std::fs::remove_file(root.join(SNIPS_DIR).join(&file2)).unwrap();
             let full = Rect { x: 0, y: 0, w: a.w, h: a.h };
             card_draw(&mut a, full);
+            let corner = Rect { x: 0, y: a.h - 40, w: 40, h: 40 };
+            compose(&mut a, corner);
+            assert!(ed_ref(&a).snip.card.pin.is_some(), "a compose does no file access");
+            assert!(root.join(SNIP_PIN_FILE).exists());
+
+            a.dirty = RECT_EMPTY;
+            a.dirty_mode = RefreshMode::Fast;
+            card_verify(&mut a);
             assert!(ed_ref(&a).snip.card.pin.is_none());
             assert!(rect_is_empty(ed_ref(&a).snip.card.band));
             assert!(!root.join(SNIP_PIN_FILE).exists());
             assert!(!a.toast_visible);
+            // The card's pixels are composed away and refreshed: no ghost.
+            assert_eq!(a.dirty_mode, RefreshMode::Ui);
+            assert_eq!(rect_intersect(a.dirty, band), band, "dirty {:?} must cover the band {:?}", a.dirty, band);
+            // What is on screen is what composing the band with no card gives: no ghost.
+            let grab = |a: &App| -> Vec<u8> {
+                (band.y..band.y + band.h)
+                    .flat_map(|y| (band.x..band.x + band.w).map(move |x| (x, y)))
+                    .map(|(x, y)| a.screen.px[(y * a.screen.stride + x) as usize])
+                    .collect()
+            };
+            let shown = grab(&a);
+            compose(&mut a, band);
+            assert!(shown == grab(&a), "no card pixels left on screen");
+        });
+    }
+
+    #[test]
+    fn the_tick_notices_a_vanished_pin_now_and_then() {
+        with_temp_root("card-gone-tick", |root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(240, 160);
+            card_pin(&mut a, &file);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            snip_tick(&mut a, 5000);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            std::fs::remove_file(root.join(SNIPS_DIR).join(&file)).unwrap();
+            // A tick right after the last check leaves it (the check is slow, not per tick) ...
+            snip_tick(&mut a, 5000 + CARD_CHECK_MS / 4);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            // ... a later one drops it.
+            snip_tick(&mut a, 5000 + CARD_CHECK_MS + 1);
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert!(rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(!root.join(SNIP_PIN_FILE).exists());
         });
     }
 
@@ -2494,8 +2631,12 @@ mod tests {
 
     // Go to source: two real notebooks under the test root (A has two pages), the editor open on A.
     fn source_app() -> (App, NotebookInfo, NotebookInfo) {
+        source_app_in(0)
+    }
+
+    fn source_app_in(orient: i32) -> (App, NotebookInfo, NotebookInfo) {
         let (mut w, mut h) = (0, 0);
-        crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
+        crate::sim_sdl::display_set_orientation(orient, &mut w, &mut h);
         ui_init(300.0);
         assert_eq!(font_init(), 0);
         let mut nb_a = NotebookInfo::default();
@@ -2650,6 +2791,115 @@ mod tests {
             assert!(!rect_overlaps(snip_rect_on_screen(s, rect), s.snip.card.band));
             let saved = std::fs::read_to_string(root.join(SNIP_PIN_FILE)).unwrap();
             assert!(saved.contains("pos=bottom"), "{saved}");
+        });
+    }
+
+    /// Shows the notebook's status bar (the card then docks below it).
+    fn show_status_bar(a: &mut App) {
+        a.settings.status_on = true;
+        a.settings.status_in_notebooks = true;
+        crate::globalui::gui_status_shown(true);
+        assert!(editor_bar_groups(a).is_some(), "the bar is up");
+    }
+
+    fn full_composes() -> u32 {
+        SNIP_FULL_COMPOSES.with(|c| c.get())
+    }
+
+    #[test]
+    fn a_top_card_under_the_status_bar_is_still_a_top_card() {
+        with_temp_root("go-bar-top", |_| {
+            let (mut a, _nb_a, _) = source_app();
+            show_status_bar(&mut a);
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            let band = ed_ref(&a).snip.card.band;
+            assert_eq!(band.y, gui_status_h(), "a top card docks under the bar");
+            let below = band.y + band.h;
+            // Zoomed in, a rect already in the page area below the card leaves the view alone.
+            {
+                let s = ed(&mut a);
+                s.zoom = 2.0;
+                s.ox = 0.0;
+                s.oy = 300.0;
+            }
+            view_clamp(&mut a);
+            let (ox, oy) = (ed_ref(&a).ox, ed_ref(&a).oy);
+            let rect = Rect { x: 100, y: oy as i32 + (below + 100) / 2, w: 100, h: 100 };
+            snip_bring_into_view(&mut a, rect);
+            assert_eq!((ed_ref(&a).ox, ed_ref(&a).oy), (ox, oy), "inside the area: no scroll");
+            // A rect under the card scrolls to just below it, not under it.
+            let rect = Rect { x: 100, y: oy as i32 + band.y / 2, w: 100, h: 100 };
+            let on = snip_rect_on_screen(ed_ref(&a), rect);
+            assert!(on.y < below, "the rect starts under the card {on:?} {band:?}");
+            snip_bring_into_view(&mut a, rect);
+            let on = snip_rect_on_screen(ed_ref(&a), rect);
+            let margin = mm_to_px(10.0, a.dpi);
+            assert!(on.y >= below && (on.y - below - margin as i32).abs() <= 2, "{on:?} below {below} margin {margin}");
+        });
+    }
+
+    #[test]
+    fn go_to_source_with_the_bar_shown_keeps_a_top_card_up_and_refreshes_once() {
+        with_temp_root("go-bar-flow", |_| {
+            let (mut a, nb_a, _) = source_app();
+            show_status_bar(&mut a);
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            let band = ed_ref(&a).snip.card.band;
+            // A fitted page, a rect below the card: the card stays on top and nothing is composed again.
+            let rect = Rect { x: 50, y: band.y + band.h + 100, w: 100, h: 100 };
+            let before = full_composes();
+            assert!(snip_go_source(&mut a, &source_meta(&nb_a, nb_a.page_ids[0], rect)));
+            assert_eq!(ed_ref(&a).snip.card.pin, Some(SnipPin { file: file.clone(), bottom: false }));
+            assert_eq!(full_composes(), before, "no whole-screen compose of its own");
+        });
+    }
+
+    #[test]
+    fn the_card_moves_aside_for_a_covered_source_with_one_refresh() {
+        with_temp_root("go-bar-aside", |_| {
+            let (mut a, nb_a, _) = source_app();
+            show_status_bar(&mut a);
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            let rect = Rect { x: 50, y: 50, w: 100, h: 100 };
+            let before = full_composes();
+            assert!(snip_go_source(&mut a, &source_meta(&nb_a, nb_a.page_ids[0], rect)));
+            let s = ed_ref(&a);
+            assert_eq!(s.snip.card.pin, Some(SnipPin { file: file.clone(), bottom: true }));
+            assert!(!rect_overlaps(snip_rect_on_screen(s, rect), s.snip.card.band));
+            assert_eq!(full_composes(), before, "the flip needs no whole-screen compose on a fitted page");
+        });
+    }
+
+    #[test]
+    fn landscape_scrolls_below_a_top_card() {
+        with_temp_root("go-bar-land", |_| {
+            let (mut a, nb_a, _) = source_app_in(1);
+            show_status_bar(&mut a);
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            let band = ed_ref(&a).snip.card.band;
+            assert_eq!(band.y, gui_status_h());
+            // The notebook of another page size: sideways the page is taller than the screen at 100%.
+            let rect = Rect { x: 50, y: 500, w: 200, h: 150 };
+            assert!(snip_go_source(&mut a, &source_meta(&nb_a, nb_a.page_ids[0], rect)));
+            {
+                let s = ed(&mut a);
+                s.zoom = 1.0;
+                s.ox = 0.0;
+                s.oy = 400.0; // the rect sits at screen y 100, under the card
+            }
+            view_clamp(&mut a);
+            let before = full_composes();
+            snip_bring_into_view(&mut a, rect);
+            let s = ed_ref(&a);
+            let on = snip_rect_on_screen(s, rect);
+            assert_eq!(s.snip.card.pin, Some(SnipPin { file: file.clone(), bottom: false }));
+            assert!(on.y >= band.y + band.h, "the rect scrolls to below the card: {on:?} band {band:?}");
+            assert!(on.y + on.h <= a.h);
+            assert_eq!(full_composes(), before, "bring_into_view composes nothing itself");
         });
     }
 }

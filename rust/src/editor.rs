@@ -3164,7 +3164,6 @@ const TB_GRID: i32 = -1;
 const TB_NONE: i32 = -2;
 /// Select mode is on: the tool button shows the lasso, selected (no pen is the one in use while it is).
 const TB_SELECT: i32 = -3;
-#[allow(dead_code)] // fork: Snip (used from Task 3)
 const TB_SNIP: i32 = -200; // fork: Snip
 
 // While the drawing tools draw white ink, the pen in use shows its icon hollow: white on white

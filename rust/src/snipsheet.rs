@@ -114,6 +114,8 @@ fn snip_err_name(e: SnipErr) -> &'static str {
 fn source_line(m: &SnipMeta) -> String {
     let nb = crate::stickers::sticker_name_shown(&m.nbname);
     if nb.is_empty() {
+        // TRANSLATORS: a snip's source line when its notebook has no title: the 1-based page number only
+        // (e.g. "p. 41"). Cut short to the tile.
         cformat!(tr("p. %d"), m.pageno)
     } else {
         // TRANSLATORS: a snip's source line under its tile and in the viewer: %s is the notebook
