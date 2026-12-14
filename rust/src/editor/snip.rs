@@ -1178,8 +1178,12 @@ fn card_pointer(a: &mut App, ph: i32, ev: &InEvent) {
             crate::snipcard::CH_SOURCE => {
                 compose(a, r);
                 app_invalidate(a, r, RefreshMode::Ui);
-                // Task 6: snip_go_source(a, meta)
-                app_toast(a, tr("The source of this snip is gone."), 3000);
+                match ed_ref(a).snip.card.meta.clone() {
+                    Some(meta) => {
+                        snip_go_source(a, &meta);
+                    }
+                    None => snip_source_gone(a),
+                }
             }
             crate::snipcard::CH_SIDE => card_flip_side(a),
             crate::snipcard::CH_CLOSE => card_unpin(a),
@@ -1189,6 +1193,70 @@ fn card_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         compose(a, r);
         app_invalidate(a, r, if cancelled { RefreshMode::Fast } else { RefreshMode::Ui });
     }
+}
+
+fn snip_source_gone(a: &mut App) {
+    // TRANSLATORS: a toast (one line): Go to source on a snip whose source notebook or page is gone.
+    app_toast(a, tr("The source of this snip is gone."), 3000);
+}
+
+/// Opens the notebook and page a snip was taken from, recorded in the reading history (Back returns
+/// here), and scrolls the snipped area into view when the page opens somewhere else. The zoom is kept.
+/// A source notebook or page that no longer exists is said so, and nothing moves. The pinned card
+/// stays. Returns whether the source page is now open.
+pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
+    let mut nb = NotebookInfo::default();
+    if store_load_info(&m.nb, &mut nb) != 0 || !nb.page_ids.contains(&m.page) {
+        snip_source_gone(a);
+        return false;
+    }
+    if !open_external_page(a, &m.nb, m.page, true) {
+        return false;
+    }
+    snip_bring_into_view(a, m.rect);
+    true
+}
+
+/// Where a snipped page rect sits on screen now, without `page_to_screen`'s damage padding.
+fn snip_rect_on_screen(s: &EditorState, r: Rect) -> Rect {
+    let x0 = (r.x as f32 - s.ox) * s.zoom;
+    let y0 = (r.y as f32 - s.oy) * s.zoom;
+    Rect {
+        x: x0.floor() as i32,
+        y: y0.floor() as i32,
+        w: (r.w as f32 * s.zoom).ceil() as i32,
+        h: (r.h as f32 * s.zoom).ceil() as i32,
+    }
+}
+
+/// Scrolls the view, at its zoom, so the page rect `r` shows with its top-left 10 mm inside the page
+/// area, when it is not wholly inside it now. The page area is the screen below the status bar, less
+/// the pinned card's band.
+fn snip_bring_into_view(a: &mut App, r: Rect) {
+    if rect_is_empty(r) || !ed_ref(a).open {
+        return;
+    }
+    let (mut top, mut bottom) = (status_reserved(a), a.h);
+    let band = ed_ref(a).snip.card.band;
+    if !rect_is_empty(band) {
+        if band.y <= top {
+            top = top.max(band.y + band.h);
+        } else {
+            bottom = bottom.min(band.y);
+        }
+    }
+    let area = Rect { x: 0, y: top, w: a.w, h: (bottom - top).max(1) };
+    let on = snip_rect_on_screen(ed_ref(a), r);
+    let inside = on.x >= area.x && on.y >= area.y && on.x + on.w <= area.x + area.w && on.y + on.h <= area.y + area.h;
+    if inside {
+        return;
+    }
+    let margin = mm_to_px(10.0, a.dpi);
+    let s = ed(a);
+    s.ox = r.x as f32 - (area.x as f32 + margin) / s.zoom;
+    s.oy = r.y as f32 - (area.y as f32 + margin) / s.zoom;
+    view_clamp(a);
+    compose_all(a, RefreshMode::Ui);
 }
 
 /// Union of the Snips sheet's rect and its rename keyboard rect when open (for `close_front`).
@@ -1261,13 +1329,16 @@ pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) 
             card_pin(a, &file);
         }
         SnResult::Source => {
-            let _meta = ed_ref(a).snip.sheet.picked_meta.clone();
+            let meta = ed_ref(a).snip.sheet.picked_meta.clone();
             crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
             compose(a, d);
             app_invalidate(a, d, RefreshMode::Ui);
-            // Task 6: snip_go_source(a, meta)
-            // TRANSLATORS: a toast (one line): Go to source on a snip whose source notebook or page is gone.
-            app_toast(a, tr("The source of this snip is gone."), 3000);
+            match meta {
+                Some(meta) => {
+                    snip_go_source(a, &meta);
+                }
+                None => snip_source_gone(a),
+            }
         }
         SnResult::Cancel => {
             crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
@@ -1931,7 +2002,7 @@ mod tests {
             assert!(editor_shortcut(&mut a, SHORTCUT_TOOL_PICKER));
             assert!(!ed_ref(&a).snip.sheet.open && ed_ref(&a).tools_open);
 
-            // Viewer Go to source placeholder toasts and closes sheet; Pin placeholder closes with no toast.
+            // Viewer Go to source (the test snip's notebook is not in the store) closes the sheet and says it is gone; Pin closes with no toast.
             assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS));
             let (tx, ty) = editor_panel_point(&mut a, "snips.tile.0").unwrap();
             tap_ed(&mut a, tx, ty);
@@ -2219,7 +2290,7 @@ mod tests {
             editor_event(&mut a, &InEvent { type_: InType::PinchEnd, x: 200.0, y: 200.0, x2: 400.0, y2: 200.0, t_ms: 420, ..Default::default() });
             assert!(!ed_ref(&a).pinching);
 
-            // Tap Source -> placeholder toast until Task 6.
+            // Tap Source on a snip whose notebook is not in the store: the gone-source toast.
             let (gx, gy) = snip_point(ed_ref(&a), "card.source").expect("card.source");
             editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: gx, y: gy, t_ms: 500, ..Default::default() });
             editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: gx, y: gy, t_ms: 540, ..Default::default() });
@@ -2393,6 +2464,139 @@ mod tests {
                 ..Default::default()
             });
             crate::globalui::gui_status_shown(prev_status);
+        });
+    }
+
+    // Go to source: two real notebooks under the test root (A has two pages), the editor open on A.
+    fn source_app() -> (App, NotebookInfo, NotebookInfo) {
+        let (mut w, mut h) = (0, 0);
+        crate::sim_sdl::display_set_orientation(0, &mut w, &mut h);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let mut nb_a = NotebookInfo::default();
+        assert_eq!(store_create("Source A", "", PAPER_BLANK, &mut nb_a), 0);
+        assert_eq!(store_add_page(&mut nb_a, 1, PAPER_BLANK), 0);
+        assert_eq!(store_save_info(&mut nb_a), 0);
+        let mut nb_b = NotebookInfo::default();
+        assert_eq!(store_create("Source B", "", PAPER_BLANK, &mut nb_b), 0);
+        let mut a = App { w, h, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+        a.ed = Some(Box::default());
+        settings_default(&mut a.settings);
+        a.settings.status_on = false;
+        crate::globalui::gui_status_shown(false);
+        nav_init(&mut ed(&mut a).nav);
+        editor_open_notebook(&mut a, nb_b.id.as_str());
+        assert!(ed_ref(&a).open && ed_ref(&a).nb.id.as_str() == nb_b.id.as_str());
+        compose_all(&mut a, RefreshMode::Full);
+        (a, nb_a, nb_b)
+    }
+
+    fn source_meta(nb: &NotebookInfo, page: u32, rect: Rect) -> SnipMeta {
+        SnipMeta {
+            v: 1,
+            created: "2026-12-14T10:00:00".into(),
+            nb: nb.id.as_str().to_string(),
+            page,
+            nbname: nb.name.as_str().to_string(),
+            pageno: 2,
+            rect,
+            zoom: 1.0,
+        }
+    }
+
+    #[test]
+    fn source_opens_the_notebook_at_its_page() {
+        with_temp_root("go-source", |_| {
+            let (mut a, nb_a, nb_b) = source_app();
+            let m = source_meta(&nb_a, nb_a.page_ids[1], Rect { x: 100, y: 100, w: 300, h: 200 });
+            assert!(snip_go_source(&mut a, &m));
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_a.id.as_str());
+            assert_eq!(ed_ref(&a).open_pid(), m.page);
+            // The jump is in the reading history: Back goes to where the snip was used.
+            assert!(nav_go(&mut a, crate::navhistory::Dir::Back));
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
+
+            // The same notebook, another page: no reopen, the page changes.
+            let m = source_meta(&nb_b, nb_b.page_ids[0], Rect { x: 10, y: 10, w: 50, h: 50 });
+            assert!(snip_go_source(&mut a, &m));
+            assert_eq!(ed_ref(&a).open_pid(), nb_b.page_ids[0]);
+        });
+    }
+
+    #[test]
+    fn a_gone_source_says_so_and_stays() {
+        with_temp_root("go-gone", |_| {
+            let (mut a, nb_a, nb_b) = source_app();
+            let before = (ed_ref(&a).nb.id.as_str().to_string(), ed_ref(&a).open_pid());
+            // An unknown notebook.
+            let m = SnipMeta { nb: "no-such-notebook".into(), page: 1, ..source_meta(&nb_a, 1, Rect { x: 0, y: 0, w: 10, h: 10 }) };
+            assert!(!snip_go_source(&mut a, &m));
+            assert_eq!(a.toast.as_str(), tr("The source of this snip is gone."));
+            assert_eq!((ed_ref(&a).nb.id.as_str().to_string(), ed_ref(&a).open_pid()), before);
+            // A known notebook whose page is gone.
+            app_toast_dismiss(&mut a);
+            let m = source_meta(&nb_a, 9999, Rect { x: 0, y: 0, w: 10, h: 10 });
+            assert!(!snip_go_source(&mut a, &m));
+            assert_eq!(a.toast.as_str(), tr("The source of this snip is gone."));
+            assert_eq!((ed_ref(&a).nb.id.as_str().to_string(), ed_ref(&a).open_pid()), before);
+            assert_eq!(before.0, nb_b.id.as_str());
+        });
+    }
+
+    #[test]
+    fn the_rect_comes_into_view() {
+        with_temp_root("go-view", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let rect = Rect { x: 800, y: 1200, w: 300, h: 200 };
+            let on_screen = |a: &App| {
+                let on = snip_rect_on_screen(ed_ref(a), rect);
+                on.x >= 0 && on.y >= 0 && on.x + on.w <= a.w && on.y + on.h <= a.h
+            };
+            // Another notebook: it opens as it does, and the rect is on screen whatever the view.
+            let m = source_meta(&nb_a, nb_a.page_ids[0], rect);
+            assert!(snip_go_source(&mut a, &m));
+            assert!(on_screen(&a), "{:?}", snip_rect_on_screen(ed_ref(&a), rect));
+            // A page opens at its own rest view (go_to_page resets it), so the zoom is whatever the open gave.
+            // Zoomed in to 2 at the page's top-left, the rect is off screen and the jump scrolls to it at that
+            // zoom (a page that rests zoomed in, as a sideways one at 100% does).
+            ed(&mut a).zoom = 2.0;
+            ed(&mut a).ox = 0.0;
+            ed(&mut a).oy = 0.0;
+            view_clamp(&mut a);
+            assert!(!on_screen(&a), "the rect starts off screen");
+            snip_bring_into_view(&mut a, rect);
+            let s = ed_ref(&a);
+            assert_eq!(s.zoom, 2.0, "the zoom is kept");
+            assert!(on_screen(&a), "{:?}", snip_rect_on_screen(s, rect));
+            // Its top-left sits 10 mm in, where the page's end did not hold the view back.
+            let margin = mm_to_px(10.0, a.dpi);
+            let on = snip_rect_on_screen(s, rect);
+            assert!((on.x as f32 - margin).abs() <= 2.0 && (on.y as f32 - margin).abs() <= 2.0, "{on:?}");
+            // A rect already in view leaves the view alone.
+            let (ox, oy) = (s.ox, s.oy);
+            snip_bring_into_view(&mut a, rect);
+            assert_eq!((ed_ref(&a).ox, ed_ref(&a).oy), (ox, oy));
+        });
+    }
+
+    #[test]
+    fn the_card_stays_across_the_jump() {
+        with_temp_root("go-card", |root| {
+            let (mut a, nb_a, nb_b) = source_app();
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            let m = source_meta(&nb_a, nb_a.page_ids[0], Rect { x: 50, y: 50, w: 100, h: 100 });
+            assert!(snip_go_source(&mut a, &m));
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_a.id.as_str());
+            assert_eq!(ed_ref(&a).snip.card.pin, Some(SnipPin { file: file.clone(), bottom: false }));
+            assert!(!rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(root.join(SNIP_PIN_FILE).exists());
+            // And back again, still pinned.
+            assert!(nav_go(&mut a, crate::navhistory::Dir::Back));
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
+            assert!(ed_ref(&a).snip.card.pin.is_some());
         });
     }
 }
