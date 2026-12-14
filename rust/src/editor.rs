@@ -3207,6 +3207,7 @@ fn draw_panel(a: &mut App) {
         ui_frame(c, p, ui_px(22.0), 0, false, ui_px(2.0));
         let mut ir = rect_inflate(p, -ui_px(20.0));
         ir.h -= ui_px(12.0);
+        if snip::snip_shown(s) { snip::snip_icon(c, ir, 0); } else // fork: Snip
         if sel_mode_shown(s) {
             ui_icon(c, IconKind::Lasso, ir, 0);
         } else if draws_white(st, st.current_tool) {
@@ -3260,6 +3261,7 @@ fn draw_panel(a: &mut App) {
     // a tap still opens the picker, where a pen leaves Select mode)
     let selecting = sel_mode_shown(s);
     let dt_sel = dt_sel && !selecting;
+    if snip::snip_shown(s) { snip::snip_icon_button(c, rt); s.tool_button_shows = TB_SNIP; } else // fork: Snip
     if selecting {
         ui_button(c, rt, IconKind::Lasso, "", ButtonStyle::Selected);
         s.tool_button_shows = TB_SELECT;

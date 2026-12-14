@@ -76,6 +76,11 @@ impl SnipState {
     }
 }
 
+/// Whether the panel's tool button shows Snip mode (any non-Off state).
+pub(super) fn snip_shown(s: &EditorState) -> bool {
+    s.snip.mode != SnipMode::Off
+}
+
 /// Screen bounds the page occupies (inside the screen and below any reserved status strip).
 fn page_bounds(a: &App) -> Rect {
     let top = status_reserved(a);
@@ -144,6 +149,9 @@ fn snip_stale_clear(a: &mut App) -> bool {
         compose(a, dirty);
         app_invalidate(a, dirty, RefreshMode::Ui);
     }
+    if !ed_ref(a).pv.open {
+        repaint_panel(a, RefreshMode::Ui);
+    }
     true
 }
 
@@ -183,6 +191,7 @@ pub(super) fn snip_mode_enter(a: &mut App) {
         compose(a, old);
         app_invalidate(a, old, RefreshMode::Ui);
     }
+    repaint_panel(a, RefreshMode::Ui);
 }
 
 /// Leaves Snip mode and refreshes the box and bar's rect with `RefreshMode::Ui`.
@@ -208,6 +217,7 @@ pub(super) fn snip_mode_leave(a: &mut App) {
         compose(a, dirty);
         app_invalidate(a, dirty, RefreshMode::Ui);
     }
+    repaint_panel(a, RefreshMode::Ui);
 }
 
 /// Captures `sr` (screen px) of the page alone — never reading `a.screen`'s pixels.
@@ -529,9 +539,72 @@ pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
     a.screen.clip = clip;
 }
 
-/// Drops stale Snip mode and runs the deferred PNG encode + atomic write when no contact is down.
-pub(super) fn snip_tick(a: &mut App, _now: u32) {
-    if snip_stale_clear(a) {
+/// Handles the two holds that enter or switch Snip mode:
+/// - Holding `P_PICK_SELECT` in the tool picker for `HOLD_MS` closes the picker and enters Snip mode.
+/// - Holding `P_TOOLPICK` on the panel while it shows `TB_SELECT` or `TB_SNIP` switches between Select and Snip.
+fn snip_hold_tick(a: &mut App, now: u32) -> bool {
+    let pick_select = {
+        let s = ed_ref(a);
+        s.open
+            && s.owner == Owner::Tools
+            && s.tools_open
+            && !s.shapes_menu
+            && !s.pin_mode
+            && !s.sp_held
+            && !s.tools_press.moved
+            && now.wrapping_sub(s.tools_press.t0) >= HOLD_MS
+            && hits_find(&s.tools_hits, s.tools_press.x0, s.tools_press.y0)
+                .is_some_and(|h| h.id == P_PICK_SELECT)
+    };
+    if pick_select {
+        // Clear the inverted press rect before close_tools composes the picker away so the lift
+        // does not invert the page underneath; set sp_held after close_tools and snip_mode_enter
+        // (close_front -> close_sheets also resets sp_held) so tools_tap ignores the lift.
+        ed(a).tools_pressed = None;
+        close_tools(a);
+        snip_mode_enter(a);
+        ed(a).sp_held = true;
+        return true;
+    }
+
+    let panel_tb = {
+        let s = ed_ref(a);
+        if s.open
+            && s.owner == Owner::Panel
+            && s.has_pressed
+            && s.pressed.id == P_TOOLPICK
+            && !s.press.moved
+            && now.wrapping_sub(s.press.t0) >= HOLD_MS
+            && matches!(s.tool_button_shows, TB_SELECT | TB_SNIP)
+            && s.snip.mode != SnipMode::Saving
+        {
+            Some(s.tool_button_shows)
+        } else {
+            None
+        }
+    };
+    if let Some(tb) = panel_tb {
+        ed(a).has_pressed = false;
+        if tb == TB_SELECT {
+            sel_off(a);
+            snip_mode_enter(a);
+        } else {
+            snip_mode_leave(a);
+            sel_toggle(a);
+        }
+        // Take ownership after entering/leaving so snip_pointer swallows the lift while mode is
+        // not Dragging (neither a panel tap nor a new box drag fires).
+        ed(a).owner = Owner::Snip;
+        return true;
+    }
+    false
+}
+
+/// Drops stale Snip mode, checks tool-picker and panel-button holds, and runs the deferred PNG
+/// encode + atomic write when no contact is down.
+pub(super) fn snip_tick(a: &mut App, now: u32) {
+    snip_stale_clear(a);
+    if snip_hold_tick(a, now) {
         return;
     }
     let ready = {
@@ -552,6 +625,7 @@ pub(super) fn snip_tick(a: &mut App, _now: u32) {
         s.snip.pending_box = RECT_EMPTY;
         (s.snip.pending.take(), pin, bx)
     };
+    repaint_panel(a, RefreshMode::Ui);
     let Some((canvas, meta)) = pending else {
         return;
     };
@@ -664,37 +738,52 @@ pub(super) fn snip_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
     s.snip.hits.h.iter().find(|h| h.id == id).map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32))
 }
 
-/// Draws the Snip icon in code: a dashed square around a small `IconKind::Image`, in `ink`.
-#[allow(dead_code)] // Task 3b's panel button uses it
+/// Draws the Snip icon in code: a dashed square round the inner 80% of `r` with `IconKind::Image`
+/// at the middle 50%, in `ink` (`0` uses `canvas_dash_rect`; non-zero inks draw the same dashes
+/// in `ink`, e.g. white on a selected button).
 pub(super) fn snip_icon(c: &mut Canvas, r: Rect, ink: u8) {
     if rect_is_empty(r) {
         return;
     }
-    let side = r.w.min(r.h);
-    let sq = Rect { x: r.x + (r.w - side) / 2, y: r.y + (r.h - side) / 2, w: side, h: side };
+    let min_side = r.w.min(r.h);
+    let side = (min_side * 4) / 5;
+    if side <= 0 {
+        return;
+    }
+    let outer = Rect { x: r.x + (r.w - side) / 2, y: r.y + (r.h - side) / 2, w: side, h: side };
     let t = (side / 16).max(2);
     let on = (side / 5).max(4);
     let off = (side / 7).max(3);
-    let step = on + off;
-    let mut x = 0;
-    while x < sq.w {
-        let w = on.min(sq.w - x);
-        canvas_fill(c, Rect { x: sq.x + x, y: sq.y, w, h: t }, ink);
-        canvas_fill(c, Rect { x: sq.x + x, y: sq.y + sq.h - t, w, h: t }, ink);
-        x += step;
+    if ink == 0 {
+        canvas_dash_rect(c, outer, t, on, off, 0);
+    } else {
+        let step = on + off;
+        let mut x = 0;
+        while x < outer.w {
+            let w = on.min(outer.w - x);
+            canvas_fill(c, Rect { x: outer.x + x, y: outer.y, w, h: t }, ink);
+            canvas_fill(c, Rect { x: outer.x + x, y: outer.y + outer.h - t, w, h: t }, ink);
+            x += step;
+        }
+        let mut y = 0;
+        while y < outer.h {
+            let h = on.min(outer.h - y);
+            canvas_fill(c, Rect { x: outer.x, y: outer.y + y, w: t, h }, ink);
+            canvas_fill(c, Rect { x: outer.x + outer.w - t, y: outer.y + y, w: t, h }, ink);
+            y += step;
+        }
     }
-    let mut y = 0;
-    while y < sq.h {
-        let h = on.min(sq.h - y);
-        canvas_fill(c, Rect { x: sq.x, y: sq.y + y, w: t, h }, ink);
-        canvas_fill(c, Rect { x: sq.x + sq.w - t, y: sq.y + y, w: t, h }, ink);
-        y += step;
-    }
-    let inset = (side / 5).max(t + 2);
-    let inner = rect_inflate(sq, -inset);
+    let mid = min_side / 2;
+    let inner = Rect { x: r.x + (r.w - mid) / 2, y: r.y + (r.h - mid) / 2, w: mid, h: mid };
     if !rect_is_empty(inner) {
         ui_icon(c, IconKind::Image, inner, ink);
     }
+}
+
+/// Draws the panel's tool button for Snip mode (selected frame with the white Snip icon).
+pub(super) fn snip_icon_button(c: &mut Canvas, r: Rect) {
+    ui_button(c, r, IconKind::None, "", ButtonStyle::Selected);
+    snip_icon(c, rect_inflate(r, -ui_px(8.0)), 255);
 }
 
 #[cfg(test)]
@@ -1010,5 +1099,157 @@ mod tests {
         assert_eq!(canvas_init(&mut c, 80, 80), 0);
         snip_icon(&mut c, Rect { x: 8, y: 8, w: 64, h: 64 }, 0);
         assert!(c.px.iter().any(|&p| p == 0), "expected ink pixels from snip_icon");
+    }
+
+    fn arm_picker_select(a: &mut App, t0: u32) -> Rect {
+        let hit_r = Rect { x: 220, y: 120, w: 120, h: 80 };
+        let s = ed(a);
+        s.tools_open = true;
+        s.shapes_menu = false;
+        s.pin_mode = false;
+        s.sp_held = false;
+        s.tools_rect = Rect { x: 200, y: 100, w: 400, h: 300 };
+        hits_clear(&mut s.tools_hits);
+        hits_add(&mut s.tools_hits, hit_r, P_PICK_SELECT, 0);
+        s.owner = Owner::Tools;
+        press_begin(&mut s.tools_press, (hit_r.x + hit_r.w / 2) as f32, (hit_r.y + hit_r.h / 2) as f32, t0);
+        s.tools_pressed = Some(hit_r);
+        hit_r
+    }
+
+    #[test]
+    fn holding_select_in_the_picker_enters_snip_mode() {
+        let mut a = test_app();
+        arm_picker_select(&mut a, 0);
+
+        snip_tick(&mut a, HOLD_MS + 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        assert!(snip_shown(ed_ref(&a)));
+        assert!(!ed_ref(&a).tools_open);
+        assert!(ed_ref(&a).sp_held);
+        assert!(ed_ref(&a).tools_pressed.is_none());
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_SNIP);
+
+        // The lift after the hold does nothing (tools_tap swallows sp_held and does not turn Select on).
+        tools_tap(&mut a);
+        assert!(!ed_ref(&a).sp_held);
+        assert_eq!(ed_ref(&a).sel.state, SelState::Off);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+
+        // Pin mode does not enter Snip mode on hold.
+        snip_mode_leave(&mut a);
+        arm_picker_select(&mut a, 0);
+        ed(&mut a).pin_mode = true;
+        snip_tick(&mut a, HOLD_MS + 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(ed_ref(&a).tools_open);
+    }
+
+    #[test]
+    fn a_short_tap_on_select_is_still_select() {
+        let mut a = test_app();
+        arm_picker_select(&mut a, 0);
+
+        snip_tick(&mut a, HOLD_MS - 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(!snip_shown(ed_ref(&a)));
+        assert!(ed_ref(&a).tools_open);
+        assert!(!ed_ref(&a).sp_held);
+    }
+
+    #[test]
+    fn holding_the_tool_button_switches_both_ways() {
+        let mut a = test_app();
+
+        // Select -> Snip.
+        sel_toggle(&mut a);
+        assert_ne!(ed_ref(&a).sel.state, SelState::Off);
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_SELECT);
+        let tool_hit = ed_ref(&a).hits.h.iter().copied().find(|h| h.id == P_TOOLPICK).expect("P_TOOLPICK hit");
+        let (cx, cy) = ((tool_hit.r.x + tool_hit.r.w / 2) as f32, (tool_hit.r.y + tool_hit.r.h / 2) as f32);
+        {
+            let s = ed(&mut a);
+            s.owner = Owner::Panel;
+            s.has_pressed = true;
+            s.pressed = tool_hit;
+            press_begin(&mut s.press, cx, cy, 0);
+        }
+
+        // Before HOLD_MS: nothing switches yet.
+        snip_tick(&mut a, HOLD_MS - 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert_ne!(ed_ref(&a).sel.state, SelState::Off);
+        assert_eq!(ed_ref(&a).owner, Owner::Panel);
+
+        // Past HOLD_MS: Select -> Snip, owner becomes Owner::Snip, press is swallowed on lift.
+        snip_tick(&mut a, HOLD_MS + 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        assert_eq!(ed_ref(&a).sel.state, SelState::Off);
+        assert_eq!(ed_ref(&a).owner, Owner::Snip);
+        assert!(!ed_ref(&a).has_pressed);
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_SNIP);
+
+        snip_pointer(&mut a, 1, &mov(cx, cy));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        assert_eq!(ed_ref(&a).owner, Owner::Snip);
+        snip_pointer(&mut a, 2, &up(cx, cy));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        assert_eq!(ed_ref(&a).owner, Owner::None);
+
+        // Snip -> Select (the reverse).
+        let tool_hit = ed_ref(&a).hits.h.iter().copied().find(|h| h.id == P_TOOLPICK).expect("P_TOOLPICK hit");
+        {
+            let s = ed(&mut a);
+            s.owner = Owner::Panel;
+            s.has_pressed = true;
+            s.pressed = tool_hit;
+            press_begin(&mut s.press, cx, cy, 1000);
+        }
+        snip_tick(&mut a, 1000 + HOLD_MS + 10);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert_ne!(ed_ref(&a).sel.state, SelState::Off);
+        assert_eq!(ed_ref(&a).owner, Owner::Snip);
+        assert!(!ed_ref(&a).has_pressed);
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_SELECT);
+
+        snip_pointer(&mut a, 1, &mov(cx, cy));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert_ne!(ed_ref(&a).sel.state, SelState::Off);
+        snip_pointer(&mut a, 2, &up(cx, cy));
+        assert_eq!(ed_ref(&a).owner, Owner::None);
+        assert_ne!(ed_ref(&a).sel.state, SelState::Off);
+    }
+
+    #[test]
+    fn panel_button_and_collapsed_panel_show_snip_icon() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_SNIP);
+        let rt = ed_ref(&a).hits.h.iter().find(|h| h.id == P_TOOLPICK).expect("P_TOOLPICK hit").r;
+        // Selected button (black background) with white Snip icon pixels inside.
+        let mut black = 0usize;
+        let mut white = 0usize;
+        let inner = rect_inflate(rt, -ui_px(10.0));
+        for y in inner.y..inner.y + inner.h {
+            for x in inner.x..inner.x + inner.w {
+                match a.screen.px[(y * a.screen.stride + x) as usize] {
+                    0 => black += 1,
+                    255 => white += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(black > 0 && white > 0, "expected white snip icon on black selected button (black={black}, white={white})");
+
+        // Collapsed panel also draws the Snip icon in black on white, with TB_NONE.
+        ed(&mut a).collapsed = true;
+        ed(&mut a).panel = Rect { x: 880, y: 100, w: 100, h: 100 };
+        repaint_panel(&mut a, RefreshMode::Ui);
+        assert_eq!(ed_ref(&a).tool_button_shows, TB_NONE);
+        let ir = rect_inflate(ed_ref(&a).panel, -ui_px(20.0));
+        let has_ink = (ir.y..ir.y + ir.h).any(|y| {
+            (ir.x..ir.x + ir.w).any(|x| a.screen.px[(y * a.screen.stride + x) as usize] == 0)
+        });
+        assert!(has_ink, "expected black snip icon pixels on collapsed panel");
     }
 }
