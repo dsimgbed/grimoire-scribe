@@ -1050,6 +1050,16 @@ pub(super) fn card_cuts(a: &App, ev: &InEvent) -> bool {
         && rect_contains(b, ev.x.floor() as i32, ev.y.floor() as i32)
 }
 
+/// Whether a new two-finger pinch/pan (`PinchBegin`) starts with either finger in the pinned card's band.
+pub(super) fn card_cuts_pinch(s: &EditorState, ev: &InEvent) -> bool {
+    let b = s.snip.card.band;
+    !s.pinching
+        && s.snip.card.pin.is_some()
+        && !rect_is_empty(b)
+        && (rect_contains(b, ev.x.floor() as i32, ev.y.floor() as i32)
+            || rect_contains(b, ev.x2.floor() as i32, ev.y2.floor() as i32))
+}
+
 /// Returns `clip` minus the pinned card's top or bottom band, keeping live fast ink off the card.
 pub(super) fn card_live_clip(a: &App, clip: Rect) -> Rect {
     let Some(s) = a.ed.as_deref() else { return clip };
@@ -1068,8 +1078,9 @@ pub(super) fn card_live_clip(a: &App, clip: Rect) -> Rect {
     }
 }
 
-/// Whether a pointer down at `ev` lands on the pinned card's band (and not on any sheet, menu,
-/// panel, link strip, Zotero bar, or widget drawn above it).
+/// Whether a pointer down at `ev` lands on the pinned card's band and not on any control `compose`
+/// draws above it (sheets/menus, selection action bar, panel, link strip, Zotero bar, widgets,
+/// or the status bar's groups).
 fn card_can_take_down(a: &App, ev: &InEvent) -> bool {
     let s = ed_ref(a);
     if s.snip.card.pin.is_none() || rect_is_empty(s.snip.card.band) {
@@ -1088,11 +1099,28 @@ fn card_can_take_down(a: &App, ev: &InEvent) -> bool {
     if (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso) && rect_contains(s.lm.strip, x, y) {
         return false;
     }
+    if s.lm.state == LmState::Off
+        && s.sel.state != SelState::Off
+        && s.sel.state != SelState::Lasso
+        && rect_contains(s.sel.bar, x, y)
+    {
+        return false;
+    }
     if zotero_bar_hit(a, ev.x, ev.y) != 0 {
         return false;
     }
     if s.widgets.hit(ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32).is_some() {
         return false;
+    }
+    if let Some(groups) = editor_bar_groups(a) {
+        if groups.boxes().iter().any(|&r| rect_contains(r, x, y)) {
+            return false;
+        }
+        if let Some((pr, _)) = crate::status::status_page_spot(a, &groups, &editor_bar_above(a)) {
+            if rect_contains(pr, x, y) {
+                return false;
+            }
+        }
     }
     true
 }
@@ -2098,20 +2126,95 @@ mod tests {
             assert_eq!(out, "bottom");
             assert_eq!(snip_pin_load(), Some(SnipPin { file: file.clone(), bottom: true }));
 
-            // A finger down on the card body swallows a subsequent pinch; a finger down on the page still pinches.
+            // Real touchgest ordering: finger 1 down in card band -> cancel TouchUp clears Owner::Snip
+            // -> PinchBegin(value: 1) arrives with Owner::None and must still be swallowed.
             let cb = ed_ref(&a).snip.card.band;
             let body_y = (cb.y + cb.h - 20) as f32;
+            let view_before = (ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy);
             editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: 200.0, y: body_y, t_ms: 300, ..Default::default() });
             assert_eq!(ed_ref(&a).owner, Owner::Snip);
-            editor_event(&mut a, &InEvent { type_: InType::PinchBegin, x: 200.0, y: body_y, x2: 300.0, y2: body_y, t_ms: 310, ..Default::default() });
-            assert!(!ed_ref(&a).pinching, "pinch starting in card band must be swallowed");
-            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: 200.0, y: body_y, t_ms: 320, ..Default::default() });
+            editor_event(&mut a, &InEvent {
+                type_: InType::TouchUp,
+                x: -10000.0,
+                y: -10000.0,
+                value: TOUCH_F_CANCEL,
+                t_ms: 305,
+                ..Default::default()
+            });
             assert_eq!(ed_ref(&a).owner, Owner::None);
+            editor_event(&mut a, &InEvent {
+                type_: InType::PinchBegin,
+                x: 200.0,
+                y: body_y,
+                x2: 300.0,
+                y2: body_y,
+                value: 1,
+                t_ms: 310,
+                ..Default::default()
+            });
+            assert!(!ed_ref(&a).pinching, "pinch starting in card band after cancel TouchUp must be swallowed");
+            editor_event(&mut a, &InEvent {
+                type_: InType::PinchMove,
+                x: 150.0,
+                y: body_y,
+                x2: 350.0,
+                y2: body_y,
+                value: 1,
+                t_ms: 315,
+                ..Default::default()
+            });
+            editor_event(&mut a, &InEvent { type_: InType::PinchEnd, t_ms: 320, ..Default::default() });
+            assert_eq!((ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy), view_before);
 
-            // Finger down on the page (above the bottom card) allows pinch to start.
+            // Both fingers landing in the same frame emit PinchBegin directly with Owner::None.
+            editor_event(&mut a, &InEvent {
+                type_: InType::PinchBegin,
+                x: 200.0,
+                y: body_y,
+                x2: 300.0,
+                y2: body_y,
+                value: 1,
+                t_ms: 330,
+                ..Default::default()
+            });
+            assert!(!ed_ref(&a).pinching, "direct PinchBegin in card band must be swallowed");
+            editor_event(&mut a, &InEvent { type_: InType::PinchEnd, t_ms: 340, ..Default::default() });
+
+            // One finger on the page and the second in the card band is also swallowed.
+            editor_event(&mut a, &InEvent {
+                type_: InType::PinchBegin,
+                x: 200.0,
+                y: 200.0,
+                x2: 300.0,
+                y2: body_y,
+                value: 1,
+                t_ms: 350,
+                ..Default::default()
+            });
+            assert!(!ed_ref(&a).pinching, "PinchBegin with second finger in card band must be swallowed");
+            editor_event(&mut a, &InEvent { type_: InType::PinchEnd, t_ms: 360, ..Default::default() });
+
+            // Fingers on the page (above the bottom card) allow pinch to start under real ordering.
             a.settings.pinch_zoom = true;
             editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: 200.0, y: 200.0, t_ms: 400, ..Default::default() });
-            editor_event(&mut a, &InEvent { type_: InType::PinchBegin, x: 200.0, y: 200.0, x2: 400.0, y2: 200.0, t_ms: 410, ..Default::default() });
+            editor_event(&mut a, &InEvent {
+                type_: InType::TouchUp,
+                x: -10000.0,
+                y: -10000.0,
+                value: TOUCH_F_CANCEL,
+                t_ms: 405,
+                ..Default::default()
+            });
+            editor_event(&mut a, &InEvent {
+                type_: InType::PinchBegin,
+                x: 200.0,
+                y: 200.0,
+                x2: 400.0,
+                y2: 200.0,
+                value: 1,
+                t_ms: 410,
+                ..Default::default()
+            });
             assert!(ed_ref(&a).pinching, "pinch starting on the page must still work");
             editor_event(&mut a, &InEvent { type_: InType::PinchEnd, x: 200.0, y: 200.0, x2: 400.0, y2: 200.0, t_ms: 420, ..Default::default() });
             assert!(!ed_ref(&a).pinching);
@@ -2208,5 +2311,88 @@ mod tests {
         let strokes = &ed_ref(&a).open_page().unwrap().strokes;
         assert_eq!(strokes.len(), 1);
         assert!((strokes[0].pts[0].y - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn card_yields_to_controls_drawn_above_it() {
+        with_temp_root("card-yields", |_root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(400, 260);
+            card_pin_at(&mut a, &file, true);
+            let cb = ed_ref(&a).snip.card.band;
+            assert!(!rect_is_empty(cb));
+
+            // 1. Selection action bar drawn over a bottom-docked card gets the tap, not the card.
+            sel_toggle(&mut a);
+            assert_eq!(ed_ref(&a).sel.state, SelState::Armed);
+            let sel_bar = ed_ref(&a).sel.bar;
+            assert!(rect_overlaps(sel_bar, cb), "selection bar {sel_bar:?} should overlap bottom card {cb:?}");
+            let (done_r, _) = ed_ref(&a).sel.btns.iter().copied().find(|&(_, b)| b == SelBtn::Done).expect("Done button");
+            assert!(rect_overlaps(done_r, cb));
+            let dx = (done_r.x + done_r.w / 2) as f32;
+            let dy = (done_r.y + done_r.h / 2) as f32;
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: dx, y: dy, t_ms: 100, ..Default::default() });
+            assert_eq!(ed_ref(&a).owner, Owner::Select, "tap on overlapping selection bar must go to Owner::Select");
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: dx, y: dy, t_ms: 140, ..Default::default() });
+            assert_eq!(ed_ref(&a).sel.state, SelState::Off, "Done button on selection bar must act");
+            assert!(ed_ref(&a).snip.card.pin.is_some(), "card stays pinned when selection bar took the tap");
+
+            // 2. Panel overlapping the card band gets the down, not the card.
+            let panel_r = Rect::new(20, cb.y + 10, 120, 120);
+            ed(&mut a).panel = panel_r;
+            let px = (panel_r.x + panel_r.w / 2) as f32;
+            let py = (panel_r.y + panel_r.h / 2) as f32;
+            assert!(rect_contains(cb, px as i32, py as i32));
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: px, y: py, t_ms: 200, ..Default::default() });
+            assert_eq!(ed_ref(&a).owner, Owner::Panel, "down on overlapping panel must go to Owner::Panel");
+            editor_event(&mut a, &InEvent {
+                type_: InType::TouchUp,
+                x: -10000.0,
+                y: -10000.0,
+                value: TOUCH_F_CANCEL,
+                t_ms: 210,
+                ..Default::default()
+            });
+            assert_eq!(ed_ref(&a).owner, Owner::None);
+
+            // 3. Status bar groups drawn above the card band take precedence over the card.
+            let prev_status = crate::globalui::gui_status_visible();
+            a.settings.status_on = true;
+            a.settings.status_in_notebooks = true;
+            crate::globalui::gui_status_shown(true);
+            let aw = a.w;
+            {
+                let s = ed(&mut a);
+                s.panel = Rect::new(20, 500, 100, 100);
+                s.snip.card.pin = Some(SnipPin { file: file.clone(), bottom: false });
+                s.snip.card.band = Rect::new(0, 0, aw, 400);
+            }
+            let groups = editor_bar_groups(&a).expect("status bar groups");
+            assert!(!rect_is_empty(groups.left));
+            let gx = (groups.left.x + groups.left.w / 2) as f32;
+            let gy = (groups.left.y + groups.left.h / 2) as f32;
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: gx, y: gy, t_ms: 300, ..Default::default() });
+            assert_ne!(ed_ref(&a).owner, Owner::Snip, "down on status bar group must not be stolen by card");
+            editor_event(&mut a, &InEvent {
+                type_: InType::TouchUp,
+                x: -10000.0,
+                y: -10000.0,
+                value: TOUCH_F_CANCEL,
+                t_ms: 310,
+                ..Default::default()
+            });
+            // Down inside the card band clear of all controls above it still goes to Owner::Snip.
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: 500.0, y: 250.0, t_ms: 320, ..Default::default() });
+            assert_eq!(ed_ref(&a).owner, Owner::Snip);
+            editor_event(&mut a, &InEvent {
+                type_: InType::TouchUp,
+                x: -10000.0,
+                y: -10000.0,
+                value: TOUCH_F_CANCEL,
+                t_ms: 330,
+                ..Default::default()
+            });
+            crate::globalui::gui_status_shown(prev_status);
+        });
     }
 }
