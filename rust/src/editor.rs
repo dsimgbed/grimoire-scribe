@@ -20961,7 +20961,7 @@ mod tests {
         page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect { x: 0, y: 0, w: s.pgw, h: s.pgh }, dpi);
         s.ccache[0] = CacheEntry { pid: 2, w: s.pgw, h: s.pgh, pic_gen: bgimage_generation(), canvas: peeked, rows_done: s.pgh, from_hist: true, ..Default::default() };
         s.lb.open = true;
-        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
         s.picture_missing = true;
         bar_commit(&mut a);
         let s = ed(&mut a);
@@ -23957,7 +23957,7 @@ mod tests {
             page_render(&mut peeked, s.hist[e].page.as_deref().unwrap(), Rect::new(0, 0, 1860, 2480), dpi);
             scatter_ink(&mut peeked, 3000, 7);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             let whole = Rect::new(0, 0, 2480, 1860);
             compose(&mut a, whole);
             let shown = a.screen.px.clone();
@@ -23999,7 +23999,7 @@ mod tests {
             let w = peeked.stride as usize;
             peeked.px[rows_done as usize * w..].fill(255);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             compose(&mut a, whole);
             let shown = a.screen.px.clone();
             let s = ed_ref(&a);
@@ -24085,7 +24085,7 @@ mod tests {
         let other_ink = peeked.clone();
         assert!(solid_marks(&mut peeked, &paper, 1860) > 20_000);
         s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+        s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
         compose(&mut a, whole);
         assert!(a.screen.px == ruled(&a, &ed_ref(&a).ccache[0].canvas, false), "the bar at Smooth");
         let without = ruled(&a, &other_ink, false);
@@ -24121,7 +24121,7 @@ mod tests {
             let other_ink = peeked.clone();
             assert!(solid_marks(&mut peeked, &paper2, 1860) > 20_000);
             s.ccache[0] = CacheEntry { pid: 2, w: 1860, h: 2480, pic_gen: bgimage_generation(), canvas: peeked, rows_done: 2480, from_hist: true, ..Default::default() };
-            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false };
+            s.peek = Peek { active: true, index: 1, pid: 2, slot: 0, count: 1, from_back: false, nav_target: None };
             let (zoom, ox, oy) = peek_view(2480, 1860, 1860, 2480, true);
             assert_eq!(zoom, 0.75);
             let sampled = |a: &App, pc: &Canvas| {
