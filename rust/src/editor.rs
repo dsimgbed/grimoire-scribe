@@ -107,7 +107,6 @@ const P_WIDGET_MANAGE: i32 = 34;
 const P_PICK_SELECT: i32 = 66;
 /// the Ask button under the toolbar's others (ask.rs; fork: ids from 200 so upstream's new ones never collide)
 const P_ASK: i32 = 200; // fork: Ask
-#[allow(dead_code)] // fork: Snip (used from Task 3)
 const P_PICK_SNIPS: i32 = 201; // fork: Snip
 // Saved pens (2.4, #397, savedpens.rs): a pinned one on the panel (arg: its number), one in the picker (its number),
 // the picker's Save pen, and the held one's Rename, Delete and Done.
@@ -3503,6 +3502,8 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     // stickers.rename, stickers.delete, stickers.ask.delete, stickers.ask.keep; Rename's keys, stickers.kb.KEY.
     if let Some(k)=name.strip_prefix("stickers.kb.") {return kb_key_point(&s.stk.kb, k);}
     if let Some(n)=name.strip_prefix("stickers.") {return stickersheet_point(&s.stk,n);}
+    if let Some(k) = name.strip_prefix("snips.kb.") { return kb_key_point(&s.snip.sheet.kb, k); } // fork: Snip
+    if let Some(n) = name.strip_prefix("snips.") { return crate::snipsheet::snipsheet_point(&s.snip.sheet, n); } // fork: Snip
     if let Some(n) = name.strip_prefix("snip.") { return snip::snip_point(s, n); } // fork: Snip
     // The pixel editor (issue #406): pixel.cell.X.Y, pixel.tool.pencil, pixel.place ... (pixelart.rs pixel_point)
     if let Some(n)=name.strip_prefix("pixel.") {return pixel_point(&s.pix,n);}
@@ -3607,6 +3608,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
             else if name=="picker.saved.done" {Some((P_SAVED_DONE,0))}
             else if let Some(n)=name.strip_prefix("picker.saved:") {n.parse::<i32>().ok().map(|n|(P_PICK_SAVED,n))}
             else if name=="picker.stickers" {Some((P_PICK_STICKERS,0))}
+            else if name=="picker.snips" {Some((P_PICK_SNIPS,0))} // fork: Snip
             else if name=="picker.symmetry" {Some((P_PICK_SYMMETRY,0))}
             else if let Some(control)=name.strip_prefix("shapes.") {
                 match control {"on"=>Some((P_SHAPES,0)),"hold"=>Some((P_SHAPE_HOLD,0)),"quads"=>Some((P_SHAPE_QUADS,0)),
@@ -4225,18 +4227,18 @@ fn touch_context(a: &App) {
     }
     let Some(s) = a.ed.as_deref() else { return };
     let pans = s.open && !sheet_open(s);
-    let keyboard_open = s.map_kb.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open;
+    let keyboard_open = s.map_kb.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open || s.snip.sheet.kb.open; // fork: Snip
     // The pen's hand rests on the page alone: nothing over it, and never on its panel or the strip.
     let ink = pans && a.scr == ScreenId::Editor && !keyboard_open && matches!(s.lm.state, LmState::Off | LmState::Armed | LmState::Lasso);
     let strip = if matches!(s.lm.state, LmState::Armed | LmState::Lasso) { s.lm.strip } else { RECT_EMPTY };
-    let keys = [&s.map_kb, &s.pv.kb, &s.find.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb].into_iter().find(|k| k.open).map_or(RECT_EMPTY, |k| k.area);
+    let keys = [&s.map_kb, &s.pv.kb, &s.find.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb, &s.snip.sheet.kb].into_iter().find(|k| k.open).map_or(RECT_EMPTY, |k| k.area); // fork: Snip
     input_touch_context(TgView {
         scrolls_v: pans && (a.h - status_reserved(a)) as f32 / s.zoom < s.pgh as f32 - 0.5,
         scrolls_h: pans && a.w as f32 / s.zoom < s.pgw as f32 - 0.5,
         zoom_ok: a.settings.pinch_zoom
             && !s.map_kb.open
             && !s.add_kb.open
-            && !(s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open),
+            && !(s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open), // fork: Snip
         gestures_on: a.settings.gestures,
         record: false,
         keyboard_open,
@@ -5607,7 +5609,7 @@ fn draw_tools(a: &mut App) {
         ui_icon(c, IconKind::Image, Rect { x: kb.x + ui_px(14.0), y: kb.y + (hh - hi) / 2, w: hi, h: hi }, 0);
         ui_text(c, FontFace::Caps, hs, hs, Rect { x: kb.x + lx, y: kb.y, w: kb.w - lx - pad, h: hh }, stk, 1, true, 0);
         hits_add(&mut s.tools_hits, kb, P_PICK_STICKERS, 0);
-        title_end = kb.x;
+        title_end = snip::picker_snips_button(c, s, kb, hh, hi, lx, pad, hs, w); // fork: Snip
     }
     let mut title = String::new();
     if s.pin_mode {
@@ -7639,6 +7641,7 @@ fn close_notebook(a: &mut App) {
     canvas_free(&mut s.image_prev); // (it may have drawn a picture white: made again from the file)
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     s.picture_missing = false;
     s.white_caches = false;
     s.noted.clear();
@@ -12644,6 +12647,7 @@ fn tools_tap(a: &mut App) {
             close_tools(a);
             stickers_open(a);
         }
+        P_PICK_SNIPS => { close_tools(a); snip::snips_open(a); } // fork: Snip
         P_PIN_MODE => {
             let s = ed(a);
             s.pin_mode = !s.pin_mode;
@@ -14393,6 +14397,7 @@ fn front_menu(s: &EditorState) -> i32 {
     if s.stk.open {
         return SHORTCUT_STICKERS;
     }
+    if s.snip.sheet.open { return SHORTCUT_SNIPS; } // fork: Snip
     if s.widgets_open {
         return SHORTCUT_CLOSE_MENU;
     }
@@ -14420,6 +14425,7 @@ fn menu_action(action: i32) -> bool {
         || action == SHORTCUT_PEN_FEEL
         || action == SHORTCUT_LIBRARY
         || action == SHORTCUT_STICKERS
+        || action == SHORTCUT_SNIPS // fork: Snip
         || action == SHORTCUT_CLOSE_MENU
 }
 
@@ -14479,6 +14485,7 @@ fn close_front(a: &mut App, draw: bool) {
             r = rect_union(r, s.stk.kb.area);
         }
     }
+    if s.snip.sheet.open { r = rect_union(r, snip::snips_close_rect(s)); } // fork: Snip
     if s.dm.open {
         r = rect_union(r, s.dm.rect);
     }
@@ -14511,6 +14518,7 @@ fn open_menu(a: &mut App, action: i32) {
         ),
         // (the tool picker's Stickers, 2.4: the sheet over the page, a read-only page refusing it)
         SHORTCUT_STICKERS => stickers_open(a),
+        SHORTCUT_SNIPS => snip::snips_toggle(a), // fork: Snip
         // Nothing in front: a link being made is not made.
         SHORTCUT_CLOSE_MENU if ed(a).lm.state != LmState::Off => link_cancel(a),
         _ => {}
@@ -14543,7 +14551,7 @@ pub fn editor_keyboard_area(a: &App) -> Option<Rect> {
     if !s.open {
         return None;
     }
-    [&s.map_kb, &s.pv.kb, &s.find.kb, &s.zsheet.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb].into_iter().find(|k| k.open && !rect_is_empty(k.area)).map(|k| k.area)
+    [&s.map_kb, &s.pv.kb, &s.find.kb, &s.zsheet.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb, &s.snip.sheet.kb].into_iter().find(|k| k.open && !rect_is_empty(k.area)).map(|k| k.area) // fork: Snip
 }
 
 /// Where a key pressed on the notebook acts (actions.rs app_place): its Graph, its Pages view, else the page.
@@ -14757,6 +14765,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
             return false;
         }
     }
+    if let Some(handled) = snip::snips_shortcut(a, action) { return handled; } // fork: Snip
     let Some(s) = a.ed.as_deref_mut() else { return false ;
     };
     // A saved pen's keyboard over the tool picker (2.4): Close menu and Back close it, nothing named; nothing else
@@ -15639,6 +15648,7 @@ pub fn editor_free(a: &mut App) {
     musicbuild_free(&mut s.mb);
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     a.ed = None;
 }
 
@@ -15670,6 +15680,7 @@ fn close_sheets(a: &mut App) {
     s.widgets_open = false;
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     pixel_close(&mut s.pix);
     s.stn = StickerNaming::default();
 }
@@ -15890,7 +15901,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
         // legacy one's, with the zoom setting). Regrab sends value 1 (zoom) or 2 (pan).
         let classified = ev.value != 0;
         // (The bar does not pan or zoom the page behind it.)
-        if s.owner != Owner::None || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) {
+        if s.owner != Owner::None || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
             return;
         }
         let regrab = s.pinching;
@@ -16070,6 +16081,7 @@ fn corner_sheet_open(s: &EditorState) -> bool {
         || s.lb.open
         || s.zsheet.open
         || s.asheet.open // fork: Ask
+        || s.snip.sheet.open // fork: Snip
         || (s.find.open && s.find.mode != FindMode::Pick)
 }
 
@@ -16153,7 +16165,7 @@ fn fs_can_arm(a: &App, in_links_bar: bool) -> bool {
     if gesturemap_shapes(&a.gestures).is_empty() && !gesturemap_has_onefinger(&a.gestures) {
         return false;
     }
-    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open /* fork: Ask */ || s.lt.open || s.card.open || s.qs.open
+    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.snip.sheet.open /* fork: Snip */ || s.find.open || s.zsheet.open || s.asheet.open /* fork: Ask */ || s.lt.open || s.card.open || s.qs.open
         || s.lm.state != LmState::Off || s.pv.kb.open || s.find.kb.open || s.zsheet.kb.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open
     {
         return false;
@@ -16649,7 +16661,7 @@ pub fn editor_event(a: &mut App, ev: &InEvent) {
 /// Whether a gesture on the page (or Space, which does what two fingers up do) is refused now: no page open, or
 /// a keyboard of the Pages view, Find, New page..., the long-press card or the count pad being typed on.
 fn gestures_refused(s: &EditorState) -> bool {
-    !s.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open
+    !s.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open || s.snip.sheet.kb.open // fork: Snip
 }
 
 fn editor_gesture(a: &mut App, ev: &InEvent) {
@@ -19105,6 +19117,7 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
             "templates"
         } else if s.stk.open {
             "stickers"
+        } else if s.snip.sheet.open { if s.snip.sheet.viewer { "snip-view" } else { "snips" } // fork: Snip
         } else if s.paper_open {
             "paper"
         } else if s.snip.mode != snip::SnipMode::Off { "snip" // fork: Snip
@@ -19324,6 +19337,7 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // the Stickers sheet over the page (issue #403; app_probe answers stickers.count, of the folder)
         let Some(v) = stickersheet_probe(&s.stk, k) else { return -1 };
         csnprintf!(out, cap, "%s", &v);
+    } else if let Some(k) = key.strip_prefix("snips.") { let Some(v) = crate::snipsheet::snipsheet_probe(&s.snip.sheet, k) else { return -1 }; csnprintf!(out, cap, "%s", &v); // fork: Snip
     } else if let Some(k) = key.strip_prefix("snip.") { return snip::snip_probe(a, k, out, cap); // fork: Snip
     } else if key == "panel" {
         csnprintf!(out, cap, "%s", if s.collapsed { "collapsed" } else { "expanded" });

@@ -3855,6 +3855,14 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
         }
         return editor_probe(a, key, out, cap);
     }
+    if let Some(k) = key.strip_prefix("snips.") { // fork: Snip
+        if k == "count" || a.ed.is_none() { // fork: Snip
+            let Some(v) = (if k == "count" { Some(crate::snip::snips_list().len().to_string()) } else { crate::snipsheet::snipsheet_probe(&crate::snipsheet::SnipSheet::default(), k) }) else { return -1 }; // fork: Snip
+            csnprintf!(out, cap, "%s", &v); // fork: Snip
+            return 0; // fork: Snip
+        } // fork: Snip
+        return editor_probe(a, key, out, cap); // fork: Snip
+    } // fork: Snip
     // The pixel editor (issue #406): pixel.*, the editor's, or its keys as a closed editor answers them.
     if let Some(k) = key.strip_prefix("pixel.") {
         if a.ed.is_none() {

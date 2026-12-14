@@ -358,8 +358,17 @@ fn snip_commit(a: &mut App, pin: bool) {
     }
 }
 
-/// Handles a contact down in Snip mode. Returns true when Snip took the contact.
+/// Handles a contact down in the Snips sheet or Snip mode. Returns true when Snip took the contact.
 pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
+    if ed_ref(a).snip.sheet.open {
+        ed(a).owner = Owner::Snip;
+        let mut d = RECT_EMPTY;
+        let r = with_modal(a, |s| &mut s.snip.sheet, |sh, a| {
+            crate::snipsheet::snipsheet_pointer(sh, a, 0, ev, &mut d)
+        });
+        snips_result(a, r, d);
+        return true;
+    }
     if snip_stale_clear(a) {
         return false;
     }
@@ -443,6 +452,17 @@ fn snip_button_pointer(a: &mut App, ph: i32, ev: &InEvent) {
 
 /// Handles move (`ph == 1`) and lift/cancel (`ph == 2`) for `Owner::Snip`.
 pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
+    if ed_ref(a).snip.sheet.open {
+        let mut d = RECT_EMPTY;
+        let r = with_modal(a, |s| &mut s.snip.sheet, |sh, a| {
+            crate::snipsheet::snipsheet_pointer(sh, a, ph, ev, &mut d)
+        });
+        if ph == 2 {
+            ed(a).owner = Owner::None;
+        }
+        snips_result(a, r, d);
+        return;
+    }
     if ed_ref(a).snip.pressed.is_some() {
         snip_button_pointer(a, ph, ev);
         return;
@@ -496,8 +516,18 @@ pub(super) fn snip_cancel(a: &mut App) {
     snip_pointer(a, 2, &cancel);
 }
 
-/// Draws the dashed snip outline and (in `Boxed`) the Save / Pin / Cancel bar inside `compose`.
+/// Draws the Snips sheet (when open) and the dashed snip outline / Save-Pin-Cancel bar inside `compose`.
 pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
+    let s = ed_ref(a);
+    if s.snip.sheet.open {
+        if rect_overlaps(r, s.snip.sheet.rect)
+            || (s.snip.sheet.kb.open && rect_overlaps(r, s.snip.sheet.kb.area))
+        {
+            with_modal(a, |s| &mut s.snip.sheet, crate::snipsheet::snipsheet_draw);
+        } else if s.snip.sheet.kb.open {
+            a.toast_floor = s.snip.sheet.kb.area.y;
+        }
+    }
     // Skip drawing without mutating state so snip_tick / snip_down / snip_back can compose away
     // and Ui-refresh the full outline and bar rect.
     if snip_is_stale(a) {
@@ -604,6 +634,21 @@ fn snip_hold_tick(a: &mut App, now: u32) -> bool {
 /// encode + atomic write when no contact is down.
 pub(super) fn snip_tick(a: &mut App, now: u32) {
     snip_stale_clear(a);
+    let mut d = RECT_EMPTY;
+    if ed_ref(a).open
+        && ed_ref(a).owner == Owner::None
+        && ed_ref(a).snip.sheet.open
+        && with_modal(a, |s| &mut s.snip.sheet, |sh, a| {
+            crate::snipsheet::snipsheet_tick(sh, a, now, &mut d)
+        })
+    {
+        app_invalidate(a, d, RefreshMode::Ui);
+    }
+    if ed_ref(a).open && ed_ref(a).snip.sheet.open && ed_ref(a).snip.sheet.kb.open {
+        let mut kb = ed_ref(a).snip.sheet.kb;
+        app_keyboard_tick(a, &mut kb, now);
+        ed(a).snip.sheet.kb = kb;
+    }
     if snip_hold_tick(a, now) {
         return;
     }
@@ -648,8 +693,12 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
     }
 }
 
-/// Back cancels Snip mode while active. Returns true when handled.
+/// Back steps out of the Snips sheet (viewer -> tray -> closed) or cancels Snip mode.
 pub(super) fn snip_back(a: &mut App) -> bool {
+    if ed_ref(a).snip.sheet.open {
+        snips_back(a);
+        return true;
+    }
     if snip_stale_clear(a) {
         return false;
     }
@@ -784,6 +833,156 @@ pub(super) fn snip_icon(c: &mut Canvas, r: Rect, ink: u8) {
 pub(super) fn snip_icon_button(c: &mut Canvas, r: Rect) {
     ui_button(c, r, IconKind::None, "", ButtonStyle::Selected);
     snip_icon(c, rect_inflate(r, -ui_px(8.0)), 255);
+}
+
+/// Placeholder for Task 5's `snipcard::card_pin`.
+fn card_pin_later(_a: &mut App, _file: &str) {
+    // Task 5: snipcard::card_pin
+}
+
+/// Union of the Snips sheet's rect and its rename keyboard rect when open (for `close_front`).
+pub(super) fn snips_close_rect(s: &EditorState) -> Rect {
+    if !s.snip.sheet.open {
+        return RECT_EMPTY;
+    }
+    let mut r = s.snip.sheet.rect;
+    if s.snip.sheet.kb.open {
+        r = rect_union(r, s.snip.sheet.kb.area);
+    }
+    r
+}
+
+/// Opens the Snips tray over the page (allowed on read-only pages too).
+pub(super) fn snips_open(a: &mut App) {
+    if !ed_ref(a).open {
+        return;
+    }
+    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed) {
+        snip_mode_leave(a);
+    }
+    crate::snipsheet::snipsheet_open(&mut ed(a).snip.sheet);
+    let r = with_modal(a, |s| &mut s.snip.sheet, crate::snipsheet::snipsheet_draw);
+    app_invalidate(a, r, RefreshMode::Ui);
+}
+
+/// Closes the Snips sheet and recomposes the screen area it covered.
+fn snips_close(a: &mut App) {
+    let r = snips_close_rect(ed_ref(a));
+    crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
+    if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
+}
+
+/// Toggles the Snips tray (`snips` action): closes it when open, opens it when closed.
+pub(super) fn snips_toggle(a: &mut App) {
+    if ed_ref(a).snip.sheet.open {
+        snips_close(a);
+    } else {
+        snips_open(a);
+    }
+}
+
+/// Applies the result returned by `snipsheet_pointer` or `snipsheet_back`.
+pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) {
+    use crate::snipsheet::SnResult;
+    match r {
+        SnResult::Pin => {
+            let file = ed_ref(a).snip.sheet.picked_file.clone();
+            crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
+            compose(a, d);
+            app_invalidate(a, d, RefreshMode::Ui);
+            card_pin_later(a, &file);
+        }
+        SnResult::Source => {
+            let _meta = ed_ref(a).snip.sheet.picked_meta.clone();
+            crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
+            compose(a, d);
+            app_invalidate(a, d, RefreshMode::Ui);
+            // Task 6: snip_go_source(a, meta)
+            // TRANSLATORS: a toast (one line): Go to source on a snip whose source notebook or page is gone.
+            app_toast(a, tr("The source of this snip is gone."), 3000);
+        }
+        SnResult::Cancel => {
+            crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
+            compose(a, d);
+            app_invalidate(a, d, RefreshMode::Ui);
+        }
+        SnResult::Redraw => {
+            compose(a, d);
+            app_invalidate(a, d, RefreshMode::Ui);
+        }
+        SnResult::Changed | SnResult::None if !rect_is_empty(d) => {
+            app_invalidate(a, d, RefreshMode::Ui);
+        }
+        _ => {}
+    }
+}
+
+fn snips_back(a: &mut App) {
+    let mut d = RECT_EMPTY;
+    let r = with_modal(a, |s| &mut s.snip.sheet, |sh, a| {
+        crate::snipsheet::snipsheet_back(sh, a, &mut d)
+    });
+    snips_result(a, r, d);
+}
+
+/// Handles Close menu / Go back / Back while the Snips sheet is in a sub-layer (viewer, Edit,
+/// Delete confirmation, or Rename's keyboard), mirroring `s.stk`'s guard in `editor_shortcut_in`.
+pub(super) fn snips_shortcut(a: &mut App, action: i32) -> Option<bool> {
+    let sh = &ed_ref(a).snip.sheet;
+    if !(sh.open && (sh.viewer || sh.edit || sh.asking || sh.kb.open)) {
+        return None;
+    }
+    if action == SHORTCUT_CLOSE_MENU || action == SHORTCUT_GO_BACK || action == SHORTCUT_BACK {
+        snips_back(a);
+        return Some(true);
+    }
+    let sh = &ed_ref(a).snip.sheet;
+    if sh.asking || sh.kb.open {
+        return Some(false);
+    }
+    None
+}
+
+/// Draws the "Snips" button in the tool picker's title row left of Stickers (`kb`), adds its
+/// `P_PICK_SNIPS` hit, and returns the new `title_end`. Falls back to a square icon-only button
+/// (`hh` x `hh`) when the labelled button would not leave room for the translated `"Tools"` title.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn picker_snips_button(
+    c: &mut Canvas,
+    s: &mut EditorState,
+    kb: Rect,
+    hh: i32,
+    hi: i32,
+    lx: i32,
+    pad: i32,
+    hs: f32,
+    w: i32,
+) -> i32 {
+    let gap = ui_px(16.0);
+    let title_need = font_measure(FontFace::Bold, ui_text_size(), tr("Tools"));
+    let min_title_end = s.tools_rect.x + ui_px(30.0) + title_need + ui_px(20.0);
+    // TRANSLATORS: the tool picker's button left of Stickers that opens the Snips tray (116 px at
+    // 34 px; drops to an icon-only square button when the title row has no room for the label).
+    let lbl = c_("panel", "Snips");
+    let full_w = clampi(lx + font_measure(FontFace::Caps, hs, lbl) + pad, ui_px(210.0), w / 4);
+    if kb.x - gap - full_w >= min_title_end {
+        let r = Rect { x: kb.x - gap - full_w, y: kb.y, w: full_w, h: hh };
+        ui_button(c, r, IconKind::None, "", ButtonStyle::Plain);
+        snip_icon(c, Rect { x: r.x + ui_px(14.0), y: r.y + (hh - hi) / 2, w: hi, h: hi }, 0);
+        ui_text(c, FontFace::Caps, hs, hs, Rect { x: r.x + lx, y: r.y, w: r.w - lx - pad, h: hh }, lbl, 1, true, 0);
+        hits_add(&mut s.tools_hits, r, P_PICK_SNIPS, 0);
+        r.x
+    } else {
+        let icon_gap = ui_px(8.0);
+        let r = Rect { x: kb.x - icon_gap - hh, y: kb.y, w: hh, h: hh };
+        ui_button(c, r, IconKind::None, "", ButtonStyle::Plain);
+        snip_icon(c, Rect { x: r.x + (hh - hi) / 2, y: r.y + (hh - hi) / 2, w: hi, h: hi }, 0);
+        hits_add(&mut s.tools_hits, r, P_PICK_SNIPS, 0);
+        r.x
+    }
 }
 
 #[cfg(test)]
@@ -1251,5 +1450,149 @@ mod tests {
             (ir.x..ir.x + ir.w).any(|x| a.screen.px[(y * a.screen.stride + x) as usize] == 0)
         });
         assert!(has_ink, "expected black snip icon pixels on collapsed panel");
+    }
+
+    #[test]
+    fn the_picker_title_row_still_has_room_for_its_title() {
+        for lang in ["en", "de", "es"] {
+            let _ = i18n_set(lang);
+            for (w, h) in [(1404, 1872), (1860, 2480)] {
+                ui_init(300.0);
+                assert_eq!(font_init(), 0);
+                let mut a = App { w, h, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
+                assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+                a.ed = Some(Box::default());
+                {
+                    let s = ed(&mut a);
+                    s.open = true;
+                    s.pgw = w;
+                    s.pgh = h;
+                    s.zoom = 1.0;
+                    s.view_w = w;
+                    s.view_h = h;
+                    s.panel = Rect { x: w - 120, y: 100, w: 100, h: 400 };
+                    assert_eq!(canvas_init(&mut s.page_canvas, w, h), 0);
+                }
+                open_tools(&mut a);
+                let s = ed_ref(&a);
+                let snips_r = s.tools_hits.h.iter().find(|h| h.id == P_PICK_SNIPS).map(|h| h.r)
+                    .unwrap_or_else(|| panic!("{lang} {w}x{h}: P_PICK_SNIPS missing"));
+                let stk_r = s.tools_hits.h.iter().find(|h| h.id == P_PICK_STICKERS).map(|h| h.r)
+                    .unwrap_or_else(|| panic!("{lang} {w}x{h}: P_PICK_STICKERS missing"));
+                assert!(rect_contains_rect(s.tools_rect, snips_r), "{lang} {w}x{h}: Snips {snips_r:?} outside tools_rect {:?}", s.tools_rect);
+                assert!(!rect_overlaps(snips_r, stk_r), "{lang} {w}x{h}: Snips {snips_r:?} overlaps Stickers {stk_r:?}");
+                let title_end = snips_r.x;
+                let need = font_measure(FontFace::Bold, ui_text_size(), tr("Tools"));
+                let have = title_end - (s.tools_rect.x + ui_px(30.0));
+                assert!(have >= need, "{lang} {w}x{h}: title room {have} < need {need} (snips={snips_r:?}, stk={stk_r:?}, tools={:?})", s.tools_rect);
+            }
+        }
+        i18n_set("en");
+    }
+
+    #[test]
+    fn snips_tray_picker_toggle_modal_and_probes() {
+        with_temp_root("tray-glue", |_| {
+            #[cfg(feature = "sim")]
+            {
+                let (mut sw, mut sh) = (0, 0);
+                crate::sim_sdl::display_set_orientation(0, &mut sw, &mut sh);
+            }
+            let mut a = test_app();
+            let mut pic = Canvas::default();
+            assert_eq!(canvas_init(&mut pic, 60, 40), 0);
+            canvas_fill(&mut pic, Rect { x: 0, y: 0, w: 60, h: 40 }, 160);
+            let m = SnipMeta {
+                v: 1,
+                created: "2026-12-14T09:00:00".into(),
+                nb: "nb-1".into(),
+                page: 7,
+                nbname: "Moby Dick".into(),
+                pageno: 41,
+                rect: Rect { x: 0, y: 0, w: 60, h: 40 },
+                zoom: 1.0,
+            };
+            assert_eq!(snip_write(&pic, &m).unwrap(), "Snip 1.png");
+
+            let probe = |a: &mut App, key: &str| -> String {
+                let mut out = String::new();
+                assert_eq!(app_probe(a, key, &mut out, 256), 0, "probe {key} failed");
+                out
+            };
+
+            assert_eq!(probe(&mut a, "snips.count"), "1");
+            assert_eq!(probe(&mut a, "snips.sheet"), "0");
+            assert_eq!(probe(&mut a, "editor.modal"), "none");
+
+            // Open from the tool picker via picker.snips.
+            open_tools(&mut a);
+            let (px, py) = editor_panel_point(&mut a, "picker.snips").expect("picker.snips point");
+            let tap_ed = |a: &mut App, x: f32, y: f32| {
+                let t = now_ms();
+                let d = InEvent { type_: InType::TouchDown, x, y, t_ms: t, k_ms: t, ..Default::default() };
+                let u = InEvent { type_: InType::TouchUp, x, y, t_ms: t + 20, k_ms: t + 20, ..Default::default() };
+                editor_event(a, &d);
+                editor_event(a, &u);
+            };
+            tap_ed(&mut a, px, py);
+            assert!(ed_ref(&a).snip.sheet.open && !ed_ref(&a).tools_open);
+            assert_eq!(probe(&mut a, "editor.modal"), "snips");
+            assert_eq!(probe(&mut a, "snips.sheet"), "1");
+            assert_eq!(probe(&mut a, "snips.names"), "Snip 1");
+
+            // Tick loads preview and source line.
+            snip_tick(&mut a, now_ms() + 500);
+            assert_eq!(probe(&mut a, "snips.ready"), "1");
+            assert_eq!(probe(&mut a, "snips.source.0"), "Moby Dick · p. 41");
+
+            // Tap tile 0 -> viewer ("snip-view").
+            let (tx, ty) = editor_panel_point(&mut a, "snips.tile.0").expect("snips.tile.0");
+            tap_ed(&mut a, tx, ty);
+            assert!(ed_ref(&a).snip.sheet.open && ed_ref(&a).snip.sheet.viewer);
+            assert_eq!(probe(&mut a, "editor.modal"), "snip-view");
+
+            // Back returns from viewer to tray, then SHORTCUT_SNIPS toggles tray closed.
+            assert!(editor_shortcut(&mut a, SHORTCUT_BACK));
+            assert!(ed_ref(&a).snip.sheet.open && !ed_ref(&a).snip.sheet.viewer);
+            assert_eq!(probe(&mut a, "editor.modal"), "snips");
+
+            assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS));
+            assert!(!ed_ref(&a).snip.sheet.open);
+            assert_eq!(probe(&mut a, "editor.modal"), "none");
+
+            // SHORTCUT_SNIPS opens it again; another menu action swaps to Tools.
+            assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS));
+            assert!(ed_ref(&a).snip.sheet.open);
+            assert!(editor_shortcut(&mut a, SHORTCUT_TOOL_PICKER));
+            assert!(!ed_ref(&a).snip.sheet.open && ed_ref(&a).tools_open);
+
+            // Viewer Go to source placeholder toasts and closes sheet; Pin placeholder closes with no toast.
+            assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS));
+            let (tx, ty) = editor_panel_point(&mut a, "snips.tile.0").unwrap();
+            tap_ed(&mut a, tx, ty);
+            let (sx, sy) = editor_panel_point(&mut a, "snips.view.source").unwrap();
+            tap_ed(&mut a, sx, sy);
+            assert!(!ed_ref(&a).snip.sheet.open);
+            assert_eq!(a.toast.as_str(), tr("The source of this snip is gone."));
+
+            app_toast_dismiss(&mut a);
+            assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS));
+            let (tx, ty) = editor_panel_point(&mut a, "snips.tile.0").unwrap();
+            tap_ed(&mut a, tx, ty);
+            let (pinx, piny) = editor_panel_point(&mut a, "snips.view.pin").unwrap();
+            tap_ed(&mut a, pinx, piny);
+            assert!(!ed_ref(&a).snip.sheet.open);
+            assert!(!a.toast_visible, "Pin placeholder must not show a toast");
+
+            // Read-only page still opens the Snips tray.
+            let mut ro_page = page_new(a.w, a.h, PAPER_BLANK);
+            ro_page.readonly = true;
+            let s = ed(&mut a);
+            let i = s.entry_for(10).unwrap();
+            s.hist[i].page = Some(ro_page);
+            s.page = Some(10);
+            snips_open(&mut a);
+            assert!(ed_ref(&a).snip.sheet.open);
+        });
     }
 }
