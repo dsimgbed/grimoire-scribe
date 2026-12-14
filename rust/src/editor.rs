@@ -106,6 +106,8 @@ const P_WIDGET_MANAGE: i32 = 34;
 const P_PICK_SELECT: i32 = 66;
 /// the Ask button under the toolbar's others (ask.rs; fork: ids from 200 so upstream's new ones never collide)
 const P_ASK: i32 = 200; // fork: Ask
+#[allow(dead_code)] // fork: Snip (used from Task 3)
+const P_PICK_SNIPS: i32 = 201; // fork: Snip
 // Saved pens (2.4, #397, savedpens.rs): a pinned one on the panel (arg: its number), one in the picker (its number),
 // the picker's Save pen, and the held one's Rename, Delete and Done.
 const P_SAVED: i32 = 67;
@@ -173,14 +175,17 @@ pub(crate) enum Owner {
     ZoteroBar = 28, // fork: Zotero
     /// a contact that began on the Ask sheet (ask.rs)
     Ask = 29, // fork: Ask
+    /// a contact that began on the Snips sheet, Snip mode, or the pinned snip card
+    #[allow(dead_code)] // fork: Snip (used from Task 3)
+    Snip = 30, // fork: Snip
 }
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 30] = [ // fork: Zotero, Ask
+    const K: [&str; 31] = [ // fork: Zotero, Ask, Snip
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", // fork: Zotero, Ask
+        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", // fork: Zotero, Ask, Snip
     ];
     K[o as usize]
 }
@@ -3159,6 +3164,8 @@ const TB_GRID: i32 = -1;
 const TB_NONE: i32 = -2;
 /// Select mode is on: the tool button shows the lasso, selected (no pen is the one in use while it is).
 const TB_SELECT: i32 = -3;
+#[allow(dead_code)] // fork: Snip (used from Task 3)
+const TB_SNIP: i32 = -200; // fork: Snip
 
 // While the drawing tools draw white ink, the pen in use shows its icon hollow: white on white
 // paper shows nothing, and without a mark the pen would seem broken.
@@ -24571,6 +24578,8 @@ mod tests {
         assert_eq!(owner_name(Owner::AddPad),"add-pad");
         assert_eq!(Owner::QuickSize as i32, 22);
         assert_eq!(owner_name(Owner::QuickSize),"quick-size");
+        assert_eq!(Owner::Snip as i32, 30); // fork: Snip
+        assert_eq!(owner_name(Owner::Snip), "snip"); // fork: Snip
     }
 
     #[test]
