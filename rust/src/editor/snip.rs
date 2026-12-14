@@ -67,6 +67,8 @@ pub(crate) struct SnipState {
     card_pressed: Option<(Rect, i32)>,
     /// Press tracker for a pinned card header button tap.
     card_press: Press,
+    /// Page rect of the snip Go to source last opened (for `editor.snip.source_rect`).
+    go_rect: Rect,
 }
 
 impl SnipState {
@@ -790,6 +792,17 @@ pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
             }
             0
         }
+        "source_rect" => {
+            // Where the page rect Go to source last opened is on screen now ("x y w h"), empty before one.
+            let s = ed_ref(a);
+            if rect_is_empty(s.snip.go_rect) {
+                csnprintf!(out, cap, "%s", "");
+            } else {
+                let r = snip_rect_on_screen(s, s.snip.go_rect);
+                csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h);
+            }
+            0
+        }
         "card_side" => {
             let side = ed_ref(a).snip.card.pin.as_ref().map_or("", |p| if p.bottom { "bottom" } else { "top" });
             csnprintf!(out, cap, "%s", side);
@@ -1201,7 +1214,8 @@ fn snip_source_gone(a: &mut App) {
 }
 
 /// Opens the notebook and page a snip was taken from, recorded in the reading history (Back returns
-/// here), and scrolls the snipped area into view when the page opens somewhere else. The zoom is kept.
+/// here), and scrolls the snipped area into view when the page opens somewhere else (it opens fitted, as any page
+/// does). The card moves to the other side when it would cover the area.
 /// A source notebook or page that no longer exists is said so, and nothing moves. The pinned card
 /// stays. Returns whether the source page is now open.
 pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
@@ -1214,6 +1228,17 @@ pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
         return false;
     }
     snip_bring_into_view(a, m.rect);
+    // A page opens fitted, which cannot scroll: a snipped area under the card (the top of a page, the card on
+    // top) stays covered. The card goes to the other side then, as its Top / Bottom button does.
+    let (pinned, band) = {
+        let s = ed_ref(a);
+        (s.snip.card.pin.is_some(), s.snip.card.band)
+    };
+    if pinned && rect_overlaps(snip_rect_on_screen(ed_ref(a), m.rect), band) {
+        card_flip_side(a);
+        snip_bring_into_view(a, m.rect);
+    }
+    ed(a).snip.go_rect = m.rect;
     true
 }
 
@@ -2596,7 +2621,8 @@ mod tests {
             let file = write_test_snip(300, 180);
             card_pin_at(&mut a, &file, false);
             assert!(ed_ref(&a).snip.card.pin.is_some());
-            let m = source_meta(&nb_a, nb_a.page_ids[0], Rect { x: 50, y: 50, w: 100, h: 100 });
+            // (an area below the card's band: it stays where it is)
+            let m = source_meta(&nb_a, nb_a.page_ids[0], Rect { x: 50, y: 1200, w: 100, h: 100 });
             assert!(snip_go_source(&mut a, &m));
             assert_eq!(ed_ref(&a).nb.id.as_str(), nb_a.id.as_str());
             assert_eq!(ed_ref(&a).snip.card.pin, Some(SnipPin { file: file.clone(), bottom: false }));
@@ -2606,6 +2632,24 @@ mod tests {
             assert!(nav_go(&mut a, crate::navhistory::Dir::Back));
             assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
             assert!(ed_ref(&a).snip.card.pin.is_some());
+        });
+    }
+
+    #[test]
+    fn the_card_moves_aside_for_a_covered_source() {
+        with_temp_root("go-card-aside", |root| {
+            let (mut a, nb_a, _nb_b) = source_app();
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, false);
+            // The page's top, under a card on top: a fitted page cannot scroll, so the card goes to the bottom.
+            let rect = Rect { x: 50, y: 50, w: 100, h: 100 };
+            let m = source_meta(&nb_a, nb_a.page_ids[0], rect);
+            assert!(snip_go_source(&mut a, &m));
+            let s = ed_ref(&a);
+            assert_eq!(s.snip.card.pin, Some(SnipPin { file: file.clone(), bottom: true }));
+            assert!(!rect_overlaps(snip_rect_on_screen(s, rect), s.snip.card.band));
+            let saved = std::fs::read_to_string(root.join(SNIP_PIN_FILE)).unwrap();
+            assert!(saved.contains("pos=bottom"), "{saved}");
         });
     }
 }
