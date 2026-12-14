@@ -111,17 +111,21 @@ fn overlay_rect(a: &App) -> Rect {
     rect_union(bx, s.snip.bar)
 }
 
-/// Clears Snip mode fields silently without composing. Returns the rect that had been drawn, if stale.
-fn snip_stale_drop(a: &mut App) -> Option<Rect> {
-    let (aw, ah) = (a.w, a.h);
+/// Whether Snip mode is stale (another sheet is up, the open page changed, or the screen turned).
+fn snip_is_stale(a: &App) -> bool {
     let s = ed_ref(a);
     if matches!(s.snip.mode, SnipMode::Off | SnipMode::Saving) {
-        return None;
+        return false;
     }
     let page_gone = !s.open || s.open_pid() != s.snip.page;
-    let turned = s.snip.screen != (aw, ah);
-    if !sheet_open(s) && !page_gone && !turned {
-        return None;
+    let turned = s.snip.screen != (a.w, a.h);
+    sheet_open(s) || page_gone || turned
+}
+
+/// Drops Snip mode when stale and composes/refreshes away any outline and bar pixels on screen.
+fn snip_stale_clear(a: &mut App) -> bool {
+    if !snip_is_stale(a) {
+        return false;
     }
     let dirty = overlay_rect(a);
     let s = ed(a);
@@ -136,12 +140,6 @@ fn snip_stale_drop(a: &mut App) -> Option<Rect> {
     hits_clear(&mut s.snip.hits);
     s.snip.pin_after = false;
     s.snip.pressed = None;
-    Some(dirty)
-}
-
-/// Drops Snip mode when stale and wipes any outline/bar pixels that were on screen.
-fn snip_stale_clear(a: &mut App) -> bool {
-    let Some(dirty) = snip_stale_drop(a) else { return false };
     if !rect_is_empty(dirty) {
         compose(a, dirty);
         app_invalidate(a, dirty, RefreshMode::Ui);
@@ -235,60 +233,6 @@ pub(super) fn snip_capture(a: &mut App, sr: Rect) -> Option<Canvas> {
     std::mem::swap(&mut a.screen, &mut scratch);
     blit_view(a, sr);
     std::mem::swap(&mut a.screen, &mut scratch);
-    canvas_blit(&mut out, &scratch, sr, 0, 0);
-    Some(out)
-}
-
-/// Read-only page capture matching `snip_capture` for `editor.snip.last_matches_page`, which
-/// runs inside `editor_probe(&App, ...)`.
-fn snip_capture_ro(a: &App, sr: Rect) -> Option<Canvas> {
-    let sr = rect_intersect(sr, Rect { x: 0, y: 0, w: a.w, h: a.h });
-    let s = a.ed.as_deref()?;
-    if rect_is_empty(sr) || s.page_canvas.px.is_empty() {
-        return None;
-    }
-    let mut out = Canvas::default();
-    if canvas_init(&mut out, sr.w, sr.h) != 0 {
-        return None;
-    }
-    if view_identity(a) {
-        canvas_blit(&mut out, &s.page_canvas, sr, 0, 0);
-        return Some(out);
-    }
-    let mut scratch = Canvas::default();
-    if canvas_init(&mut scratch, a.w, a.h) != 0 {
-        return None;
-    }
-    let top = status_reserved(a);
-    let r = rect_intersect(sr, Rect { x: 0, y: top, w: a.w, h: a.h - top });
-    let rules = if !rect_is_empty(r) && !s.fast_blit && (RULES_MIN_ZOOM..1.0).contains(&s.zoom) {
-        s.open_page().map(|p| p.paper).filter(|&k| {
-            paper_view_draws(k)
-                && s.canvas_page == s.open_page_ref()
-                && s.page_canvas.w == s.pgw
-                && s.page_canvas.h == s.pgh
-                && s.paper.px.is_some()
-                && s.paper.w == s.pgw
-                && s.paper.h == s.pgh
-                && s.paper_k == k
-                && !s.paper_stale
-        })
-    } else {
-        None
-    };
-    let solid = ink_black_or_none() && !s.fast_blit && !rect_is_empty(r) && !view_copies(s.zoom, s.ox, s.oy);
-    if s.fast_blit {
-        blit_canvas_fast(&mut scratch, &s.page_canvas, s.zoom, s.ox, s.oy, r);
-    } else if let (Some(k), Some(paper)) = (rules, s.paper.px.as_deref()) {
-        blit_canvas_ruled(&mut scratch, &s.page_canvas, paper, s.paper.stride, k, a.dpi, s.zoom, s.ox, s.oy, r, solid);
-    } else {
-        blit_canvas(&mut scratch, &s.page_canvas, s.zoom, s.ox, s.oy, r);
-        if solid {
-            let pc = &s.page_canvas;
-            let paper = s.paper.px.as_deref().filter(|_| s.paper.w == pc.w && s.paper.h == pc.h).map(|p| (&p[..], s.paper.stride));
-            blit_solid_edges(&mut scratch, pc, paper, s.zoom, s.ox, s.oy, r);
-        }
-    }
     canvas_blit(&mut out, &scratch, sr, 0, 0);
     Some(out)
 }
@@ -434,7 +378,9 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
     if rect_contains(ed_ref(a).panel, x, y) {
         return false;
     }
-    let old = overlay_rect(a);
+    let old_box = box_dirty(a, ed_ref(a).snip.box_, RECT_EMPTY);
+    let old_bar = ed_ref(a).snip.bar;
+    let old = rect_union(old_box, old_bar);
     let next = drag_box(a, (ev.x, ev.y), (ev.x, ev.y));
     {
         let s = ed(a);
@@ -448,7 +394,12 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
     }
     if !rect_is_empty(old) {
         compose(a, old);
-        app_invalidate(a, old, RefreshMode::Fast);
+        if !rect_is_empty(old_bar) {
+            app_invalidate(a, old_bar, RefreshMode::Ui);
+        }
+        if !rect_is_empty(old_box) {
+            app_invalidate(a, old_box, RefreshMode::Fast);
+        }
     }
     true
 }
@@ -537,7 +488,9 @@ pub(super) fn snip_cancel(a: &mut App) {
 
 /// Draws the dashed snip outline and (in `Boxed`) the Save / Pin / Cancel bar inside `compose`.
 pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
-    if snip_stale_drop(a).is_some() {
+    // Skip drawing without mutating state so snip_tick / snip_down / snip_back can compose away
+    // and Ui-refresh the full outline and bar rect.
+    if snip_is_stale(a) {
         return;
     }
     let mode = ed_ref(a).snip.mode;
@@ -635,13 +588,16 @@ pub(super) fn snip_back(a: &mut App) -> bool {
 
 /// Whether the last saved snip file decodes to exact pixel equality with a fresh page-only
 /// capture of the same box now.
-fn snip_last_matches_page(a: &App) -> bool {
-    let Some(s) = a.ed.as_deref() else { return false };
-    if s.snip.last.is_empty() || rect_is_empty(s.snip.last_box) {
-        return false;
-    }
-    let Ok((saved, _)) = snip_read(&s.snip.last) else { return false };
-    let Some(now) = snip_capture_ro(a, s.snip.last_box) else { return false };
+fn snip_last_matches_page(a: &mut App) -> bool {
+    let (last, last_box) = {
+        let Some(s) = a.ed.as_deref() else { return false };
+        if s.snip.last.is_empty() || rect_is_empty(s.snip.last_box) {
+            return false;
+        }
+        (s.snip.last.clone(), s.snip.last_box)
+    };
+    let Ok((saved, _)) = snip_read(&last) else { return false };
+    let Some(now) = snip_capture(a, last_box) else { return false };
     if saved.w != now.w || saved.h != now.h {
         return false;
     }
@@ -657,11 +613,13 @@ fn snip_last_matches_page(a: &App) -> bool {
 }
 
 /// `editor.snip.*` probes: `mode`, `box`, `last`, `last_matches_page`.
-pub(super) fn snip_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
-    let Some(s) = a.ed.as_deref() else { return -1 };
+pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
+    if a.ed.is_none() {
+        return -1;
+    }
     match key {
         "mode" => {
-            let name = match s.snip.mode {
+            let name = match ed_ref(a).snip.mode {
                 SnipMode::Off => "off",
                 SnipMode::Armed => "armed",
                 SnipMode::Dragging => "dragging",
@@ -672,7 +630,7 @@ pub(super) fn snip_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i3
             0
         }
         "box" => {
-            let b = s.snip.box_;
+            let b = ed_ref(a).snip.box_;
             if rect_is_empty(b) {
                 csnprintf!(out, cap, "%s", "");
             } else {
@@ -681,7 +639,7 @@ pub(super) fn snip_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i3
             0
         }
         "last" => {
-            csnprintf!(out, cap, "%s", &s.snip.last);
+            csnprintf!(out, cap, "%s", &ed_ref(a).snip.last);
             0
         }
         "last_matches_page" => {
@@ -936,11 +894,11 @@ mod tests {
             assert_eq!(a.toast.as_str(), tr("Snip saved"));
 
             let mut out = String::new();
-            assert_eq!(snip_probe(&a, "mode", &mut out, 64), 0);
+            assert_eq!(snip_probe(&mut a, "mode", &mut out, 64), 0);
             assert_eq!(out, "off");
-            assert_eq!(snip_probe(&a, "last", &mut out, 64), 0);
+            assert_eq!(snip_probe(&mut a, "last", &mut out, 64), 0);
             assert_eq!(out, "Snip 1.png");
-            assert_eq!(snip_probe(&a, "last_matches_page", &mut out, 64), 0);
+            assert_eq!(editor_probe(&mut a, "snip.last_matches_page", &mut out, 64), 0);
             assert_eq!(out, "1");
 
             let (img, meta) = snip_read(&ed_ref(&a).snip.last).expect("read saved snip");
@@ -973,11 +931,18 @@ mod tests {
         snip_pointer(&mut a, 1, &mov(260.0, 260.0));
         snip_pointer(&mut a, 2, &up(260.0, 260.0));
         assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
-        assert_eq!(snip_probe(&a, "box", &mut out, 64), 0);
+        assert_eq!(snip_probe(&mut a, "box", &mut out, 64), 0);
         assert_eq!(out, "100 100 160 160");
 
+        let old_bar = ed_ref(&a).snip.bar;
+        a.dirty = RECT_EMPTY;
+        a.dirty_mode = RefreshMode::Fast;
         assert!(snip_down(&mut a, &down(300.0, 450.0), false));
+        assert_eq!(a.dirty_mode, RefreshMode::Ui, "clearing the old bar on redrag must use Ui refresh");
+        assert_eq!(rect_intersect(a.dirty, old_bar), old_bar);
+        a.dirty = RECT_EMPTY;
         snip_pointer(&mut a, 1, &mov(500.0, 650.0));
+        assert_eq!(a.dirty_mode, RefreshMode::Fast, "outline updates while dragging stay Fast");
         snip_pointer(&mut a, 2, &up(500.0, 650.0));
         assert_eq!(ed_ref(&a).snip.box_, Rect { x: 300, y: 450, w: 200, h: 200 });
 
@@ -986,7 +951,7 @@ mod tests {
         assert!(snip_down(&mut a, &down(cx, cy), true));
         snip_pointer(&mut a, 2, &up(cx, cy));
         assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
-        assert_eq!(snip_probe(&a, "box", &mut out, 64), 0);
+        assert_eq!(snip_probe(&mut a, "box", &mut out, 64), 0);
         assert_eq!(out, "");
 
         // Back leaves Snip mode too.
@@ -1000,6 +965,41 @@ mod tests {
         snip_mode_enter(&mut a);
         assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
         assert!(!a.toast.as_str().is_empty());
+    }
+
+    #[test]
+    fn stale_drop_after_partial_compose_refreshes_box_and_bar() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        assert!(snip_down(&mut a, &down(150.0, 250.0), true));
+        snip_pointer(&mut a, 1, &mov(350.0, 450.0));
+        snip_pointer(&mut a, 2, &up(350.0, 450.0));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
+
+        let bar = ed_ref(&a).snip.bar;
+        let want = overlay_rect(&a);
+        assert!(!rect_is_empty(bar));
+        // Confirm the bar actually drew ink pixels onto a.screen (on the white page area below the square).
+        let bar_has_ink = |a: &App| -> bool {
+            (bar.y..bar.y + bar.h).any(|y| {
+                (bar.x..bar.x + bar.w).any(|x| a.screen.px[(y * a.screen.stride + x) as usize] < 255)
+            })
+        };
+        assert!(bar_has_ink(&a), "expected bar pixels drawn on a.screen while Boxed");
+
+        // Simulate a completed flush, then a sheet opening and composing a partial rect away from box+bar.
+        a.dirty = RECT_EMPTY;
+        a.dirty_mode = RefreshMode::Fast;
+        ed(&mut a).paper_open = true;
+        compose(&mut a, Rect { x: 0, y: 0, w: 40, h: 40 });
+
+        // Next tick must drop Snip mode, compose away the outline + bar, and request a Ui refresh covering both.
+        snip_tick(&mut a, 1000);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(a.toast.as_str().is_empty());
+        assert_eq!(a.dirty_mode, RefreshMode::Ui);
+        assert_eq!(rect_intersect(a.dirty, want), want, "dirty {:?} must cover box+bar {:?}", a.dirty, want);
+        assert!(!bar_has_ink(&a), "bar pixels should be composed away on a.screen");
     }
 
     #[test]
