@@ -14,11 +14,11 @@ tap library add.new-notebook
 wait 200
 expect library.sheet is new
 # the first tile, from its left edge to its right, and the gap after it
-expect library.ui_at.112.300 is paper.5
-expect library.ui_at.256.300 is paper.5
+expect library.ui_at.112.300 is paper.0
+expect library.ui_at.256.300 is paper.0
 expect library.ui_at.287.300 is
 # the sixth, the last of the first row, then nothing up to the name rows' column; Rename in it
-expect library.ui_at.1180.300 is paper.2
+expect library.ui_at.1180.300 is paper.7
 expect library.ui_at.1320.468 is
 expect library.ui_at.1498.468 is new.rename
 # Custom music..., the last tile, and its label's room, end above the buttons

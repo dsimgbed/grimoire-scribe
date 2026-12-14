@@ -96,6 +96,28 @@ impl Sha256 {
 
     /// The padding (a 1 bit, zeros, the length in bits as 64 big-endian bits), then the eight words.
     pub fn finish(mut self) -> [u8; 32] {
+        self.finish_in_place()
+    }
+
+    /// finish, and then nothing of what was hashed is left in the hasher (its words, its unfinished block, its
+    /// length): for a key's pads (link.rs's HMAC), whose hashed state is as good as the key.
+    pub fn finish_wiped(&mut self) -> [u8; 32] {
+        let out = self.finish_in_place();
+        for w in self.state.iter_mut() {
+            // SAFETY: w is a valid, aligned &mut u32 of the array we hold mutably.
+            unsafe { std::ptr::write_volatile(w, 0) };
+        }
+        for b in self.buf.iter_mut() {
+            // SAFETY: b is a valid, aligned &mut u8 of the array we hold mutably.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        self.fill = 0;
+        self.len = 0;
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        out
+    }
+
+    fn finish_in_place(&mut self) -> [u8; 32] {
         let bits = self.len.wrapping_mul(8);
         self.update(&[0x80]);
         while self.fill != 56 {

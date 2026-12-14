@@ -110,14 +110,15 @@ expect display.stale.0.0.1860.2480 is 0
 expect display.dark.50.0.250.72 is 2052
 shot 06-reopened-bar-over-ink
 # sideways: the bar across the top over the page and the desk beside it, the ink at the page's top showing through;
-# a tap hides it, and another brings it back
+# a tap hides it, and another brings it back. Its groups lie over the desk, whose dither is a quarter black (issue
+# #430): their dark pixels count with the desk's, and with the bar hidden the rect shows the desk alone (display.desk).
 rotate 1
 wait 800
 expect status.visible is 1
 expect status.zone is 0 0 2480 72
 expect status.groups is 50 0 189 72 0 0 0 0
 waitfor display.stale.0.0.2480.1860 is 0
-expect display.dark.50.0.250.72 is 2052
+expect display.dark.50.0.250.72 is 6042
 expect display.dark.600.0.1300.72 not 0
 shot 07-sideways-bar-over-ink
 tap 1000 36
@@ -125,14 +126,14 @@ wait 400
 expect status.visible is 0
 expect settings.status_on is 0
 expect display.stale.0.0.2480.1860 is 0
-expect display.dark.50.0.250.72 is 0
+expect display.desk.50.0.250.72 is 0
 expect display.dark.600.0.1300.72 not 0
 shot 08-sideways-dismissed
 tap 1000 36
 wait 400
 expect status.visible is 1
 expect settings.status_on is 1
-expect display.dark.50.0.250.72 is 2052
+expect display.dark.50.0.250.72 is 6042
 rotate 0
 wait 500
 # the bar outside a notebook: Settings > Sleep & Clock > Status bar, and Files

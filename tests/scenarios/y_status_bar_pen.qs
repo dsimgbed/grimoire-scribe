@@ -2,6 +2,8 @@
 # settings: ink_edges=smooth
 # settings: current_tool=0
 # settings: draw_tool=0
+# settings: gray_ink=smooth
+# (Gray ink at Smooth, 2.4, #418: the pencil's settles send their grays, as this scenario counts them)
 # env: GRIMOIRE_SIM_CLOCK=script
 # env: TZ=UTC
 # rust-only

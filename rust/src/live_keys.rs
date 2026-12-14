@@ -44,12 +44,16 @@ fn live_keys_text(defaults: &Shortcuts) -> String {
 }
 
 /// Whether text is live-keys.ini as an earlier Grimoire wrote it (from the Kindle's starter map of 2.0.0-beta.1,
-/// of 2.0.0-beta.2 to 2.1, before the size keys, or of 2.2 to 2.3.0-beta.1, before the Ink pen; a CRLF copy counts),
-/// which nobody edited. Those name the retired fineliner, which reads as the Ink pen (action_by_name) and so is
-/// written back by the Ink pen's name: the file's is taken as that name to compare.
+/// of 2.0.0-beta.2 to 2.1, before the size keys, of 2.2 to 2.3.0-beta.1, before the Ink pen, or of 2.3.0-beta.2 to
+/// 2.3, before the Spray; a CRLF copy counts), which nobody edited. Those name the retired fineliner, which reads as
+/// the Ink pen (action_by_name) and so is written back by the Ink pen's name, and the retired fountain pen, which
+/// reads as the Calligraphy pen: the file's are taken as those names to compare.
 fn live_keys_old_starter(text: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(text).replace("\r\n", "\n").replace("=tool:fineliner\n", "=tool:inkpen\n");
-    [OLD_KINDLE_STARTER_2_0, OLD_KINDLE_STARTER_2_1, OLD_KINDLE_STARTER_2_2]
+    let text = String::from_utf8_lossy(text)
+        .replace("\r\n", "\n")
+        .replace("=tool:fineliner\n", "=tool:inkpen\n")
+        .replace("=tool:fountain\n", "=tool:calligraphy\n");
+    [OLD_KINDLE_STARTER_2_0, OLD_KINDLE_STARTER_2_1, OLD_KINDLE_STARTER_2_2, OLD_KINDLE_STARTER_2_3]
         .iter()
         .any(|old| text == live_keys_text(&shortcuts_parse_text(old)))
 }
@@ -285,8 +289,9 @@ mod tests {
         assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 109, 0, PL_PAGE), SHORTCUT_NEXT_TOOL);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    /// The live-keys.ini 2.2 to 2.3.0-beta.1 wrote (that starter map's keys, the fineliner on key 5), unedited, becomes
-    /// this build's, the Ink pen's name on key 5; this build's own is one of them too (its key 5 read so) and stays.
+    /// The live-keys.ini 2.2 to 2.3.0-beta.1 wrote (that starter map's keys, the fineliner on key 5 and the fountain pen
+    /// on key 7), unedited, becomes this build's, the Ink pen's name on key 5 and the Spray's on key 7. This build's own
+    /// is none of the earlier ones (its key 7 is the Spray) and stays.
     #[test]
     fn the_2_2_live_keys_starter_names_the_ink_pen() {
         let dir = std::env::temp_dir().join(format!("grimoire-live-keys-22-{}", std::process::id()));
@@ -295,8 +300,9 @@ mod tests {
         let path = dir.join("live-keys.ini");
         let path = path.to_str().unwrap();
         let now = live_keys_text(&shortcuts_parse_text(shortcuts_starter()));
-        let old = now.replace("key.5=tool:inkpen\n", "key.5=tool:fineliner\n");
-        assert!(old != now && live_keys_old_starter(old.as_bytes()) && live_keys_old_starter(now.as_bytes()));
+        assert!(now.contains("key.5=tool:inkpen\n") && now.contains("key.7=tool:spray\n"), "{now}");
+        let old = now.replace("key.5=tool:inkpen\n", "key.5=tool:fineliner\n").replace("key.7=tool:spray\n", "key.7=tool:fountain\n");
+        assert!(old != now && live_keys_old_starter(old.as_bytes()) && !live_keys_old_starter(now.as_bytes()));
         std::fs::write(path, &old).unwrap();
         let keys = live_keys_load(path);
         assert_eq!(std::fs::read_to_string(path).unwrap(), now);
@@ -306,6 +312,30 @@ mod tests {
         let keys = live_keys_load(path);
         assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
         assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 6, 0, PL_PAGE), SHORTCUT_TOOL_BASE + TOOL_INK_PEN.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The live-keys.ini 2.3.0-beta.2 to 2.3 wrote (that starter map's keys, the Ink pen on key 5 and the fountain pen on
+    /// key 7), unedited, becomes this build's, the Spray on key 7; one edited is kept as it is, its key 7 the Calligraphy
+    /// pen (the retired fountain pen's name reads so, action_by_name).
+    #[test]
+    fn the_2_3_live_keys_starter_names_the_spray() {
+        let dir = std::env::temp_dir().join(format!("grimoire-live-keys-23-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live-keys.ini");
+        let path = path.to_str().unwrap();
+        let now = live_keys_text(&shortcuts_parse_text(shortcuts_starter()));
+        let old = now.replace("key.7=tool:spray\n", "key.7=tool:fountain\n");
+        assert!(old != now && live_keys_old_starter(old.as_bytes()));
+        std::fs::write(path, &old).unwrap();
+        let keys = live_keys_load(path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), now);
+        assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 8, 0, PL_PAGE), SHORTCUT_TOOL_BASE + TOOL_SPRAY.0);
+        let edited = format!("{old}key.q=undo\n");
+        std::fs::write(path, &edited).unwrap();
+        let keys = live_keys_load(path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+        assert_eq!(shortcuts_lookup_at(&keys, ActionSrc::Key, 8, 0, PL_PAGE), SHORTCUT_TOOL_BASE + TOOL_CALLIGRAPHY.0);
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// The live-keys.ini 2.0.0-beta.2 to 2.1 wrote (that starter map's keys), unedited, becomes this build's and so

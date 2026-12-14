@@ -118,7 +118,8 @@ $(WEB_GEN): $(addprefix web/,$(WEB))
 # copies the binary only when its bytes changed: an unchanged one keeps its time, and what is made
 # from it (the zip) is not made again for nothing.
 CARGO     ?= cargo
-RUST_BIN  ?= $(HOME)/.rustup/toolchains/stable-aarch64-apple-darwin/bin
+# Elsewhere (Linux), where that toolchain is not, rustup's proxies in ~/.cargo/bin.
+RUST_BIN  ?= $(or $(wildcard $(HOME)/.rustup/toolchains/stable-aarch64-apple-darwin/bin),$(HOME)/.cargo/bin)
 RTARGET   ?= $(abspath $(BUILD))/cargo
 RKINDLE   := armv7-unknown-linux-musleabihf
 RCARGO    = cd rust && $(1) PATH="$(RUST_BIN):$$PATH" CARGO_TARGET_DIR="$(RTARGET)" $(CARGO)
@@ -174,7 +175,7 @@ $(CBUILD)/host/grimoire-headless: $(CORE_SRC) $(UI_SRC) $(APP_SRC) $(SIM_PLAT) $
 # its root has finished. Each run's output is in build/scen-logs/NAME.log; one line per run is
 # printed as it ends, the failed runs' logs whole at the end, then "SCENARIOS FAILED: ..." as before.
 SIM_HOOKS := GRIMOIRE_WIFI_SCRIPT GRIMOIRE_HOST GRIMOIRE_PASSCODE GRIMOIRE_SIM_ADDRS GRIMOIRE_HTTPD_DELAY_MS GRIMOIRE_BG_DELAY_MS GRIMOIRE_SIM_PRESSURE \
-             GRIMOIRE_SIM_PEN_BUTTON2 GRIMOIRE_SIM_TOUCH_SLOTS GRIMOIRE_SIM_NO_SERVICES GRIMOIRE_SIM_NO_LIGHT GRIMOIRE_SIM_LIGHT_SENSOR GRIMOIRE_SIM_SYSTEM_STATUS GRIMOIRE_SIM_DEVICE_NAME GRIMOIRE_TOUCH_TUNE SIM_TOUCH_SLOTS TOUCH_TUNE \
+             GRIMOIRE_SIM_PEN_BUTTON2 GRIMOIRE_SIM_TOUCH_SLOTS GRIMOIRE_SIM_NO_SERVICES GRIMOIRE_SIM_NO_LIGHT GRIMOIRE_SIM_LIGHT_SENSOR GRIMOIRE_SIM_SYSTEM_STATUS GRIMOIRE_SIM_DEVICE_NAME GRIMOIRE_SIM_RELEASE_FEED GRIMOIRE_SIM_RELEASE_PAGES GRIMOIRE_SIM_OPENS_LINKS GRIMOIRE_TOUCH_TUNE SIM_TOUCH_SLOTS TOUCH_TUNE \
              GRIMOIRE_BT_API GRIMOIRE_UPDATE_SCRIPT GRIMOIRE_UPDATE_REQUEST FAKE_UPDATE_PREVIEW FAKE_UPDATE_STABLE FAKE_UPDATE_FAIL \
              GRIMOIRE_SIM_STATS GRIMOIRE_SIM_SIZE GRIMOIRE_CHECK_FIT GRIMOIRE_LANG GRIMOIRE_L10N_DIR GRIMOIRE_ANNOTATE \
              GRIMOIRE_SLEEP_MINUTE_MS GRIMOIRE_SIM_RAWPEN GRIMOIRE_SIM_RAWPEN_MAIN GRIMOIRE_SIM_STALL_MS \
@@ -491,9 +492,13 @@ $(CBUILD)/test/%: tests/%.c $(wildcard tests/*.h) $(CORE_SRC) $(UI_SRC) $(GEN_SR
 # ---- kindle ----
 # The static armhf binary: cargo zigbuild, with rust/.cargo/config.toml's flags (cortex-a7, static,
 # kindle/no-comment.ld, which leaves out the toolchain's name, so any build of the same zig and
-# rustc makes the same binary: a local one and the release workflow's) and RKFLAGS.
+# rustc makes the same binary: a local one and the release workflow's) and RKFLAGS. The whole lock is
+# fetched first, here where the build may download anyway: the package's license tool reads every locked
+# crate's manifest with --frozen (no network at package time), including crates no target compiles
+# (fiat-crypto, behind curve25519-dalek).
 kindle: $(BUILD)/kindle/grimoire
 $(BUILD)/kindle/grimoire: FORCE
+	$(call RCARGO) fetch --locked
 	$(call RCARGO,$(RKENV)) zigbuild --release --locked --target $(RKINDLE) --features kindle --bin grimoire $(RKFLAGS)
 	@$(call RCOPY,$(RTARGET)/$(RKINDLE)/release/grimoire,$@)
 

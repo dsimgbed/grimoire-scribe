@@ -5,7 +5,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Grimoire 2.1.0-beta.1\n"
 "Report-Msgid-Bugs-To: https://github.com/ganten1998/grimoire-scribe/issues\n"
-"POT-Creation-Date: 2026-11-26 15:53-0600\n"
+"POT-Creation-Date: 2026-12-08 23:57-0600\n"
 "PO-Revision-Date: 2026-11-10 00:00+0000\n"
 "Last-Translator: nebuff\n"
 "Language-Team: Japanese\n"
@@ -27,6 +27,22 @@ msgstr "未リリース"
 #: rust/src/about.rs rust/src/library.rs
 msgid "What's new"
 msgstr "新機能"
+
+#. TRANSLATORS: (Buttons and Gestures sheets, a row as Previous / next tool, about 1100 px at 44 px in bold
+#. with the buttons' names) the buttons or gestures that turn the selection a quarter turn counterclockwise
+#. and clockwise, in that order, as the selection bar's Rotate left and Rotate right do.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Rotate left / right"
+msgstr "より多くの光"
+
+#. TRANSLATORS: (Buttons and Gestures sheets, a row as Previous / next tool, about 1100 px at 44 px in bold
+#. with the buttons' names) the buttons or gestures that pick the previous and the next of the saved pens
+#. (the tool picker's Saved pens), in that order.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Previous / next saved pen"
+msgstr "前 / 次のページ"
 
 #: rust/src/actions.rs
 msgid "Previous / next tool"
@@ -124,6 +140,33 @@ msgstr "システム..."
 msgid "System"
 msgstr "システム"
 
+#. TRANSLATORS: (Buttons and Gestures sheets, about 1100 px at 44 px in bold, as Editing...) its group of the
+#. selection's actions (Select mode's bar): rotate, flip, Apply pen, Save sticker.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Selection..."
+msgstr "何も選択しない"
+
+#. TRANSLATORS: (Buttons and Gestures sheets, about 1500 px at 44 px in bold) the title of the sheet the group
+#. Selection... opens: the selection's actions (Select mode's bar).
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Selection"
+msgstr "何も選択しない"
+
+#. TRANSLATORS: (Buttons and Gestures sheets, about 1100 px at 44 px in bold, as Tools...) its group of the pens'
+#. own settings: the Shader, the Spray's pattern, saved pens, Gray ink.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Pens..."
+msgstr "ページ..."
+
+#. TRANSLATORS: (Buttons and Gestures sheets, about 1500 px at 44 px in bold) the title of the sheet the group
+#. Pens... opens: the pens' own settings.
+#: rust/src/actions.rs
+msgid "Pens"
+msgstr ""
+
 #. TRANSLATORS: the drawing tools: in the editor's tool picker (268 px at 34 px in Gothic, 284 in
 #. Classic, where the Mechanical pencil and the Calligraphy pen go by shorter names) and after
 #. "Pen feel:".
@@ -152,15 +195,24 @@ msgctxt "tool"
 msgid "Highlighter"
 msgstr "蛍光ペン"
 
+#. TRANSLATORS: the drawing tool that lays a light, see-through gray wash for shading and tone (2.4), the
+#. Highlighter's second tip: on the Highlighter's sizes card, beside "Highlighter", and after "Pen feel:";
+#. as the other tools' names, 268 px at 34 px in Gothic, 284 in Classic.
 #: rust/src/actions.rs rust/src/brush.rs
+#, fuzzy
 msgctxt "tool"
-msgid "Fountain pen"
-msgstr "万年筆"
+msgid "Shader"
+msgstr "影"
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
-msgid "Fineliner"
-msgstr "細書きペン"
+msgid "Spray"
+msgstr ""
+
+#: rust/src/actions.rs rust/src/brush.rs
+msgctxt "tool"
+msgid "Ink pen"
+msgstr ""
 
 #: rust/src/actions.rs rust/src/brush.rs
 msgctxt "tool"
@@ -557,6 +609,130 @@ msgstr "ファイル"
 msgid "Home"
 msgstr "ホーム"
 
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold) the next Symmetry mode:
+#. each stroke drawn again mirrored left to right, top to bottom, four ways, or not at all.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Symmetry"
+msgstr "再試行"
+
+#. TRANSLATORS: (shortcuts and gestures lists, about 1100 px at 44 px in bold) on a page: opens the pixel
+#. editor, which draws a piece of pixel art cell by cell to save as a sticker or place on the page.
+#: rust/src/actions.rs
+msgid "Pixel art"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
+#. on a page: opens the Stickers sheet, the saved stickers to place on the page; pressed again it closes it.
+#. TRANSLATORS: the tool picker's button left of Select that opens the Stickers sheet (selections saved with
+#. Select mode's Save sticker, to place on a page again); 116 px at 34 px, the button widens for a longer word
+#. (a quarter of the picker at most: 279 px).
+#: rust/src/actions.rs rust/src/editor.rs
+msgctxt "panel"
+msgid "Stickers"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: the keyboard that names a sticker made of it, as the bar's Save sticker opens it.
+#. TRANSLATORS: Select mode's bar, the second button of its second row (about 260 px at 44 px, shared with
+#. Apply pen and the turns as they are): saves a copy of the selected ink into the sticker library (the
+#. Stickers sheet of the tool picker), to place again on any page.
+#: rust/src/actions.rs rust/src/editor/select.rs
+msgctxt "select"
+msgid "Save sticker"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: turns it a quarter turn counterclockwise.
+#. TRANSLATORS: Select mode's bar, its second row of five buttons (Apply pen and the four turns, about 1360 px
+#. shared by the width each label needs; the labels at the size the tightest fits in, 44 px at most): turns
+#. the selection a quarter turn counterclockwise.
+#: rust/src/actions.rs rust/src/editor/select.rs
+msgctxt "select"
+msgid "Rotate left"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: turns it a quarter turn clockwise.
+#. TRANSLATORS: Select mode's bar, second row: turns the selection a quarter turn clockwise.
+#: rust/src/actions.rs rust/src/editor/select.rs
+#, fuzzy
+msgctxt "select"
+msgid "Rotate right"
+msgstr "より多くの光"
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: mirrors it left to right.
+#. TRANSLATORS: Select mode's bar, second row: mirrors the selection left to right.
+#: rust/src/actions.rs rust/src/editor/select.rs
+msgctxt "select"
+msgid "Flip horizontal"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: mirrors it top to bottom.
+#. TRANSLATORS: Select mode's bar, second row: mirrors the selection top to bottom.
+#: rust/src/actions.rs rust/src/editor/select.rs
+msgctxt "select"
+msgid "Flip vertical"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
+#. word) with ink selected: it takes the pen in use (its tool, tip, width, darkness and grain).
+#. TRANSLATORS: Select mode's bar, the first button of its second row (about 220 px at 44 px): the selected
+#. ink takes the pen in use (its tool, tip, width, darkness and grain), each stroke staying where it is.
+#: rust/src/actions.rs rust/src/editor/select.rs
+msgctxt "select"
+msgid "Apply pen"
+msgstr ""
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
+#. on a page: the tool picker with the keyboard that names the pen in use, to save it.
+#. TRANSLATORS: the tool picker's button that saves the pen in use (its tool, pen feel and ink) under a name, to
+#. pick again later; beside a plus. 116 px at 34 px, the button widens for a longer word (to half the picker).
+#: rust/src/actions.rs rust/src/savedpens.rs
+#, fuzzy
+msgctxt "panel"
+msgid "Save pen"
+msgstr "今すぐ保存"
+
+#. TRANSLATORS: (shortcuts lists, about 1100 px at 44 px in bold) on a page: picks the saved pen before the one
+#. in use (the tool picker's Saved pens, in their order), as a tap on it does.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Previous saved pen"
+msgstr "前のページへ"
+
+#. TRANSLATORS: (shortcuts lists, about 1100 px at 44 px in bold) on a page: picks the saved pen after the one
+#. in use, as a tap on it does.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Next saved pen"
+msgstr "新しいページに名前を付けます"
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold) on a page: the Spray's
+#. next pattern (Blots, Mist, Splatter, Rings, Flecks) for its new strokes, as its sizes card picks one.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "Spray pattern"
+msgstr "テンプレート"
+
+#. TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, Settings > Pen's word)
+#. on a page: Gray ink's Dots and Smooth in turn.
+#. TRANSLATORS: the title of the list of how the pencils and the other gray strokes are drawn (Settings >
+#. Pen): Smooth or Dots.
+#: rust/src/actions.rs rust/src/library.rs
+#, fuzzy
+msgid "Gray ink"
+msgstr "グレー"
+
+#. TRANSLATORS: (shortcuts and gestures lists, about 1100 px at 44 px in bold) in the Library and in Files: makes
+#. a new text note in Grimoire's Notes folder and opens it, as Files' plus button does.
+#: rust/src/actions.rs
+#, fuzzy
+msgid "New text note"
+msgstr "新しいノート"
+
 #. TRANSLATORS: the name of a notebook that has none (it is saved with it, as a name given).
 #: rust/src/annotate.rs rust/src/pdfimport.rs rust/src/store.rs rust/src/ui.rs
 msgid "Untitled"
@@ -840,6 +1016,19 @@ msgstr ""
 msgid "Couldn't save shortcuts.ini"
 msgstr "shortcuts.iniを保存できませんでした"
 
+#. TRANSLATORS: also a toast, when a light or warmth action bound by hand is used on a
+#. device without a front light; 1700 px at 44 px.
+#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "Front light controls are not available here."
+msgstr "フロントライトのコントロールはここでは利用できません。"
+
+#. TRANSLATORS: also a toast, when Warmth down or up (a key or gesture) is used on a front
+#. light without warmth; 1700 px at 44 px.
+#: rust/src/app.rs rust/src/dispmenu.rs
+msgid "This Kindle has no warmth control."
+msgstr "このKindleには暖かさコントロールがありません。"
+
 #. TRANSLATORS: light action before its cached level is known; toast, 1700 px at 44 px.
 #: rust/src/app.rs
 msgid "Light not ready."
@@ -1020,6 +1209,23 @@ msgstr "パスが長すぎます。"
 msgid "Couldn't copy file. Is the storage full?"
 msgstr "ファイルをコピーできませんでした。ストレージがいっぱいですか?"
 
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) when Empty trash deleted nothing because it
+#. could not work on the trash (it could not be written, or another Empty trash was at work on it). One line
+#. of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+#, fuzzy
+msgid "Couldn't empty the trash."
+msgstr "ゴミ箱に移動できませんでした。"
+
+#. TRANSLATORS: a toast in Files' Trash (or wherever the user is) once Empty trash has ended: %d is how many
+#. entries of the trash were deleted for good, %s the space that freed ("Deleted 12 entries, freed 3.4 MB."). One
+#. line of about 1500 px at 44 px.
+#: rust/src/bgwork_empty.rs
+#, fuzzy, c-format
+msgid "Deleted %d entry, freed %s."
+msgid_plural "Deleted %d entries, freed %s."
+msgstr[0] "削除された %d ページ (%s に保持)"
+
 #: rust/src/bgwork_template.rs
 msgid "Templates for Grimoire"
 msgstr "Grimoire用テンプレート"
@@ -1182,14 +1388,18 @@ msgid "Name too long."
 msgstr "名前が長すぎます。"
 
 #. TRANSLATORS: a toast in Files: renaming the file or folder failed (grimoire.log says why). One line.
-#: rust/src/browser.rs
+#. TRANSLATORS: a toast on the Stickers sheet: the sticker could not be renamed (gone since the sheet opened,
+#. or the storage refused). One line.
+#: rust/src/browser.rs rust/src/stickers.rs
 msgid "Couldn't rename."
 msgstr "名前を変更できませんでした。"
 
 #. TRANSLATORS: a toast over the rename keyboard in Files: another file or folder in this folder has the name
 #. typed (nothing is ever replaced), or Grimoire keeps that name for itself there. One line of about 1500 px
 #. at 44 px.
-#: rust/src/browser.rs
+#. TRANSLATORS: a toast over the rename keyboard on the Stickers sheet: another sticker has the name typed
+#. (compared without regard to capitals), and nothing is ever replaced. One line of about 1500 px at 44 px.
+#: rust/src/browser.rs rust/src/stickers.rs
 msgid "That name is taken."
 msgstr "その名前はすでに使われています。"
 
@@ -1212,7 +1422,7 @@ msgid "Couldn't restore. Folder gone."
 msgstr "復元できませんでした。フォルダーがありません。"
 
 #. TRANSLATORS: a toast in Files: moving the file or folder to the trash failed (grimoire.log says why). One line.
-#: rust/src/browser.rs
+#: rust/src/browser.rs rust/src/stickersheet.rs
 msgid "Couldn't move to trash."
 msgstr "ゴミ箱に移動できませんでした。"
 
@@ -1223,6 +1433,7 @@ msgid "Couldn't restore."
 msgstr "復元できませんでした。"
 
 #. TRANSLATORS: a file's size in kilobytes, in the file picker's rows and cards (small text).
+#. TRANSLATORS: (also) Empty trash's question and its toast, for a size of nothing: "0 KB".
 #: rust/src/browser.rs
 #, c-format
 msgid "%d KB"
@@ -1273,7 +1484,7 @@ msgstr "フォルダーを開けませんでした。"
 
 #. TRANSLATORS: the file picker's first row, the folder Grimoire watches (grimoire/import): PDFs and pictures
 #. dropped in it become notebooks. Also the first word of its path line (a row of 150 px at 44 px).
-#: rust/src/browser.rs rust/src/share.rs
+#: rust/src/browser.rs rust/src/linkui.rs rust/src/share.rs
 msgid "Import"
 msgstr "インポート"
 
@@ -1286,6 +1497,13 @@ msgstr "ドキュメント"
 #: rust/src/browser.rs
 msgid "Downloads"
 msgstr "ダウンロード"
+
+#. TRANSLATORS: Files' row for grimoire/notes, where text notes are kept and New text note makes them (44 px
+#. in a row of 150 px).
+#: rust/src/browser.rs
+#, fuzzy
+msgid "Notes"
+msgstr "ノート"
 
 #. TRANSLATORS: the file picker's row for the whole Kindle storage, less Grimoire's own notebooks (44 px in a row).
 #: rust/src/browser.rs
@@ -1347,9 +1565,11 @@ msgstr "ホーム: %s"
 
 #. TRANSLATORS: the sheets' buttons: 348 px at 44 px inside Gothic's carved line (342 for Create,
 #. the main one), or at 34 px, or two lines of that.
+#. TRANSLATORS: the pairing card's button that closes it and ends the pairing.
 #: rust/src/browser.rs rust/src/calibrate.rs rust/src/editor.rs
 #: rust/src/keyboard.rs rust/src/library.rs rust/src/linkbar.rs
-#: rust/src/musicbuild.rs rust/src/pagesview.rs rust/src/share.rs
+#: rust/src/linkui.rs rust/src/musicbuild.rs rust/src/pagesview.rs
+#: rust/src/pixelart.rs rust/src/share.rs rust/src/stickersheet.rs
 msgid "Cancel"
 msgstr "キャンセル"
 
@@ -1358,6 +1578,12 @@ msgstr "キャンセル"
 #: rust/src/browser.rs
 msgid "Go to"
 msgstr "移動"
+
+#. TRANSLATORS: the title of the question Files' Trash asks before Empty trash deletes its entries for good
+#. (the sheet's title, at most about 1400 px at 56 px in bold).
+#: rust/src/browser.rs
+msgid "Empty the trash?"
+msgstr ""
 
 #. TRANSLATORS: in Files too, the answers to the question before a file or folder of Grimoire's own folders
 #. is deleted: into the trash folder on the Kindle's storage (%s), from where Files' Trash can put it back,
@@ -1401,6 +1627,13 @@ msgstr "写真として使用"
 msgid "Add to fonts"
 msgstr "フォントに追加"
 
+#. TRANSLATORS: a card's row in Files (a folder's, and a text file's, which it opens as a text note; a
+#. row of about 800 px at 44 px).
+#: rust/src/browser.rs rust/src/library.rs rust/src/mapview.rs
+#: rust/src/pagesview.rs
+msgid "Open"
+msgstr "開く"
+
 #. TRANSLATORS: a PDF's card in the file picker: a notebook already holds this book, and this opens it
 #. (a row of about 800 px at 44 px).
 #: rust/src/browser.rs
@@ -1418,11 +1651,6 @@ msgstr "ノートとしてインポート"
 msgid "Restore"
 msgstr "復元"
 
-#: rust/src/browser.rs rust/src/library.rs rust/src/mapview.rs
-#: rust/src/pagesview.rs
-msgid "Open"
-msgstr "開く"
-
 #. TRANSLATORS: a folder's card in the file picker: this makes one notebook of the %d pictures in it,
 #. in their order (a row of about 800 px at 44 px).
 #: rust/src/browser.rs
@@ -1431,16 +1659,21 @@ msgid "Import %d picture as notebook"
 msgid_plural "Import %d pictures as notebook"
 msgstr[0] "%d枚の画像をノートとしてインポート"
 
+#. TRANSLATORS: the button that renames a saved pen, in the tool picker's Saved pens row while one is held
+#. (one of three side by side, about 340 px at 34 px in capitals beside an icon; shrinks to fit).
 #. TRANSLATORS: a held page's sheet in the Pages view, a row (about 950 px at 34 px): give the page
 #. a name (its naming keyboard, titled Page name).
-#: rust/src/browser.rs rust/src/library.rs rust/src/mapview.rs
-#: rust/src/pagesview.rs
+#: rust/src/browser.rs rust/src/editor.rs rust/src/library.rs
+#: rust/src/mapview.rs rust/src/pagesview.rs rust/src/stickersheet.rs
 msgid "Rename"
 msgstr "名前を変更"
 
 #. TRANSLATORS: in Files too, a card's row for a file or folder of Grimoire's own folders: it asks, then
 #. moves it to the trash (a row of about 800 px at 44 px).
-#: rust/src/browser.rs rust/src/library.rs rust/src/pagesview.rs
+#. TRANSLATORS: the button that deletes the saved pen held in the tool picker (the pen's settings only, never
+#. ink), beside Rename (about 340 px at 34 px in capitals beside an icon).
+#: rust/src/browser.rs rust/src/editor.rs rust/src/library.rs
+#: rust/src/pagesview.rs rust/src/stickersheet.rs
 msgid "Delete"
 msgstr "削除"
 
@@ -1452,6 +1685,12 @@ msgstr "画像"
 #: rust/src/browser.rs rust/src/library.rs
 msgid "Font"
 msgstr "フォント"
+
+#. TRANSLATORS: a Files card's first line for a text file (.md or .txt), which opens as a text note, before
+#. its size and date ("Text, 2 KB, Oct 3"; 34 px).
+#: rust/src/browser.rs
+msgid "Text"
+msgstr ""
 
 #. TRANSLATORS: a Files card's first line for a file Grimoire cannot use, before its size and date ("File,
 #. 2 KB, Oct 3"; 34 px).
@@ -1468,7 +1707,7 @@ msgstr "フォントは使用中です。"
 
 #. TRANSLATORS: a toast in Files: the file or folder went to the trash folder on the Kindle's storage (%s).
 #. TRANSLATORS: a deleted notebook went to the trash folder on the Kindle's storage (%s).
-#: rust/src/browser.rs rust/src/library.rs
+#: rust/src/browser.rs rust/src/library.rs rust/src/stickersheet.rs
 #, c-format
 msgid "Moved to %s"
 msgstr "%sに移動しました"
@@ -1479,6 +1718,22 @@ msgstr "%sに移動しました"
 #, c-format
 msgid "Restored to %s."
 msgstr "%sに復元しました。"
+
+#. TRANSLATORS: Files' Trash: the chip on its path bar (one or two words of at most about 400 px at 34 px in
+#. bold), and the first answer of the question it opens (1470 px at 44 px in bold): every entry the Trash
+#. lists is deleted for good, it cannot be restored.
+#: rust/src/browser.rs
+msgid "Empty trash"
+msgstr ""
+
+#. TRANSLATORS: Files' Trash: the line under the title of the question Empty trash asks (on two lines at most
+#. of about 1400 px at 44 px): %d is how many entries it lists, %s their size ("12 entries (3.4 MB) will be
+#. deleted for good."); they cannot be restored after.
+#: rust/src/browser.rs
+#, c-format
+msgid "%d entry (%s) will be deleted for good."
+msgid_plural "%d entries (%s) will be deleted for good."
+msgstr[0] ""
 
 #. TRANSLATORS: the file picker's top line when the Kindle has under 200 MB free (one line, about 800 px at 44 px).
 #: rust/src/browser.rs
@@ -1491,18 +1746,29 @@ msgstr "Kindleのストレージがほぼいっぱいです。"
 msgid "Showing the first %d."
 msgstr "最初の%d件を表示"
 
-#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px, centred).
-#: rust/src/browser.rs
-msgid "Nothing here to use."
-msgstr "ここに使えるものはありません。"
-
 #. TRANSLATORS: between the Library's page buttons (1320 px at 44 px).
 #. TRANSLATORS: between the home's page buttons, as before (1320 px at 44 px).
+#. TRANSLATORS: Settings > Paired computers, when they fill more than one page: the button that shows
+#. the next page; %d is the page shown, %d the pages there are ("Page 1 of 2").
 #. TRANSLATORS: (also) between the Templates sheet's page buttons, in bold: 440 px at 44 px.
-#: rust/src/browser.rs rust/src/library.rs rust/src/tplsheet.rs
+#: rust/src/browser.rs rust/src/library.rs rust/src/linkui.rs
+#: rust/src/stickersheet.rs rust/src/tplsheet.rs
 #, c-format
 msgid "Page %d of %d"
 msgstr "%d/%dのページ"
+
+#. TRANSLATORS: Files' Trash with no entry in it (after Empty trash, or before anything was deleted): one
+#. line, 44 px in bold, centred, at most about 1400 px.
+#: rust/src/browser.rs
+#, fuzzy
+msgid "The trash is empty."
+msgstr "このフォルダは空です"
+
+#. TRANSLATORS: a folder in the file picker with nothing in it a PDF import can use (one line, 44 px,
+#. centred).
+#: rust/src/browser.rs
+msgid "Nothing here to use."
+msgstr "ここに使えるものはありません。"
 
 #. TRANSLATORS: Files' Sort chip on its path bar while the newest files come first (one word of about
 #. 220 px at 34 px in bold; a tap sorts by size, the largest first).
@@ -1559,7 +1825,7 @@ msgctxt "keyboard"
 msgid "Folder"
 msgstr "フォルダー"
 
-#: rust/src/browser.rs rust/src/library.rs
+#: rust/src/browser.rs rust/src/library.rs rust/src/stickersheet.rs
 msgctxt "keyboard"
 msgid "Name"
 msgstr "名前"
@@ -1569,11 +1835,28 @@ msgstr "名前"
 msgid "Loading..."
 msgstr "読み込み中..."
 
+#. TRANSLATORS: the staying notice while Empty trash deletes the entries of Files' Trash for good (one line,
+#. about 700 px at 44 px).
+#: rust/src/browser.rs
+#, fuzzy
+msgid "Emptying the trash..."
+msgstr "ストアを読み込み中..."
+
 #. TRANSLATORS: the staying notice while Files makes the previews of the files on screen in its Covers view
 #. (one line, about 700 px at 44 px).
 #: rust/src/browser.rs
 msgid "Making previews..."
 msgstr "プレビューを作成中..."
+
+#: rust/src/brush.rs
+msgctxt "tool"
+msgid "Fountain pen"
+msgstr "万年筆"
+
+#: rust/src/brush.rs
+msgctxt "tool"
+msgid "Fineliner"
+msgstr "細書きペン"
 
 #: rust/src/brush.rs
 msgctxt "tool"
@@ -1634,6 +1917,35 @@ msgstr "穀物"
 #: rust/src/brush.rs
 msgid "Smoothing"
 msgstr "スムージング"
+
+#. TRANSLATORS: the Spray's patterns, under their swatches when its icon is held: soft round blots, a fine
+#. haze, ink splats, hollow circles, short dashes along the stroke.
+#: rust/src/brush.rs
+msgctxt "spray pattern"
+msgid "Mist"
+msgstr ""
+
+#: rust/src/brush.rs
+#, fuzzy
+msgctxt "spray pattern"
+msgid "Splatter"
+msgstr "テンプレート"
+
+#: rust/src/brush.rs
+#, fuzzy
+msgctxt "spray pattern"
+msgid "Rings"
+msgstr "設定"
+
+#: rust/src/brush.rs
+msgctxt "spray pattern"
+msgid "Flecks"
+msgstr ""
+
+#: rust/src/brush.rs
+msgctxt "spray pattern"
+msgid "Blots"
+msgstr ""
 
 #. TRANSLATORS: calibration's three steps, a title each.
 #: rust/src/calibrate.rs
@@ -1757,22 +2069,20 @@ msgstr "スリープ設定"
 msgid "Status bar"
 msgstr "ステータスバー"
 
-#. TRANSLATORS: in the Display page where the sliders would be (1420 px at 44 px).
-#: rust/src/dispmenu.rs
-msgid "Front light controls are not available here."
-msgstr "フロントライトのコントロールはここでは利用できません。"
-
 #: rust/src/dispmenu.rs
 msgid "Auto brightness (follow the room's light)"
 msgstr "明るさの自動調整（部屋に合わせる）"
 
 #: rust/src/dispmenu.rs
-msgid "This Kindle has no warmth control."
-msgstr "このKindleには暖かさコントロールがありません。"
-
-#: rust/src/dispmenu.rs
 msgid "Sideways, show the whole page"
 msgstr "横向きにページ全体を表示"
+
+#. TRANSLATORS: the Sleep settings page's one row on a device whose system owns sleep (its
+#. own timer and sleep picture): on keeps the screen from sleeping while Grimoire is open
+#. (Sleep after: never), off leaves it to the device. About 1500 px at 44 px, beside its switch.
+#: rust/src/dispmenu.rs
+msgid "Keep the screen on while Grimoire is open"
+msgstr ""
 
 #: rust/src/dispmenu.rs
 msgid "Sleep screen: Kindle PIN (native unlock)"
@@ -1828,6 +2138,35 @@ msgstr "さらにレイアウト..."
 msgid "Photos..."
 msgstr "写真..."
 
+#. TRANSLATORS: the title of the keyboard that names a sticker as it is saved (Save sticker in Select mode's bar,
+#. or in the pixel editor), about 1500 px at 44 px; the name it would take with none typed ("Sticker 3") is in the
+#. field, selected.
+#: rust/src/editor.rs
+#, fuzzy
+msgid "Name the sticker"
+msgstr "次にピッカーで"
+
+#. TRANSLATORS: a toast after Save sticker in Select mode, when the selection had links (about 1700 px
+#. at 44 px in bold, or two lines): %s is the sticker's name ("Sticker 3"); a sticker keeps the ink
+#. alone, and its links stay where they are on the page.
+#: rust/src/editor.rs
+#, fuzzy, c-format
+msgid "Saved to Stickers as \"%s\", without its links."
+msgstr "%dページを%sにコピーしました（文書のリンクは除く）。"
+
+#. TRANSLATORS: a toast after Save sticker in Select mode (about 1700 px at 44 px in bold, or two
+#. lines): %s is the sticker's name ("Sticker 3"), which Files can rename in grimoire/stickers.
+#: rust/src/editor.rs
+#, c-format
+msgid "Saved to Stickers as \"%s\"."
+msgstr ""
+
+#. TRANSLATORS: a toast: the pixel editor's Place, or Save sticker, with no cell painted.
+#: rust/src/editor.rs
+msgctxt "pixel"
+msgid "Nothing to place: paint some cells first."
+msgstr ""
+
 #: rust/src/editor.rs
 msgid "From"
 msgstr "から"
@@ -1859,10 +2198,13 @@ msgstr "固定"
 
 #. TRANSLATORS: the same button while the pens are being chosen, beside a check mark: it ends
 #. that (116 px at 34 px, as Pin).
+#. TRANSLATORS: the button that ends a saved pen's Rename and Delete in the tool picker, beside them (about
+#. 340 px at 34 px in capitals beside an icon).
 #. TRANSLATORS: also the only row of a web link's card (the address and its QR code): closes the card (about
 #. 600 px at 44 px).
+#. TRANSLATORS: the Stickers sheet's button that leaves Edit, in its header (about 300 px at 44 px).
 #: rust/src/editor.rs rust/src/i18n.rs rust/src/keyboard.rs rust/src/library.rs
-#: rust/src/linkcard.rs
+#: rust/src/linkcard.rs rust/src/linkui.rs rust/src/stickersheet.rs
 msgid "Done"
 msgstr "完了"
 
@@ -2008,6 +2350,27 @@ msgstr ""
 "新機能: 2 本指を上に動かすと、このページのリンクが表示されます。2 本指を下に"
 "動かすとグラフが開きます。"
 
+#. TRANSLATORS: Symmetry (each stroke drawn again mirrored about the page's centre lines), the tool picker's row
+#. under the inks (about 1000 px at 34 px in capitals) and its action's toast (about 1700 px at 44 px in bold).
+#: rust/src/editor.rs
+msgid "Symmetry: Off"
+msgstr ""
+
+#. TRANSLATORS: (as Symmetry: Off) each stroke mirrored left to right too, about the page's vertical centre line.
+#: rust/src/editor.rs
+msgid "Symmetry: Left-right"
+msgstr ""
+
+#. TRANSLATORS: (as Symmetry: Off) each stroke mirrored top to bottom too, about the page's horizontal centre line.
+#: rust/src/editor.rs
+msgid "Symmetry: Top-bottom"
+msgstr ""
+
+#. TRANSLATORS: (as Symmetry: Off) each stroke drawn four times: as drawn, mirrored left-right, top-bottom and both.
+#: rust/src/editor.rs
+msgid "Symmetry: Four ways"
+msgstr ""
+
 #: rust/src/editor.rs
 msgid "Couldn't save links. Page unchanged."
 msgstr "リンクを保存できませんでした。ページはクリアされませんでした。"
@@ -2076,7 +2439,8 @@ msgid "Couldn't add pages."
 msgstr "ページを追加できませんでした。"
 
 #. TRANSLATORS: a short toast (about 1700 px at 44 px in bold; up 1.2 s) after a key or a button stepped the pen
-#. in use to the next of its quick sizes; %s is the width as the sizes card writes it ("0.5 mm").
+#. in use to the next of its quick sizes; %s is the width as the sizes card writes it ("0.5 mm"), or the
+#. Pencil's grade ("2B").
 #: rust/src/editor.rs
 #, c-format
 msgid "Size: %s"
@@ -2227,6 +2591,55 @@ msgid "Toolbar full (%d pen). Unpin one first."
 msgid_plural "Toolbar full (%d pens). Unpin one first."
 msgstr[0] "ツールバーには %d ペンまでが入ります。まず 1 つのピンを外します。"
 
+#. TRANSLATORS: a toast when the tool picker's Save pen is tapped with every saved pen's place taken:
+#. %d is how many it keeps, 12 in this version. About 1700 px at 44 px in bold, or two lines.
+#: rust/src/editor.rs
+#, fuzzy, c-format
+msgid "Saved pens full (%d pen). Delete one first."
+msgid_plural "Saved pens full (%d pens). Delete one first."
+msgstr[0] "ツールバーには %d ペンまでが入ります。まず 1 つのピンを外します。"
+
+#. TRANSLATORS: a toast when a key, a controller's button or a gesture asks for the previous or the next saved
+#. pen and none is saved (the tool picker's Save pen saves one). About 1700 px at 44 px in bold, or two lines.
+#: rust/src/editor.rs
+msgid "No saved pens yet. Save one in the tool picker."
+msgstr ""
+
+#. TRANSLATORS: a short toast (about 1700 px at 44 px in bold) after a key, a controller's button or a gesture
+#. picked the Spray's next pattern; %s is its name as the Spray's card writes it under its swatch (Mist, Rings).
+#: rust/src/editor.rs
+#, fuzzy, c-format
+msgid "Spray: %s"
+msgstr "消しゴム：%s"
+
+#. TRANSLATORS: Settings' Pen category row that opens the Gray ink choices, with the one in use
+#. ("Gray ink: Dots"): how the pencils and the other gray strokes are drawn on the screen. About
+#. 1000 px at 44 px with the longest choice.
+#: rust/src/editor.rs rust/src/library.rs
+#, c-format
+msgid "Gray ink: %s"
+msgstr ""
+
+#. TRANSLATORS: the title of the keyboard that renames a saved pen (the tool picker's Rename while one is
+#. held); about 1500 px at 44 px.
+#: rust/src/editor.rs
+#, fuzzy
+msgid "Rename the saved pen"
+msgstr "ページの名前を変更する"
+
+#. TRANSLATORS: the title of the keyboard that names the pen in use as it is saved (the tool picker's Save
+#. pen); about 1500 px at 44 px.
+#: rust/src/editor.rs
+#, fuzzy
+msgid "Name the saved pen"
+msgstr "新しいページに名前を付けます"
+
+#. TRANSLATORS: a toast, once, after the first pen is saved in the tool picker (about 1300 px at 44 px in
+#. bold, or two lines): holding a saved pen there shows its Rename and Delete.
+#: rust/src/editor.rs
+msgid "Hold a saved pen to rename or delete it."
+msgstr ""
+
 #: rust/src/editor.rs
 msgid "Hold: Quick"
 msgstr "ホールド: クイック"
@@ -2275,30 +2688,45 @@ msgstr "ツールバーのペンを長押しすると、太さの一覧が開き
 msgid "Nothing to go back to."
 msgstr "戻るものは何もありません。"
 
-#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a controller's button
-#. changed the eraser to the one named, as Pen feel names it: Whole strokes or Precise.
-#: rust/src/editor.rs rust/src/library.rs
-#, c-format
-msgid "Eraser: %s"
-msgstr "消しゴム：%s"
-
 #. TRANSLATORS: the second choice of Pen feel's Eraser row: the eraser takes away only what
-#. it touches, as white ink does, keeping the paper's lines (468 px at 44 px).
+#. it touches, as white ink does, keeping the paper's lines (308 px at 44 px, 163 px narrowest).
 #. TRANSLATORS: the eraser's sizes card, the second choice of its second row: the eraser takes away
-#. only what it touches. The same words as Pen feel's Eraser row (468 px at 44 px).
+#. only what it touches. The same words as Pen feel's Eraser row (245 px at 44 px, or two lines at 34 px).
 #: rust/src/editor.rs rust/src/pensettings.rs rust/src/quicksize.rs
 msgctxt "eraser"
 msgid "Precise"
 msgstr "精密"
 
-#. TRANSLATORS: the first choice of Pen feel's Eraser row: the eraser takes every stroke it
-#. touches away whole (as before 1.1). 468 px at 44 px, or two lines at 34 px.
-#. TRANSLATORS: the eraser's sizes card, the first choice of its second row: the eraser takes every
-#. stroke it touches away whole. The same words as Pen feel's Eraser row (468 px at 44 px).
+#. TRANSLATORS: the eraser's third mode in the toast "Eraser: %s" a controller's button shows (2.4): the
+#. eraser draws a loop, and what the loop goes around is erased when the pen lifts. As Pen feel names it.
+#. TRANSLATORS: the third choice of Pen feel's Eraser row (2.4): the eraser draws a loop, and
+#. what the loop goes around is erased when the pen lifts (308 px at 44 px, 163 px narrowest).
+#. TRANSLATORS: the eraser's sizes card, the third choice of its second row: the eraser draws a loop, and
+#. what the loop goes around is erased when the pen lifts. The same words as Pen feel's Eraser row (245 px
+#. at 44 px, or two lines at 34 px).
+#: rust/src/editor.rs rust/src/pensettings.rs rust/src/quicksize.rs
+#, fuzzy
+msgctxt "eraser"
+msgid "Area"
+msgstr "エリア"
+
+#. TRANSLATORS: the first choice of Pen feel's Eraser row of three: the eraser takes every
+#. stroke it touches away whole (as before 1.1). 308 px at 44 px on a Scribe upright, or two
+#. lines at 34 px; 163 px in the narrowest window, two lines at 34 px.
+#. TRANSLATORS: the eraser's sizes card, the first choice of its second row of three: the eraser takes
+#. every stroke it touches away whole. The same words as Pen feel's Eraser row (a button 277 px wide: 245
+#. px at 44 px, or two lines at 34 px).
 #: rust/src/editor.rs rust/src/pensettings.rs rust/src/quicksize.rs
 msgctxt "eraser"
 msgid "Whole strokes"
 msgstr "ストローク全体"
+
+#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a controller's button
+#. changed the eraser to the one named, as Pen feel names it: Whole strokes, Precise or Area.
+#: rust/src/editor.rs rust/src/library.rs
+#, c-format
+msgid "Eraser: %s"
+msgstr "消しゴム：%s"
 
 #. TRANSLATORS: the staying notice while a notebook's page is drawn as the open page's template (the
 #. Templates sheet's From a notebook..., issue #195): a few seconds on a dense page.
@@ -2402,6 +2830,13 @@ msgstr "ストローク全体"
 msgid "%d link"
 msgid_plural "%d links"
 msgstr[0] "%d 件のリンク"
+
+#. TRANSLATORS: a toast: a resize handle of a selection holding pieces of pixel art whose cells differ in
+#. size, which cannot all be resized in whole cells.
+#: rust/src/editor/select.rs
+msgctxt "pixel"
+msgid "Pixel art of different cell sizes can't be resized together."
+msgstr ""
 
 #. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a lasso in Select mode went
 #. around only white ink or eraser marks, which are not objects: they move with the ink they cover.
@@ -2588,7 +3023,7 @@ msgstr "コード %s"
 
 #. TRANSLATORS: the share index, after Cancel on the Kindle, no answer there for two minutes, or a PDF the Kindle
 #. did not take; also a toast on the Kindle when its question went without an answer.
-#: rust/src/httpd.rs rust/src/share.rs
+#: rust/src/httpd.rs rust/src/linkui.rs rust/src/share.rs
 msgid "Not imported."
 msgstr "インポートされませんでした。"
 
@@ -2622,11 +3057,27 @@ msgstr[0] "Kindle 上の %d ノートブック"
 msgid "Download everything (zip)"
 msgstr "すべてダウンロード（zip）"
 
+#: rust/src/httpd.rs rust/src/library.rs
+msgid "Folders"
+msgstr "フォルダー"
+
 #. TRANSLATORS: on the share index, under a folder with no notebooks.
 #: rust/src/httpd.rs
 msgctxt "folder"
 msgid "empty"
 msgstr "空"
+
+#: rust/src/httpd.rs rust/src/library.rs
+#, c-format
+msgid "%d notebook"
+msgid_plural "%d notebooks"
+msgstr[0] "%dノート"
+
+#. TRANSLATORS: the Templates sheet's button back to the papers, under its icon (348 px at
+#. 34 px).
+#: rust/src/httpd.rs rust/src/library.rs rust/src/tplsheet.rs
+msgid "Back"
+msgstr "戻る"
 
 #: rust/src/httpd.rs
 msgid "Page"
@@ -3080,6 +3531,10 @@ msgstr "スペース"
 msgid "Package Store"
 msgstr "パッケージストア"
 
+#: rust/src/library.rs rust/src/mapview.rs rust/src/packagestore.rs
+msgid "All"
+msgstr "すべて"
+
 #: rust/src/library.rs
 msgid "Name (A-Z)"
 msgstr "名前順（A-Z）"
@@ -3095,12 +3550,6 @@ msgstr "新しい順"
 #: rust/src/library.rs
 msgid "Oldest first"
 msgstr "古い順"
-
-#: rust/src/library.rs
-#, c-format
-msgid "%d notebook"
-msgid_plural "%d notebooks"
-msgstr[0] "%dノート"
 
 #: rust/src/library.rs
 #, c-format
@@ -3150,12 +3599,6 @@ msgstr "フォルダーの画像"
 msgid "No pictures in grimoire/photos."
 msgstr "grimoire/photos に画像がありません。"
 
-#. TRANSLATORS: the Templates sheet's button back to the papers, under its icon (348 px at
-#. 34 px).
-#: rust/src/library.rs rust/src/tplsheet.rs
-msgid "Back"
-msgstr "戻る"
-
 #. TRANSLATORS: a toast (about 1700 px at 44 px in bold) when a folder's icon or picture could not be saved.
 #. TRANSLATORS: a toast (about 1700 px at 44 px in bold) after a notebook's or a folder's menu row that
 #. leaves its pages out of the Graph of all notebooks, or shows them there again: the change could
@@ -3168,20 +3611,13 @@ msgstr "変更を保存できませんでした。"
 msgid "Show All"
 msgstr "すべて表示"
 
-#: rust/src/library.rs rust/src/mapview.rs rust/src/packagestore.rs
-msgid "All"
-msgstr "すべて"
-
-#: rust/src/library.rs
-msgid "Folders"
-msgstr "フォルダー"
-
 #: rust/src/library.rs
 msgid "Sort"
 msgstr "並べ替え"
 
 #. TRANSLATORS: the home's search found nothing, above the hint under it.
-#: rust/src/library.rs
+#. TRANSLATORS: (also) a toast when a text note's find line (Ctrl+F) finds nothing in the note.
+#: rust/src/library.rs rust/src/textnote.rs
 msgid "No matches"
 msgstr "一致なし"
 
@@ -3218,6 +3654,12 @@ msgstr "で: %s"
 #: rust/src/library.rs
 msgid "Library (top level)"
 msgstr "ライブラリ（最上位）"
+
+#. TRANSLATORS: New notebook's button (268 px at 29 px, as Rename's): selected, the new notebook's pages are wider
+#. than tall, for writing with the Kindle held sideways (a board for Live view, say); unselected they are upright.
+#: rust/src/library.rs
+msgid "Landscape"
+msgstr "横向き"
 
 #: rust/src/library.rs
 msgid "Create"
@@ -3654,6 +4096,24 @@ msgstr "アップデート中..."
 msgid "Update"
 msgstr "アップデート"
 
+#. TRANSLATORS: Settings > System > About > a link, above the link's QR code.
+#. TRANSLATORS: also a web link's card, above the address's QR code (about 680 px at 34 px).
+#: rust/src/library.rs rust/src/linkcard.rs rust/src/packagestore.rs
+#: rust/src/widgetpkgui.rs
+msgid "Scan with a phone's camera"
+msgstr "スマートフォンのカメラでスキャン"
+
+#: rust/src/library.rs
+msgid "Grimoire"
+msgstr "Grimoire"
+
+#. TRANSLATORS: Settings > Updates, where the system has no updater: a newer version is out (%s, as
+#. "2.4.0"), with its notes below and Open (its page in the browser) or its address and QR code.
+#: rust/src/library.rs
+#, c-format
+msgid "Grimoire %s is available."
+msgstr "Grimoire %sもございます。"
+
 #: rust/src/library.rs rust/src/settingsmenu.rs
 msgid "Updates"
 msgstr "アップデート"
@@ -3692,6 +4152,10 @@ msgid "Grimoire %s is up to date."
 msgstr "Grimoire %s は最新です。"
 
 #: rust/src/library.rs
+msgid "Check"
+msgstr "確認"
+
+#: rust/src/library.rs
 msgid "Couldn't check for system updates. Is Wi-Fi on?"
 msgstr "システムアップデートを確認できませんでした。Wi-Fiはオンですか?"
 
@@ -3707,14 +4171,6 @@ msgstr "システムアップデートを確認できませんでした。"
 #: rust/src/library.rs
 msgid "System update not checked yet."
 msgstr "システムアップデートはまだ確認していません。"
-
-#: rust/src/library.rs
-msgid "Check"
-msgstr "確認"
-
-#: rust/src/library.rs
-msgid "Grimoire"
-msgstr "Grimoire"
 
 #. TRANSLATORS: Settings > Updates, the row whose switch picks the branch updates come from.
 #: rust/src/library.rs
@@ -4071,6 +4527,13 @@ msgstr "ペンボタン: %s"
 msgid "Darker lines in imported PDFs: %s"
 msgstr "インポートしたPDFの線を濃く: %s"
 
+#. TRANSLATORS: Settings' Pen category row that opens the Ink edges choices, with the one in use
+#. ("Ink edges: Solid"): how the pens' strokes are drawn on the screen.
+#: rust/src/library.rs
+#, fuzzy, c-format
+msgid "Ink edges: %s"
+msgstr "ペンタッチ：%s"
+
 #: rust/src/library.rs
 #, c-format
 msgid "Mirror PDFs to %s (USB)"
@@ -4426,6 +4889,11 @@ msgstr "消しゴム"
 msgid "Darker lines in imported PDFs"
 msgstr "インポートしたPDFの線を濃く"
 
+#. TRANSLATORS: the title of the list of how the pens' strokes are drawn (Settings > Pen): Smooth or Solid.
+#: rust/src/library.rs
+msgid "Ink edges"
+msgstr ""
+
 #: rust/src/library.rs
 msgid "Kindle"
 msgstr "Kindle"
@@ -4477,13 +4945,6 @@ msgstr "ストレージ: 利用できません"
 #: rust/src/library.rs
 msgid "Links"
 msgstr "リンク"
-
-#. TRANSLATORS: Settings > System > About > a link, above the link's QR code.
-#. TRANSLATORS: also a web link's card, above the address's QR code (about 680 px at 34 px).
-#: rust/src/library.rs rust/src/linkcard.rs rust/src/packagestore.rs
-#: rust/src/widgetpkgui.rs
-msgid "Scan with a phone's camera"
-msgstr "スマートフォンのカメラでスキャン"
 
 #: rust/src/library.rs
 msgid "Couldn't create notebook (storage full?)"
@@ -4610,6 +5071,13 @@ msgstr "Kindleのノートを%d冊インポート中。"
 msgid "Another import is still going. This one starts after it."
 msgstr ""
 "別のインポートがまだ進行中です。それが終わると、このインポートが始まります。"
+
+#. TRANSLATORS: a toast when a text file tapped in Files could not be read (gone since it was listed, or a
+#. link). One line of about 1000 px at 44 px.
+#: rust/src/library.rs
+#, fuzzy
+msgid "Couldn't open file."
+msgstr "フォルダーを開けませんでした。"
 
 #. TRANSLATORS: a toast as Grimoire starts (or goes home): the folder set as home is not there any more, or is
 #. not one Grimoire opens, so the Library's top level shows and home is Notebooks again. One line of about
@@ -4763,6 +5231,154 @@ msgstr "リンクを削除"
 msgid "To change one, hold it on the page."
 msgstr "変更するには、ページ上でそれを押し続けます。"
 
+#. TRANSLATORS: Settings > Paired computers, the small line under a computer's name: the day it paired with this
+#. Kindle and the day it last reached it (dates as 2026-12-08). About 1000 px at 36 px.
+#: rust/src/linkui.rs
+#, c-format
+msgid "Paired %s, last seen %s"
+msgstr ""
+
+#. TRANSLATORS: Settings > Paired computers, the small line under a computer's name: the day it paired with this
+#. Kindle (as 2026-12-08); it has not reached the Kindle since.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Paired %s"
+msgstr "ペアリングしました。コントローラーはすぐに接続されます。"
+
+#. TRANSLATORS: Settings > Paired computers, the small line under a computer's name: the day it last reached
+#. this Kindle (as 2026-12-08).
+#: rust/src/linkui.rs
+#, c-format
+msgid "Last seen %s"
+msgstr ""
+
+#. TRANSLATORS: the pairing card (Settings > Pair a computer) while it waits: what to do on the computer.
+#. Napture is the desktop app's name. Up to three lines of about 1500 px at 44 px.
+#: rust/src/linkui.rs
+#, fuzzy
+msgid ""
+"On your computer, open Napture and choose this Kindle to pair. Its code "
+"shows here."
+msgstr "コンピュータのブラウザでこれを開きます。"
+
+#. TRANSLATORS: the pairing card, over the six-digit code shown big under it.
+#: rust/src/linkui.rs
+msgid "Type this code in Napture on your computer:"
+msgstr ""
+
+#. TRANSLATORS: the pairing card after too many wrong codes were typed on the computer; %d is the seconds
+#. left, counted down by tens.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Too many wrong codes. Try again in %d seconds."
+msgstr "まだ準備ができていません。しばらくしてからもう一度試してください。"
+
+#. TRANSLATORS: the pairing card once a computer paired; %s is the computer's name as it calls itself.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Paired with %s."
+msgstr "%sにコピーしました。"
+
+#. TRANSLATORS: the pairing card once its time is over (or after a pairing that did not finish).
+#: rust/src/linkui.rs
+msgid "This pairing has ended. Open Pair a computer again to pair."
+msgstr ""
+
+#. TRANSLATORS: Settings' General category row under Link to Napture: opens the card that shows the code a
+#. computer types in Napture to pair with this Kindle. About 1100 px at 44 px.
+#: rust/src/linkui.rs rust/src/settingsmenu.rs
+#, fuzzy
+msgid "Pair a computer"
+msgstr "コントローラーをペアリングする"
+
+#. TRANSLATORS: Settings' General category row under Pair a computer: opens the list of the computers paired
+#. through Napture, where each can be forgotten. About 1100 px at 44 px.
+#: rust/src/linkui.rs rust/src/settingsmenu.rs
+#, fuzzy
+msgid "Paired computers"
+msgstr "このコンピューター"
+
+#. TRANSLATORS: Settings > Paired computers with no computer paired. Up to two lines of about 1500 px at
+#. 44 px.
+#: rust/src/linkui.rs
+msgid "No computer is paired. Pair one with Pair a computer."
+msgstr ""
+
+#. TRANSLATORS: Settings > Paired computers, the button on a computer's row that forgets it: it has to
+#. pair again to reach this Kindle. One word, about 200 px at 44 px in bold.
+#: rust/src/linkui.rs
+#, fuzzy
+msgid "Forget"
+msgstr "%sのことは忘れてください"
+
+#. TRANSLATORS: Settings > Paired computers, the button that forgets every paired computer at once
+#. (it asks first).
+#: rust/src/linkui.rs
+#, fuzzy
+msgid "Forget all"
+msgstr "%sのことは忘れてください"
+
+#. TRANSLATORS: the question before Forget all forgets every computer paired through Napture.
+#: rust/src/linkui.rs
+msgid "Forget all paired computers?"
+msgstr ""
+
+#. TRANSLATORS: under Forget all's question: what it means. Up to two lines of about 1500 px at 44 px.
+#: rust/src/linkui.rs
+msgid "Each computer has to pair again to reach this Kindle."
+msgstr ""
+
+#. TRANSLATORS: the question when a computer paired through Napture sent a PDF: its file's name (cut short
+#. with "..." when long) and the computer's name. Import puts it in the Library; Not now deletes it. Up to
+#. three lines of about 1500 px at 44 px in bold.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Import \"%s\" from %s?"
+msgstr "「%s」（%s）をインポートしますか?"
+
+#. TRANSLATORS: the second answer to a paired computer's PDF (it is deleted) or to its wish to watch the
+#. screen (it is told no). About 600 px at 44 px in bold.
+#: rust/src/linkui.rs
+msgid "Not now"
+msgstr ""
+
+#. TRANSLATORS: the question when a computer paired through Napture asks to show this screen live (Live
+#. view); %s is the computer's name. Up to two lines of about 1500 px at 44 px in bold.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Let %s watch this screen?"
+msgstr "コンピューターがこの画面を見ています。"
+
+#. TRANSLATORS: under the question to watch the screen: the computer can only look. Up to two lines of about
+#. 1500 px at 44 px.
+#: rust/src/linkui.rs
+msgid ""
+"It can only watch: it cannot write or tap. The Live view icon shows while it "
+"does."
+msgstr ""
+
+#. TRANSLATORS: the first answer to a paired computer's wish to watch the screen. About 600 px at 44 px in bold.
+#: rust/src/linkui.rs
+msgid "Allow"
+msgstr ""
+
+#. TRANSLATORS: a toast: Settings > Pair a computer while Link to Napture is off. About 1700 px at 44 px in bold.
+#: rust/src/linkui.rs
+#, fuzzy
+msgid "Turn on Link to Napture first."
+msgstr "まず Kindle の Wi-Fi をオンにします"
+
+#. TRANSLATORS: a toast after Forget on Settings > Paired computers; %s is the computer's name.
+#: rust/src/linkui.rs
+#, fuzzy, c-format
+msgid "Forgot %s."
+msgstr "%sのことは忘れてください"
+
+#. TRANSLATORS: a toast after Forget all on Settings > Paired computers.
+#: rust/src/linkui.rs
+msgid "Every paired computer is forgotten."
+msgstr ""
+
 #. TRANSLATORS: the Graph's view button says which view it shows, "View: All" or "View: Adjacent" (with
 #. "View: %s"): every page, or the pages adjacent to one (linked to it, and theirs). Also the selected page's
 #. card button that shows its adjacent pages, a third of the card (up to 360 px at 34 px).
@@ -4790,15 +5406,6 @@ msgstr "リンクされたページが多すぎます。このノートブック
 #: rust/src/mapview.rs rust/src/nav.rs
 msgid "Notebook unavailable"
 msgstr "ノートブックが使用できません"
-
-#. TRANSLATORS: under a page's label in the Pages view, the page of the book it holds (a page
-#. annotated from KOReader): "p. 12". 355 px at 34 px.
-#. TRANSLATORS: (also) after the name of a PDF in grimoire/templates, under a tile of the Templates sheet: which
-#. of the PDF's pages the tile is ("Planner p. 3"). %d is the page's number.
-#: rust/src/mapview.rs rust/src/pagesview.rs rust/src/tplsheet.rs
-#, c-format
-msgid "p. %d"
-msgstr "p. %d"
 
 #: rust/src/mapview.rs
 #, c-format
@@ -4861,6 +5468,15 @@ msgstr "%s、%d ページ。%d へのリンク、%d からのリンク。"
 #, c-format
 msgid "Page %d. Links to %d, linked from %d."
 msgstr "%dページ。 %dへのリンク、%dからのリンク。"
+
+#. TRANSLATORS: under a page's label in the Pages view, the page of the book it holds (a page
+#. annotated from KOReader): "p. 12". 355 px at 34 px.
+#. TRANSLATORS: (also) after the name of a PDF in grimoire/templates, under a tile of the Templates sheet: which
+#. of the PDF's pages the tile is ("Planner p. 3"). %d is the page's number.
+#: rust/src/mapview.rs rust/src/pagesview.rs rust/src/tplsheet.rs
+#, c-format
+msgid "p. %d"
+msgstr "p. %d"
 
 #: rust/src/mapview.rs
 #, c-format
@@ -5751,10 +6367,6 @@ msgstr "消去"
 msgid "Pen feel: %s"
 msgstr "ペンタッチ：%s"
 
-#: rust/src/pensettings.rs
-msgid "Reset tool"
-msgstr "リセットツール"
-
 #. TRANSLATORS: over Pen feel's test pad, which the pen draws on with the tool (1180 px at 34 px).
 #: rust/src/pensettings.rs
 msgid "test pad"
@@ -5766,8 +6378,12 @@ msgstr "テストパッド"
 msgid "test pad (white ink: try it on the black)"
 msgstr "テストパッド（白インク：黒で試してください）"
 
+#: rust/src/pensettings.rs
+msgid "Reset tool"
+msgstr "リセットツール"
+
 #. TRANSLATORS: Pen feel's eraser tab: the name of the row that picks how the eraser works, left
-#. of its two choices, as a slider's name is left of it (720 px at 44 px, or two lines at 34 px).
+#. of its three choices, as a slider's name is left of it (720 px at 44 px, or two lines at 34 px).
 #: rust/src/pensettings.rs
 msgid "Eraser:"
 msgstr "消しゴム:"
@@ -5784,6 +6400,137 @@ msgid ""
 msgstr ""
 "消しゴムは触れた部分だけを消します。強く押すほど、消える範囲が広がります。"
 
+#. TRANSLATORS: under Pen feel's Eraser row while Area is picked (1760 px at 44 px): in a notebook the eraser
+#. draws a loop, and what it goes around is erased when the pen lifts; this test pad tries it as Whole strokes.
+#: rust/src/pensettings.rs
+msgid ""
+"The eraser erases what a loop drawn with it goes around; this pad takes "
+"whole strokes."
+msgstr ""
+
+#. TRANSLATORS: the name a piece of pixel art is saved under in the sticker library (the pixel editor's Save
+#. sticker), a file name in grimoire/stickers that Files can change: %d counts from 1, the first number no
+#. sticker has.
+#: rust/src/pixelart.rs
+#, c-format
+msgctxt "pixel"
+msgid "Pixel art %d"
+msgstr ""
+
+#. TRANSLATORS: a button in the Stickers sheet's header (about 380 px at 44 px; it shrinks to fit the room beside
+#. the sheet's title): opens the pixel editor, which draws a piece of pixel art cell by cell to save as a sticker
+#. or place on the page.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "New pixel art"
+msgstr ""
+
+#. TRANSLATORS: the pixel editor's tools, four buttons in a row (each about 400 px at 44 px, 240 px sideways;
+#. a label too long takes two lines): the pencil paints one cell for each place the pen touches.
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Pencil"
+msgstr "鉛筆"
+
+#. TRANSLATORS: the pixel editor's eraser: empties cells, so what lies under the piece on the page shows
+#. through them (it does not paint white).
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Eraser"
+msgstr "消しゴム"
+
+#. TRANSLATORS: the pixel editor's fill: the cell tapped and every cell of its gray joined to it side by side
+#. take the gray chosen.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Fill"
+msgstr ""
+
+#. TRANSLATORS: the pixel editor's picker: takes the gray of the cell tapped as the gray to paint with.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Picker"
+msgstr ""
+
+#. TRANSLATORS: the pixel editor's fourth grid size, after 16, 32 and 64 (about 200 px at 44 px; a label too long
+#. takes the small size): the width and height chosen separately, 8 to 128 cells each.
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Custom"
+msgstr "カスタム楽譜"
+
+#. TRANSLATORS: the pixel editor's buttons along its bottom (each about 560 px at 44 px, 500 px sideways): closes
+#. the editor (the piece is kept, as a draft, for its next opening).
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Close"
+msgstr "閉じる"
+
+#. TRANSLATORS: the pixel editor's: saves the piece into the sticker library (the Stickers sheet), as "Pixel art 1".
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Save sticker"
+msgstr ""
+
+#. TRANSLATORS: the pixel editor's: puts the piece on the open page, in the middle of the view, selected.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Place"
+msgstr ""
+
+#. TRANSLATORS: the title of the pixel editor's card for a Custom grid size (about 900 px at 64 px).
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Grid size"
+msgstr "トリミングとサイズ"
+
+#. TRANSLATORS: the Custom grid size card's rows (about 260 px at 44 px): the grid's width in cells, then
+#. its height, each with buttons for -8, -1, +1 and +8 around the number.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Width"
+msgstr ""
+
+#: rust/src/pixelart.rs
+#, fuzzy
+msgctxt "pixel"
+msgid "Height"
+msgstr "夜"
+
+#. TRANSLATORS: the Custom grid size card's button that makes the grid the size chosen (about 400 px at
+#. 44 px); also the button of the question asked first when cells would be cropped away.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Resize"
+msgstr ""
+
+#. TRANSLATORS: the question before a smaller grid size crops painted cells away (up to three lines of about
+#. 1000 px at 44 px); Resize does it, Cancel keeps the grid as it is.
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Cells outside the new size will be lost."
+msgstr ""
+
+#. TRANSLATORS: the title of the pixel editor, a sheet over the whole screen (about 800 px at 64 px: the grid's
+#. size stands at the header's right).
+#: rust/src/pixelart.rs
+msgctxt "pixel"
+msgid "Pixel art"
+msgstr ""
+
+#. TRANSLATORS: the pixel editor's grid size in its header, width by height in cells ("32 x 32"; about 300 px at
+#. 44 px).
+#: rust/src/pixelart.rs
+#, c-format
+msgctxt "pixel"
+msgid "%d x %d"
+msgstr ""
+
 #: rust/src/quick.rs
 msgid "Quick settings"
 msgstr "クイック設定"
@@ -5795,6 +6542,14 @@ msgstr "回転ロック"
 #: rust/src/quick.rs
 msgid "Auto brightness"
 msgstr "明るさの自動調整"
+
+#. TRANSLATORS: the heading of the tool picker's row of saved pens (named pens of the user's own, each a tool
+#. with its pen feel), at the left of the Save pen button: about 520 px at 34 px in capitals, shrinking to fit.
+#: rust/src/savedpens.rs
+#, fuzzy
+msgctxt "panel"
+msgid "Saved pens"
+msgstr "保存されたネットワーク"
 
 #. TRANSLATORS: Settings' Pen category, the row that opens the pen button's choices, with the
 #. choice in use: "Pen button: Nothing".
@@ -5841,6 +6596,13 @@ msgstr "ストローク全体"
 msgid "Precise"
 msgstr "精密"
 
+#. TRANSLATORS: Settings' Pen category, the eraser row's third choice ("Eraser: Area", 2.4): the eraser
+#. draws a loop, and what the loop goes around is erased when the pen lifts.
+#: rust/src/settingsmenu.rs
+#, fuzzy
+msgid "Area"
+msgstr "エリア"
+
 #. TRANSLATORS: the eraser submenu's two choices: it takes every stroke it touches away whole, or
 #. only what it touches (as white ink does).
 #: rust/src/settingsmenu.rs
@@ -5850,6 +6612,13 @@ msgstr "ストローク全体を消す"
 #: rust/src/settingsmenu.rs
 msgid "Takes away only what it touches"
 msgstr "触れた部分だけを消す"
+
+#. TRANSLATORS: the eraser submenu's third choice (2.4): the eraser draws a loop, and what the loop goes
+#. around is taken away when the pen lifts.
+#: rust/src/settingsmenu.rs
+#, fuzzy
+msgid "Takes away what a loop goes around"
+msgstr "ストローク全体を消す"
 
 #. TRANSLATORS: Settings' System category, the row that opens the darker lines choices, with the one in use
 #. ("Darker lines in imported PDFs: Off"), and its list's three choices: the gray pages of a PDF imported from
@@ -5869,6 +6638,55 @@ msgctxt "darker lines"
 msgid "Strong"
 msgstr "強"
 
+#. TRANSLATORS: Settings' Pen category, the row that opens the Ink edges choices, with the one in use ("Ink edges:
+#. Smooth"): how the pens' strokes are drawn, with soft gray edges or in hard black.
+#: rust/src/settingsmenu.rs
+#, fuzzy
+msgctxt "ink edges"
+msgid "Smooth"
+msgstr "スムージング"
+
+#: rust/src/settingsmenu.rs
+msgctxt "ink edges"
+msgid "Solid"
+msgstr ""
+
+#. TRANSLATORS: the Ink edges list's two choices (Settings > Pen), each one line: the strokes drawn with soft gray
+#. edges, which the screen draws again in grays once you stop writing; or the ballpoint, fineliner, fountain pen,
+#. marker and calligraphy pen in pure black with hard edges, which need no second drawing.
+#: rust/src/settingsmenu.rs
+msgid "Smooth: soft gray edges, redrawn after writing"
+msgstr ""
+
+#: rust/src/settingsmenu.rs
+msgid "Solid: pens in hard black, no second redraw"
+msgstr ""
+
+#. TRANSLATORS: Settings' Pen category, the row that opens the Gray ink choices, with the one in use ("Gray ink:
+#. Dots"): how the pencils and the other gray strokes are drawn, in soft grays or in black dots. A word each, about
+#. 200 px at 44 px.
+#: rust/src/settingsmenu.rs
+#, fuzzy
+msgctxt "gray ink"
+msgid "Smooth"
+msgstr "スムージング"
+
+#: rust/src/settingsmenu.rs
+msgctxt "gray ink"
+msgid "Dots"
+msgstr ""
+
+#. TRANSLATORS: the Gray ink list's two choices (Settings > Pen), each one line, about 1100 px at 44 px: the pencils'
+#. and the other gray strokes in soft grays, which the screen draws again once you stop writing; or the same
+#. strokes as black dots, as they show while you write, which need no second drawing.
+#: rust/src/settingsmenu.rs
+msgid "Smooth: soft grays, redrawn after writing"
+msgstr ""
+
+#: rust/src/settingsmenu.rs
+msgid "Dots: pencils in black dots, no second redraw"
+msgstr ""
+
 #: rust/src/settingsmenu.rs
 msgid "Style (Gothic)"
 msgstr "スタイル（ゴシック）"
@@ -5884,6 +6702,13 @@ msgstr "画面: 明るさ、色温度"
 #: rust/src/settingsmenu.rs
 msgid "General"
 msgstr "一般"
+
+#. TRANSLATORS: Settings' General category row with a switch: keeps the share server up for a computer
+#. paired through Napture (a desktop app; the name is not translated), without the Share screen.
+#: rust/src/settingsmenu.rs
+#, fuzzy
+msgid "Link to Napture"
+msgstr "%dページへのリンク"
 
 #. TRANSLATORS: Settings' General category row: imports the notebooks of the Kindle's own notebook app.
 #. (last, so the rows above it keep their places)
@@ -6036,6 +6861,175 @@ msgstr "眠っている"
 #: rust/src/share.rs
 msgid "Wake the Kindle to share again."
 msgstr "再度共有するには、Kindle を起動してください。"
+
+#. TRANSLATORS: a toast: Save sticker found no ink in the selection to save (all of it erased).
+#: rust/src/stickers.rs
+#, fuzzy
+msgid "Nothing to save as a sticker."
+msgstr "選択するものがありません。"
+
+#. TRANSLATORS: a toast: Save sticker refused a selection too large for a sticker (4 MB, or 20,000 strokes), or
+#. a sticker tapped on the Stickers sheet would take too long to draw.
+#: rust/src/stickers.rs
+msgid "Too large for a sticker."
+msgstr ""
+
+#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): the sticker library holds the most
+#. stickers it can (%d, 500); the Stickers sheet's Edit deletes some.
+#: rust/src/stickers.rs
+#, fuzzy, c-format
+msgid "Stickers full (%d). Delete some first."
+msgstr ""
+"このページには %d リンクがあります。別のリンクを追加するには、1 つを削除して"
+"ください。"
+
+#. TRANSLATORS: a toast: a sticker could not be saved under its name or any numbered one.
+#: rust/src/stickers.rs
+#, fuzzy
+msgid "Couldn't save sticker: name taken."
+msgstr "復元できませんでした。名前が使われています。"
+
+#. TRANSLATORS: a toast: the sticker file could not be written (the storage full, say).
+#: rust/src/stickers.rs
+#, fuzzy
+msgid "Couldn't save sticker."
+msgstr "リンクを保存できませんでした。"
+
+#. TRANSLATORS: a toast: a sticker tapped on the Stickers sheet could not be read (gone, damaged, or saved
+#. in a form this version does not know).
+#: rust/src/stickers.rs
+#, fuzzy
+msgid "Couldn't read sticker."
+msgstr "リンクを読み取れませんでした。"
+
+#. TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a sticker tapped on the Stickers
+#. sheet holds ink of a pen this version of Grimoire does not have (saved by a newer one), so it is not
+#. placed rather than placed with ink missing.
+#: rust/src/stickers.rs
+msgid "Couldn't place: this sticker uses a pen this version doesn't have."
+msgstr ""
+
+#. TRANSLATORS: the name a sticker is saved under (Save sticker in Select mode), a file name in
+#. grimoire/stickers that the Stickers sheet's Rename changes: %d counts from 1, the first number no sticker has.
+#: rust/src/stickers.rs
+#, c-format
+msgid "Sticker %d"
+msgstr ""
+
+#. TRANSLATORS: the heading of the Stickers sheet when the library has no sticker (1560 px at 64 px in bold,
+#. sideways 2180).
+#: rust/src/stickersheet.rs
+#, fuzzy
+msgid "No stickers yet"
+msgstr "スクリーンショットはまだありません。"
+
+#. TRANSLATORS: under it, an invitation to save the first one, centred (up to 4 lines of 1560 px at 44 px, sideways
+#. 2180): Select and Save sticker as the tool picker and Select mode's bar name them.
+#: rust/src/stickersheet.rs
+msgid ""
+"Draw something you will want again, select it with Select in the tool "
+"picker, then tap Save sticker under the selection. It waits here for any "
+"page."
+msgstr ""
+
+#. TRANSLATORS: the title of the Stickers sheet (saved selections to place on a page), which the tool picker's
+#. Stickers opens, while it has none (1560 px at 64 px).
+#: rust/src/stickersheet.rs
+msgid "Stickers"
+msgstr ""
+
+#. TRANSLATORS: the title of the Stickers sheet with how many stickers the library holds, %d from 1 to 500
+#. (about 1100 px at 64 px: Edit stands at the title's right).
+#: rust/src/stickersheet.rs
+#, fuzzy, c-format
+msgid "Stickers (%d)"
+msgstr "ページ (%d)"
+
+#. TRANSLATORS: the Stickers sheet's button that starts Edit (choose stickers to rename or delete), in its
+#. header (about 300 px at 44 px).
+#: rust/src/stickersheet.rs
+#, fuzzy
+msgid "Edit"
+msgstr "編集"
+
+#. TRANSLATORS: the question before the stickers chosen on the Stickers sheet go to Grimoire's trash (more than
+#. one: %d from 2), up to 2 lines of about 1000 px at 44 px; Files' Trash can restore them.
+#: rust/src/stickersheet.rs
+#, fuzzy, c-format
+msgid "Delete %d sticker?"
+msgid_plural "Delete %d stickers?"
+msgstr[0] "%dリンクを削除"
+
+#. TRANSLATORS: the answer to "Delete 3 stickers?" that deletes nothing (about 480 px at 44 px).
+#: rust/src/stickersheet.rs
+#, fuzzy
+msgid "Keep them"
+msgstr "残す"
+
+#. TRANSLATORS: a toast: the stickers chosen on the Stickers sheet went to Grimoire's trash (%d from 2; %s the
+#. trash, "grimoire/trash"), one line of about 1700 px at 44 px in bold.
+#: rust/src/stickersheet.rs
+#, fuzzy, c-format
+msgid "Moved %d sticker to %s"
+msgid_plural "Moved %d stickers to %s"
+msgstr[0] "%sに移動しました"
+
+#. TRANSLATORS: a toast when a text file tapped in Files is larger than a text note may be (256 KB). One line
+#. of about 1500 px at 44 px.
+#: rust/src/textnote.rs
+msgid "File too large to open."
+msgstr ""
+
+#. TRANSLATORS: a toast when Files' New text note could not make the file (a full storage). One line of about
+#. 1000 px at 44 px.
+#: rust/src/textnote.rs
+#, fuzzy
+msgid "Couldn't make note."
+msgstr "ノートブックを移動できませんでした。"
+
+#. TRANSLATORS: a toast when Back on a text note could not write it (a full storage): Back again leaves
+#. without the latest changes. One line of about 1700 px at 44 px, or two.
+#: rust/src/textnote.rs
+#, fuzzy
+msgid "Couldn't save note. Back again to leave anyway."
+msgstr ""
+"このページを保存できませんでした。とにかく終了するには、もう一度電源を 4 秒押"
+"し続けます。"
+
+#. TRANSLATORS: a text note's title (the header, about 1200 px at 56 px) for a file it cannot change (outside
+#. Grimoire's folders, or not UTF-8 text): %s is the file's name.
+#: rust/src/textnote.rs
+#, c-format
+msgid "%s (read only)"
+msgstr ""
+
+#. TRANSLATORS: a toast when Ctrl+S saved a text note. One line of about 600 px at 44 px.
+#: rust/src/textnote.rs
+#, fuzzy
+msgid "Saved."
+msgstr "保存されました"
+
+#. TRANSLATORS: the label at the left of the on-screen keyboard's text line on a text note: the line typed there
+#. goes into the note at the caret when Done is tapped (keep it short: about 200 px at 44 px in bold).
+#: rust/src/textnote.rs
+msgctxt "keyboard"
+msgid "Line"
+msgstr ""
+
+#. TRANSLATORS: the label at the left of the on-screen keyboard's text line while it finds text in a text note
+#. (Ctrl+F): what is typed there is found in the note, Done (or Enter) goes to the next match (keep it short:
+#. about 200 px at 44 px in bold).
+#: rust/src/textnote.rs
+msgctxt "keyboard"
+msgid "Find"
+msgstr ""
+
+#. TRANSLATORS: a toast when a text note could not be written (a full storage); it is tried again. One line of
+#. about 1000 px at 44 px.
+#: rust/src/textnote.rs
+#, fuzzy
+msgid "Couldn't save note."
+msgstr "変更を保存できませんでした。"
 
 #. TRANSLATORS: (also) the tile after From a file... on the Templates sheet, under its picture (a tile of about
 #. 250 px, on two lines if need be): it opens a pick of a notebook and one of its pages, to use that page as the
@@ -6751,6 +7745,15 @@ msgctxt "studio"
 msgid "Copied"
 msgstr "コピーされました"
 
+#, fuzzy
+#~ msgid "Linked to"
+#~ msgstr "%sとリンクしています。"
+
+#, fuzzy
+#~ msgctxt "pixel"
+#~ msgid "New"
+#~ msgstr "新規"
+
 #~ msgid "Packages"
 #~ msgstr "パッケージ"
 
@@ -6779,9 +7782,6 @@ msgstr "コピーされました"
 #~ msgid "Clock corner: bottom left"
 #~ msgstr "時計の角：左下"
 
-#~ msgid "New"
-#~ msgstr "新規"
-
 #~ msgid "Clock and battery on (shown on notebook pages)."
 #~ msgstr ""
 #~ "時計とバッテリーがオンになっています。これらはノートブックのページに表示さ"
@@ -6807,10 +7807,6 @@ msgstr "コピーされました"
 
 #~ msgid "Invert colors in Grimoire (white on black)"
 #~ msgstr "Grimoire で色を反転 (黒地に白)"
-
-#, c-format
-#~ msgid "Grimoire %s is available."
-#~ msgstr "Grimoire %sもございます。"
 
 #~ msgid "Updates: betas and releases (tap for releases only)"
 #~ msgstr "アップデート: ベータ版とリリース (リリースのみをタップ)"
@@ -6898,9 +7894,6 @@ msgstr "コピーされました"
 #~ msgid "Don't show this again"
 #~ msgstr "次回から表示しない"
 
-#~ msgid "Close"
-#~ msgstr "閉じる"
-
 #, c-format
 #~ msgid "Mappings: %d; rejected: %d"
 #~ msgstr "マッピング: %d;拒否されました: %d"
@@ -6952,11 +7945,6 @@ msgstr "コピーされました"
 
 #~ msgid "Page cleared"
 #~ msgstr "ページがクリアされました"
-
-#, c-format
-#~ msgid "Deleted %d page (kept in %s)"
-#~ msgid_plural "Deleted %d pages (kept in %s)"
-#~ msgstr[0] "削除された %d ページ (%s に保持)"
 
 #, c-format
 #~ msgid "This page is a copy of page %d."

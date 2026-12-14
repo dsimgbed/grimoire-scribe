@@ -28,7 +28,7 @@ expect editor.strokes is 1
 # White marker across the line
 pentap panel tool-picker
 wait 200
-pentap 1425 878
+pentap editor picker.ink.1
 wait 200
 pentap panel picker.tool:marker
 wait 200
@@ -77,7 +77,7 @@ wait 100
 expect editor.tool is marker
 pentap panel tool-picker
 wait 200
-pentap 951 878
+pentap editor picker.ink.0
 wait 200
 expect settings.white is 0
 pentap panel picker.tool:pencil

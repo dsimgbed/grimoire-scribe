@@ -46,6 +46,12 @@ pub fn upload_name(raw: Option<&[u8]>) -> String {
     raw.and_then(percent_decoded).and_then(|n| cleaned(&n)).unwrap_or_else(|| UPLOAD_FALLBACK.to_string())
 }
 
+/// The name of a PDF a paired computer offers (section 9.6 of docs/LINK-PROTOCOL.md): JSON text already, so cleaned as
+/// `upload_name` cleans, but never percent-decoded (a `%` in it is a `%`, `100%25.pdf` stays that name).
+pub fn link_upload_name(name: &str) -> String {
+    cleaned(name).unwrap_or_else(|| UPLOAD_FALLBACK.to_string())
+}
+
 /// `%XX` (two hex digits) as its byte, every other byte as it is, as text (a byte that is not UTF-8 as U+FFFD, which
 /// `cleaned` makes `_`); None for a `%` without two hex digits after it.
 fn percent_decoded(raw: &[u8]) -> Option<String> {
@@ -97,7 +103,7 @@ fn cleaned(n: &str) -> Option<String> {
 /// Characters that draw as nothing or change which way text runs (format characters, direction marks, invisible
 /// fillers, joiners and selectors: Unicode's Cf and Default_Ignorable_Code_Point): a name that read one way on the
 /// Kindle and named another file would mislead the question.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     matches!(c as u32,
         0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x115f..=0x1160 | 0x17b4..=0x17b5
         | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff
@@ -226,6 +232,8 @@ pub struct Part {
     dir: OwnedFd,
     file: Option<std::fs::File>,
     kept: bool,
+    /// its name in `.cache`: PART_NAME, or a link's held name once it waits beside the next upload (`hold_as`)
+    name: CString,
 }
 
 impl Part {
@@ -246,7 +254,7 @@ impl Part {
         }
         // SAFETY: fd was just opened and is owned by no one else.
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        Ok(Part { dir, file: Some(file), kept: false })
+        Ok(Part { dir, file: Some(file), kept: false, name })
     }
 
     /// Writes `b` at the file's end: Err(errno) when the storage refuses (ENOSPC when it is full).
@@ -261,6 +269,28 @@ impl Part {
         self.file = None;
     }
 
+    /// The bytes wait on under the name of a paired computer's held PDF, slot `n` (`held_name`), so that the next
+    /// upload's PART_NAME is free: renamed in `.cache`, never over a file but a dead run's left at that slot.
+    pub fn hold_as(&mut self, n: usize) -> Result<(), i32> {
+        let to = CString::new(held_name(n)).map_err(|_| libc::EINVAL)?;
+        match rename_noreplace(self.dir.as_raw_fd(), &self.name, self.dir.as_raw_fd(), &to) {
+            Err(libc::EEXIST) => {
+                // SAFETY: unlinkat on our descriptor and a NUL-terminated name: the entry a dead run left there.
+                unsafe { libc::unlinkat(self.dir.as_raw_fd(), to.as_ptr(), 0) };
+                rename_noreplace(self.dir.as_raw_fd(), &self.name, self.dir.as_raw_fd(), &to)?;
+            }
+            r => r?,
+        }
+        self.name = to;
+        Ok(())
+    }
+
+    /// For tests: whether the file is closed.
+    #[cfg(test)]
+    pub fn closed(&self) -> bool {
+        self.file.is_none()
+    }
+
     /// The user's yes: the file renamed into `grimoire/import/` (made where missing, reached without following a
     /// link) as `name`, or " 2", " 3"... before its extension where taken, never over a file. The name it took, or
     /// Err(errno); on Err the file goes as on any other way out.
@@ -268,7 +298,7 @@ impl Part {
         self.file = None;
         let root = root_dir()?;
         let import = sub_dir(root.as_raw_fd(), "import", true)?;
-        let part = part_cname();
+        let part = self.name.clone();
         for k in 1..=99u32 {
             let want = if k == 1 { name.as_bytes().to_vec() } else { numbered(name.as_bytes(), k, false) };
             if want.len() > FS_NAME_MAX {
@@ -293,9 +323,8 @@ impl Drop for Part {
     fn drop(&mut self) {
         self.file = None;
         if !self.kept {
-            let name = part_cname();
             // SAFETY: unlinkat on our descriptor and a NUL-terminated name: the temporary file, whatever it holds.
-            unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) };
+            unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
         }
     }
 }
@@ -305,8 +334,24 @@ pub fn upload_sweep() -> bool {
     let Ok(root) = root_dir() else { return false };
     let Ok(dir) = sub_dir(root.as_raw_fd(), ".cache", false) else { return false };
     let name = part_cname();
+    // (a paired computer's PDFs that waited for a yes go too: the yes was never given)
+    for n in 0..HELD_SLOTS {
+        if let Ok(held) = CString::new(held_name(n)) {
+            // SAFETY: unlinkat on our descriptor and a NUL-terminated name.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), held.as_ptr(), 0) };
+        }
+    }
     // SAFETY: unlinkat on our descriptor and a NUL-terminated name.
     unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+}
+
+/// Slots for a paired computer's PDFs that wait for a yes beside the next upload (httpd's LINK_HELD_MAX is at most
+/// this).
+pub const HELD_SLOTS: usize = 8;
+
+/// The name in `.cache` of a paired computer's held PDF in slot `n`.
+pub fn held_name(n: usize) -> String {
+    format!("link-held-{n}.part")
 }
 
 /// Where the temporary file is (for the tests and the runner's checks).
@@ -350,6 +395,13 @@ mod tests {
             assert_eq!(n(bad), UPLOAD_FALLBACK, "{bad}");
         }
         assert_eq!(upload_name(None), UPLOAD_FALLBACK);
+        // a paired computer's name is JSON text: cleaned the same, never percent-decoded
+        assert_eq!(upload_name(Some(b"100%25.pdf")), "100%.pdf");
+        assert_eq!(link_upload_name("100%25.pdf"), "100%25.pdf");
+        assert_eq!(link_upload_name("a%2Fb"), "a%2Fb.pdf");
+        assert_eq!(link_upload_name("50%"), "50%.pdf", "a lone % is a %, not a name that does not read");
+        assert_eq!(link_upload_name("a/b:c.PDF"), "a_b_c.PDF");
+        assert_eq!(link_upload_name(" . "), UPLOAD_FALLBACK);
         // raw bytes that are not UTF-8
         assert_eq!(upload_name(Some(b"\xff\xfe.pdf")), "__.pdf");
         // 252 bytes at most, cut before .pdf at a character's edge, so that " 99" still fits under 255

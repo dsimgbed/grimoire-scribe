@@ -206,7 +206,7 @@ fn event_name(t: i32) -> &'static str {
 
 #[cfg(feature = "kindle")]
 fn screen_name(s: i32) -> &'static str {
-    const K: [&str; ScreenId::COUNT] = ["library", "editor", "pen feel", "calibration", "share"];
+    const K: [&str; ScreenId::COUNT] = ["library", "editor", "pen feel", "calibration", "share", "text note"];
     if s >= 0 && (s as usize) < ScreenId::COUNT {
         K[s as usize]
     } else {

@@ -16,7 +16,7 @@ wait 300
 expect files.place is grimoire/photos
 tap library files.more.1
 wait 300
-expect files.card.rows is Open|Import 1 picture as notebook|Reset home to Notebooks|Rename|Delete|Cancel
+expect files.card.rows is Open|Import 1 picture as notebook|Reset home to Notebooks|Rename|Delete|Select|Cancel
 tap library files.card.trash
 wait 500
 expect files.card is delete

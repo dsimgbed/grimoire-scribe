@@ -18,7 +18,7 @@ wait 300
 tap library files.item.huge.png
 wait 300
 expect files.card is picture
-expect files.card.rows is Use as template|Use as photo|Cancel
+expect files.card.rows is Use as template|Use as photo|Rename|Delete|Select|Cancel
 tap library files.card.template
 wait 300
 expect toast is Too big (over 16 MB).
@@ -68,7 +68,7 @@ wait 300
 expect files.order is p.png
 tap library files.item.p.png
 wait 300
-expect files.card.rows is Use as template|Use as photo|Cancel
+expect files.card.rows is Use as template|Use as photo|Rename|Delete|Select|Cancel
 tap library files.card.template
 wait 300
 expect toast is Path too long.

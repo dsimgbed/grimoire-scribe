@@ -12,7 +12,7 @@
 # Files' Covers view (2.2, issue #145): a preview that leaves the screen and comes back is read from the cache again,
 # never left as its kind's icon. documents/Covers holds 24 files Grimoire can use, three screens of nine tiles: PDFs,
 # photos, fonts and pictures (three of them ones the worker refuses, whose tiles are their icons from the start), and
-# a text file that only Show all lists. Each way back to a screen whose previews were made: Prev after Next; Show
+# a file Grimoire cannot use, that only Show all lists. Each way back to a screen whose previews were made: Prev after Next; Show
 # (which lists the folder again from its first screen), both ways; Sort, by size (other files first) and round to
 # the names again; the Kindle turned sideways (a tenth tile) and upright, twice. Coming back makes nothing again:
 # no more files are asked for than the 24, and no job runs.

@@ -117,7 +117,8 @@ wait 200
 expect library.sheet is none
 # A press sends its control's own rect by a fast refresh (black and white), which never holds a mark, since no mark
 # is in a hit; its lift away from the control sends one grays refresh of the same rect, and nothing is left dithered:
-# Package Store's launcher (its square and its name), Show All, a chip, Sort, a card and the + button.
+# Package Store's launcher (its square and its name), Show All, a chip, Sort and the + button. A card's cover sends
+# nothing at either end (issue #469: a finger on it may yet swipe the page).
 expect display.presents not -1
 expect display.stale.0.0.1860.2480 is 0
 touch down 365 358
@@ -154,11 +155,11 @@ expect display.presents is ui 1410 596 400 88
 expect display.stale.0.0.1860.2480 is 0
 touch down 250 1000
 wait 200
-expect display.presents is fast 50 724 402 536
+expect display.presents is
 touch move 900 2400
 touch up 900 2400
 wait 300
-expect display.presents is ui 50 724 402 536
+expect display.presents is
 expect display.stale.0.0.1860.2480 is 0
 touch down 1738 2358
 wait 200

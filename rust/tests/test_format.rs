@@ -823,6 +823,96 @@ fn settings_carry_unknown_lines() {
     check!(t.as_ref().is_some_and(|t| !t.contains("newer.key") && has_line(t, "side_button=2") == 1));
 }
 
+// Saved pens (2.4, #397) are settings.ini lines that a version without them carries unread: none starts with a key
+// such a version reads (a tool's `<tool>.`, `pen.`, `touch.`), so the rule of settings_carry_unknown_lines keeps
+// them as lines it does not know; and a file with no saved pen gains no line at all. What this version cannot use
+// of a later one's goes back as it was: a pen of a tool it lacks, the pens past its twelve, a field it lacks, a value
+// past its range, a number it would not write, a pin of a pen it does not keep. (The tool no version has is `smudge`:
+// the Spray, a later version's tool when this test was written, is one since 2.4, #388.)
+fn saved_pens_carried() {
+    let path = format!("{}/settings.ini", store_root());
+    unlink(&path);
+    let mut s = Settings::default();
+    check!(settings_load(&mut s) != 0 && settings_save(&s) == 0);
+    let t = file_text(&path).unwrap_or_default();
+    check!(!t.contains("saved_pen") && !t.contains("panel_saved_pens"));
+    // Every key of a saved pen as this version writes it is one a 2.3 build does not know.
+    // (a pen the picker offers: since 2.4, #388, the Fountain pen is offered nowhere, so a saved pen cannot be one)
+    s.current_tool = TOOL_CALLIGRAPHY;
+    check!(settings_saved_add(&mut s, "Nib").is_some() && settings_toggle_saved_pin(&mut s, 1) && settings_save(&s) == 0);
+    let t = file_text(&path).unwrap_or_default();
+    let ours: Vec<&str> = t.lines().filter(|l| l.starts_with("saved_pen.") || l.starts_with("panel_saved_pens=")).collect();
+    check!(ours.len() == 4 + ToolParams::COUNT + 1);
+    for l in &ours {
+        let head = l.split(['.', '=']).next().unwrap_or("");
+        check!(head == "saved_pen" || head == "panel_saved_pens");
+        check!(head != "pen" && head != "touch" && (0..TOOL_COUNT as i32).all(|k| app_probe_tool(ToolKind(k)) != Some(head)));
+    }
+    // A later version's file.
+    let f = "saved_pen.3.name=Fog\n\
+             saved_pen.3.tool=smudge\n\
+             saved_pen.3.size_max_mm=4\n\
+             saved_pen.1.name=Soft\n\
+             saved_pen.1.tool=pencil\n\
+             saved_pen.1.grain=7\n\
+             saved_pen.1.colour=12\n\
+             saved_pen.1.tip=20\n\
+             saved_pen.1.white=2\n\
+             saved_pen.01.name=Leading zero\n\
+             saved_pen.x.name=No number\n\
+             saved_pen.5.name=No tool\n\
+             panel_saved_pens=3,1,1,44\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && settings_saved_count(&s) == 1);
+    let p = s.saved[0];
+    check!(p.id == 1 && p.name == "Soft" && p.tool == TOOL_PENCIL && p.tip == 15 && p.white);
+    check_near!(p.params.grain, 1.0f32, 1e-6);
+    let mut d = ToolParams::default();
+    tool_params_default(TOOL_PENCIL, &mut d);
+    check_near!(p.params.size_max_mm, d.size_max_mm, 1e-6); // (no line: the tool's default)
+    check!(s.nsaved_pins == 1 && s.saved_pins[0] == 1);
+    for _round in 0..2 {
+        // written back as it was, on every save while untouched
+        check!(settings_save(&s) == 0);
+        let t = file_text(&path).unwrap_or_default();
+        for l in ["saved_pen.3.name=Fog", "saved_pen.3.tool=smudge", "saved_pen.3.size_max_mm=4", "saved_pen.01.name=Leading zero",
+                  "saved_pen.x.name=No number", "saved_pen.5.name=No tool", "saved_pen.1.grain=7", "saved_pen.1.colour=12",
+                  "saved_pen.1.tip=20", "saved_pen.1.white=2", "panel_saved_pens=3,1,1,44", "saved_pen.1.name=Soft"] {
+            check!(has_line(&t, l) == 1);
+        }
+        check!(t.find("saved_pen.1.colour=12") > t.find("saved_pen.1.smoothing=")); // (after the pen's own lines)
+        check!(settings_load(&mut s) == 0 && settings_saved_count(&s) == 1);
+    }
+    // A new pen never takes the number of one kept unread (3, 5); the pins changed are written as they are.
+    s.current_tool = TOOL_MARKER;
+    check!(settings_saved_add(&mut s, "Wide") == Some(2) && settings_saved_add(&mut s, "Wider") == Some(4));
+    check!(settings_toggle_saved_pin(&mut s, 4) && settings_save(&s) == 0);
+    let t = file_text(&path).unwrap_or_default();
+    check!(has_line(&t, "panel_saved_pens=1,4") == 1 && has_line(&t, "saved_pen.3.tool=smudge") == 1);
+    // Deleted, its kept values and the field this version lacks go with it.
+    check!(settings_saved_delete(&mut s, 1) && settings_save(&s) == 0);
+    let t = file_text(&path).unwrap_or_default();
+    check!(!t.contains("saved_pen.1.") && has_line(&t, "panel_saved_pens=4") == 1 && has_line(&t, "saved_pen.5.name=No tool") == 1);
+    // Thirteen pens: the first twelve kept, the thirteenth carried as it was; its pin is not one.
+    let mut f = String::new();
+    for n in 1..=13 {
+        f.push_str(&format!("saved_pen.{n}.name=P{n}\nsaved_pen.{n}.tool=inkpen\n"));
+    }
+    f.push_str("panel_saved_pens=13,12\n");
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && settings_saved_count(&s) == SAVED_PENS_MAX && s.saved[11].name == "P12");
+    check!(s.nsaved_pins == 1 && s.saved_pins[0] == 12);
+    check!(settings_save(&s) == 0);
+    let t = file_text(&path).unwrap_or_default();
+    check!(has_line(&t, "saved_pen.13.name=P13") == 1 && has_line(&t, "saved_pen.13.tool=inkpen") == 1 && has_line(&t, "panel_saved_pens=13,12") == 1);
+    // The pins share the toolbar's places: three tools pinned (by a version without saved pens) leave none.
+    let f = "panel_tools=pencil,marker,fountain\nsaved_pen.1.name=A\nsaved_pen.1.tool=pencil\npanel_saved_pens=1\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && s.npins == 3 && s.nsaved_pins == 0 && settings_save(&s) == 0);
+    check!(file_text(&path).is_some_and(|t| has_line(&t, "panel_saved_pens=1") == 1));
+    unlink(&path);
+}
+
 // (g) notebook.ini: lines this version does not know survive every save of the notebook.
 fn notebook_ini_carries_unknown_lines() {
     let mut nb = NotebookInfo::default();
@@ -939,6 +1029,76 @@ fn changed_settings_stay_changed() {
         check!(t.as_ref().is_some_and(|t| has_line(t, "sleep_minutes=500") == 1)); // the setting nobody changed
         check!(settings_save(&s) == 0);
     }
+}
+
+// Symmetry (2.4, issue #401): `symmetry=` 0 to 3, no line at off (the default); a mode this version has not (a later
+// one's) is used as four ways and written back as it was until the mode changes. A version before 2.4 does not know
+// the key: like any line it does not know it carries it, after its own keys, unread (settings_carry_unknown_lines),
+// so the mode is there again when this version reads the file. And this version carries a later one's keys beside it.
+fn symmetry_setting_is_kept_and_carried() {
+    let path = format!("{}/settings.ini", store_root());
+    let mut s = Settings::default();
+    unlink(&path);
+    check!(settings_load(&mut s) != 0 && s.symmetry == 0 && settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| !t.contains("symmetry")));
+    for (line, used, back) in [("symmetry=2", 2, "symmetry=2"), ("symmetry=7", 3, "symmetry=7"), ("symmetry=-1", 0, "symmetry=-1")] {
+        let f = format!("side_button=1\n{line}\nsymmetry_axis=diagonal\n");
+        check!(write_file_atomic(&path, f.as_bytes()) == 0);
+        check!(settings_load(&mut s) == 0 && s.symmetry == used);
+        check!(settings_save(&s) == 0);
+        let t = file_text(&path);
+        check!(t.as_ref().is_some_and(|t| has_line(t, back) == 1 && has_line(t, "symmetry_axis=diagonal") == 1));
+    }
+    // changed here: written as set, and gone at off
+    s.symmetry = 3;
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| has_line(t, "symmetry=3") == 1));
+    s.symmetry = 0;
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| !t.contains("symmetry=") && has_line(t, "symmetry_axis=diagonal") == 1));
+    // the line as a version before 2.4 carries it (an unknown line, kept after its known keys) reads as the mode
+    let f = "side_button=1\nink_edges=solid\nsymmetry=1\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && s.symmetry == SYMMETRY_LEFT_RIGHT);
+    unlink(&path);
+}
+
+// Gray ink (2.4, #418): Dots for a fresh install (no settings.ini) and for an update (a settings.ini of an earlier
+// version, which has no gray_ink line), and Dots is written as no line. Smooth is written as gray_ink=smooth and read
+// back; a value this version does not know reads as Smooth and is written back as it was until the setting changes.
+fn gray_ink_setting_is_dots_unless_set() {
+    let path = format!("{}/settings.ini", store_root());
+    let mut s = Settings::default();
+    unlink(&path);
+    check!(settings_load(&mut s) != 0 && s.gray_ink == GrayInk::Dots as i32);
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| !t.contains("gray_ink")));
+    // a 2.3 file: Ink edges and the rest, no gray_ink
+    let f = "side_button=1\nink_edges=smooth\nstatus_bar=1\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    s = Settings::default();
+    check!(settings_load(&mut s) == 0 && s.gray_ink == GrayInk::Dots as i32 && s.ink_edges == InkEdges::Smooth as i32);
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| !t.contains("gray_ink") && has_line(t, "ink_edges=smooth") == 1));
+    // set to Smooth: written, and read back
+    s.gray_ink = GrayInk::Smooth as i32;
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| has_line(t, "gray_ink=smooth") == 1));
+    let mut back = Settings::default();
+    check!(settings_load(&mut back) == 0 && back.gray_ink == GrayInk::Smooth as i32);
+    // a later version's value: Smooth here, kept as it was
+    let f = "side_button=1\ngray_ink=stipple\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && GrayInk::from_index(s.gray_ink) == GrayInk::Smooth);
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| has_line(t, "gray_ink=stipple") == 1));
+    // gray_ink=dots as written by hand reads as Dots, and is written as no line
+    let f = "side_button=1\ngray_ink=dots\n";
+    check!(write_file_atomic(&path, f.as_bytes()) == 0);
+    check!(settings_load(&mut s) == 0 && s.gray_ink == GrayInk::Dots as i32);
+    check!(settings_save(&s) == 0);
+    check!(file_text(&path).as_deref().is_some_and(|t| !t.contains("gray_ink")));
+    unlink(&path);
 }
 
 // A 0/1 setting holding another value (a newer version's third state) is used as on or off and
@@ -1103,7 +1263,8 @@ fn params_past_their_ranges() {
 }
 
 // Quick sizes (lane L1): every chip of every tool is written by settings_save in the two keys older versions read
-// and comes back as the very same f32s; nothing but those two keys of the tool changes.
+// and comes back as the very same f32s; nothing but those two keys of the tool changes (the Pencil's grades, #393,
+// write darkness and grain too, and those come back as written).
 fn quick_sizes_round_trip() {
     for k in 0..TOOL_COUNT {
         let t = ToolKind(k as i32);
@@ -1120,7 +1281,10 @@ fn quick_sizes_round_trip() {
             let p = back.tools[k];
             check!(p.size_min_mm.to_bits() == s.tools[k].size_min_mm.to_bits());
             check!(p.size_max_mm.to_bits() == s.tools[k].size_max_mm.to_bits());
-            check!((2..ToolParams::COUNT).all(|f| (p.get(f) - before.get(f)).abs() < 1e-4));
+            check!((2..ToolParams::COUNT).all(|f| (p.get(f) - s.tools[k].get(f)).abs() < 1e-4));
+            if !quicksize_graded(t) {
+                check!((2..ToolParams::COUNT).all(|f| (p.get(f) - before.get(f)).abs() < 1e-4));
+            }
             check!(quicksize_current(t, &p) == Some(i));
             check!(p.size_max_mm == quicksize_presets(t)[i]);
         }
@@ -1160,6 +1324,409 @@ fn ink_pen_strokes_are_the_fineliners_variant() {
     check!(page_deserialize(&newer, &mut r) == 0 && r.as_ref().is_some_and(|r| r.readonly && r.strokes.len() == 2));
 }
 
+// Real ink (2.4, issue #388) in a page file: a Spray stroke is the marker's, tool id 7, tip variant 2; an Ink pen
+// stroke with the real-ink tip is the fineliner's variant 2; a real-ink marker stroke is the marker's variant 1. Each
+// reads back as it was drawn, the flag bits kept, and the page is written again byte for byte.
+fn real_ink_strokes_are_variants() {
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut pg, wave(TOOL_SPRAY, 300.0, 1, Some(&[0, 0, 0x30])));
+    page_add(&mut pg, wave(TOOL_INK_PEN, 600.0, 2, Some(&[0, 0, TIP_INK_PEN_WET])));
+    page_add(&mut pg, wave(TOOL_MARKER, 900.0, 3, Some(&[0, 0, TIP_MARKER_INK])));
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0 && d.len() > 20);
+    check!(d[20] == TOOL_MARKER.0 as u8 && d[21..24] == [0, 0, 0x30 | TIP_MARKER_SPRAY]);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(q) = q else { return };
+    check!(!q.readonly && q.strokes.len() == 3);
+    check!(q.strokes[0].tool == TOOL_SPRAY && q.strokes[0].ext == [0, 0, 0x30]);
+    check!(q.strokes[1].tool == TOOL_INK_PEN && stroke_tip(&q.strokes[1]) == TIP_INK_PEN_WET);
+    check!(q.strokes[2].tool == TOOL_MARKER && stroke_tip(&q.strokes[2]) == TIP_MARKER_INK);
+    let mut again = Vec::new();
+    check!(page_serialize(&q, &mut again) == 0 && again == d);
+    // The Spray's patterns, the marker's variants after TIP_MARKER_SPRAY (issue #389), each read back as it was drawn.
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    for v in 0..SPRAY_PATTERNS {
+        page_add(&mut pg, wave(TOOL_SPRAY, 300.0 + 200.0 * v as f32, 10 + v as u32, Some(&[0, 0, v])));
+    }
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(q) = q else { return };
+    check!(q.strokes.len() == SPRAY_PATTERNS as usize);
+    for (v, s) in q.strokes.iter().enumerate() {
+        check!(s.tool == TOOL_SPRAY && stroke_tip(s) == v as u8);
+    }
+    let mut again = Vec::new();
+    check!(page_serialize(&q, &mut again) == 0 && again == d);
+    // (a marker variant past them stays a marker's, drawn at its current tip)
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut pg, wave(TOOL_MARKER, 300.0, 30, Some(&[0, 0, TIP_MARKER_SPRAY + SPRAY_PATTERNS])));
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    check!(q.is_some_and(|q| q.strokes[0].tool == TOOL_MARKER));
+}
+
+// The Shader in a page file (2.4, issue #400) is the highlighter's, tool id 4, tip variant 3 (FORMAT.md, Tip
+// variants): no tool id past 9. 1.0.0-beta opens it as a highlighter stroke with its points and parameters, and its
+// re-save (0 0 0 in the ext bytes) leaves a plain highlighter stroke, which reads back as one. This version reads it
+// as the Shader, ext[2]'s flag bits kept, beside the highlighter's own variants, and writes the page again byte for
+// byte. No version knows variant 3 as a highlighter's tip (brush_tip_known), so one that does not read it as the
+// Shader draws the highlighter's current tip and leaves the page out of compaction, as a variant past it is here.
+// White ink with the Shader has the highlighter's texture.
+fn shader_strokes_are_the_highlighters_variant() {
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut pg, wave(TOOL_SHADER, 300.0, 1, Some(&[0, 0, 0x30])));
+    page_add(&mut pg, wave(TOOL_HIGHLIGHTER, 600.0, 2, Some(&[0, 0, TIP_HIGHLIGHTER_VERTICAL])));
+    page_add(&mut pg, wave(TOOL_HIGHLIGHTER, 900.0, 3, Some(&[0, 0, TIP_HIGHLIGHTER_HORIZONTAL])));
+    let mut prm = ToolParams::default();
+    tool_params_default(TOOL_SHADER, &mut prm);
+    let white = stroke_new(TOOL_ERASER, &prm, erase_seed(TOOL_SHADER, 4));
+    check!(white.seed >> 24 == TOOL_HIGHLIGHTER.0 as u32 + 1);
+    page_add(&mut pg, white);
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0 && d.len() > 20);
+    // (the first stroke's record right after the 20-byte header: its tool, then the three ext bytes)
+    check!(d[20] == TOOL_HIGHLIGHTER.0 as u8 && d[21..24] == [0, 0, 0x30 | TIP_HIGHLIGHTER_SHADER]);
+    // 1.0.0-beta: a highlighter stroke, the same seed, points and parameters
+    let mut bp = BetaPage::default();
+    check!(beta_page_deserialize(&d, &mut bp) == 0 && bp.n == 4);
+    if bp.n == 4 {
+        check!(bp.strokes[0].tool == TOOL_HIGHLIGHTER.0 as u8 && bp.strokes[0].seed == pg.strokes[0].seed);
+        check!(bp.strokes[0].n as usize == pg.strokes[0].pts.len());
+        check!((0..ToolParams::COUNT).all(|f| bp.strokes[0].params[f] == pg.strokes[0].params.get(f)));
+    }
+    beta_page_free(&mut bp);
+    let mut b2 = Vec::new();
+    check!(beta_resave(&d, &mut b2) == 0);
+    let mut r = None;
+    check!(page_deserialize(&b2, &mut r) == 0);
+    check!(r.as_ref().is_some_and(|r| !r.readonly
+        && r.strokes[0].tool == TOOL_HIGHLIGHTER
+        && stroke_tip(&r.strokes[0]) == TIP_FIRST
+        && r.strokes[0].params == pg.strokes[0].params));
+    // this version: the Shader, and the highlighter's variants as they were
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(q) = q else { return };
+    check!(!q.readonly && q.strokes.len() == 4);
+    check!(q.strokes[0].tool == TOOL_SHADER && q.strokes[0].ext == [0, 0, 0x30] && q.strokes[0].params == pg.strokes[0].params);
+    check!(q.strokes[1].tool == TOOL_HIGHLIGHTER && stroke_tip(&q.strokes[1]) == TIP_HIGHLIGHTER_VERTICAL);
+    check!(q.strokes[2].tool == TOOL_HIGHLIGHTER && stroke_tip(&q.strokes[2]) == TIP_HIGHLIGHTER_HORIZONTAL);
+    check!(stroke_is_erase(&q.strokes[3]) && stroke_render_tool(&q.strokes[3]) == TOOL_HIGHLIGHTER);
+    let mut again = Vec::new();
+    check!(page_serialize(&q, &mut again) == 0 && again == d);
+    // (variant 3 is no highlighter tip to any version; a variant past it stays a highlighter's, drawn at its current
+    // tip, and is data this version reads past)
+    check!(!brush_tip_known(TOOL_HIGHLIGHTER, TIP_HIGHLIGHTER_SHADER) && !brush_tip_known(TOOL_HIGHLIGHTER, TIP_HIGHLIGHTER_SHADER + 1));
+    let mut pg = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut pg, wave(TOOL_HIGHLIGHTER, 300.0, 30, Some(&[0, 0, TIP_HIGHLIGHTER_SHADER + 1])));
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    check!(q.is_some_and(|q| q.strokes[0].tool == TOOL_HIGHLIGHTER && stroke_tip(&q.strokes[0]) == TIP_HIGHLIGHTER_SHADER + 1));
+}
+
+// ---- user layers (docs/FORMAT.md, User layers; issue #408) ----
+
+// A page of three user layers as the editor writes them: the bottom layer's ink and precise erasure (floor 0); layer 1's
+// ink, its precise erasure scoped to floor 1 and white ink (unscoped: white is a colour); layer 2's ink, named and hidden.
+// So its top layer is hidden, and a landing marker goes last in its file.
+fn layered_page() -> Box<Page> {
+    let mut p = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut p, wave(TOOL_PENCIL, 300.0, 11, None));
+    page_add(&mut p, wave(TOOL_ERASER, 320.0, 0x00ABCDEF, None));
+    page_add(&mut p, layer_marker_new(1));
+    page_add(&mut p, wave(TOOL_BALLPOINT, 600.0, 22, None));
+    page_add(&mut p, wave(TOOL_ERASER, 620.0, 0x00123456, Some(&[0, 1, 0])));
+    page_add(&mut p, wave(TOOL_ERASER, 640.0, ((TOOL_CHARCOAL.0 + 1) as u32) << 24 | 0x77, None));
+    page_add(&mut p, layer_marker_new(2));
+    page_add(&mut p, wave(TOOL_MARKER, 900.0, 33, None));
+    check!(page_layer_set_hidden(&mut p, 2, true) && page_layer_set_name(&mut p, 2, "Notes"));
+    p
+}
+
+// A chunk's bytes alone.
+fn chunk_bytes(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    chunk(&mut v, tag, payload);
+    v
+}
+
+// What every version does with a layered page. The file: the layer markers with ext[2] bit 4, the landing marker last
+// (bits 4 and 5, the first floor no stroke and no entry uses), then `layr`. 1.0.0-beta opens it with every stroke, and its
+// re-save zeroes the ext bytes and drops `layr`: read back here it is one flat layer with dead markers, nothing hidden and
+// no stroke lost. This version (as every version from 1.1.0-beta.1, which keeps ext bytes and safe chunks) carries the
+// bits and the chunk byte for byte, and reads the layers, their eyes and names back, the landing marker left out. And
+// compaction leaves the page as it is.
+fn layers_through_every_version() {
+    let p = layered_page();
+    let n = p.strokes.len();
+    let mut d = Vec::new();
+    check!(page_serialize(&p, &mut d) == 0);
+    let mut rec = [0usize; 16];
+    let mut end = 0;
+    check!(walk(&d, &mut rec, &mut end) as usize == n + 1);
+    check!(d[rec[2] + 1..rec[2] + 4] == [0, 1, LAYER_FLAG] && d[rec[6] + 1..rec[6] + 4] == [0, 2, LAYER_FLAG]);
+    check!(d[rec[4] + 1..rec[4] + 4] == [0, 1, 0] && d[rec[5] + 1..rec[5] + 4] == [0, 0, 0]);
+    check!(d[rec[n]] == TOOL_ERASER.0 as u8 && d[rec[n] + 1..rec[n] + 4] == [0, 3, LAYER_FLAG | LANDING_FLAG]);
+    let layr = chunk_bytes(LAYR_TAG, &[LAYR_VERSION, 0, 1, 2, LAYER_HIDDEN, 255, 5, b'N', b'o', b't', b'e', b's']);
+    check!(d[end..] == layr[..]);
+    // 1.0.0-beta
+    let mut bp = BetaPage::default();
+    check!(beta_page_deserialize(&d, &mut bp) == 0 && bp.n as usize == n + 1);
+    beta_page_free(&mut bp);
+    let mut b2 = Vec::new();
+    check!(beta_resave(&d, &mut b2) == 0);
+    let mut end2 = 0;
+    check!(walk(&b2, &mut rec, &mut end2) as usize == n + 1 && end2 == b2.len());
+    let mut q = None;
+    check!(page_deserialize(&b2, &mut q) == 0);
+    if let Some(q) = q {
+        check!(!q.readonly && q.layers.is_none() && page_stack(&q).len() == 1 && !page_layered(&q));
+        check!(q.strokes.len() == n + 1 && q.strokes.iter().all(|s| s.ext == [0, 0, 0]));
+        check!(is_floor_marker(&q.strokes[2]) && is_floor_marker(&q.strokes[6]) && is_floor_marker(&q.strokes[n]));
+        check!(q.strokes.iter().zip(&p.strokes).all(|(a, b)| a.tool == b.tool && a.seed == b.seed && a.pts.len() == b.pts.len()));
+    }
+    // this version
+    let mut r = None;
+    check!(page_deserialize(&d, &mut r) == 0);
+    let Some(r) = r else { return };
+    check!(!r.readonly && r.strokes.len() == n && r.strokes.iter().zip(&p.strokes).all(|(a, b)| a.ext == b.ext));
+    let st = page_stack(&r);
+    check!(st.len() == 3 && !st[0].hidden && !st[1].hidden && st[2].hidden && st[2].name == "Notes" && st[2].start == 6);
+    check!(r.tail == layr && !page_layers_locked(&r));
+    let mut again = Vec::new();
+    check!(page_serialize(&r, &mut again) == 0 && again == d);
+    // compaction leaves it as it is (its markers' ext bytes and its chunk)
+    let mut nb = NotebookInfo::default();
+    make_notebook("Layers", &mut nb, 1);
+    check!(store_save_page(&nb, 0, &r) == 0);
+    let file = page_file(&nb, nb.page_ids[0]);
+    let before = slurp(&file);
+    check!(before.as_deref() == Some(&d[..]));
+    check!(compact_note_page(nb.id.as_str(), nb.page_ids[0]) == 0);
+    bg_compact_pages(nb.id.as_str(), DPI);
+    check!(slurp(&file) == before);
+}
+
+// A `layr` chunk this version cannot read (another version; or bytes that do not read as version 1: cut short, a name
+// longer than 48 bytes or not UTF-8, a byte after the last entry, nothing at all) is kept byte for byte in its place: the
+// page opens writable, its layers drawn and unnamed, and hiding, naming and moving the bottom layer are refused.
+fn layr_this_version_cannot_read() {
+    let mut long = vec![LAYR_VERSION, 0, 1, 1, 0, 255, 49];
+    long.extend_from_slice(&[b'a'; 49]);
+    let cases: [&[u8]; 6] = [
+        &[2, 0, 1, 1, 1, 255, 0],
+        &long,
+        &[LAYR_VERSION, 0, 2, 1, LAYER_HIDDEN, 255, 0],
+        &[LAYR_VERSION, 0, 1, 1, LAYER_HIDDEN, 255, 0, 9],
+        &[LAYR_VERSION, 0, 1, 1, LAYER_HIDDEN, 255, 2, 0xC3, 0x28],
+        &[],
+    ];
+    for data in cases {
+        let mut p = layered_page();
+        p.layers = None;
+        let mut tail = chunk_bytes(b"note", b"before");
+        tail.extend_from_slice(&chunk_bytes(LAYR_TAG, data));
+        tail.extend_from_slice(&chunk_bytes(b"zz99", b"after"));
+        set_tail(&mut p, &tail);
+        let mut d = Vec::new();
+        check!(page_serialize(&p, &mut d) == 0);
+        let mut q = None;
+        check!(page_deserialize(&d, &mut q) == 0);
+        let Some(mut q) = q else { continue };
+        check!(!q.readonly && page_layers_locked(&q) && q.layers.as_deref().is_some_and(|t| t.unread.as_deref() == Some(data)));
+        let st = page_stack(&q);
+        check!(st.len() == 3 && st.iter().all(|r| !r.hidden && r.name.is_empty()));
+        check!(!page_layer_set_hidden(&mut q, 1, true) && !page_layer_set_name(&mut q, 1, "x"));
+        check!(!page_layers_give_bottom_marker(&mut q, 9) && q.strokes.len() == p.strokes.len());
+        let mut again = Vec::new();
+        check!(page_serialize(&q, &mut again) == 0 && again == d);
+        check!(layr_parse(data).unread.is_some());
+    }
+    // (the 1.1-era test chunk above, `layr` with 01 00 02 00 "base", is such a chunk: carried, test (c))
+    check!(layr_parse(b"\x01\x00\x02\x00base").unread.is_some());
+}
+
+// Entries of version 1 that say nothing true of the page: one whose floor opens no layer (its marker gone, or a lasso
+// group's unflagged marker) is ignored and left out at the next write, unless the history holds its marker; a second
+// entry of a floor is ignored (the first wins) and left out; an entry that says nothing is left out; the chunk goes once
+// nothing is left (or stays for its page flags alone), and is written in its place among the other chunks.
+fn layr_entries_that_say_nothing() {
+    let mut p = layered_page();
+    p.layers = None;
+    page_insert(&mut p, 1, floor_marker_new(5)); // a lasso group's floor, unflagged
+    let entries: &[u8] = &[
+        LAYR_VERSION, 0, 5,
+        1, LAYER_HIDDEN, 255, 0, // layer 1: hidden
+        7, LAYER_HIDDEN, 255, 4, b'G', b'o', b'n', b'e', // floor 7: no marker
+        1, 0, 255, 6, b'S', b'e', b'c', b'o', b'n', b'd', // layer 1 again: ignored
+        5, LAYER_HIDDEN, 255, 0, // the lasso's floor 5: no layer
+        0, 0, 255, 0, // the bottom layer: says nothing
+    ];
+    let note = chunk_bytes(b"note", b"before");
+    let zz = chunk_bytes(b"zz99", b"after");
+    let mut tail = note.clone();
+    tail.extend_from_slice(&chunk_bytes(LAYR_TAG, entries));
+    tail.extend_from_slice(&zz);
+    set_tail(&mut p, &tail);
+    let mut d = Vec::new();
+    check!(page_serialize(&p, &mut d) == 0);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(mut q) = q else { return };
+    let st = page_stack(&q);
+    check!(st.len() == 3 && !st[0].hidden && st[1].g == 1 && st[1].hidden && st[1].name.is_empty() && !st[2].hidden);
+    check!(st[0].end == 3);
+    // written: layer 1's entry alone, between the same chunks; no landing marker (the top layer is shown)
+    let tail_of = |q: &Page| {
+        let mut b = Vec::new();
+        check!(page_serialize(q, &mut b) == 0);
+        let mut rec = [0usize; 16];
+        let mut end = 0;
+        check!(walk(&b, &mut rec, &mut end) as usize == q.strokes.len());
+        b[end..].to_vec()
+    };
+    let mut want = note.clone();
+    want.extend_from_slice(&chunk_bytes(LAYR_TAG, &[LAYR_VERSION, 0, 1, 1, LAYER_HIDDEN, 255, 0]));
+    want.extend_from_slice(&zz);
+    check!(tail_of(&q) == want);
+    // floor 7 held by an undo step: its entry stays
+    let mut held = [false; FLOOR_LAYERS];
+    held[7] = true;
+    page_layers_hold(&mut q, &held);
+    let mut want7 = note.clone();
+    want7.extend_from_slice(&chunk_bytes(LAYR_TAG, &[LAYR_VERSION, 0, 2, 1, LAYER_HIDDEN, 255, 0, 7, LAYER_HIDDEN, 255, 4, b'G', b'o', b'n', b'e']));
+    want7.extend_from_slice(&zz);
+    check!(tail_of(&q) == want7);
+    page_layers_hold(&mut q, &[false; FLOOR_LAYERS]);
+    // layer 1 shown again: nothing left, no chunk
+    check!(page_layer_set_hidden(&mut q, 1, false));
+    let mut none = note.clone();
+    none.extend_from_slice(&zz);
+    check!(tail_of(&q) == none);
+    // the page flags alone keep it (#405's bit, or a later version's)
+    if let Some(t) = q.layers.as_deref_mut() {
+        t.flags = 1;
+    }
+    let mut flags = note.clone();
+    flags.extend_from_slice(&chunk_bytes(LAYR_TAG, &[LAYR_VERSION, 1, 0]));
+    flags.extend_from_slice(&zz);
+    check!(tail_of(&q) == flags);
+    // a reserved flag or opacity is kept as read
+    let mut r = layered_page();
+    r.layers = Some(Box::new(layr_parse(&[LAYR_VERSION, 0x80, 2, 1, 0x40, 255, 0, 2, 0, 128, 0])));
+    check!(layr_data(&r).as_deref() == Some(&[LAYR_VERSION, 0x80, 2, 1, 0x40, 255, 0, 2, 0, 128, 0][..]));
+    check!(page_stack(&r).iter().all(|l| !l.hidden));
+}
+
+// The landing marker: written last only while the top layer is hidden, on a floor no stroke and no entry uses; left out
+// of the page as it is read. Strokes a version before layers added after it (as 1.1 to 2.3 do: at the page's end, the
+// ext bytes and `layr` kept) are a layer of their own, shown, the marker an ordinary layer marker from then on. A
+// hidden bottom layer alone takes one too; with every floor taken, none is written.
+fn landing_marker() {
+    let p = layered_page();
+    let n = p.strokes.len();
+    let mut d = Vec::new();
+    check!(page_serialize(&p, &mut d) == 0);
+    // an older version's ink after it
+    let mut o = layered_page();
+    let mut m = layer_marker_new(3);
+    m.ext[2] |= LANDING_FLAG;
+    page_add(&mut o, m);
+    page_add(&mut o, wave(TOOL_FINELINER, 1200.0, 44, None));
+    let mut e = Vec::new();
+    check!(page_serialize(&o, &mut e) == 0);
+    let mut rec = [0usize; 16];
+    let mut end = 0;
+    check!(walk(&e, &mut rec, &mut end) as usize == n + 2); // (its top layer is shown: no second marker)
+    let mut q = None;
+    check!(page_deserialize(&e, &mut q) == 0);
+    if let Some(q) = q {
+        check!(q.strokes.len() == n + 2 && q.strokes[n].ext == [0, 3, LAYER_FLAG]);
+        let st = page_stack(&q);
+        check!(st.len() == 4 && st[2].hidden && st[3].g == 3 && !st[3].hidden && st[3].start == n && st[3].end == n + 2);
+    }
+    // the floor: not one an entry names (a held layer's)
+    let mut s = layered_page();
+    check!(page_layer_set_name(&mut s, 3, "Held") && page_layer_set_name(&mut s, 4, "Held too"));
+    let mut b = Vec::new();
+    check!(page_serialize(&s, &mut b) == 0);
+    check!(walk(&b, &mut rec, &mut end) as usize == n + 1 && b[rec[n] + 1..rec[n] + 4] == [0, 5, LAYER_FLAG | LANDING_FLAG]);
+    // a hidden bottom layer alone
+    let mut one = page_new(1860, 2480, PAPER_MEDIUM);
+    page_add(&mut one, wave(TOOL_PENCIL, 300.0, 11, None));
+    check!(page_layer_set_hidden(&mut one, 0, true));
+    check!(page_serialize(&one, &mut b) == 0 && walk(&b, &mut rec, &mut end) == 2 && b[rec[1] + 1..rec[1] + 4] == [0, 1, LAYER_FLAG | LANDING_FLAG]);
+    let mut q = None;
+    check!(page_deserialize(&b, &mut q) == 0 && q.as_ref().is_some_and(|q| q.strokes.len() == 1 && page_stack(q)[0].hidden));
+    // every floor taken (lasso groups on all 255): none, the hidden top layer takes what an older version adds
+    let mut full = layered_page();
+    for g in 3..=255u8 {
+        page_insert(&mut full, 0, floor_marker_new(g));
+    }
+    check!(page_serialize(&full, &mut b) == 0);
+    check!(u32::from_le_bytes([b[16], b[17], b[18], b[19]]) as usize == full.strokes.len());
+}
+
+// The Highlighter's Shader tip (2.4, issue #400) draws a Shader stroke: picked as the Highlighter with that tip
+// (settings_tool_pen), the stroke is the Shader's in memory, with the Shader's own pen feel, and the highlighter's
+// variant 3 in the page file, byte for byte as before the Shader was a tip. Read back it is the Shader's again and
+// draws as it did: the wash (every pixel one of the panel's grays, a light gray however often the stroke crosses
+// itself), not the highlighter's band, which the same points draw with its edge.
+fn the_shader_tip_is_variant_3_and_draws_its_wash() {
+    let mut st = Settings::default();
+    settings_default(&mut st);
+    st.tools[TOOL_SHADER.0 as usize].size_max_mm = 8.0; // (its own, the highlighter's untouched)
+    settings_highlighter_tip_set(&mut st, TOOL_SHADER);
+    let pen = settings_tool_pen(&st, TOOL_HIGHLIGHTER);
+    check!(pen == TOOL_SHADER && st.tools[TOOL_HIGHLIGHTER.0 as usize].size_max_mm == 5.6);
+    let mut pg = page_new(1860, 2480, PAPER_BLANK);
+    let mut ink = stroke_new(pen, &st.tools[pen.0 as usize], 7);
+    // (a path that doubles back over itself)
+    for i in 0..40 {
+        let f = (if i < 20 { i } else { 39 - i }) as f32;
+        stroke_append(&mut ink, &PenSample { x: fmla(f, 30.0, 300.0), y: 400.0 + (i / 20) as f32 * 6.0, pressure: 0.6, t_ms: i as u32 * 8, ..Default::default() }, DPI);
+    }
+    check!(stroke_tip(&ink) == TIP_FIRST && ink.params.size_max_mm == 8.0);
+    page_add(&mut pg, ink);
+    let mut d = Vec::new();
+    check!(page_serialize(&pg, &mut d) == 0 && d.len() > 24);
+    check!(d[20] == TOOL_HIGHLIGHTER.0 as u8 && d[21..24] == [0, 0, TIP_HIGHLIGHTER_SHADER]);
+    let mut q = None;
+    check!(page_deserialize(&d, &mut q) == 0);
+    let Some(q) = q else { return };
+    check!(q.strokes[0].tool == TOOL_SHADER && stroke_tip(&q.strokes[0]) == TIP_FIRST && q.strokes[0].params == pg.strokes[0].params);
+    let mut again = Vec::new();
+    check!(page_serialize(&q, &mut again) == 0 && again == d);
+    let r = Rect { x: 200, y: 300, w: 1000, h: 200 };
+    let render = |p: &Page| {
+        let mut c = Canvas::default();
+        canvas_init(&mut c, 1860, 2480);
+        page_render(&mut c, p, r, DPI);
+        let px: Vec<u8> = (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| c.px[(y * c.stride + x) as usize]).collect();
+        canvas_free(&mut c);
+        px
+    };
+    let (drawn, read) = (render(&pg), render(&q));
+    check!(drawn == read);
+    let inked: Vec<u8> = read.iter().copied().filter(|&v| v != 255).collect();
+    check!(inked.len() > 20_000 && inked.iter().all(|&v| v % 17 == 0 && v >= 153));
+    // (the same points with the highlighter's edge: its band, not the wash)
+    let mut hl = page_new(1860, 2480, PAPER_BLANK);
+    let mut band = q.strokes[0].clone();
+    band.tool = TOOL_HIGHLIGHTER;
+    band.ext[2] = TIP_HIGHLIGHTER_VERTICAL;
+    page_add(&mut hl, band);
+    let other = render(&hl);
+    check!(other != read && other.iter().any(|&v| v != 255 && v % 17 != 0));
+}
+
 #[test]
 fn test_format() {
     let r = format!("{}/format-{}", tl_tmp(), std::process::id());
@@ -1174,8 +1741,11 @@ fn test_format() {
     run!(set_aside_pages_come_back);
     run!(fuzz_new_paths);
     run!(settings_carry_unknown_lines);
+    run!(symmetry_setting_is_kept_and_carried);
+    run!(gray_ink_setting_is_dots_unless_set);
     run!(notebook_ini_carries_unknown_lines);
     run!(changed_settings_stay_changed);
+    run!(saved_pens_carried);
     run!(bool_settings_carry_other_values);
     run!(long_names_cut_at_a_character);
     run!(recovery_never_loses_a_page);
@@ -1183,6 +1753,13 @@ fn test_format() {
     run!(params_past_their_ranges);
     run!(quick_sizes_round_trip);
     run!(ink_pen_strokes_are_the_fineliners_variant);
+    run!(real_ink_strokes_are_variants);
+    run!(shader_strokes_are_the_highlighters_variant);
+    run!(layers_through_every_version);
+    run!(layr_this_version_cannot_read);
+    run!(layr_entries_that_say_nothing);
+    run!(landing_marker);
+    run!(the_shader_tip_is_variant_3_and_draws_its_wash);
     let _ = std::fs::remove_dir_all(&r);
     done();
 }

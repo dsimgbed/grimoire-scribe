@@ -14,6 +14,9 @@
 # (the clock corner held still: its minute's refresh would land among the counted ones)
 # (Since 2.3.0 the paper's rules are darker than mid-gray, issue #314, so display.dark counts them: a place with no
 # ink counts its rules' pixels, two rows of each rule across it, and "not N" there says ink shows beside them.)
+# (Gray ink at Dots draws the highlighter on one of seven screens, its seed's, and a seed comes from the pen's clock:
+# on one screen the halo found its dots missing beside the cut and bridged it, one run in seven, issue #427; the unit
+# test halo_across_a_cut_in_dots tries every screen.)
 clock 1700000000
 wait 300
 tap library add

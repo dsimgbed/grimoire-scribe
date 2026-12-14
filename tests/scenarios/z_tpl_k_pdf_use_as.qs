@@ -16,7 +16,7 @@ wait 300
 tap library files.item.Planner.pdf
 wait 300
 expect files.card is pdf
-expect files.card.rows is Import as notebook|Use as template|Cancel
+expect files.card.rows is Import as notebook|Use as template|Rename|Delete|Select|Cancel
 shot 01-pdf-card
 tap library files.card.template
 waitbg

@@ -81,11 +81,14 @@ fn dab_log_is_the_draw() {
     let mut bad = 0;
     for t in 0..TOOL_COUNT as i32 {
         let t = ToolKind(t);
-        if t == TOOL_ERASER {
+        // (the Spray's dabs are its blots, each of its own size and place in the cloud, and it is never cut:
+        // stroke_cuttable)
+        if t == TOOL_ERASER || t == TOOL_SPRAY {
             continue;
         }
         for tip in [TIP_FIRST, TIP_HIGHLIGHTER_VERTICAL] {
-            if !brush_tip_known(t, tip) {
+            // (pixel art's cells, issue #406, have no dabs to cut at: stroke_cuttable leaves them whole)
+            if !brush_tip_known(t, tip) || brush_cells(t, tip) {
                 continue;
             }
             for _ in 0..20 {
@@ -101,14 +104,19 @@ fn dab_log_is_the_draw() {
                 if b.dab_index as usize != dabs.len() || dabs.is_empty() {
                     bad += 1;
                 }
-                // in order along the points, each radius the brush's own for its sample
+                // in order along the points, each radius the brush's own for its sample (a pool's wider)
                 if dabs.windows(2).any(|w| w[1].seg < w[0].seg) || dabs[0].seg != 0 {
                     bad += 1;
                 }
                 for d in &dabs {
                     let (mut r, mut o) = (0.0, 0.0);
                     brush_dab(stroke_render_tool(&s), &s.params, &d.m, DPI, &mut r, &mut o);
-                    bad += (r != d.r) as i32;
+                    // (real ink pools where the pen slows or stands, issue #388: there a dab spreads, up to half again)
+                    if brush_pools(stroke_render_tool(&s), stroke_tip(&s)) {
+                        bad += !(d.r >= r && d.r <= r * 1.5 + 1e-3) as i32;
+                    } else {
+                        bad += (r != d.r) as i32;
+                    }
                 }
             }
         }
@@ -146,7 +154,6 @@ fn compare(a: &Canvas, b: &Canvas, r: Rect) -> (usize, i32, f64) {
 
 fn cut_draws_the_stroke() {
     SEED.store(0xC07, Ordering::Relaxed);
-    let (w, h) = (500, 500);
     for t in 0..TOOL_COUNT as i32 {
         let t = ToolKind(t);
         if t == TOOL_ERASER {
@@ -154,70 +161,109 @@ fn cut_draws_the_stroke() {
         }
         let jitter = t == TOOL_PENCIL || t == TOOL_MECH_PENCIL || t == TOOL_CHARCOAL;
         for tip in [TIP_FIRST, TIP_HIGHLIGHTER_VERTICAL] {
-            if !brush_tip_known(t, tip) {
+            // (the tips the tolerances were measured with: those a turned lasso selection gives, 2.4, have a pass of
+            // their own below, so the random strokes here stay the ones measured)
+            if !brush_tip_known(t, tip) || (tip != TIP_FIRST && t != TOOL_HIGHLIGHTER) {
                 continue;
             }
-            let (mut cuts, mut px_off, mut px_all, mut worst, mut worst_mean) = (0, 0usize, 0usize, 0, 0.0f64);
-            let mut prefix_off = 0usize;
-            for _ in 0..30 {
-                let s = stroke(t, tip, w as f32, h as f32);
-                if !stroke_cuttable(&s) {
-                    // (a calligraphy stroke whose tilt widens or lightens it: judged whole)
-                    check!(t == TOOL_CALLIGRAPHY && s.params.tilt_size != 0.0);
-                    continue;
-                }
-                let l = random_lasso(w as f32, h as f32);
-                let Cut::Pieces(pieces) = stroke_cut(&s, DPI, &|x, y| l.inside(x, y)) else { continue };
-                cuts += 1;
-                check!(pieces.len() >= 2);
-                check!(pieces.windows(2).all(|p| p[0].1 != p[1].1));
-                for (pc, _) in &pieces {
-                    check!(pc.tool == s.tool && pc.seed == s.seed && pc.ext == s.ext && pc.params.size_max_mm == s.params.size_max_mm);
-                }
-                let mut a = page_new(w, h, PAPER_NARROW);
-                page_add(&mut a, Box::new((*s).clone()));
-                let mut b = page_new(w, h, PAPER_NARROW);
-                for (pc, _) in &pieces {
-                    page_add(&mut b, pc.clone());
-                }
-                let (ca, cb) = (render(&a), render(&b));
-                let (n, m, mean) = compare(&ca, &cb, s.bbox);
-                px_off += n;
-                px_all += (s.bbox.w * s.bbox.h) as usize;
-                worst = worst.max(m);
-                worst_mean = worst_mean.max(mean);
-                // the prefix piece alone: its own dabs are the stroke's first dabs; drawn over the stroke
-                // drawn whole, it may only differ where the stroke went on (none of its pixels lighter)
-                let mut pre = page_new(w, h, PAPER_NARROW);
-                page_add(&mut pre, pieces[0].0.clone());
-                let cp = render(&pre);
-                for i in 0..ca.px.len() {
-                    prefix_off += (cp.px[i] < ca.px[i].saturating_sub(1)) as usize;
-                }
-            }
-            check!(cuts >= 8);
-            check!(prefix_off == 0);
-            if jitter {
-                // the per-dab opacity jitter re-rolls after a cut, a grain change in single pixels: pinned
-                // (measured 2026-11-03: largest 54, worst mean 0.39 of a level over the stroke's box)
-                check!(worst <= 64);
-                check!(worst_mean <= 0.5);
-            } else if t == TOOL_CALLIGRAPHY {
-                // the nib seeded at the cut (brush_tilt_for_nib): its 0.01 degree tilt (measured: largest 6)
-                check!(worst <= 8);
-                check!(worst_mean <= 0.05);
-                check!(px_off * 500 <= px_all);
-            } else {
-                // the rare one-level f32 pixel, counted
-                check!(worst <= 2);
-                check!(px_off * 2000 <= px_all);
-            }
-            eprintln!(
-                "  {:<18} tip {tip}: {cuts} cuts, {px_off} of {px_all} px differ, largest {worst}, worst mean {worst_mean:.4}",
-                tool_name(t)
-            );
+            cut_draws_with(t, tip, jitter);
         }
     }
+    // the tips a turned lasso selection gives (2.4, issue #375): cut, they draw their strokes as the first tips do
+    SEED.store(0xC08, Ordering::Relaxed);
+    for (t, tip) in [
+        (TOOL_FOUNTAIN, TIP_FOUNTAIN_TURNED),
+        (TOOL_FOUNTAIN, TIP_FOUNTAIN_MIRRORED),
+        (TOOL_FOUNTAIN, TIP_FOUNTAIN_MIRRORED_TURNED),
+        (TOOL_CALLIGRAPHY, TIP_CALLIGRAPHY_LEANS_LEFT),
+        (TOOL_HIGHLIGHTER, TIP_HIGHLIGHTER_HORIZONTAL),
+        // real ink (issue #388): the marker's and the Ink pen's new strokes
+        (TOOL_MARKER, TIP_MARKER_INK),
+        (TOOL_INK_PEN, TIP_INK_PEN_WET),
+    ] {
+        check!(brush_tip_known(t, tip));
+        cut_draws_with(t, tip, false);
+    }
+}
+
+/// Thirty random strokes of tool t with tip `tip`, each cut by a random lasso: the pieces drawn equal the stroke
+/// drawn, within the tolerances measured for the tool.
+fn cut_draws_with(t: ToolKind, tip: u8, jitter: bool) {
+    if t == TOOL_SPRAY || t == TOOL_SHADER {
+        return; // (never cut: stroke_cuttable)
+    }
+    let (w, h) = (500, 500);
+    let (mut cuts, mut px_off, mut px_all, mut worst, mut worst_mean) = (0, 0usize, 0usize, 0, 0.0f64);
+    let (mut prefix_off, mut lighter) = (0usize, 0usize);
+    for _ in 0..30 {
+        let s = stroke(t, tip, w as f32, h as f32);
+        if !stroke_cuttable(&s) {
+            // (a calligraphy stroke whose tilt widens or lightens it, or a Spray or Shader stroke: judged whole)
+            check!((t == TOOL_CALLIGRAPHY && s.params.tilt_size != 0.0) || t == TOOL_SPRAY || t == TOOL_SHADER);
+            continue;
+        }
+        let l = random_lasso(w as f32, h as f32);
+        let Cut::Pieces(pieces) = stroke_cut(&s, DPI, &|x, y| l.inside(x, y)) else { continue };
+        cuts += 1;
+        check!(pieces.len() >= 2);
+        check!(pieces.windows(2).all(|p| p[0].1 != p[1].1));
+        for (pc, _) in &pieces {
+            check!(pc.tool == s.tool && pc.seed == s.seed && pc.ext == s.ext && pc.params.size_max_mm == s.params.size_max_mm);
+        }
+        let mut a = page_new(w, h, PAPER_NARROW);
+        page_add(&mut a, Box::new((*s).clone()));
+        let mut b = page_new(w, h, PAPER_NARROW);
+        for (pc, _) in &pieces {
+            page_add(&mut b, pc.clone());
+        }
+        let (ca, cb) = (render(&a), render(&b));
+        let (n, m, mean) = compare(&ca, &cb, s.bbox);
+        lighter += (0..ca.px.len()).filter(|&i| cb.px[i] > ca.px[i].saturating_add(1)).count();
+        px_off += n;
+        px_all += (s.bbox.w * s.bbox.h) as usize;
+        worst = worst.max(m);
+        worst_mean = worst_mean.max(mean);
+        // the prefix piece alone: its own dabs are the stroke's first dabs; drawn over the stroke
+        // drawn whole, it may only differ where the stroke went on (none of its pixels lighter)
+        let mut pre = page_new(w, h, PAPER_NARROW);
+        page_add(&mut pre, pieces[0].0.clone());
+        let cp = render(&pre);
+        for i in 0..ca.px.len() {
+            prefix_off += (cp.px[i] < ca.px[i].saturating_sub(1)) as usize;
+        }
+    }
+    check!(cuts >= 8);
+    check!(prefix_off == 0);
+    if jitter {
+        // the per-dab opacity jitter re-rolls after a cut, a grain change in single pixels: pinned
+        // (measured 2026-11-03: largest 54, worst mean 0.39 of a level over the stroke's box)
+        check!(worst <= 64);
+        check!(worst_mean <= 0.5);
+    } else if brush_one_pass(t, tip) {
+        // one stroke, one tone (the highlighter's, brush_one_pass): where a cut parts two of the stroke's passes over
+        // a pixel (a crossing, a loop, a turn back), the pieces are two strokes there and build up as two strokes do,
+        // darker by what a second pass adds, 145 a (1 - a) at the most (36 at a = 1/2); nowhere lighter than the
+        // stroke but the rare one-level f32 pixel (measured 2026-12-08: 1,000 to 2,000 px of 0.6 to 0.9 million
+        // darker, largest 36, lighter by 1 at the most)
+        check!(worst <= 37);
+        check!(lighter == 0);
+        check!(px_off * 200 <= px_all);
+    } else if t == TOOL_CALLIGRAPHY {
+        // the nib seeded at the cut (brush_tilt_for_nib): its 0.01 degree tilt (measured: largest 6)
+        check!(worst <= 8);
+        check!(worst_mean <= 0.05);
+        check!(px_off * 500 <= px_all);
+    } else {
+        // the rare one-level f32 pixel, counted (real ink's marker among them, its solid line since #432: measured
+        // 2026-12-08, 132 of 814,773 px, largest 1; the stippled look of 2.4's test builds flipped a whole dot at a
+        // cut)
+        check!(worst <= 2);
+        check!(px_off * 2000 <= px_all);
+    }
+    eprintln!(
+        "  {:<18} tip {tip}: {cuts} cuts, {px_off} of {px_all} px differ, largest {worst}, worst mean {worst_mean:.4}",
+        tool_name(t)
+    );
 }
 
 // ---- 3. pieces saved and read back ----

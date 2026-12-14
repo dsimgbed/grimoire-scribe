@@ -118,7 +118,7 @@ expect editor.drag_shows is 1
 expect editor.drag_shown is 105 -15
 expect editor.drag_copy is 1
 expect editor.drag_inked is 1
-expect display.presents is fast 10 733 1680 130, fast 510 510 207 8, fast 510 702 207 8, fast 510 518 8 184, fast 709 518 8 184, fast 503 503 28 28, fast 696 503 28 28, fast 503 689 28 28, and 5 more
+expect display.presents is fast 10 733 1680 245, fast 510 510 207 8, fast 510 702 207 8, fast 510 518 8 184, fast 709 518 8 184, fast 503 503 28 28, fast 696 503 28 28, fast 503 689 28 28, and 5 more
 # the screen is what its layers make of it: the outline at the place shown, no bar (this composes the whole
 # screen again, the halo with it: one walk more)
 expect editor.layers is ok

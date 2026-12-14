@@ -7,7 +7,8 @@
 # copy: tests/fixtures/fonts/good documents/Type
 # copy: tests/fixtures/fonts/refused documents/Odd
 # Add to fonts on a font's card in Files (2.2, issue #161). In the Kindle's own fonts folder a font's card is Add to
-# fonts and Cancel, with no Rename and no Delete: the folder is read only, and stays as it was. The row copies the
+# fonts and Cancel, with no Rename and no Delete: the folder is read only, and stays as it was (a font's card in
+# documents also has Rename, Delete and Select: 2.4, issue #484). The row copies the
 # file into grimoire/fonts by the copy job ("Copied to Fonts." when it is in), and the font check then runs on it by
 # itself, as on a file copied over USB: nothing is applied, the font is one more row of Settings > Font, which a tap
 # applies. A name taken there is never replaced (" 2"). A file that is no font Grimoire can read is copied as any
@@ -65,7 +66,7 @@ tap library files.item.Type
 wait 300
 tap library files.item.GrimoireTestCFF.otf
 wait 300
-expect files.card.rows is Add to fonts|Cancel
+expect files.card.rows is Add to fonts|Rename|Delete|Select|Cancel
 tap library files.card.add
 waitbg
 wait 200
@@ -77,7 +78,7 @@ wait 300
 expect files.order is Blank.ttf|Borrowing.ttf|Cut.ttf|Symbols.ttf|WebInside.ttf
 tap library files.item.Cut.ttf
 wait 300
-expect files.card.rows is Add to fonts|Cancel
+expect files.card.rows is Add to fonts|Rename|Delete|Select|Cancel
 tap library files.card.add
 waitbg
 wait 200
@@ -94,14 +95,14 @@ expect files.order is Cut.ttf|GrimoireTest-Regular 2.ttf|GrimoireTest-Regular.tt
 tap library files.item.GrimoireTestCFF.otf
 wait 300
 expect files.card.details has Font, Grimoire Test CFF, 18 KB,
-expect files.card.rows is Rename|Delete|Cancel
+expect files.card.rows is Rename|Delete|Select|Cancel
 shot 03-in-grimoire-fonts
 tap library files.card.cancel
 wait 200
 tap library files.item.Cut.ttf
 wait 300
 expect files.card.details has Font, 1 KB,
-expect files.card.rows is Rename|Delete|Cancel
+expect files.card.rows is Rename|Delete|Select|Cancel
 # into the trash, where a font has Restore alone
 tap library files.card.trash
 wait 500
@@ -117,7 +118,7 @@ expect files.rows is 1
 tap library files.row.1
 wait 300
 expect files.card is trashed
-expect files.card.rows is Restore|Cancel
+expect files.card.rows is Restore|Select|Cancel
 shot 04-in-the-trash
 tap library files.card.restore
 wait 300

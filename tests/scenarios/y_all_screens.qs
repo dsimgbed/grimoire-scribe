@@ -24,6 +24,14 @@ tap library gestures
 wait 50
 expect library.sheet is gestures
 shot p3-gestures
+# sideways the list's twelve rows (2.4's Selection and Pens groups among them) still fit one page, a little shorter,
+# Reset gestures the last
+rotate 1
+wait 100
+shot p3-gestures-sideways
+expect library.ui_at.1240.1749 is gestures.reset
+rotate 0
+wait 100
 tap library gestures.group.editing
 wait 50
 expect library.gestures_group is editing
@@ -75,6 +83,17 @@ wait 50
 expect library.record is 0
 tap library done
 wait 50
+tap library gestures.group.selection
+wait 50
+expect library.gestures_group is selection
+shot p3-gestures-selection
+rotate 1
+wait 100
+shot p3-gestures-selection-sideways
+rotate 0
+wait 100
+tap library done
+wait 50
 tap library gestures.group.tools
 wait 50
 expect library.gestures_group is tools
@@ -82,6 +101,17 @@ shot p3-gestures-tools
 rotate 1
 wait 100
 shot p3-gestures-tools-sideways
+rotate 0
+wait 100
+tap library done
+wait 50
+tap library gestures.group.pens
+wait 50
+expect library.gestures_group is pens
+shot p3-gestures-pens
+rotate 1
+wait 100
+shot p3-gestures-pens-sideways
 rotate 0
 wait 100
 tap library done
@@ -211,6 +241,20 @@ tap library buttons.row.4
 wait 50
 tap library done
 wait 50
+# 2.4's Selection group: its paired row learns Rotate left's button first
+tap library buttons.group.selection
+wait 50
+expect library.buttons_group is selection
+shot 02-buttons-selection
+tap library buttons.row.1
+wait 50
+expect library.learning is rotate-left
+shot 02-buttons-learning-selection
+tap library buttons.row.1
+wait 50
+expect library.learning is
+tap library done
+wait 50
 tap library buttons.group.tools
 wait 50
 expect library.buttons_group is tools
@@ -227,6 +271,21 @@ wait 50
 expect library.learning is picker-previous
 shot 02-buttons-learning-picker
 tap library buttons.row.11
+wait 50
+expect library.learning is
+tap library done
+wait 50
+expect library.buttons_group is
+# 2.4's Pens group: Previous / next saved pen, the previous first
+tap library buttons.group.pens
+wait 50
+expect library.buttons_group is pens
+shot 02-buttons-pens
+tap library buttons.row.3
+wait 50
+expect library.learning is saved-pen-previous
+shot 02-buttons-learning-pens
+tap library buttons.row.3
 wait 50
 expect library.learning is
 tap library done
@@ -430,6 +489,26 @@ rotate 0
 wait 100
 expect library.sheet is settings
 expect settings.ink_edges is solid
+# Gray ink (2.4, #418): its list the same way, the setting as it was (Dots, the default).
+tap library gray-ink
+wait 50
+expect library.sheet is gray-ink
+shot 05-settings-gray-ink-list
+tap library gray-ink.back
+wait 50
+expect library.sheet is settings
+rotate 1
+wait 100
+tap library gray-ink
+wait 50
+expect library.sheet is gray-ink
+shot 05-settings-gray-ink-list-sideways
+tap library gray-ink.back
+wait 50
+rotate 0
+wait 100
+expect library.sheet is settings
+expect settings.gray_ink is dots
 tap library settings.cat.1
 wait 50
 tap library rotate
@@ -545,10 +624,14 @@ shot 11-penfeel-tab-8
 tap 1723 289
 wait 50
 shot 11-penfeel-tab-9
-tap 1559 1440
+tap 1299 1440
 wait 50
 expect settings.eraser_mode is 1
 shot 11-penfeel-tab-9-precise
+tap 1639 1440
+wait 50
+expect settings.eraser_mode is 2
+shot 11-penfeel-tab-9-area
 tap 1039 1440
 wait 50
 expect settings.eraser_mode is 0
@@ -774,15 +857,15 @@ pen leave
 expect editor.quicksize is 0
 pentap panel tool-picker
 wait 50
-tap panel picker.tool:fountain
+tap panel picker.tool:spray
 wait 100
 expect editor.modal is none
 touch down 1768 358
 wait 700
 touch up 1768 358
 wait 100
-expect editor.quicksize is fountain
-shot 23-quick-sizes-fountain
+expect editor.quicksize is spray
+shot 23-quick-sizes-spray
 pentap 400 1200
 wait 150
 pen leave
@@ -836,7 +919,7 @@ pentap panel tool-picker
 wait 50
 expect editor.modal is tools
 shot 24-tools
-pentap 1425 878
+pentap editor picker.ink.1
 wait 50
 expect settings.white is 1
 expect editor.white_mark is 1
@@ -878,7 +961,7 @@ wait 100
 expect screen is editor
 pentap panel tool-picker
 wait 50
-pentap 951 878
+pentap editor picker.ink.0
 wait 50
 expect settings.white is 0
 pentap 872 561

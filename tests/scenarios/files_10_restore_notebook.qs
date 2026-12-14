@@ -29,7 +29,7 @@ waitfor files.row.1 is Alpha
 tap library files.row.1
 wait 300
 expect files.card is trashed
-expect files.card.rows is Restore|Cancel
+expect files.card.rows is Restore|Select|Cancel
 shot 01-card
 tap library files.card.restore
 wait 300

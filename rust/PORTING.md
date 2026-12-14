@@ -169,6 +169,22 @@ the platform's battery only where that read fails; Grimoire's own Wi-Fi and Blue
 priority over the platform's radios. The default says nothing, as the Kindle and the simulator do
 (the simulator's `GRIMOIRE_SIM_SYSTEM_STATUS`, docs/SIM.md, is that answer for the scenarios).
 
+A platform whose system installs apps itself (no `updates` service) can name the feed its builds are
+announced on (`sys_release_feed`; update.rs, the release feed): the https address of a list of releases
+in the shape forges' release APIs share, and what its own release pages start with (`ReleaseFeed::pages`,
+the project's releases on its forge; a project about to move lists its new place beside the old one in
+its builds before the move): a release whose page is elsewhere is never shown or opened, in the feed's
+answer or in the copy of it kept in the data folder, which others may write. Settings then has Updates all the same, for that feed: the page
+checks it with the fetcher widgets use (`curl`) when it opens, as the Kindle's checks KPM, and says when
+the branch's newest version is newer than this one, with the first lines of its notes. Where the system
+can open links (`sys_opens_links`, `sys_open_link`: an https address handed to its browser, without
+waiting), the card's Open hands it the release's page; elsewhere the card shows the page's address and
+its QR code. Grimoire installs nothing from the feed. A feed that lists releases, none of them under its
+pages, fails the check (the log names the pages) rather than say "up to date". The defaults are no feed
+and no links, as on the Kindle; the simulator's `GRIMOIRE_SIM_RELEASE_FEED` with
+`GRIMOIRE_SIM_RELEASE_PAGES` (both, or there is no feed), and `GRIMOIRE_SIM_OPENS_LINKS`, are those answers
+for the scenarios.
+
 And it says what the device is called (`sys_device_name`). The English and the translations say
 Kindle; on a platform with another name every looked-up text has that name in its place, "Kindle
 Scribe" as a whole (i18n.rs, the device's name). No string changes for it. Settings > System >
@@ -242,6 +258,11 @@ notebook.ini write in store.rs, `libindex_note_gone` in `store_delete`, `libinde
 `BgKind::GraphLayoutAll`, mapview's Notebook chip and scopes, the picker's `start_notebook`, and the runner's
 `map-node <notebook id>:<page id>` form. The C tree's Graph stays one notebook's; a notebook it changes is
 read again at the next check by its three stamps.
+
+Text notes (2.4, issue #405) are Rust only too: `textedit.rs`, `notemd.rs` and `textnote.rs`, `ScreenId::Text`
+(SCR_COUNT is 6 here), Files' text rows, its Notes place and New text note button (browser.rs), `notes` in
+fsview's write allow-list, `keyboard_clipboard_set`, the runner's `tap text NAME` and `textnote.*` probes. The C
+tree has none of them; tests/scenarios/text_*.qs are `# rust-only`.
 
 Live view's version 3 (2.0.0-beta.5) is Rust only too: the pen viewers' own reader of the raw
 digitizer (`input_raw_pen`, `live_set_raw_map`, `live_set_capture`, `live_set_blocked`, the

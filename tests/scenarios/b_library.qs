@@ -100,15 +100,15 @@ shot 09-penfeel-ballpoint
 expect screen is penset
 tap 1152 289
 wait 200
-expect settings.fountain.pressure_gamma not 2.9000
+expect settings.spray.pressure_gamma not 2.9000
 drag touch 1000 1700 1493 1700 6
 wait 200
-# (1152, 289) is the Fountain pen's tab since the new pens came, and the drag set its pressure curve
-expect settings.fountain.pressure_gamma is 2.9000
+# (1152, 289) is the Spray's tab (the Fountain pen's from the new pens to 2.3), and the drag set its pressure curve
+expect settings.spray.pressure_gamma is 2.9000
 pen line 700 600 1500 700 80 0.2 1.0
 pen curve 700 820 30 60 0.8 4
 wait 200
-shot 10-penfeel-fountain
+shot 10-penfeel-spray
 expect screen is penset
 tap 125 95
 wait 300

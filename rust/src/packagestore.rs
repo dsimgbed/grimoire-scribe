@@ -871,6 +871,15 @@ fn close(a: &mut App) {
     crate::library::store_closed(a);
 }
 
+/// The Store's Back on its list (its header's Back, Esc, the device's Back): closed as its X closes it, but back to
+/// the All apps page when it was opened from there (2.4: library.rs store_backed, apps_return).
+pub fn store_back(a: &mut App) {
+    a.store.cancel_jobs();
+    a.store.open = false;
+    a.store.clear_selection();
+    crate::library::store_backed(a);
+}
+
 /// The Library is leaving (a notebook opened, a turn): keep nothing downloading behind it.
 pub fn store_leave(a: &mut App) {
     if a.store.open {
@@ -2272,7 +2281,7 @@ fn tapped(a: &mut App, h: Hit) {
         H_CLOSE => close(a),
         H_BACK => {
             match a.store.view {
-                StoreView::List => close(a),
+                StoreView::List => store_back(a),
                 StoreView::Agree => {
                     a.store.view = StoreView::Trust;
                     a.store.install_job = None;

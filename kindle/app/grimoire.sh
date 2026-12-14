@@ -201,6 +201,9 @@ fi
 # The share server's port (Settings may change it; the firewall hole must match).
 PORT=$(sed -n 's/^http_port=\([0-9][0-9]*\)$/\1/p' "$ROOT/settings.ini" 2>/dev/null | tail -n 1)
 [ -n "$PORT" ] || PORT=8765
+# Link to Napture's discovery port (UDP; rust/src/linkwire.rs, DISCOVERY_PORT): a computer's probe comes in on
+# it. Nothing listens there while the link is off.
+LINK_PORT=47823
 
 # Only one Grimoire at a time. The lock is this launcher's pid, not `pidof grimoire`: a background PDF
 # export can outlive Grimoire (and shares its name), and a launcher that is still restoring the
@@ -245,6 +248,7 @@ AWESOME_STOPPED=no
 PILLOW_DISABLED=no
 VOLUMD_STOPPED=no
 IPTABLES_ADDED=no
+IPTABLES_UDP_ADDED=no
 STOPPED_JOBS=""
 RESTORED=no
 PREVENT_BEFORE=0  # preventScreenSaver to put back: off, or hosted, what KOReader had
@@ -277,6 +281,9 @@ restore() {
     rm -f "$RUNNING"
     if [ "$IPTABLES_ADDED" = yes ]; then
         iptables -D INPUT -i wlan0 -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null
+    fi
+    if [ "$IPTABLES_UDP_ADDED" = yes ]; then
+        iptables -D INPUT -i wlan0 -p udp --dport "$LINK_PORT" -j ACCEPT 2>/dev/null
     fi
     if [ "$VOLUMD_STOPPED" = yes ]; then
         killall -CONT volumd 2>/dev/null
@@ -484,8 +491,10 @@ lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
 if [ -z "$HOSTED" ] && [ -e "$SYS/etc/upstart/volumd.conf" ] && killall -STOP volumd 2>/dev/null; then
     VOLUMD_STOPPED=yes
 fi
-# Let the Wi-Fi share screen be reached (the stock firewall drops incoming connections).
+# Let the Wi-Fi share screen be reached (the stock firewall drops incoming connections), and a paired computer's
+# discovery probe (Link to Napture). Both holes close as Grimoire exits.
 if iptables -A INPUT -i wlan0 -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; then IPTABLES_ADDED=yes; fi
+if iptables -A INPUT -i wlan0 -p udp --dport "$LINK_PORT" -j ACCEPT 2>/dev/null; then IPTABLES_UDP_ADDED=yes; fi
 
 # Give the Kindle UI a moment to finish repainting after the scriptlet returned, so its last
 # frame lands before ours (Grimoire also re-checks the panel and repaints if it was drawn over).

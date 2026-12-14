@@ -204,13 +204,14 @@ pub fn panel_button_pen(s: &Settings) -> ToolKind {
 
 /// Where a tap on the eraser in use goes back to, and what the pen's button draws white with while
 /// the eraser is in use: the pen used just before it (settings.ini before_eraser) while that is
-/// still on the panel, a pin or the tool button's; else the tool button's.
+/// still on the panel, a pin or the tool button's, or a pinned saved pen of that tool (2.4: its pen
+/// feel is the tool's own); else the tool button's.
 pub fn panel_eraser_back(s: &Settings) -> ToolKind {
     let b = s.before_eraser;
     let shown = b >= 0
         && (b as usize) < TOOL_COUNT
         && ToolKind(b) != TOOL_ERASER
-        && (ToolKind(b) == panel_button_pen(s) || settings_pinned(s, ToolKind(b)));
+        && (ToolKind(b) == panel_button_pen(s) || settings_pinned(s, ToolKind(b)) || settings_saved_pin_tool(s, ToolKind(b)));
     if shown {
         ToolKind(b)
     } else {
@@ -239,20 +240,19 @@ pub fn panel_pens(s: &Settings, out: &mut [ToolKind; PANEL_PINS_MAX + 1]) -> i32
 /// The next or previous of n pens, round from the last to the first, after the pen in use. The
 /// eraser is not one of them: from it the step is from the pen it goes back to, so erasing keeps
 /// the place. A pen in use that is not among them (settings.ini changed by hand) steps to the first
-/// or the last.
+/// or the last. The Shader is the Highlighter's place (its tip, 2.4, #400: picker_tool), and a step to the
+/// Highlighter is to it with its tip in use (settings_tool_pen).
 pub fn panel_step_among(s: &Settings, pens: &[ToolKind], next: bool) -> ToolKind {
     let n = pens.len();
     let cur = if s.current_tool == TOOL_ERASER { panel_eraser_back(s) } else { s.current_tool };
     let mut at: i32 = -1;
     for (i, p) in pens.iter().enumerate() {
-        if *p == cur {
+        if picker_tool(*p) == picker_tool(cur) {
             at = i as i32;
         }
     }
-    if at < 0 {
-        return pens[if next { 0 } else { n - 1 }];
-    }
-    pens[(at as usize + if next { 1 } else { n - 1 }) % n]
+    let to = if at < 0 { pens[if next { 0 } else { n - 1 }] } else { pens[(at as usize + if next { 1 } else { n - 1 }) % n] };
+    settings_tool_pen(s, to)
 }
 
 /// The tool picker's next or previous pen: its nine in its order (tool_order's first TOOL_PENS),

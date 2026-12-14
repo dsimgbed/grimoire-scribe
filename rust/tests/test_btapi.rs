@@ -65,6 +65,26 @@ fn helper_answers_are_read_safely() {
             && !btapi_address_ok("AA-bb-01-23-45-67")
             && !btapi_address_ok("AA:bb:01:23:45:6g")
     );
+    // A public address as the helper writes it, "/P" after it: kept whole, so a pair asks for that
+    // device and not a random address of the same digits (a BLE keyboard, 2026-12-09).
+    check!(
+        btapi_address_ok("02:00:5E:10:20:40/P")
+            && !btapi_address_ok("02:00:5E:10:20:40/R")
+            && !btapi_address_ok("02:00:5E:10:20:40/")
+            && !btapi_address_ok("02:00:5E:10:20:40/PP")
+            && !btapi_address_ok("02:00:5E:10:20:4/P")
+    );
+    let public = r#"{"ok": true, "devices": [{"address": "02:00:5E:10:20:40/P", "name": "Keyboard", "protocol": "ble"}, {"address": "F1:22:33:44:55:66", "name": "Remote", "protocol": "ble"}]}"#;
+    check!(btapi_parse(public.as_bytes(), &mut r) == 0 && r.ndev == 2);
+    check!(r.dev[0].address == "02:00:5E:10:20:40/P" && r.dev[1].address == "F1:22:33:44:55:66");
+    check!(btapi_address_digits(r.dev[0].address.as_str()) == "02:00:5E:10:20:40");
+    check!(
+        btapi_same_address("02:00:5e:10:20:40", "02:00:5E:10:20:40/P")
+            && !btapi_same_address("02:00:5E:10:20:41", "02:00:5E:10:20:40/P")
+    );
+    // The paired list gives the digits alone and a session may give the mark: still one device.
+    let live = r#"{"daemon_running": true, "devices": [{"address": "02:00:5E:10:20:40", "protocol": "ble", "name": "Keyboard"}], "connections": [{"address": "02:00:5E:10:20:40/P", "hid_ready": true}]}"#;
+    check!(btapi_parse(live.as_bytes(), &mut r) == 0 && r.ndev == 1 && r.dev[0].connected);
 }
 
 // (By the clock, not by turns: on a loaded machine the turns run long. A request's child ends within
@@ -129,7 +149,13 @@ fn the_client_asks_one_question_at_a_time() {
     sleep_ms(1100);
     check!(bt_request("/scan-status") && wait_event(&mut r) == BtEvent::Reply && r.ndev == 2);
     check!(r.dev[1].name == "Stick? ?");
-    check!(bt_request("/pair?addr=02:00:5E:10:20:30&protocol=classic") && wait_event(&mut r) == BtEvent::Reply);
+    check!(r.dev[0].address == "02:00:5E:10:20:30/P" && !r.dev[0].classic); // public, BLE: the mark kept
+    // Asked for without its "/P", a BLE device at a public address does not pair (the helper would connect
+    // to a random address of those digits); with it, it does.
+    check!(bt_request("/pair?addr=02:00:5E:10:20:30&protocol=ble") && wait_event(&mut r) == BtEvent::Reply);
+    sleep_ms(900);
+    check!(bt_request("/pair-status") && wait_event(&mut r) == BtEvent::Reply && !r.ok);
+    check!(bt_request("/pair?addr=02:00:5E:10:20:30/P&protocol=ble") && wait_event(&mut r) == BtEvent::Reply);
     sleep_ms(900);
     check!(bt_request("/pair-status") && wait_event(&mut r) == BtEvent::Reply && r.ok);
     check!(bt_request("/status") && wait_event(&mut r) == BtEvent::Reply && r.ndev == 1 && r.dev[0].connected);

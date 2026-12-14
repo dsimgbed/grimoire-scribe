@@ -111,32 +111,52 @@ fn tile_rect(w: i32, h: i32, t: u32) -> Rect {
 /// The tiles over r where `after` differs from `before` (two canvases of one size, rows unpadded),
 /// with before's pixels. None when nothing differs or there is no memory (the step then has no patch).
 pub fn patch_capture(before: &Canvas, after: &Canvas, r: Rect) -> Option<Patch> {
+    patch_capture_many(before, after, &[r])
+}
+
+/// patch_capture over several rects at once: the tiles any of them meets, each looked at once (a stroke and its
+/// symmetry copies, issue #401, far apart on the page: the tiles between them are never compared).
+pub fn patch_capture_many(before: &Canvas, after: &Canvas, rs: &[Rect]) -> Option<Patch> {
     let (w, h) = (after.w, after.h);
     if before.w != w || before.h != h || before.stride != w || after.stride != w || w <= 0 || h <= 0 {
         return None;
     }
-    let r = rect_intersect(r, Rect { x: 0, y: 0, w, h });
-    if rect_is_empty(r) {
-        return None;
-    }
     let cols = (w + PATCH_TILE - 1) / PATCH_TILE;
+    let mut wanted: Vec<u32> = Vec::new();
+    for &r in rs {
+        let r = rect_intersect(r, Rect { x: 0, y: 0, w, h });
+        if rect_is_empty(r) {
+            continue;
+        }
+        let n = ((r.y + r.h - 1) / PATCH_TILE - r.y / PATCH_TILE + 1) * ((r.x + r.w - 1) / PATCH_TILE - r.x / PATCH_TILE + 1);
+        if wanted.try_reserve(n as usize).is_err() {
+            return None;
+        }
+        for ty in r.y / PATCH_TILE..=(r.y + r.h - 1) / PATCH_TILE {
+            for tx in r.x / PATCH_TILE..=(r.x + r.w - 1) / PATCH_TILE {
+                wanted.push((ty * cols + tx) as u32);
+            }
+        }
+    }
+    // (ascending and each once, as a patch keeps them: one rect's tiles already are)
+    if rs.len() > 1 {
+        wanted.sort_unstable();
+        wanted.dedup();
+    }
     let mut p = Patch { w, h, ..Default::default() };
-    for ty in r.y / PATCH_TILE..=(r.y + r.h - 1) / PATCH_TILE {
-        for tx in r.x / PATCH_TILE..=(r.x + r.w - 1) / PATCH_TILE {
-            let t = (ty * cols + tx) as u32;
-            let tr = tile_rect(w, h, t);
-            let rows = (tr.y..tr.y + tr.h).map(|y| (y * w + tr.x) as usize);
-            let differs = rows.clone().any(|at| before.px[at..at + tr.w as usize] != after.px[at..at + tr.w as usize]);
-            if !differs {
-                continue;
-            }
-            if p.tiles.try_reserve(1).is_err() || p.px.try_reserve((tr.w * tr.h) as usize).is_err() {
-                return None;
-            }
-            p.tiles.push(t);
-            for at in rows {
-                p.px.extend_from_slice(&before.px[at..at + tr.w as usize]);
-            }
+    for t in wanted {
+        let tr = tile_rect(w, h, t);
+        let rows = (tr.y..tr.y + tr.h).map(|y| (y * w + tr.x) as usize);
+        let differs = rows.clone().any(|at| before.px[at..at + tr.w as usize] != after.px[at..at + tr.w as usize]);
+        if !differs {
+            continue;
+        }
+        if p.tiles.try_reserve(1).is_err() || p.px.try_reserve((tr.w * tr.h) as usize).is_err() {
+            return None;
+        }
+        p.tiles.push(t);
+        for at in rows {
+            p.px.extend_from_slice(&before.px[at..at + tr.w as usize]);
         }
     }
     if p.tiles.is_empty() {
@@ -266,6 +286,19 @@ pub fn history_push_add(h: &mut History, index: i32, s: &Stroke) {
     push_undo(h, a);
 }
 
+/// Records the page's last n strokes, ALREADY added, as one Add step: a stroke and its symmetry copies (issue
+/// #401), which one undo takes off together and one redo puts back (take_off and put_back walk every stroke of an
+/// action). n of 0 is no step; more than the page holds is what it holds.
+pub fn history_push_add_last(h: &mut History, p: &Page, n: usize) {
+    let n = n.min(p.strokes.len());
+    if n == 0 {
+        return;
+    }
+    let at = p.strokes.len() - n..p.strokes.len();
+    let a = Action { kind: ActKind::Add, indices: at.clone().map(|k| k as i32).collect(), ids: at.map(|k| stroke_id(&p.strokes[k])).collect(), ..Default::default() };
+    push_undo(h, a);
+}
+
 /// takes ownership of removed
 pub fn history_push_erase(h: &mut History, indices: &[i32], removed: Vec<Box<Stroke>>) {
     if indices.is_empty() {
@@ -317,14 +350,28 @@ pub fn history_push_clear_links(h: &mut History, p: &mut Page, links: Option<Lin
 /// Replace one stroke, retaining the other version for undo and redo. A refused reservation
 /// leaves the page and history unchanged; an empty dirty rectangle reports that refusal.
 pub fn history_push_replace(h: &mut History, page: &mut Page, index: i32, shape: Box<Stroke>) -> Rect {
-    if page.readonly || index < 0 || index as usize >= page.strokes.len() { return RECT_EMPTY; }
+    history_push_replace_many(h, page, vec![(index, shape)])
+}
+
+/// Replace several strokes in one step (a stroke and its symmetry copies snapped by Shape the last stroke, issue
+/// #401), retaining the other versions for undo and redo, which swap them all back. Every index must be on the
+/// page and none twice; else, or when a reservation is refused, the page and history stay as they were and the
+/// dirty rectangle is empty.
+pub fn history_push_replace_many(h: &mut History, page: &mut Page, with: Vec<(i32, Box<Stroke>)>) -> Rect {
+    let n = with.len();
+    let on = |i: i32| i >= 0 && (i as usize) < page.strokes.len();
+    let twice = with.iter().enumerate().any(|(k, w)| with[..k].iter().any(|v| v.0 == w.0));
+    if page.readonly || n == 0 || !with.iter().all(|w| on(w.0)) || twice { return RECT_EMPTY; }
     let mut a = Action { kind: ActKind::Replace, owns: true, ..Default::default() };
-    if a.indices.try_reserve_exact(1).is_err() || a.ids.try_reserve_exact(1).is_err()
-        || a.owned.try_reserve_exact(1).is_err() || h.undo.try_reserve(1).is_err() { return RECT_EMPTY; }
-    let dirty = rect_union(page.strokes[index as usize].bbox, shape.bbox);
-    a.ids.push(stroke_id(&shape));
-    a.indices.push(index);
-    a.owned.push(std::mem::replace(&mut page.strokes[index as usize], shape));
+    if a.indices.try_reserve_exact(n).is_err() || a.ids.try_reserve_exact(n).is_err()
+        || a.owned.try_reserve_exact(n).is_err() || h.undo.try_reserve(1).is_err() { return RECT_EMPTY; }
+    let mut dirty = RECT_EMPTY;
+    for (index, shape) in with {
+        dirty = rect_union(dirty, rect_union(page.strokes[index as usize].bbox, shape.bbox));
+        a.ids.push(stroke_id(&shape));
+        a.indices.push(index);
+        a.owned.push(std::mem::replace(&mut page.strokes[index as usize], shape));
+    }
     push_undo(h, a);
     dirty
 }
@@ -418,15 +465,17 @@ pub fn history_push_zlink(h: &mut History, e: ZoteroEdit) {
 pub fn history_step_words(a: &Action) -> String {
     let strokes = |n: usize| if n == 1 { "1 stroke".to_string() } else { cformat!("%d strokes", n as i32) };
     match a.kind {
+        ActKind::Add if a.ids.len() > 1 => cformat!("an add of %s", &strokes(a.ids.len())),
         ActKind::Add => "a stroke".to_string(),
         ActKind::Erase => cformat!("an erase of %s", &strokes(a.ids.len())),
         ActKind::Paper => "a paper change".to_string(),
         ActKind::Clear => cformat!("a page clear (%s)", &strokes(a.ids.len())),
         ActKind::Link => {
             let nl = a.link.as_ref().map_or(0, |e| e.records.len());
-            let nz = a.zlink.as_ref().map_or(0, |e| e.records.len());
+            let nz = a.zlink.as_ref().map_or(0, |e| e.records.len()); // fork: Zotero
             cformat!("a link change (%d)", (nl + nz) as i32)
         }
+        ActKind::Replace if a.ids.len() > 1 => cformat!("a shape snap of %s", &strokes(a.ids.len())),
         ActKind::Replace => "a shape snap".to_string(),
         ActKind::Lasso => {
             let on = a.added.as_ref().map_or(0, |ad| ad.ids.len());
@@ -586,15 +635,17 @@ fn apply(a: &mut Action, p: &mut Page, dirty: &mut Rect, undo: bool) -> bool {
             p.paper = if undo { a.paper_old } else { a.paper_new };
         }
         ActKind::Replace => {
+            // (each stroke swapped with its other version: one for a snap, a stroke and its copies for a
+            // symmetric one)
             *dirty = RECT_EMPTY;
-            if let (Some(&id), Some(&index)) = (a.ids.first(), a.indices.first()) {
-                let at = find_stroke(p, id, index);
-                if at >= 0 && !a.owned.is_empty() {
-                    let other = &mut a.owned[0];
+            for k in 0..a.ids.len().min(a.indices.len()).min(a.owned.len()) {
+                let at = find_stroke(p, a.ids[k], a.indices[k]);
+                if at >= 0 {
+                    let other = &mut a.owned[k];
                     let current = &mut p.strokes[at as usize];
-                    *dirty = rect_union(current.bbox, other.bbox);
+                    *dirty = rect_union(*dirty, rect_union(current.bbox, other.bbox));
                     std::mem::swap(current, other);
-                    a.ids[0] = stroke_id(current);
+                    a.ids[k] = stroke_id(current);
                 }
             }
         }
@@ -655,6 +706,94 @@ mod tests {
     }
     fn ids(p: &Page) -> Vec<StrokeId> {
         p.strokes.iter().map(|s| stroke_id(s)).collect()
+    }
+
+    // A stroke and its symmetry copies (#401), added together: one step that one undo takes off whole and one redo
+    // puts back, in their order; a step of none is no step, and n past the page is the page.
+    #[test]
+    fn an_add_of_the_last_strokes_is_one_step() {
+        let mut p = page_new(1000, 1000, PAPER_BLANK);
+        let mut h = History::default();
+        history_init(&mut h);
+        let first = dot(10.0, 10.0);
+        history_push_add(&mut h, 0, &first);
+        page_add(&mut p, first);
+        let four = [dot(100.0, 100.0), dot(900.0, 100.0), dot(100.0, 900.0), dot(900.0, 900.0)];
+        let boxes = four.iter().fold(RECT_EMPTY, |u, s| rect_union(u, s.bbox));
+        for s in four {
+            page_add(&mut p, s);
+        }
+        let all = ids(&p);
+        history_push_add_last(&mut h, &p, 0);
+        assert_eq!(h.undo.len(), 1);
+        history_push_add_last(&mut h, &p, 4);
+        assert_eq!((h.undo.len(), h.undo[1].indices.clone(), h.undo[1].ids.clone()), (2, vec![1, 2, 3, 4], all[1..].to_vec()));
+        assert_eq!(history_step_words(&h.undo[1]), "an add of 4 strokes");
+        let mut d = RECT_EMPTY;
+        assert!(history_undo(&mut h, &mut p, &mut d));
+        assert_eq!((ids(&p), d), (all[..1].to_vec(), boxes));
+        assert!(history_redo(&mut h, &mut p, &mut d));
+        assert_eq!(ids(&p), all);
+        assert!(history_undo(&mut h, &mut p, &mut d) && history_undo(&mut h, &mut p, &mut d));
+        assert!(p.strokes.is_empty());
+        let mut q = page_new(1000, 1000, PAPER_BLANK);
+        page_add(&mut q, dot(5.0, 5.0));
+        history_push_add_last(&mut h, &q, 9);
+        assert_eq!(h.undo.last().unwrap().ids, ids(&q));
+        history_free(&mut h);
+    }
+
+    // A stroke and its copies snapped together (Shape the last stroke over a symmetric lift): one Replace step that
+    // swaps every one back and forth; an index off the page, or one twice, is refused and changes nothing.
+    #[test]
+    fn a_replace_of_several_strokes_swaps_them_all() {
+        let mut p = page_new(1000, 1000, PAPER_BLANK);
+        let mut h = History::default();
+        history_init(&mut h);
+        for x in [100.0, 900.0] {
+            page_add(&mut p, dot(x, 500.0));
+        }
+        let raw = ids(&p);
+        assert!(rect_is_empty(history_push_replace_many(&mut h, &mut p, vec![(0, dot(1.0, 1.0)), (2, dot(2.0, 2.0))])));
+        assert!(rect_is_empty(history_push_replace_many(&mut h, &mut p, vec![(1, dot(1.0, 1.0)), (1, dot(2.0, 2.0))])));
+        assert!(rect_is_empty(history_push_replace_many(&mut h, &mut p, Vec::new())));
+        assert_eq!((ids(&p), h.undo.len()), (raw.clone(), 0));
+        let (a, b) = (dot(150.0, 450.0), dot(850.0, 450.0));
+        let snapped = vec![stroke_id(&a), stroke_id(&b)];
+        let both = rect_union(rect_union(p.strokes[0].bbox, a.bbox), rect_union(p.strokes[1].bbox, b.bbox));
+        assert_eq!(history_push_replace_many(&mut h, &mut p, vec![(0, a), (1, b)]), both);
+        assert_eq!(ids(&p), snapped);
+        assert_eq!(history_step_words(&h.undo[0]), "a shape snap of 2 strokes");
+        let mut d = RECT_EMPTY;
+        assert!(history_undo(&mut h, &mut p, &mut d));
+        assert_eq!((ids(&p), d), (raw, both));
+        assert!(history_redo(&mut h, &mut p, &mut d));
+        assert_eq!((ids(&p), d), (snapped, both));
+        history_free(&mut h);
+    }
+
+    // The tiles of several rects: those any of them meets and that changed, ascending and each once, the same as a
+    // capture over each alone joined; the tiles between them are never looked at.
+    #[test]
+    fn a_patch_over_several_rects_is_their_tiles() {
+        let (mut before, mut after) = (Canvas::default(), Canvas::default());
+        assert_eq!(canvas_init(&mut before, 200, 100), 0);
+        assert_eq!(canvas_init(&mut after, 200, 100), 0);
+        canvas_fill(&mut before, Rect { x: 0, y: 0, w: 200, h: 100 }, 255);
+        canvas_fill(&mut after, Rect { x: 0, y: 0, w: 200, h: 100 }, 255);
+        for r in [Rect { x: 5, y: 5, w: 10, h: 10 }, Rect { x: 165, y: 5, w: 10, h: 10 }, Rect { x: 100, y: 70, w: 4, h: 4 }] {
+            canvas_fill(&mut after, r, 0);
+        }
+        let left = Rect { x: 0, y: 0, w: 40, h: 40 };
+        let right = Rect { x: 160, y: 0, w: 40, h: 40 };
+        let p = patch_capture_many(&before, &after, &[right, left, left]).unwrap();
+        // (the change between them, outside both rects, is not in the patch)
+        assert_eq!(p.tiles, vec![0, 5]);
+        let one = patch_capture(&before, &after, left).unwrap();
+        assert_eq!(one.tiles, vec![0]);
+        assert_eq!(p.px.len(), 2 * 32 * 32);
+        assert!(patch_capture_many(&before, &after, &[]).is_none());
+        assert!(patch_capture_many(&before, &after, &[RECT_EMPTY, Rect { x: 40, y: 40, w: 10, h: 10 }]).is_none());
     }
 
     #[test]
