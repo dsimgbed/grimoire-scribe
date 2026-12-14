@@ -2479,6 +2479,8 @@ mod tests {
         assert_eq!(store_save_info(&mut nb_a), 0);
         let mut nb_b = NotebookInfo::default();
         assert_eq!(store_create("Source B", "", PAPER_BLANK, &mut nb_b), 0);
+        assert_eq!(store_add_page(&mut nb_b, 1, PAPER_BLANK), 0);
+        assert_eq!(store_save_info(&mut nb_b), 0);
         let mut a = App { w, h, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
         assert_eq!(canvas_init(&mut a.screen, w, h), 0);
         a.ed = Some(Box::default());
@@ -2517,10 +2519,17 @@ mod tests {
             assert!(nav_go(&mut a, crate::navhistory::Dir::Back));
             assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
 
-            // The same notebook, another page: no reopen, the page changes.
-            let m = source_meta(&nb_b, nb_b.page_ids[0], Rect { x: 10, y: 10, w: 50, h: 50 });
+            // The same notebook, another page: no reopen, the page changes, and the jump is in the history.
+            let first = nb_b.page_ids[0];
+            let second = nb_b.page_ids[1];
+            assert_eq!(ed_ref(&a).open_pid(), first, "Back left nb_b on its first page");
+            let m = source_meta(&nb_b, second, Rect { x: 10, y: 10, w: 50, h: 50 });
             assert!(snip_go_source(&mut a, &m));
-            assert_eq!(ed_ref(&a).open_pid(), nb_b.page_ids[0]);
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
+            assert_eq!(ed_ref(&a).open_pid(), second);
+            assert!(nav_go(&mut a, crate::navhistory::Dir::Back));
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_b.id.as_str());
+            assert_eq!(ed_ref(&a).open_pid(), first);
         });
     }
 
