@@ -50,7 +50,6 @@ pub(crate) struct SnipState {
     /// The Snips tray and viewer sheet (Task 4).
     pub sheet: crate::snipsheet::SnipSheet,
     /// The pinned snip card (Task 5).
-    #[allow(dead_code)]
     pub card: crate::snipcard::SnipCard,
     /// Screen size `(a.w, a.h)` when Snip mode began, used to drop the mode on a turn.
     screen: (i32, i32),
@@ -62,6 +61,12 @@ pub(crate) struct SnipState {
     pressed: Option<(Rect, i32)>,
     /// Press tracker for a bar button tap.
     press: Press,
+    /// Whether `Owner::Snip` currently belongs to a contact that started on the pinned card's band.
+    card_active: bool,
+    /// Pinned card header button currently held down: `(rect, hit_id)`.
+    card_pressed: Option<(Rect, i32)>,
+    /// Press tracker for a pinned card header button tap.
+    card_press: Press,
 }
 
 impl SnipState {
@@ -369,12 +374,10 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         snips_result(a, r, d);
         return true;
     }
-    if snip_stale_clear(a) {
-        return false;
-    }
+    snip_stale_clear(a);
     let mode = ed_ref(a).snip.mode;
     if matches!(mode, SnipMode::Off | SnipMode::Saving) {
-        return false;
+        return card_down(a, ev);
     }
     let (x, y) = (ev.x as i32, ev.y as i32);
     if mode == SnipMode::Boxed {
@@ -461,6 +464,10 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
             ed(a).owner = Owner::None;
         }
         snips_result(a, r, d);
+        return;
+    }
+    if ed_ref(a).snip.card_active {
+        card_pointer(a, ph, ev);
         return;
     }
     if ed_ref(a).snip.pressed.is_some() {
@@ -678,13 +685,13 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
         Ok(file) => {
             {
                 let s = ed(a);
-                s.snip.last = file;
+                s.snip.last = file.clone();
                 s.snip.last_box = pending_box;
             }
             // TRANSLATORS: a toast (one line): a captured snip was saved to grimoire/snips.
             app_toast(a, tr("Snip saved"), 3000);
             if pin_after {
-                // Task 5: snipcard::card_pin
+                card_pin(a, &file);
             }
         }
         Err(e) => {
@@ -769,12 +776,48 @@ pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
             csnprintf!(out, cap, "%d", if snip_last_matches_page(a) { 1 } else { 0 });
             0
         }
+        "pinned" => {
+            let file = ed_ref(a).snip.card.pin.as_ref().map_or("", |p| p.file.as_str());
+            csnprintf!(out, cap, "%s", file);
+            0
+        }
+        "card" => {
+            let b = ed_ref(a).snip.card.band;
+            if rect_is_empty(b) {
+                csnprintf!(out, cap, "%s", "");
+            } else {
+                csnprintf!(out, cap, "%d %d %d %d", b.x, b.y, b.w, b.h);
+            }
+            0
+        }
+        "card_side" => {
+            let side = ed_ref(a).snip.card.pin.as_ref().map_or("", |p| if p.bottom { "bottom" } else { "top" });
+            csnprintf!(out, cap, "%s", side);
+            0
+        }
         _ => -1,
     }
 }
 
-/// Named control points for `tap panel snip.save`, `snip.pin`, `snip.cancel`.
+/// Named control points for `tap panel snip.save`, `snip.pin`, `snip.cancel`, and
+/// `snip.card.source`, `snip.card.side`, `snip.card.close`.
 pub(super) fn snip_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
+    if let Some(sub) = name.strip_prefix("card.") {
+        let id = match sub {
+            "source" => crate::snipcard::CH_SOURCE,
+            "side" => crate::snipcard::CH_SIDE,
+            "close" => crate::snipcard::CH_CLOSE,
+            _ => return None,
+        };
+        return s
+            .snip
+            .card
+            .hits
+            .h
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32));
+    }
     if s.snip.mode != SnipMode::Boxed {
         return None;
     }
@@ -835,9 +878,289 @@ pub(super) fn snip_icon_button(c: &mut Canvas, r: Rect) {
     snip_icon(c, rect_inflate(r, -ui_px(8.0)), 255);
 }
 
-/// Placeholder for Task 5's `snipcard::card_pin`.
-fn card_pin_later(_a: &mut App, _file: &str) {
-    // Task 5: snipcard::card_pin
+// ---- pinned snip card (Task 5) ----
+
+fn card_page_span(a: &App) -> (i32, i32) {
+    let top = if editor_bar_groups(a).is_some() { gui_status_h() } else { 0 };
+    (top, a.h)
+}
+
+fn card_header_h() -> i32 {
+    ui_px(108.0)
+}
+
+fn card_clear_state(c: &mut crate::snipcard::SnipCard) {
+    c.pin = None;
+    c.band = RECT_EMPTY;
+    c.pic = None;
+    c.meta = None;
+    c.no_source = false;
+    c.header_h = 0;
+    c.pressed_id = 0;
+    c.layout_key = (0, 0, 0, 0);
+    hits_clear(&mut c.hits);
+}
+
+fn card_pin_at(a: &mut App, file: &str, bottom: bool) {
+    let old_band = ed_ref(a).snip.card.band;
+    let (raw, meta) = match snip_read(file) {
+        Ok(v) => v,
+        Err(e) => {
+            app_toast(a, &snip_err_text(e), 3000);
+            return;
+        }
+    };
+    let pin = SnipPin { file: file.to_string(), bottom };
+    snip_pin_save(Some(&pin));
+    let (aw, (pt, pb), hh) = (a.w, card_page_span(a), card_header_h());
+    {
+        let c = &mut ed(a).snip.card;
+        c.pin = Some(pin);
+        c.pic = Some(raw);
+        c.no_source = meta.is_none();
+        c.meta = meta;
+        c.loaded = true;
+        c.pressed_id = 0;
+        crate::snipcard::card_layout(c, aw, pt, pb, hh);
+    }
+    let dirty = rect_union(old_band, ed_ref(a).snip.card.band);
+    if !rect_is_empty(dirty) {
+        compose(a, dirty);
+        app_invalidate(a, dirty, RefreshMode::Ui);
+    }
+}
+
+/// Pins `file` at the top of the page area, replacing any current pin and saving `snip-pinned.txt`.
+pub(super) fn card_pin(a: &mut App, file: &str) {
+    card_pin_at(a, file, false);
+}
+
+/// Unpins the current card, removes `snip-pinned.txt`, and refreshes the band it covered.
+pub(super) fn card_unpin(a: &mut App) {
+    let old = ed_ref(a).snip.card.band;
+    {
+        let s = ed(a);
+        card_clear_state(&mut s.snip.card);
+        s.snip.card_active = false;
+        s.snip.card_pressed = None;
+    }
+    snip_pin_save(None);
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Ui);
+    }
+}
+
+/// Moves the pinned card between the top and bottom of the page area and persists the choice.
+fn card_flip_side(a: &mut App) {
+    let old = ed_ref(a).snip.card.band;
+    let Some(mut pin) = ed_ref(a).snip.card.pin.clone() else { return };
+    pin.bottom = !pin.bottom;
+    snip_pin_save(Some(&pin));
+    let (aw, (pt, pb), hh) = (a.w, card_page_span(a), card_header_h());
+    {
+        let c = &mut ed(a).snip.card;
+        c.pin = Some(pin);
+        c.pressed_id = 0;
+        crate::snipcard::card_layout(c, aw, pt, pb, hh);
+    }
+    let new_band = ed_ref(a).snip.card.band;
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Ui);
+    }
+    if !rect_is_empty(new_band) {
+        compose(a, new_band);
+        app_invalidate(a, new_band, RefreshMode::Ui);
+    }
+}
+
+/// Loads the persisted pin on first use, verifies its file still exists, rescales its picture,
+/// and lays out the band for the current `(a.w, a.h)` and status-bar state.
+/// Drops the pin and removes `snip-pinned.txt` silently if the file is gone or unreadable.
+pub(super) fn card_relayout(a: &mut App) {
+    if a.ed.is_none() {
+        return;
+    }
+    if !ed_ref(a).snip.card.loaded {
+        ed(a).snip.card.loaded = true;
+        if ed_ref(a).snip.card.pin.is_none() {
+            ed(a).snip.card.pin = snip_pin_load();
+        }
+    }
+    let Some(pin) = ed_ref(a).snip.card.pin.clone() else {
+        card_clear_state(&mut ed(a).snip.card);
+        return;
+    };
+    match snip_read(&pin.file) {
+        Ok((raw, meta)) => {
+            let (aw, (pt, pb), hh) = (a.w, card_page_span(a), card_header_h());
+            let c = &mut ed(a).snip.card;
+            c.pic = Some(raw);
+            c.no_source = meta.is_none();
+            c.meta = meta;
+            c.pressed_id = 0;
+            crate::snipcard::card_layout(c, aw, pt, pb, hh);
+        }
+        Err(_) => {
+            card_clear_state(&mut ed(a).snip.card);
+            snip_pin_save(None);
+        }
+    }
+}
+
+/// Draws the pinned card inside `compose` (below widgets, panel, menus and the status bar).
+pub(super) fn card_draw(a: &mut App, r: Rect) {
+    if a.ed.is_none() {
+        return;
+    }
+    let (needs_relayout, missing_file) = {
+        let s = ed_ref(a);
+        if !s.snip.card.loaded {
+            (true, false)
+        } else if let Some(pin) = s.snip.card.pin.as_ref().filter(|_| s.snip.card.layout_key != (0, 0, 0, 0)) {
+            let path = format!("{}/{}", snips_dir(), pin.file);
+            let missing = !std::fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file());
+            let (pt, pb) = card_page_span(a);
+            (s.snip.card.layout_key != (a.w, pt, pb, card_header_h()), missing)
+        } else {
+            (false, false)
+        }
+    };
+    if missing_file {
+        card_clear_state(&mut ed(a).snip.card);
+        snip_pin_save(None);
+        return;
+    }
+    if needs_relayout {
+        card_relayout(a);
+    }
+    let App { screen, ed, .. } = a;
+    if let Some(s) = ed.as_deref() {
+        crate::snipcard::card_paint(&s.snip.card, screen, r);
+    }
+}
+
+/// Whether `ev` falls inside the pinned card's full-width band (stops an in-progress draw or erase stroke).
+pub(super) fn card_cuts(a: &App, ev: &InEvent) -> bool {
+    let Some(s) = a.ed.as_deref() else { return false };
+    let b = s.snip.card.band;
+    s.snip.card.pin.is_some()
+        && !rect_is_empty(b)
+        && rect_contains(b, ev.x.floor() as i32, ev.y.floor() as i32)
+}
+
+/// Returns `clip` minus the pinned card's top or bottom band, keeping live fast ink off the card.
+pub(super) fn card_live_clip(a: &App, clip: Rect) -> Rect {
+    let Some(s) = a.ed.as_deref() else { return clip };
+    let Some(pin) = s.snip.card.pin.as_ref() else { return clip };
+    let b = s.snip.card.band;
+    if rect_is_empty(b) || !rect_overlaps(clip, b) {
+        return clip;
+    }
+    if pin.bottom {
+        let y1 = (clip.y + clip.h).min(b.y);
+        if y1 <= clip.y { RECT_EMPTY } else { Rect { x: clip.x, y: clip.y, w: clip.w, h: y1 - clip.y } }
+    } else {
+        let y0 = clip.y.max(b.y + b.h);
+        let y1 = clip.y + clip.h;
+        if y1 <= y0 { RECT_EMPTY } else { Rect { x: clip.x, y: y0, w: clip.w, h: y1 - y0 } }
+    }
+}
+
+/// Whether a pointer down at `ev` lands on the pinned card's band (and not on any sheet, menu,
+/// panel, link strip, Zotero bar, or widget drawn above it).
+fn card_can_take_down(a: &App, ev: &InEvent) -> bool {
+    let s = ed_ref(a);
+    if s.snip.card.pin.is_none() || rect_is_empty(s.snip.card.band) {
+        return false;
+    }
+    if sheet_open(s) || s.sp_kb.open || (s.lm.state == LmState::Naming && s.lm.kb.open) {
+        return false;
+    }
+    let (x, y) = (ev.x.floor() as i32, ev.y.floor() as i32);
+    if !rect_contains(s.snip.card.band, x, y) {
+        return false;
+    }
+    if rect_contains(s.panel, x, y) {
+        return false;
+    }
+    if (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso) && rect_contains(s.lm.strip, x, y) {
+        return false;
+    }
+    if zotero_bar_hit(a, ev.x, ev.y) != 0 {
+        return false;
+    }
+    if s.widgets.hit(ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32).is_some() {
+        return false;
+    }
+    true
+}
+
+fn card_down(a: &mut App, ev: &InEvent) -> bool {
+    if !card_can_take_down(a, ev) {
+        return false;
+    }
+    let hit = hits_find(&ed_ref(a).snip.card.hits, ev.x, ev.y).copied();
+    {
+        let s = ed(a);
+        s.owner = Owner::Snip;
+        s.snip.card_active = true;
+        if let Some(h) = hit {
+            press_begin(&mut s.snip.card_press, ev.x, ev.y, ev.t_ms);
+            s.snip.card_pressed = Some((h.r, h.id));
+            s.snip.card.pressed_id = h.id;
+        } else {
+            s.snip.card_pressed = None;
+            s.snip.card.pressed_id = 0;
+        }
+    }
+    if let Some(h) = hit {
+        compose(a, h.r);
+        app_invalidate(a, h.r, RefreshMode::Fast);
+    }
+    true
+}
+
+fn card_pointer(a: &mut App, ph: i32, ev: &InEvent) {
+    let Some((r, id)) = ed_ref(a).snip.card_pressed else {
+        if ph == 2 {
+            let s = ed(a);
+            s.snip.card_active = false;
+            s.owner = Owner::None;
+        }
+        return;
+    };
+    press_move(&mut ed(a).snip.card_press, ev.x, ev.y);
+    if ph == 1 {
+        return;
+    }
+    let p = ed_ref(a).snip.card_press;
+    let cancelled = touch_cancelled(ev);
+    let on = rect_contains(r, ev.x.floor() as i32, ev.y.floor() as i32);
+    {
+        let s = ed(a);
+        s.snip.card_active = false;
+        s.snip.card_pressed = None;
+        s.snip.card.pressed_id = 0;
+        s.owner = Owner::None;
+    }
+    if !cancelled && on && press_is_tap(&p, r) {
+        match id {
+            crate::snipcard::CH_SOURCE => {
+                compose(a, r);
+                app_invalidate(a, r, RefreshMode::Ui);
+                // Task 6: snip_go_source(a, meta)
+                app_toast(a, tr("The source of this snip is gone."), 3000);
+            }
+            crate::snipcard::CH_SIDE => card_flip_side(a),
+            crate::snipcard::CH_CLOSE => card_unpin(a),
+            _ => {}
+        }
+    } else if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, if cancelled { RefreshMode::Fast } else { RefreshMode::Ui });
+    }
 }
 
 /// Union of the Snips sheet's rect and its rename keyboard rect when open (for `close_front`).
@@ -887,13 +1210,27 @@ pub(super) fn snips_toggle(a: &mut App) {
 /// Applies the result returned by `snipsheet_pointer` or `snipsheet_back`.
 pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) {
     use crate::snipsheet::SnResult;
+    let renamed = ed(a).snip.sheet.renamed.take();
+    let deleted = std::mem::take(&mut ed(a).snip.sheet.deleted);
+    if let Some((from, to)) = renamed {
+        let pinned_side = ed_ref(a).snip.card.pin.as_ref().filter(|p| p.file == from).map(|p| p.bottom);
+        if let Some(bottom) = pinned_side {
+            card_pin_at(a, &to, bottom);
+        }
+    }
+    if !deleted.is_empty() {
+        let matches_pin = ed_ref(a).snip.card.pin.as_ref().is_some_and(|p| deleted.iter().any(|f| f == &p.file));
+        if matches_pin {
+            card_unpin(a);
+        }
+    }
     match r {
         SnResult::Pin => {
             let file = ed_ref(a).snip.sheet.picked_file.clone();
             crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
             compose(a, d);
             app_invalidate(a, d, RefreshMode::Ui);
-            card_pin_later(a, &file);
+            card_pin(a, &file);
         }
         SnResult::Source => {
             let _meta = ed_ref(a).snip.sheet.picked_meta.clone();
@@ -1594,5 +1931,282 @@ mod tests {
             snips_open(&mut a);
             assert!(ed_ref(&a).snip.sheet.open);
         });
+    }
+
+    fn card_test_app() -> App {
+        #[cfg(feature = "sim")]
+        {
+            let (mut sw, mut sh) = (0, 0);
+            crate::sim_sdl::display_set_orientation(0, &mut sw, &mut sh);
+        }
+        let mut a = test_app();
+        settings_default(&mut a.settings);
+        a.settings.status_on = false;
+        a.settings.current_tool = TOOL_BALLPOINT;
+        a.settings.draw_tool = TOOL_BALLPOINT;
+        let (w, h) = (a.w, a.h);
+        let s = ed(&mut a);
+        let i = s.entry_for(10).unwrap();
+        s.hist[i].page = Some(page_new(w, h, PAPER_BLANK));
+        s.page = Some(10);
+        render_page_full(&mut a);
+        a
+    }
+
+    fn write_test_snip(w: i32, h: i32) -> String {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, w, h), 0);
+        canvas_fill(&mut c, Rect { x: 0, y: 0, w, h }, 200);
+        canvas_fill(&mut c, Rect { x: 10, y: 10, w: (w - 20).max(1), h: (h - 20).max(1) }, 40);
+        let meta = SnipMeta {
+            v: 1,
+            created: "2026-12-14T10:00:00".into(),
+            nb: "nb-test".into(),
+            page: 10,
+            nbname: "Test Book".into(),
+            pageno: 1,
+            rect: Rect { x: 0, y: 0, w, h },
+            zoom: 1.0,
+        };
+        snip_write(&c, &meta).expect("snip_write")
+    }
+
+    #[test]
+    fn a_stroke_into_the_card_ends_before_it() {
+        let mut a = card_test_app();
+        {
+            let c = &mut ed(&mut a).snip.card;
+            c.pin = Some(SnipPin { file: "Card.png".into(), bottom: false });
+            c.band = Rect { x: 0, y: 0, w: 1000, h: 400 };
+            c.loaded = true;
+        }
+        editor_event(&mut a, &InEvent { type_: InType::PenDown, x: 500.0, y: 800.0, pressure: 0.5, t_ms: 100, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenMove, x: 500.0, y: 600.0, pressure: 0.5, t_ms: 120, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenMove, x: 500.0, y: 300.0, pressure: 0.5, t_ms: 140, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenUp, x: 500.0, y: 200.0, pressure: 0.0, t_ms: 160, ..Default::default() });
+        let s = ed_ref(&a);
+        assert_eq!(s.owner, Owner::None);
+        let page = s.open_page().expect("open page");
+        assert_eq!(page.strokes.len(), 1);
+        let last_pt = page.strokes[0].pts.last().expect("stroke points");
+        assert!(last_pt.y >= 400.0, "last stroke point y={} must stay >= 400", last_pt.y);
+    }
+
+    #[test]
+    fn a_pen_down_on_the_card_never_inks() {
+        let mut a = card_test_app();
+        {
+            let c = &mut ed(&mut a).snip.card;
+            c.pin = Some(SnipPin { file: "Card.png".into(), bottom: false });
+            c.band = Rect { x: 0, y: 0, w: 1000, h: 400 };
+            c.loaded = true;
+        }
+        editor_event(&mut a, &InEvent { type_: InType::PenDown, x: 500.0, y: 200.0, pressure: 0.5, t_ms: 100, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenMove, x: 500.0, y: 250.0, pressure: 0.5, t_ms: 120, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenUp, x: 500.0, y: 260.0, pressure: 0.0, t_ms: 140, ..Default::default() });
+        let s = ed_ref(&a);
+        assert_eq!(s.owner, Owner::None);
+        assert_eq!(s.open_page().unwrap().strokes.len(), 0);
+    }
+
+    #[test]
+    fn live_clip_leaves_out_the_band() {
+        let mut a = card_test_app();
+        let full = Rect { x: 0, y: 0, w: 1000, h: 1400 };
+        {
+            let c = &mut ed(&mut a).snip.card;
+            c.pin = Some(SnipPin { file: "Card.png".into(), bottom: false });
+            c.band = Rect { x: 0, y: 0, w: 1000, h: 400 };
+            c.loaded = true;
+        }
+        assert_eq!(card_live_clip(&a, full), Rect { x: 0, y: 400, w: 1000, h: 1000 });
+        {
+            let c = &mut ed(&mut a).snip.card;
+            c.pin = Some(SnipPin { file: "Card.png".into(), bottom: true });
+            c.band = Rect { x: 0, y: 1000, w: 1000, h: 400 };
+        }
+        assert_eq!(card_live_clip(&a, full), Rect { x: 0, y: 0, w: 1000, h: 1000 });
+    }
+
+    #[test]
+    fn a_pin_whose_file_is_gone_is_forgotten() {
+        with_temp_root("card-gone", |root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(240, 160);
+            card_pin(&mut a, &file);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            assert!(root.join(SNIP_PIN_FILE).exists());
+
+            std::fs::remove_file(root.join(SNIPS_DIR).join(&file)).unwrap();
+            card_relayout(&mut a);
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert!(rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(!root.join(SNIP_PIN_FILE).exists());
+            assert!(!a.toast_visible);
+
+            // Also dropped silently on the next card_draw if removed while loaded (e.g. from Files).
+            let file2 = write_test_snip(240, 160);
+            card_pin(&mut a, &file2);
+            assert!(ed_ref(&a).snip.card.pin.is_some());
+            std::fs::remove_file(root.join(SNIPS_DIR).join(&file2)).unwrap();
+            let full = Rect { x: 0, y: 0, w: a.w, h: a.h };
+            card_draw(&mut a, full);
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert!(rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(!root.join(SNIP_PIN_FILE).exists());
+            assert!(!a.toast_visible);
+        });
+    }
+
+    #[test]
+    fn a_turn_lays_the_card_out_again() {
+        with_temp_root("card-turn", |_root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(600, 300);
+            card_pin(&mut a, &file);
+            assert_eq!(ed_ref(&a).snip.card.band.w, 1000);
+
+            std::mem::swap(&mut a.w, &mut a.h);
+            card_relayout(&mut a);
+            assert_eq!(ed_ref(&a).snip.card.band.w, a.w);
+        });
+    }
+
+    #[test]
+    fn card_buttons_probes_and_pinch_swallow() {
+        with_temp_root("card-btns", |root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(400, 200);
+            card_pin(&mut a, &file);
+
+            let mut out = String::new();
+            assert_eq!(snip_probe(&mut a, "pinned", &mut out, 128), 0);
+            assert_eq!(out, file);
+            assert_eq!(snip_probe(&mut a, "card_side", &mut out, 64), 0);
+            assert_eq!(out, "top");
+            assert_eq!(snip_probe(&mut a, "card", &mut out, 128), 0);
+            let b = ed_ref(&a).snip.card.band;
+            assert_eq!(out, format!("{} {} {} {}", b.x, b.y, b.w, b.h));
+
+            // Tap Side -> moves card to bottom and updates snip-pinned.txt.
+            let (sx, sy) = snip_point(ed_ref(&a), "card.side").expect("card.side");
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: sx, y: sy, t_ms: 200, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: sx, y: sy, t_ms: 240, ..Default::default() });
+            assert_eq!(ed_ref(&a).snip.card.pin.as_ref().unwrap().bottom, true);
+            assert_eq!(ed_ref(&a).snip.card.band.y + ed_ref(&a).snip.card.band.h, a.h);
+            assert_eq!(snip_probe(&mut a, "card_side", &mut out, 64), 0);
+            assert_eq!(out, "bottom");
+            assert_eq!(snip_pin_load(), Some(SnipPin { file: file.clone(), bottom: true }));
+
+            // A finger down on the card body swallows a subsequent pinch; a finger down on the page still pinches.
+            let cb = ed_ref(&a).snip.card.band;
+            let body_y = (cb.y + cb.h - 20) as f32;
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: 200.0, y: body_y, t_ms: 300, ..Default::default() });
+            assert_eq!(ed_ref(&a).owner, Owner::Snip);
+            editor_event(&mut a, &InEvent { type_: InType::PinchBegin, x: 200.0, y: body_y, x2: 300.0, y2: body_y, t_ms: 310, ..Default::default() });
+            assert!(!ed_ref(&a).pinching, "pinch starting in card band must be swallowed");
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: 200.0, y: body_y, t_ms: 320, ..Default::default() });
+            assert_eq!(ed_ref(&a).owner, Owner::None);
+
+            // Finger down on the page (above the bottom card) allows pinch to start.
+            a.settings.pinch_zoom = true;
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: 200.0, y: 200.0, t_ms: 400, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::PinchBegin, x: 200.0, y: 200.0, x2: 400.0, y2: 200.0, t_ms: 410, ..Default::default() });
+            assert!(ed_ref(&a).pinching, "pinch starting on the page must still work");
+            editor_event(&mut a, &InEvent { type_: InType::PinchEnd, x: 200.0, y: 200.0, x2: 400.0, y2: 200.0, t_ms: 420, ..Default::default() });
+            assert!(!ed_ref(&a).pinching);
+
+            // Tap Source -> placeholder toast until Task 6.
+            let (gx, gy) = snip_point(ed_ref(&a), "card.source").expect("card.source");
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: gx, y: gy, t_ms: 500, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: gx, y: gy, t_ms: 540, ..Default::default() });
+            assert_eq!(a.toast.as_str(), tr("The source of this snip is gone."));
+
+            // Tap Close -> unpins and removes snip-pinned.txt.
+            let (cx, cy) = snip_point(ed_ref(&a), "card.close").expect("card.close");
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: cx, y: cy, t_ms: 600, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: cx, y: cy, t_ms: 640, ..Default::default() });
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert!(rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(!root.join(SNIP_PIN_FILE).exists());
+            assert_eq!(snip_probe(&mut a, "pinned", &mut out, 128), 0);
+            assert_eq!(out, "");
+            assert_eq!(snip_probe(&mut a, "card", &mut out, 128), 0);
+            assert_eq!(out, "");
+        });
+    }
+
+    #[test]
+    fn tray_rename_and_delete_keep_pin_consistent() {
+        with_temp_root("card-tray-sync", |root| {
+            let mut a = card_test_app();
+            let file = write_test_snip(300, 180);
+            card_pin_at(&mut a, &file, true);
+            assert_eq!(ed_ref(&a).snip.card.pin, Some(SnipPin { file: file.clone(), bottom: true }));
+
+            let tap = |a: &mut App, x: f32, y: f32| {
+                editor_event(a, &InEvent { type_: InType::TouchDown, x, y, t_ms: 100, ..Default::default() });
+                editor_event(a, &InEvent { type_: InType::TouchUp, x, y, t_ms: 140, ..Default::default() });
+            };
+
+            // Open Snips tray, enter Edit, select tile 0, tap Rename, type "Renamed", tap Done.
+            snips_open(&mut a);
+            let (ex, ey) = editor_panel_point(&mut a, "snips.edit").expect("snips.edit");
+            tap(&mut a, ex, ey);
+            let (tx, ty) = editor_panel_point(&mut a, "snips.tile.0").expect("snips.tile.0");
+            tap(&mut a, tx, ty);
+            let (rx, ry) = editor_panel_point(&mut a, "snips.rename").expect("snips.rename");
+            tap(&mut a, rx, ry);
+            assert!(ed_ref(&a).snip.sheet.kb.open);
+            ed(&mut a).snip.sheet.kb.text.set("Renamed");
+            let (dx, dy) = editor_panel_point(&mut a, "snips.kb.done").expect("snips.kb.done");
+            tap(&mut a, dx, dy);
+
+            // Pinned card now points at "Renamed.png" and kept bottom == true.
+            assert_eq!(ed_ref(&a).snip.card.pin, Some(SnipPin { file: "Renamed.png".into(), bottom: true }));
+            assert_eq!(snip_pin_load(), Some(SnipPin { file: "Renamed.png".into(), bottom: true }));
+
+            // Delete the renamed (still selected) tile -> unpins the card and removes snip-pinned.txt.
+            let (dlx, dly) = editor_panel_point(&mut a, "snips.delete").expect("snips.delete");
+            tap(&mut a, dlx, dly);
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert!(rect_is_empty(ed_ref(&a).snip.card.band));
+            assert!(!root.join(SNIP_PIN_FILE).exists());
+        });
+    }
+
+    #[test]
+    fn erase_into_the_card_ends_before_it() {
+        let mut a = card_test_app();
+        // Add a stroke at y = 200 (under the card) and one at y = 700 (below the card).
+        {
+            let s = ed(&mut a);
+            let mut prm = ToolParams::default();
+            tool_params_default(TOOL_BALLPOINT, &mut prm);
+            for (seed, y) in [(101u32, 200.0f32), (102u32, 700.0f32)] {
+                let mut st = stroke_new(TOOL_BALLPOINT, &prm, seed);
+                for x in [450.0f32, 500.0, 550.0] {
+                    stroke_append(&mut st, &PenSample { x, y, pressure: 0.6, t_ms: 10, ..Default::default() }, 300.0);
+                }
+                page_add(s.open_page_mut().unwrap(), st);
+            }
+            render_page_full(&mut a);
+            let c = &mut ed(&mut a).snip.card;
+            c.pin = Some(SnipPin { file: "Card.png".into(), bottom: false });
+            c.band = Rect { x: 0, y: 0, w: 1000, h: 400 };
+            c.loaded = true;
+        }
+        a.settings.current_tool = TOOL_ERASER;
+        a.settings.eraser_mode = 0; // whole-stroke eraser (Owner::Erase)
+        editor_event(&mut a, &InEvent { type_: InType::PenDown, x: 500.0, y: 800.0, pressure: 0.5, t_ms: 100, ..Default::default() });
+        assert_eq!(ed_ref(&a).owner, Owner::Erase);
+        editor_event(&mut a, &InEvent { type_: InType::PenMove, x: 500.0, y: 700.0, pressure: 0.5, t_ms: 110, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenMove, x: 500.0, y: 200.0, pressure: 0.5, t_ms: 120, ..Default::default() });
+        editor_event(&mut a, &InEvent { type_: InType::PenUp, x: 500.0, y: 180.0, pressure: 0.0, t_ms: 130, ..Default::default() });
+        assert_eq!(ed_ref(&a).owner, Owner::None);
+        // The stroke at y=700 was erased, while the stroke under the card at y=200 was NOT touched.
+        let strokes = &ed_ref(&a).open_page().unwrap().strokes;
+        assert_eq!(strokes.len(), 1);
+        assert!((strokes[0].pts[0].y - 200.0).abs() < 1.0);
     }
 }

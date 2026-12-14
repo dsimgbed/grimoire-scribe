@@ -4297,6 +4297,7 @@ pub fn editor_fit_changed(a: &mut App, in_editor: bool) {
         return;
     }
     if in_editor && a.scr == ScreenId::Editor && ed_ref(a).open {
+        snip::card_relayout(a); // fork: Snip
         if a.w > a.h {
             view_reset(a);
             compose_all(a, RefreshMode::Full);
@@ -6213,6 +6214,7 @@ fn compose(a: &mut App, r: Rect) {
     sel_draw_halo(a, r);
     draw_area_wait(a, r);
     draw_card_border(a, r);
+    snip::card_draw(a, r); // fork: Snip
     draw_widgets(a, r);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
         // Only the part of the panel inside r: the page was blitted there alone, and the rest of the panel (and
@@ -7761,6 +7763,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     arrive_readonly(a);
     first_open_tip(a);
     ask::ask_on_open(a); // fork: Ask
+    snip::card_relayout(a); // fork: Snip
     nav_jumped(a);
 }
 
@@ -9274,6 +9277,7 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
     out.clip = rect_intersect(page_on_screen(a), Rect { x: 0, y: status_reserved(a), w: a.w, h: a.h - status_reserved(a) ,
         },
     );
+    out.clip = snip::card_live_clip(a, out.clip); // fork: Snip
     out.exclude = s.panel;
 }
 
@@ -15779,6 +15783,7 @@ pub fn editor_enter(a: &mut App) {
     // (the quick sizes card was placed for the screen it was opened on: a turn or a wake closes it, silently, in
     // this redraw)
     ed(a).qs = QuickSize::default();
+    snip::card_relayout(a); // fork: Snip
     compose(a, Rect { x: 0, y: 0, w: a.w, h: a.h ,
         },
     );
@@ -17245,12 +17250,14 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::PenDrag => {}
         Owner::Draw => {
             if ph == 1 {
+                if snip::card_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
                 draw_sample(a, ev);
             } else {
                 draw_end(a);
             }
         }
         Owner::Erase => {
+            if snip::card_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
             erase_segment(a, ev.x, ev.y, ev.pressure);
             if ph == 2 {
                 erase_end(a);

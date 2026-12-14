@@ -77,6 +77,10 @@ pub struct SnipSheet {
     pub picked_file: String,
     /// Source metadata handed back on `SnResult::Source` (or `Pin`).
     pub picked_meta: Option<SnipMeta>,
+    /// Last successful rename `(old_file, new_file)` for `editor/snip.rs` to keep a pinned card in sync.
+    pub renamed: Option<(String, String)>,
+    /// Files moved to trash in the last delete for `editor/snip.rs` to unpin if pinned.
+    pub deleted: Vec<String>,
 
     previews: Vec<Preview>,
     /// Cached `Option<SnipMeta>` per entry (`None` = not read yet).
@@ -512,6 +516,7 @@ fn rename_done(s: &mut SnipSheet, a: &mut App, dirty: &mut Rect) -> SnResult {
     match snip_rename(&from, &typed) {
         Ok(Some(to)) => {
             reload(s, Some((&from, &to)));
+            s.renamed = Some((from, to.clone()));
             s.chosen = vec![to];
             rename_close(s, a, dirty)
         }
@@ -535,9 +540,13 @@ fn delete_chosen(s: &mut SnipSheet, a: &mut App, dirty: &mut Rect) -> SnResult {
     let files = std::mem::take(&mut s.chosen);
     let mut moved = 0;
     let mut failed = false;
+    s.deleted.clear();
     for f in &files {
         match snip_trash(f) {
-            Ok(_) => moved += 1,
+            Ok(_) => {
+                moved += 1;
+                s.deleted.push(f.clone());
+            }
             Err(e) => {
                 failed = true;
                 qlog!("snips: one was not moved to the trash (%s)", &format!("{e:?}"));
