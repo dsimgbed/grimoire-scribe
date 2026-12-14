@@ -102,6 +102,8 @@ pub mod lasso_live; // the lasso's live selection preview (the pure part)
 pub mod clipboard; // root/clipboard.qpg
 pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, issue #403)
 pub mod snip; // fork: Snip
+pub mod snipsheet; // fork: Snip
+pub mod snipcard; // fork: Snip
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;

@@ -1,0 +1,1014 @@
+//! Snip mode and page-only capture (fork: Snip).
+//!
+//! Snip mode lets the writer drag a rectangle over the open page (with pen or finger) and save
+//! that region as a grayscale PNG with embedded source metadata (`snip.rs`). Capture draws the
+//! page alone — never cropping `a.screen` — so the panel, status bar, link outlines, badges and
+//! snip outline stay out of the picture. PNG encoding and atomic writing run in `snip_tick` once
+//! no contact is down, keeping the pen's path free of blocking work.
+
+use super::*;
+
+/// Minimum box width and height in millimetres; a smaller drag is treated as a tap and ignored.
+pub(crate) const SNIP_MIN_MM: f32 = 3.0;
+/// Show the "Saving snip…" toast only when the captured box exceeds one million pixels.
+const SNIP_SAVING_TOAST_PX: i64 = 1_000_000;
+
+/// Bar button hit ids for the Save / Pin / Cancel bar shown under (or above) a dragged box.
+const B_SAVE: i32 = 1;
+const B_PIN: i32 = 2;
+const B_CANCEL: i32 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SnipMode {
+    #[default]
+    Off,
+    Armed,
+    Dragging,
+    Boxed,
+    Saving,
+}
+
+#[derive(Default)]
+pub(crate) struct SnipState {
+    pub mode: SnipMode,
+    /// Page id the mode began on.
+    pub page: u32,
+    /// Current snip box in screen pixels.
+    pub box_: Rect,
+    /// Drag start corner in screen pixels.
+    pub drag0: (f32, f32),
+    /// Save / Pin / Cancel bar rect in screen pixels.
+    pub bar: Rect,
+    /// Hit rects for the bar buttons (`B_SAVE`, `B_PIN`, `B_CANCEL`).
+    pub hits: HitList,
+    /// Pin chosen: pin the snip card once saved (Task 5).
+    pub pin_after: bool,
+    /// Captured canvas and metadata waiting for `snip_tick` to encode and write.
+    pub pending: Option<(Canvas, SnipMeta)>,
+    /// File name last saved (e.g. `"Snip 1.png"`).
+    pub last: String,
+    /// The Snips tray and viewer sheet (Task 4).
+    pub sheet: crate::snipsheet::SnipSheet,
+    /// The pinned snip card (Task 5).
+    #[allow(dead_code)]
+    pub card: crate::snipcard::SnipCard,
+    /// Screen size `(a.w, a.h)` when Snip mode began, used to drop the mode on a turn.
+    screen: (i32, i32),
+    /// Screen rect of the pending capture (promoted to `last_box` on successful write).
+    pending_box: Rect,
+    /// Screen rect of the last successfully saved capture (for `editor.snip.last_matches_page`).
+    last_box: Rect,
+    /// Bar button currently held down: `(rect, hit_id)`.
+    pressed: Option<(Rect, i32)>,
+    /// Press tracker for a bar button tap.
+    press: Press,
+}
+
+impl SnipState {
+    /// Whether the Snips sheet (tray or viewer) is open over the page.
+    pub fn sheet_up(&self) -> bool {
+        self.sheet.open
+    }
+
+    /// Whether Snip takes the pen (never ink): Snip mode active or the Snips sheet open.
+    pub fn takes_pen(&self) -> bool {
+        self.sheet.open || self.mode != SnipMode::Off
+    }
+}
+
+/// Screen bounds the page occupies (inside the screen and below any reserved status strip).
+fn page_bounds(a: &App) -> Rect {
+    let top = status_reserved(a);
+    rect_intersect(page_on_screen(a), Rect { x: 0, y: top, w: a.w, h: a.h - top })
+}
+
+/// Drag corners `p0`..`p1` (screen px) ordered and held to the page on screen.
+fn drag_box(a: &App, p0: (f32, f32), p1: (f32, f32)) -> Rect {
+    let x0 = p0.0.min(p1.0).round() as i32;
+    let y0 = p0.1.min(p1.1).round() as i32;
+    let x1 = p0.0.max(p1.0).round() as i32;
+    let y1 = p0.1.max(p1.1).round() as i32;
+    rect_intersect(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, page_bounds(a))
+}
+
+/// Margin in screen px around a box's edges for its dashes and white halo.
+fn box_pad(dpi: f32) -> i32 {
+    mm_to_px(2.0, dpi).round() as i32
+}
+
+/// Dirty screen rect covering an old and a new box outline.
+fn box_dirty(a: &App, was: Rect, now: Rect) -> Rect {
+    let pad = box_pad(a.dpi);
+    let r0 = if rect_is_empty(was) { RECT_EMPTY } else { rect_inflate(was, pad) };
+    let r1 = if rect_is_empty(now) { RECT_EMPTY } else { rect_inflate(now, pad) };
+    rect_union(r0, r1)
+}
+
+/// Dirty screen rect covering the current box outline and bar.
+fn overlay_rect(a: &App) -> Rect {
+    let s = ed_ref(a);
+    let bx = if rect_is_empty(s.snip.box_) { RECT_EMPTY } else { rect_inflate(s.snip.box_, box_pad(a.dpi)) };
+    rect_union(bx, s.snip.bar)
+}
+
+/// Clears Snip mode fields silently without composing. Returns the rect that had been drawn, if stale.
+fn snip_stale_drop(a: &mut App) -> Option<Rect> {
+    let (aw, ah) = (a.w, a.h);
+    let s = ed_ref(a);
+    if matches!(s.snip.mode, SnipMode::Off | SnipMode::Saving) {
+        return None;
+    }
+    let page_gone = !s.open || s.open_pid() != s.snip.page;
+    let turned = s.snip.screen != (aw, ah);
+    if !sheet_open(s) && !page_gone && !turned {
+        return None;
+    }
+    let dirty = overlay_rect(a);
+    let s = ed(a);
+    if s.owner == Owner::Snip {
+        s.owner = Owner::None;
+    }
+    s.snip.mode = SnipMode::Off;
+    s.snip.page = 0;
+    s.snip.screen = (0, 0);
+    s.snip.box_ = RECT_EMPTY;
+    s.snip.bar = RECT_EMPTY;
+    hits_clear(&mut s.snip.hits);
+    s.snip.pin_after = false;
+    s.snip.pressed = None;
+    Some(dirty)
+}
+
+/// Drops Snip mode when stale and wipes any outline/bar pixels that were on screen.
+fn snip_stale_clear(a: &mut App) -> bool {
+    let Some(dirty) = snip_stale_drop(a) else { return false };
+    if !rect_is_empty(dirty) {
+        compose(a, dirty);
+        app_invalidate(a, dirty, RefreshMode::Ui);
+    }
+    true
+}
+
+/// Enters Snip mode on the open page (clearing any selection or front sheet).
+/// Refuses with a toast only when no page is open; read-only pages can be snipped.
+pub(super) fn snip_mode_enter(a: &mut App) {
+    let pid = {
+        let s = ed_ref(a);
+        if s.open { s.open_pid() } else { 0 }
+    };
+    if pid == 0 {
+        // TRANSLATORS: a toast (one line): the Snip action was triggered while no page is open.
+        app_toast(a, tr("No page open."), 3000);
+        return;
+    }
+    if ed_ref(a).snip.mode == SnipMode::Saving {
+        return;
+    }
+    let old = overlay_rect(a);
+    sel_off(a);
+    close_front(a, true);
+    let (aw, ah) = (a.w, a.h);
+    let s = ed(a);
+    if s.owner == Owner::Snip {
+        s.owner = Owner::None;
+    }
+    s.snip.mode = SnipMode::Armed;
+    s.snip.page = pid;
+    s.snip.screen = (aw, ah);
+    s.snip.box_ = RECT_EMPTY;
+    s.snip.bar = RECT_EMPTY;
+    hits_clear(&mut s.snip.hits);
+    s.snip.pin_after = false;
+    s.snip.pending = None;
+    s.snip.pressed = None;
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Ui);
+    }
+}
+
+/// Leaves Snip mode and refreshes the box and bar's rect with `RefreshMode::Ui`.
+pub(super) fn snip_mode_leave(a: &mut App) {
+    if ed_ref(a).snip.mode == SnipMode::Off {
+        return;
+    }
+    let dirty = overlay_rect(a);
+    let s = ed(a);
+    if s.owner == Owner::Snip {
+        s.owner = Owner::None;
+    }
+    s.snip.mode = SnipMode::Off;
+    s.snip.page = 0;
+    s.snip.screen = (0, 0);
+    s.snip.box_ = RECT_EMPTY;
+    s.snip.bar = RECT_EMPTY;
+    hits_clear(&mut s.snip.hits);
+    s.snip.pin_after = false;
+    s.snip.pending = None;
+    s.snip.pressed = None;
+    if !rect_is_empty(dirty) {
+        compose(a, dirty);
+        app_invalidate(a, dirty, RefreshMode::Ui);
+    }
+}
+
+/// Captures `sr` (screen px) of the page alone — never reading `a.screen`'s pixels.
+/// At 1:1 identity view this copies straight from `page_canvas`; otherwise it runs `blit_view`
+/// into a screen-sized scratch canvas swapped temporarily with `a.screen`.
+pub(super) fn snip_capture(a: &mut App, sr: Rect) -> Option<Canvas> {
+    let sr = rect_intersect(sr, Rect { x: 0, y: 0, w: a.w, h: a.h });
+    if rect_is_empty(sr) || ed_ref(a).page_canvas.px.is_empty() {
+        return None;
+    }
+    let mut out = Canvas::default();
+    if canvas_init(&mut out, sr.w, sr.h) != 0 {
+        return None;
+    }
+    if view_identity(a) {
+        canvas_blit(&mut out, &ed_ref(a).page_canvas, sr, 0, 0);
+        return Some(out);
+    }
+    let mut scratch = Canvas::default();
+    if canvas_init(&mut scratch, a.w, a.h) != 0 {
+        return None;
+    }
+    std::mem::swap(&mut a.screen, &mut scratch);
+    blit_view(a, sr);
+    std::mem::swap(&mut a.screen, &mut scratch);
+    canvas_blit(&mut out, &scratch, sr, 0, 0);
+    Some(out)
+}
+
+/// Read-only page capture matching `snip_capture` for `editor.snip.last_matches_page`, which
+/// runs inside `editor_probe(&App, ...)`.
+fn snip_capture_ro(a: &App, sr: Rect) -> Option<Canvas> {
+    let sr = rect_intersect(sr, Rect { x: 0, y: 0, w: a.w, h: a.h });
+    let s = a.ed.as_deref()?;
+    if rect_is_empty(sr) || s.page_canvas.px.is_empty() {
+        return None;
+    }
+    let mut out = Canvas::default();
+    if canvas_init(&mut out, sr.w, sr.h) != 0 {
+        return None;
+    }
+    if view_identity(a) {
+        canvas_blit(&mut out, &s.page_canvas, sr, 0, 0);
+        return Some(out);
+    }
+    let mut scratch = Canvas::default();
+    if canvas_init(&mut scratch, a.w, a.h) != 0 {
+        return None;
+    }
+    let top = status_reserved(a);
+    let r = rect_intersect(sr, Rect { x: 0, y: top, w: a.w, h: a.h - top });
+    let rules = if !rect_is_empty(r) && !s.fast_blit && (RULES_MIN_ZOOM..1.0).contains(&s.zoom) {
+        s.open_page().map(|p| p.paper).filter(|&k| {
+            paper_view_draws(k)
+                && s.canvas_page == s.open_page_ref()
+                && s.page_canvas.w == s.pgw
+                && s.page_canvas.h == s.pgh
+                && s.paper.px.is_some()
+                && s.paper.w == s.pgw
+                && s.paper.h == s.pgh
+                && s.paper_k == k
+                && !s.paper_stale
+        })
+    } else {
+        None
+    };
+    let solid = ink_black_or_none() && !s.fast_blit && !rect_is_empty(r) && !view_copies(s.zoom, s.ox, s.oy);
+    if s.fast_blit {
+        blit_canvas_fast(&mut scratch, &s.page_canvas, s.zoom, s.ox, s.oy, r);
+    } else if let (Some(k), Some(paper)) = (rules, s.paper.px.as_deref()) {
+        blit_canvas_ruled(&mut scratch, &s.page_canvas, paper, s.paper.stride, k, a.dpi, s.zoom, s.ox, s.oy, r, solid);
+    } else {
+        blit_canvas(&mut scratch, &s.page_canvas, s.zoom, s.ox, s.oy, r);
+        if solid {
+            let pc = &s.page_canvas;
+            let paper = s.paper.px.as_deref().filter(|_| s.paper.w == pc.w && s.paper.h == pc.h).map(|p| (&p[..], s.paper.stride));
+            blit_solid_edges(&mut scratch, pc, paper, s.zoom, s.ox, s.oy, r);
+        }
+    }
+    canvas_blit(&mut out, &scratch, sr, 0, 0);
+    Some(out)
+}
+
+/// Lays out the Save / Pin / Cancel bar under `box_` (or above it when there is no room below),
+/// avoiding the side panel horizontally just as Select mode's bar does.
+fn layout_bar(a: &mut App) {
+    let (aw, ah) = (a.w, a.h);
+    let top = status_reserved(a);
+    let s = ed(a);
+    let bx = s.snip.box_;
+    let bh = ui_px(100.0);
+    let m = ui_px(15.0);
+    let h = bh + 2 * m;
+    let below = bx.y + bx.h + ui_px(30.0);
+    let y = if below + h <= ah - ui_px(20.0) {
+        below
+    } else {
+        (bx.y - ui_px(30.0) - h).max(top + ui_px(10.0))
+    };
+    let (mut lo, mut hi) = (ui_px(10.0), aw - ui_px(10.0));
+    let pn = s.panel;
+    if !rect_is_empty(pn) && pn.y < y + h && pn.y + pn.h > y {
+        if pn.x > aw / 2 {
+            hi = hi.min(pn.x - ui_px(10.0));
+        } else if pn.x + pn.w < aw / 2 {
+            lo = lo.max(pn.x + pn.w + ui_px(10.0));
+        }
+    }
+    let bw = ((hi - lo - 4 * m) / 3).min(ui_px(240.0)).max(ui_px(160.0));
+    let w = 3 * bw + 4 * m;
+    let want = bx.x + bx.w / 2 - w / 2;
+    let x = clampi(want, lo, (hi - w).max(lo));
+    s.snip.bar = Rect { x, y, w, h };
+    hits_clear(&mut s.snip.hits);
+    let mut at = x + m;
+    for id in [B_SAVE, B_PIN, B_CANCEL] {
+        hits_add(&mut s.snip.hits, Rect { x: at, y: y + m, w: bw, h: bh }, id, 0);
+        at += bw + m;
+    }
+}
+
+fn bar_label(id: i32) -> &'static str {
+    match id {
+        // TRANSLATORS: Snip mode's bar under the dragged box (a button, about 240 px at 44 px): saves the snip to grimoire/snips.
+        B_SAVE => c_("snip", "Save"),
+        // TRANSLATORS: Snip mode's bar under the dragged box (a button, about 240 px at 44 px): saves the snip and pins it as a card over the page.
+        B_PIN => c_("snip", "Pin"),
+        // TRANSLATORS: Snip mode's bar under the dragged box (a button, about 240 px at 44 px): discards the box and leaves Snip mode.
+        B_CANCEL => c_("snip", "Cancel"),
+        _ => "",
+    }
+}
+
+/// Captures the boxed region of the page into `pending`, composes away the outline and bar,
+/// and transitions to `SnipMode::Saving` so `snip_tick` encodes and writes the PNG off-contact.
+fn snip_commit(a: &mut App, pin: bool) {
+    let sr = ed_ref(a).snip.box_;
+    let dirty = overlay_rect(a);
+    let meta = {
+        let s = ed_ref(a);
+        let (mut px0, mut py0, mut px1, mut py1) = (0.0, 0.0, 0.0, 0.0);
+        to_page(s, sr.x as f32, sr.y as f32, &mut px0, &mut py0);
+        to_page(s, (sr.x + sr.w) as f32, (sr.y + sr.h) as f32, &mut px1, &mut py1);
+        let x0 = px0.min(px1).clamp(0.0, s.pgw as f32).round() as i32;
+        let y0 = py0.min(py1).clamp(0.0, s.pgh as f32).round() as i32;
+        let x1 = px0.max(px1).clamp(0.0, s.pgw as f32).round() as i32;
+        let y1 = py0.max(py1).clamp(0.0, s.pgh as f32).round() as i32;
+        let tm = local_tm(wall_time());
+        let created = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        );
+        SnipMeta {
+            v: 1,
+            created,
+            nb: s.nb.id.as_str().to_string(),
+            page: s.open_pid(),
+            nbname: s.nb.name.as_str().to_string(),
+            pageno: s.index + 1,
+            rect: Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) },
+            zoom: s.zoom,
+        }
+    };
+    let Some(canvas) = snip_capture(a, sr) else {
+        snip_mode_leave(a);
+        app_toast(a, &snip_err_text(SnipErr::Write), 4000);
+        return;
+    };
+    {
+        let s = ed(a);
+        s.snip.mode = SnipMode::Saving;
+        s.snip.box_ = RECT_EMPTY;
+        s.snip.bar = RECT_EMPTY;
+        hits_clear(&mut s.snip.hits);
+        s.snip.pressed = None;
+        s.snip.pin_after = pin;
+        s.snip.pending = Some((canvas, meta));
+        s.snip.pending_box = sr;
+    }
+    if !rect_is_empty(dirty) {
+        compose(a, dirty);
+        app_invalidate(a, dirty, RefreshMode::Ui);
+    }
+    if (sr.w as i64) * (sr.h as i64) > SNIP_SAVING_TOAST_PX {
+        // TRANSLATORS: a toast (one line): a large captured snip (over 1,000,000 px) is being encoded as a PNG file.
+        app_toast(a, tr("Saving snip…"), 3000);
+    }
+}
+
+/// Handles a contact down in Snip mode. Returns true when Snip took the contact.
+pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
+    if snip_stale_clear(a) {
+        return false;
+    }
+    let mode = ed_ref(a).snip.mode;
+    if matches!(mode, SnipMode::Off | SnipMode::Saving) {
+        return false;
+    }
+    let (x, y) = (ev.x as i32, ev.y as i32);
+    if mode == SnipMode::Boxed {
+        let hit = hits_find(&ed_ref(a).snip.hits, ev.x, ev.y).copied();
+        if let Some(h) = hit {
+            let s = ed(a);
+            s.owner = Owner::Snip;
+            press_begin(&mut s.snip.press, ev.x, ev.y, ev.t_ms);
+            s.snip.pressed = Some((h.r, h.id));
+            compose(a, h.r);
+            app_invalidate(a, h.r, RefreshMode::Fast);
+            return true;
+        }
+        if rect_contains(ed_ref(a).snip.bar, x, y) {
+            ed(a).owner = Owner::Snip;
+            return true;
+        }
+    }
+    // The panel's own taps still work while Snip mode is active.
+    if rect_contains(ed_ref(a).panel, x, y) {
+        return false;
+    }
+    let old = overlay_rect(a);
+    let next = drag_box(a, (ev.x, ev.y), (ev.x, ev.y));
+    {
+        let s = ed(a);
+        s.owner = Owner::Snip;
+        s.snip.mode = SnipMode::Dragging;
+        s.snip.drag0 = (ev.x, ev.y);
+        s.snip.box_ = next;
+        s.snip.bar = RECT_EMPTY;
+        hits_clear(&mut s.snip.hits);
+        s.snip.pressed = None;
+    }
+    if !rect_is_empty(old) {
+        compose(a, old);
+        app_invalidate(a, old, RefreshMode::Fast);
+    }
+    true
+}
+
+fn snip_button_pointer(a: &mut App, ph: i32, ev: &InEvent) {
+    let Some((r, id)) = ed_ref(a).snip.pressed else { return };
+    press_move(&mut ed(a).snip.press, ev.x, ev.y);
+    if ph == 1 {
+        return;
+    }
+    let p = ed_ref(a).snip.press;
+    let cancelled = touch_cancelled(ev);
+    let on = rect_contains(r, ev.x as i32, ev.y as i32);
+    {
+        let s = ed(a);
+        s.snip.pressed = None;
+        s.owner = Owner::None;
+    }
+    if !cancelled && on && press_is_tap(&p, r) {
+        match id {
+            B_SAVE => snip_commit(a, false),
+            B_PIN => snip_commit(a, true),
+            B_CANCEL => snip_mode_leave(a),
+            _ => {}
+        }
+    } else if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, if cancelled { RefreshMode::Fast } else { RefreshMode::Ui });
+    }
+}
+
+/// Handles move (`ph == 1`) and lift/cancel (`ph == 2`) for `Owner::Snip`.
+pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
+    if ed_ref(a).snip.pressed.is_some() {
+        snip_button_pointer(a, ph, ev);
+        return;
+    }
+    if ed_ref(a).snip.mode != SnipMode::Dragging {
+        if ph == 2 {
+            ed(a).owner = Owner::None;
+        }
+        return;
+    }
+    let (was, drag0) = {
+        let s = ed_ref(a);
+        (s.snip.box_, s.snip.drag0)
+    };
+    let now_box = drag_box(a, drag0, (ev.x, ev.y));
+    if ph != 2 {
+        ed(a).snip.box_ = now_box;
+        let dirty = box_dirty(a, was, now_box);
+        if !rect_is_empty(dirty) {
+            compose(a, dirty);
+            app_invalidate(a, dirty, RefreshMode::Fast);
+        }
+        return;
+    }
+    ed(a).owner = Owner::None;
+    let min = mm_to_px(SNIP_MIN_MM, a.dpi);
+    if touch_cancelled(ev) || (now_box.w as f32) < min || (now_box.h as f32) < min {
+        let dirty = box_dirty(a, was, now_box);
+        let s = ed(a);
+        s.snip.mode = SnipMode::Armed;
+        s.snip.box_ = RECT_EMPTY;
+        s.snip.bar = RECT_EMPTY;
+        hits_clear(&mut s.snip.hits);
+        if !rect_is_empty(dirty) {
+            compose(a, dirty);
+            app_invalidate(a, dirty, RefreshMode::Ui);
+        }
+        return;
+    }
+    ed(a).snip.mode = SnipMode::Boxed;
+    ed(a).snip.box_ = now_box;
+    layout_bar(a);
+    let dirty = rect_union(box_dirty(a, was, now_box), ed_ref(a).snip.bar);
+    compose(a, dirty);
+    app_invalidate(a, dirty, RefreshMode::Ui);
+}
+
+/// Cancels an active Snip contact (`Owner::Snip`).
+pub(super) fn snip_cancel(a: &mut App) {
+    let cancel = InEvent { type_: InType::TouchUp, x: -10000.0, y: -10000.0, value: TOUCH_F_CANCEL, ..Default::default() };
+    snip_pointer(a, 2, &cancel);
+}
+
+/// Draws the dashed snip outline and (in `Boxed`) the Save / Pin / Cancel bar inside `compose`.
+pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
+    if snip_stale_drop(a).is_some() {
+        return;
+    }
+    let mode = ed_ref(a).snip.mode;
+    if !matches!(mode, SnipMode::Dragging | SnipMode::Boxed) {
+        return;
+    }
+    if mode == SnipMode::Boxed && rect_is_empty(ed_ref(a).snip.bar) {
+        layout_bar(a);
+    }
+    let dpi = a.dpi;
+    let (bx, bar, hits, pressed) = {
+        let s = ed_ref(a);
+        (s.snip.box_, s.snip.bar, s.snip.hits.h.clone(), s.snip.pressed.map(|(pr, _)| pr))
+    };
+    let clip = a.screen.clip;
+    canvas_set_clip(&mut a.screen, r);
+    if !rect_is_empty(bx) && rect_overlaps(r, rect_inflate(bx, box_pad(dpi))) {
+        let px = |mm: f32| (mm_to_px(mm, dpi).round() as i32).max(1);
+        canvas_dash_rect(&mut a.screen, bx, px(0.35), px(2.0), px(1.2), px(0.2));
+    }
+    if mode == SnipMode::Boxed && !rect_is_empty(bar) && rect_overlaps(r, bar) {
+        let c = &mut a.screen;
+        ui_frame(c, bar, ui_px(24.0), 255, true, 0);
+        ui_frame(c, bar, ui_px(24.0), 0, false, ui_px(6.0));
+        for h in hits {
+            let st = if pressed == Some(h.r) {
+                ButtonStyle::Selected
+            } else if h.id == B_SAVE {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Plain
+            };
+            ui_button(c, h.r, IconKind::None, bar_label(h.id), st);
+        }
+    }
+    a.screen.clip = clip;
+}
+
+/// Drops stale Snip mode and runs the deferred PNG encode + atomic write when no contact is down.
+pub(super) fn snip_tick(a: &mut App, _now: u32) {
+    if snip_stale_clear(a) {
+        return;
+    }
+    let ready = {
+        let s = ed_ref(a);
+        s.snip.mode == SnipMode::Saving && s.owner == Owner::None
+    };
+    if !ready {
+        return;
+    }
+    let (pending, pin_after, pending_box) = {
+        let s = ed(a);
+        s.snip.mode = SnipMode::Off;
+        s.snip.page = 0;
+        s.snip.screen = (0, 0);
+        let pin = s.snip.pin_after;
+        s.snip.pin_after = false;
+        let bx = s.snip.pending_box;
+        s.snip.pending_box = RECT_EMPTY;
+        (s.snip.pending.take(), pin, bx)
+    };
+    let Some((canvas, meta)) = pending else {
+        return;
+    };
+    match snip_write(&canvas, &meta) {
+        Ok(file) => {
+            {
+                let s = ed(a);
+                s.snip.last = file;
+                s.snip.last_box = pending_box;
+            }
+            // TRANSLATORS: a toast (one line): a captured snip was saved to grimoire/snips.
+            app_toast(a, tr("Snip saved"), 3000);
+            if pin_after {
+                // Task 5: snipcard::card_pin
+            }
+        }
+        Err(e) => {
+            app_toast(a, &snip_err_text(e), 4000);
+        }
+    }
+}
+
+/// Back cancels Snip mode while active. Returns true when handled.
+pub(super) fn snip_back(a: &mut App) -> bool {
+    if snip_stale_clear(a) {
+        return false;
+    }
+    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed) {
+        snip_mode_leave(a);
+        return true;
+    }
+    false
+}
+
+/// Whether the last saved snip file decodes to exact pixel equality with a fresh page-only
+/// capture of the same box now.
+fn snip_last_matches_page(a: &App) -> bool {
+    let Some(s) = a.ed.as_deref() else { return false };
+    if s.snip.last.is_empty() || rect_is_empty(s.snip.last_box) {
+        return false;
+    }
+    let Ok((saved, _)) = snip_read(&s.snip.last) else { return false };
+    let Some(now) = snip_capture_ro(a, s.snip.last_box) else { return false };
+    if saved.w != now.w || saved.h != now.h {
+        return false;
+    }
+    for y in 0..saved.h {
+        let a0 = (y * saved.stride) as usize;
+        let b0 = (y * now.stride) as usize;
+        let w = saved.w as usize;
+        if saved.px[a0..a0 + w] != now.px[b0..b0 + w] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `editor.snip.*` probes: `mode`, `box`, `last`, `last_matches_page`.
+pub(super) fn snip_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
+    let Some(s) = a.ed.as_deref() else { return -1 };
+    match key {
+        "mode" => {
+            let name = match s.snip.mode {
+                SnipMode::Off => "off",
+                SnipMode::Armed => "armed",
+                SnipMode::Dragging => "dragging",
+                SnipMode::Boxed => "boxed",
+                SnipMode::Saving => "saving",
+            };
+            csnprintf!(out, cap, "%s", name);
+            0
+        }
+        "box" => {
+            let b = s.snip.box_;
+            if rect_is_empty(b) {
+                csnprintf!(out, cap, "%s", "");
+            } else {
+                csnprintf!(out, cap, "%d %d %d %d", b.x, b.y, b.w, b.h);
+            }
+            0
+        }
+        "last" => {
+            csnprintf!(out, cap, "%s", &s.snip.last);
+            0
+        }
+        "last_matches_page" => {
+            csnprintf!(out, cap, "%d", if snip_last_matches_page(a) { 1 } else { 0 });
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Named control points for `tap panel snip.save`, `snip.pin`, `snip.cancel`.
+pub(super) fn snip_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
+    if s.snip.mode != SnipMode::Boxed {
+        return None;
+    }
+    let id = match name {
+        "save" => B_SAVE,
+        "pin" => B_PIN,
+        "cancel" => B_CANCEL,
+        _ => return None,
+    };
+    s.snip.hits.h.iter().find(|h| h.id == id).map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32))
+}
+
+/// Draws the Snip icon in code: a dashed square around a small `IconKind::Image`, in `ink`.
+#[allow(dead_code)] // Task 3b's panel button uses it
+pub(super) fn snip_icon(c: &mut Canvas, r: Rect, ink: u8) {
+    if rect_is_empty(r) {
+        return;
+    }
+    let side = r.w.min(r.h);
+    let sq = Rect { x: r.x + (r.w - side) / 2, y: r.y + (r.h - side) / 2, w: side, h: side };
+    let t = (side / 16).max(2);
+    let on = (side / 5).max(4);
+    let off = (side / 7).max(3);
+    let step = on + off;
+    let mut x = 0;
+    while x < sq.w {
+        let w = on.min(sq.w - x);
+        canvas_fill(c, Rect { x: sq.x + x, y: sq.y, w, h: t }, ink);
+        canvas_fill(c, Rect { x: sq.x + x, y: sq.y + sq.h - t, w, h: t }, ink);
+        x += step;
+    }
+    let mut y = 0;
+    while y < sq.h {
+        let h = on.min(sq.h - y);
+        canvas_fill(c, Rect { x: sq.x, y: sq.y + y, w: t, h }, ink);
+        canvas_fill(c, Rect { x: sq.x + sq.w - t, y: sq.y + y, w: t, h }, ink);
+        y += step;
+    }
+    let inset = (side / 5).max(t + 2);
+    let inner = rect_inflate(sq, -inset);
+    if !rect_is_empty(inner) {
+        ui_icon(c, IconKind::Image, inner, ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::*;
+
+    fn test_app() -> App {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (w, h) = (1000, 1400);
+        let mut a = App { w, h, dpi: 300.0, scr: ScreenId::Editor, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, w, h), 0);
+        a.ed = Some(Box::default());
+        let s = ed(&mut a);
+        s.open = true;
+        s.nb.id.set("nb-test");
+        s.nb.name.set("Test Book");
+        s.nb.page_ids = vec![10, 20];
+        s.index = 0;
+        s.pgw = w;
+        s.pgh = h;
+        s.zoom = 1.0;
+        s.view_w = w;
+        s.view_h = h;
+        s.panel = Rect { x: 880, y: 100, w: 100, h: 400 };
+        assert_eq!(canvas_init(&mut s.page_canvas, w, h), 0);
+        canvas_fill(&mut s.page_canvas, Rect { x: 0, y: 0, w, h }, 255);
+        canvas_fill(&mut s.page_canvas, Rect { x: 200, y: 300, w: 100, h: 100 }, 0);
+        a
+    }
+
+    fn down(x: f32, y: f32) -> InEvent {
+        InEvent { type_: InType::PenDown, x, y, t_ms: 100, ..Default::default() }
+    }
+
+    fn mov(x: f32, y: f32) -> InEvent {
+        InEvent { type_: InType::PenMove, x, y, t_ms: 120, ..Default::default() }
+    }
+
+    fn up(x: f32, y: f32) -> InEvent {
+        InEvent { type_: InType::PenUp, x, y, t_ms: 140, ..Default::default() }
+    }
+
+    fn with_temp_root(tag: &str, f: impl FnOnce(&std::path::Path)) {
+        let prev = store_root();
+        let base = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let root = base.join(format!("grimoire-snip-ed-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        f(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        if !prev.is_empty() {
+            let _ = store_init(&prev);
+        }
+    }
+
+    #[test]
+    fn capture_is_the_page_not_the_screen() {
+        let mut a = test_app();
+        canvas_fill(&mut a.screen, Rect { x: 0, y: 0, w: a.w, h: a.h }, 0);
+        let c = snip_capture(&mut a, Rect { x: 150, y: 250, w: 200, h: 200 }).expect("capture");
+        assert_eq!((c.w, c.h), (200, 200));
+        for y in 0..200 {
+            for x in 0..200 {
+                let got = c.px[(y * c.stride + x) as usize];
+                let want = if (50..150).contains(&x) && (50..150).contains(&y) { 0 } else { 255 };
+                assert_eq!(got, want, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn capture_follows_zoom_and_pan() {
+        let mut a = test_app();
+        canvas_fill(&mut a.screen, Rect { x: 0, y: 0, w: a.w, h: a.h }, 0);
+        {
+            let s = ed(&mut a);
+            s.zoom = 2.0;
+            s.ox = 100.0;
+            s.oy = 200.0;
+        }
+        let c = snip_capture(&mut a, Rect { x: 180, y: 180, w: 80, h: 80 }).expect("zoomed capture");
+        assert_eq!((c.w, c.h), (80, 80));
+        // Screen (220, 220) -> output (40, 40) -> page (210, 310), inside the black square.
+        assert_eq!(c.px[(40 * c.stride + 40) as usize], 0);
+        // Screen (180, 180) -> output (0, 0) -> page (190, 290), outside the black square.
+        assert_eq!(c.px[0], 255);
+        // a.screen itself was not overwritten by blit_view.
+        assert_eq!(a.screen.px[(220 * a.screen.stride + 220) as usize], 0);
+        assert_eq!(a.screen.px[(180 * a.screen.stride + 180) as usize], 0);
+    }
+
+    #[test]
+    fn a_small_drag_is_a_tap() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        let d = mm_to_px(2.0, a.dpi);
+        assert!(snip_down(&mut a, &down(200.0, 200.0), true));
+        snip_pointer(&mut a, 1, &mov(200.0 + d, 200.0 + d));
+        snip_pointer(&mut a, 2, &up(200.0 + d, 200.0 + d));
+        let s = ed_ref(&a);
+        assert_eq!(s.snip.mode, SnipMode::Armed);
+        assert!(rect_is_empty(s.snip.bar));
+        assert!(s.snip.hits.h.is_empty());
+    }
+
+    #[test]
+    fn a_box_past_the_page_is_held_to_it() {
+        let mut a = test_app();
+        ed(&mut a).zoom = 0.5;
+        snip_mode_enter(&mut a);
+        assert!(snip_down(&mut a, &down(400.0, 600.0), true));
+        snip_pointer(&mut a, 1, &mov(900.0, 1300.0));
+        snip_pointer(&mut a, 2, &up(900.0, 1300.0));
+        let s = ed_ref(&a);
+        assert_eq!(s.snip.mode, SnipMode::Boxed);
+        assert_eq!(s.snip.box_, Rect { x: 400, y: 600, w: 100, h: 100 });
+        assert!(snip_point(s, "save").is_some());
+        assert!(snip_point(s, "pin").is_some());
+        assert!(snip_point(s, "cancel").is_some());
+
+        // A drag wholly outside the page (on the desk, clear of the bar) collapses to empty and returns to Armed.
+        assert!(snip_down(&mut a, &down(600.0, 900.0), true));
+        snip_pointer(&mut a, 1, &mov(800.0, 1100.0));
+        snip_pointer(&mut a, 2, &up(800.0, 1100.0));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+    }
+
+    #[test]
+    fn a_turn_or_another_page_ends_the_mode() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        ed(&mut a).index = 1;
+        snip_tick(&mut a, 1000);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(a.toast.as_str().is_empty());
+
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        std::mem::swap(&mut a.w, &mut a.h);
+        snip_tick(&mut a, 2000);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(a.toast.as_str().is_empty());
+
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+        ed(&mut a).paper_open = true;
+        snip_tick(&mut a, 3000);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(a.toast.as_str().is_empty());
+    }
+
+    #[test]
+    fn write_failure_toasts_and_ends() {
+        with_temp_root("fail", |root| {
+            // Make `snips` a regular file so snip_write cannot create the folder.
+            std::fs::write(root.join(SNIPS_DIR), b"block").unwrap();
+
+            let mut a = test_app();
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, 40, 40), 0);
+            let meta = SnipMeta { v: 1, nb: "nb-test".into(), page: 10, ..Default::default() };
+            {
+                let s = ed(&mut a);
+                s.snip.mode = SnipMode::Saving;
+                s.snip.pending = Some((c, meta));
+                s.owner = Owner::None;
+            }
+            snip_tick(&mut a, 1000);
+            assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+            assert_eq!(a.toast.as_str(), snip_err_text(SnipErr::Write));
+        });
+    }
+
+    #[test]
+    fn save_flow_writes_png_and_matches_page_probe() {
+        with_temp_root("save", |_root| {
+            let mut a = test_app();
+            snip_mode_enter(&mut a);
+            assert!(snip_down(&mut a, &down(150.0, 250.0), false));
+            snip_pointer(&mut a, 1, &mov(350.0, 450.0));
+            snip_pointer(&mut a, 2, &up(350.0, 450.0));
+            assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
+
+            let (sx, sy) = snip_point(ed_ref(&a), "save").expect("save point");
+            assert!(snip_down(&mut a, &down(sx, sy), true));
+            snip_pointer(&mut a, 2, &up(sx, sy));
+            assert_eq!(ed_ref(&a).snip.mode, SnipMode::Saving);
+            assert!(rect_is_empty(ed_ref(&a).snip.box_));
+            assert!(rect_is_empty(ed_ref(&a).snip.bar));
+
+            snip_tick(&mut a, 1000);
+            assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+            assert_eq!(a.toast.as_str(), tr("Snip saved"));
+
+            let mut out = String::new();
+            assert_eq!(snip_probe(&a, "mode", &mut out, 64), 0);
+            assert_eq!(out, "off");
+            assert_eq!(snip_probe(&a, "last", &mut out, 64), 0);
+            assert_eq!(out, "Snip 1.png");
+            assert_eq!(snip_probe(&a, "last_matches_page", &mut out, 64), 0);
+            assert_eq!(out, "1");
+
+            let (img, meta) = snip_read(&ed_ref(&a).snip.last).expect("read saved snip");
+            assert_eq!((img.w, img.h), (200, 200));
+            let meta = meta.expect("embedded meta");
+            assert_eq!(meta.nb, "nb-test");
+            assert_eq!(meta.page, 10);
+            assert_eq!(meta.nbname, "Test Book");
+            assert_eq!(meta.pageno, 1);
+            assert_eq!(meta.rect, Rect { x: 150, y: 250, w: 200, h: 200 });
+            assert_eq!(meta.zoom, 1.0);
+            assert!(!meta.created.is_empty());
+        });
+    }
+
+    #[test]
+    fn panel_passthrough_redrag_cancel_back_and_no_page_refusal() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        let mut out = String::new();
+        assert_eq!(editor_probe(&mut a, "modal", &mut out, 64), 0);
+        assert_eq!(out, "snip");
+
+        // Tap on the panel passes through so panel controls still work.
+        assert!(!snip_down(&mut a, &down(900.0, 200.0), false));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Armed);
+
+        // Drag a box, verify `box` probe, then replace it with a second drag outside the bar.
+        assert!(snip_down(&mut a, &down(100.0, 100.0), true));
+        snip_pointer(&mut a, 1, &mov(260.0, 260.0));
+        snip_pointer(&mut a, 2, &up(260.0, 260.0));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
+        assert_eq!(snip_probe(&a, "box", &mut out, 64), 0);
+        assert_eq!(out, "100 100 160 160");
+
+        assert!(snip_down(&mut a, &down(300.0, 450.0), false));
+        snip_pointer(&mut a, 1, &mov(500.0, 650.0));
+        snip_pointer(&mut a, 2, &up(500.0, 650.0));
+        assert_eq!(ed_ref(&a).snip.box_, Rect { x: 300, y: 450, w: 200, h: 200 });
+
+        // Cancel on the bar leaves Snip mode.
+        let (cx, cy) = snip_point(ed_ref(&a), "cancel").expect("cancel point");
+        assert!(snip_down(&mut a, &down(cx, cy), true));
+        snip_pointer(&mut a, 2, &up(cx, cy));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert_eq!(snip_probe(&a, "box", &mut out, 64), 0);
+        assert_eq!(out, "");
+
+        // Back leaves Snip mode too.
+        snip_mode_enter(&mut a);
+        assert!(snip_back(&mut a));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(!snip_back(&mut a));
+
+        // Entering with no page open refuses with a toast.
+        ed(&mut a).open = false;
+        snip_mode_enter(&mut a);
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Off);
+        assert!(!a.toast.as_str().is_empty());
+    }
+
+    #[test]
+    fn snip_icon_draws_visible_ink() {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 80, 80), 0);
+        snip_icon(&mut c, Rect { x: 8, y: 8, w: 64, h: 64 }, 0);
+        assert!(c.px.iter().any(|&p| p == 0), "expected ink pixels from snip_icon");
+    }
+}

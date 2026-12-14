@@ -35,6 +35,7 @@ const LINK_BOX_MIN_MM: f32 = 5.0;
 mod select;
 use select::*;
 mod ask; // fork: Ask
+mod snip; // fork: Snip
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -176,7 +177,6 @@ pub(crate) enum Owner {
     /// a contact that began on the Ask sheet (ask.rs)
     Ask = 29, // fork: Ask
     /// a contact that began on the Snips sheet, Snip mode, or the pinned snip card
-    #[allow(dead_code)] // fork: Snip (used from Task 3)
     Snip = 30, // fork: Snip
 }
 
@@ -679,6 +679,7 @@ pub struct EditorState {
     zsheet: ZoteroSheet,
     /// the Ask sheet (Gemini), over the page while it is open
     asheet: crate::ai_sheet::AskSheet, // fork: Ask
+    snip: snip::SnipState, // fork: Snip
     /// this notebook's Zotero citation badges (zoterolinks.ini)
     zl: ZoteroLinksState,
     /// Zotero PDF metadata (`zotero_source.json`) when the open notebook is a Zotero-bound PDF
@@ -3500,6 +3501,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     // stickers.rename, stickers.delete, stickers.ask.delete, stickers.ask.keep; Rename's keys, stickers.kb.KEY.
     if let Some(k)=name.strip_prefix("stickers.kb.") {return kb_key_point(&s.stk.kb, k);}
     if let Some(n)=name.strip_prefix("stickers.") {return stickersheet_point(&s.stk,n);}
+    if let Some(n) = name.strip_prefix("snip.") { return snip::snip_point(s, n); } // fork: Snip
     // The pixel editor (issue #406): pixel.cell.X.Y, pixel.tool.pencil, pixel.place ... (pixelart.rs pixel_point)
     if let Some(n)=name.strip_prefix("pixel.") {return pixel_point(&s.pix,n);}
     // The card's keyboard while it types a name: card.key.shift, card.key.t, card.key.done.
@@ -6466,6 +6468,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     if ed_ref(a).asheet.open { // fork: Ask
         with_modal(a, |s| &mut s.asheet, |z, a| { crate::ai_sheet::ask_sheet_draw(z, a, r); }); // fork: Ask
     }
+    snip::snip_draw_over(a, r); // fork: Snip
     // The link-making strip, where the bar draws (the bar is never up with it).
     let st = ed_ref(a).lm.state;
     if st == LmState::Armed || st == LmState::Lasso {
@@ -9186,6 +9189,7 @@ fn sheet_open(s: &EditorState) -> bool {
         || s.find.open
         || s.zsheet.open
         || s.asheet.open // fork: Ask
+        || s.snip.sheet_up() // fork: Snip
         || s.lt.open
         || s.card.open
         || s.qs.open
@@ -9208,6 +9212,7 @@ pub fn editor_pen_not_ink(a: &App) -> bool {
             || s.find.open
             || s.zsheet.open
             || s.asheet.open || s.asheet.box_mode // fork: Ask
+            || s.snip.takes_pen() // fork: Snip
             || s.card.open
             || s.qs.open
             || s.lm.state != LmState::Off
@@ -15031,6 +15036,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
         return nav_go(a, crate::navhistory::Dir::Back);
     } else if action == SHORTCUT_GO_FORWARD {
         return nav_go(a, crate::navhistory::Dir::Forward);
+    } else if action == SHORTCUT_SNIP { snip::snip_mode_enter(a); // fork: Snip
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -15149,6 +15155,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
 /// being placed; and with nothing above the page, back to the Library as the toolbar's Library button goes
 /// (saving first; to the Graph a notebook was opened from).
 fn editor_back(a: &mut App) -> bool {
+    if snip::snip_back(a) { return true; } // fork: Snip
     let s = ed_ref(a);
     if s.pv.open {
         if !s.pv.picking && with_pv(a, |pv, a, nb, nav| pagesview_back(pv, a, nb, nav)) {
@@ -16864,6 +16871,8 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             ask::ask_down(a, ev, pen); // fork: Ask
             return; // fork: Ask
         }
+        if snip::snip_down(a, ev, pen) { return; } // fork: Snip
+        let s = ed(a); // fork: Snip
         // The Zotero sheet takes every contact while it is up, like Find: a contact outside it closes it
         // (a finger at the lift, a pen at its down).
         if s.zsheet.open {
@@ -17201,6 +17210,7 @@ fn owner_cancel(a: &mut App) {
         Owner::Erase => erase_end(a),
         Owner::Lasso => lasso_cancel(a),
         Owner::Select => sel_cancel(a),
+        Owner::Snip => snip::snip_cancel(a), // fork: Snip
         Owner::Map if !ed_ref(a).map.open => {}
         _ => {
             if !pen {
@@ -17336,6 +17346,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             find_result(a, r, d);
         }
         Owner::Ask => ask::ask_move(a, ph, ev), // fork: Ask
+        Owner::Snip => snip::snip_pointer(a, ph, ev), // fork: Snip
         Owner::Zotero => {
             let mut d = RECT_EMPTY;
             let r = with_modal(a, |s| &mut s.zsheet, |z, a| zotero_sheet_pointer(z, a, ph, ev, &mut d));
@@ -17955,6 +17966,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
     if s.open && s.owner == Owner::None && s.stk.open && with_modal(a, |s| &mut s.stk, |stk, a| stickersheet_tick(stk, a, now, &mut d)) {
         app_invalidate(a, d, RefreshMode::Ui);
     }
+    snip::snip_tick(a, now); // fork: Snip
     // (and its Rename's keyboard: a held delete's repeats, its grayscale refresh once typing pauses)
     let s = ed(a);
     if s.open && s.stk.open && s.stk.kb.open {
@@ -19093,6 +19105,7 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
             "stickers"
         } else if s.paper_open {
             "paper"
+        } else if s.snip.mode != snip::SnipMode::Off { "snip" // fork: Snip
         } else {
             "none"
         };
@@ -19309,6 +19322,7 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // the Stickers sheet over the page (issue #403; app_probe answers stickers.count, of the folder)
         let Some(v) = stickersheet_probe(&s.stk, k) else { return -1 };
         csnprintf!(out, cap, "%s", &v);
+    } else if let Some(k) = key.strip_prefix("snip.") { return snip::snip_probe(a, k, out, cap); // fork: Snip
     } else if key == "panel" {
         csnprintf!(out, cap, "%s", if s.collapsed { "collapsed" } else { "expanded" });
     } else if key == "panel_rect" {
