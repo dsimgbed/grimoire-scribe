@@ -37,6 +37,9 @@ pub const SNIP_CHUNK_KEY: &str = "grimoire-snip";
 /// Pin state file in `store_root()`, storing the pinned snip's file name and dock edge.
 pub const SNIP_PIN_FILE: &str = "snip-pinned.txt";
 
+/// Notebook-folder file listing the pictures a placed snip made (phase B): one 6-hex-digit id a line.
+pub const SNIP_PAPERS_FILE: &str = "snip-papers.txt";
+
 /// A snip's name is at most this many bytes, matching the on-screen rename keyboard.
 const SNIP_NAME_MAX: usize = KB_TEXT_MAX;
 /// Standard 8-byte PNG file signature.
@@ -608,4 +611,56 @@ pub fn snip_pin_save(p: Option<&SnipPin>) -> i32 {
     let pos = if pin.bottom { "bottom" } else { "top" };
     let text = format!("file={}\npos={pos}\n", pin.file);
     write_file_atomic(&path, text.as_bytes())
+}
+
+// ---- placed snips (phase B): the pictures a placed snip made, per notebook ----
+
+fn snip_papers_path(nb: &str) -> Option<String> {
+    let mut dir = String::new();
+    if store_notebook_dir(nb, &mut dir, 600) != 0 {
+        return None;
+    }
+    Some(format!("{dir}/{SNIP_PAPERS_FILE}"))
+}
+
+fn snip_papers_parse(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
+        .filter(|&id| id != 0 && id <= 0xFF_FFFF)
+        .collect()
+}
+
+/// The picture ids a placed snip made in notebook `nb` (empty when none, or the list does not read).
+pub fn snip_papers_load(nb: &str) -> Vec<u32> {
+    let Some(path) = snip_papers_path(nb) else { return Vec::new() };
+    match std::fs::read(&path) {
+        Ok(data) => snip_papers_parse(&String::from_utf8_lossy(&data)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Adds picture `id` to notebook `nb`'s list (atomically, the lines already there kept as they are). Whether the
+/// list holds it now: false, and the file left alone, when it is there but does not read.
+pub fn snip_papers_add(nb: &str, id: u32) -> bool {
+    let Some(path) = snip_papers_path(nb) else { return false };
+    let mut text = match std::fs::read(&path) {
+        Ok(data) => String::from_utf8_lossy(&data).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return false,
+    };
+    if snip_papers_parse(&text).contains(&id) {
+        return true;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("{id:06x}\n"));
+    write_file_atomic(&path, text.as_bytes()) == 0
+}
+
+/// Whether `paper` is a picture a placed snip made in notebook `nb`: a page added after such a page gets the
+/// notebook's paper, not the snip (store_new_page_paper). One small read for an image paper of the template role,
+/// nothing for any other paper.
+pub fn snip_is_placed_paper(nb: &NotebookInfo, paper: PaperKind) -> bool {
+    paper_is_image(paper) && !paper_is_document(paper) && snip_papers_load(nb.id.as_str()).contains(&paper_image_id(paper))
 }

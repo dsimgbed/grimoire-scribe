@@ -6,20 +6,18 @@
 //!
 //! Placing draws the page's paper alone (lines, grid, template or an earlier placed snip, never the ink), puts the
 //! snip's pixels over it and keeps the result as one of the notebook's pictures (bg/<id>.png, as a photo is
-//! kept). The page then goes onto that picture as a document page's paper, one paper change in the page's history,
-//! so Undo takes the snip off again. The page's strokes stay strokes, over the snip. Pictures made this way are
-//! listed in the notebook's `snip-papers.txt`, one id (hex) a line: a page on one of them takes another snip, while
-//! a page imported from a document (a PDF's, a Zotero PDF's: its picture is the document's page) is refused.
-//! The page's picture is gray: a colour template under a placed snip loses its colour.
+//! kept). The page then goes onto that picture, one paper change in the page's history, so Undo takes the snip off
+//! again. The page's strokes stay strokes, over the snip. The picture has the template role, as Ask's answer pages
+//! do, so nothing that counts a document's pages (Ask and Digest's book text, Zotero ink's page map) counts it; the
+//! notebook's `snip-papers.txt` (crate::snip) lists such pictures, so a page added after one gets the notebook's
+//! paper (store_new_page_paper) and not the snip. A page on a document's picture (a PDF's, a Zotero PDF's, a photo)
+//! is refused. The page's picture is gray: a colour template under a placed snip loses its colour.
 
 use super::super::*;
 use super::*;
 
 /// How much one tap on Smaller or Larger changes the snip's size.
 const PLACE_STEP: f32 = 1.25;
-
-/// The notebook-folder file listing the pictures placing made (one 6-hex-digit id a line).
-pub(crate) const SNIP_PAPERS_FILE: &str = "snip-papers.txt";
 
 /// Mixed into a placed page's content hash, so its bg/index.ini key is never a photo's of the same bytes.
 const SNIP_PAPER_SALT: u64 = 0x736e_6970_2d70_6170;
@@ -31,41 +29,8 @@ pub(in crate::editor) fn place_clear(st: &mut SnipState) {
     st.place_scale = 0.0;
     st.place_grab = None;
     st.place_moved = false;
+    st.place_press = Press::default();
     st.place_file.clear();
-}
-
-fn papers_path(nb: &str) -> Option<String> {
-    let mut dir = String::new();
-    if store_notebook_dir(nb, &mut dir, 600) != 0 {
-        return None;
-    }
-    Some(format!("{dir}/{SNIP_PAPERS_FILE}"))
-}
-
-/// The picture ids placing made in notebook `nb` (empty when none, or the list does not read).
-pub(crate) fn snip_papers_load(nb: &str) -> Vec<u32> {
-    let Some(path) = papers_path(nb) else { return Vec::new() };
-    let Some(data) = read_file(&path) else { return Vec::new() };
-    String::from_utf8_lossy(&data)
-        .lines()
-        .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
-        .filter(|&id| id != 0 && id <= 0xFF_FFFF)
-        .collect()
-}
-
-/// Adds picture `id` to notebook `nb`'s list. Whether the list holds it now.
-fn snip_papers_add(nb: &str, id: u32) -> bool {
-    let mut ids = snip_papers_load(nb);
-    if ids.contains(&id) {
-        return true;
-    }
-    let Some(path) = papers_path(nb) else { return false };
-    ids.push(id);
-    let mut text = String::new();
-    for i in ids {
-        text.push_str(&format!("{i:06x}\n"));
-    }
-    write_file_atomic(&path, text.as_bytes()) == 0
 }
 
 /// Why the open page cannot take a snip on its paper (a toast), or None when it can. Read-only pages are
@@ -80,7 +45,7 @@ fn place_refusal(a: &App) -> Option<&'static str> {
         // PDF's page (a snip would change what Zotero sync and its highlights rely on).
         return Some(tr("Snips can't go onto a Zotero PDF's pages."));
     }
-    if paper_is_document(p.paper) && !snip_papers_load(s.nb.id.as_str()).contains(&paper_image_id(p.paper)) {
+    if paper_is_document(p.paper) {
         // TRANSLATORS: a toast (one line): Place in the Snips viewer on a page imported from a document (a PDF's
         // page, a photo), whose paper is that document's page.
         return Some(tr("Snips can't go onto an imported page."));
@@ -206,6 +171,7 @@ pub(in crate::editor) fn place_down(a: &mut App, ev: &InEvent) -> bool {
     s.owner = Owner::Snip;
     s.snip.place_grab = Some((ev.x, ev.y, s.snip.place_rect));
     s.snip.place_moved = false;
+    press_begin(&mut s.snip.place_press, ev.x, ev.y, ev.t_ms);
     true
 }
 
@@ -219,7 +185,11 @@ pub(in crate::editor) fn place_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         (s.pgw, s.pgh, s.zoom.max(0.01))
     };
     let cancelled = touch_cancelled(ev);
-    let r = if cancelled {
+    if !cancelled {
+        press_move(&mut ed(a).snip.place_press, ev.x, ev.y);
+    }
+    // (a contact that stays within the tap slop moves nothing: a tap, a resting finger's jitter)
+    let r = if cancelled || !ed_ref(a).snip.place_press.moved {
         r0
     } else {
         let dx = ((ev.x - x0) / zoom).round() as i32;
@@ -301,9 +271,39 @@ pub(in crate::editor) fn place_draw_pixels(a: &mut App, r: Rect) {
         return;
     }
     let clip = a.screen.clip;
-    canvas_set_clip(&mut a.screen, area);
-    canvas_blit_fit(&mut a.screen, pic, on);
+    for piece in place_pieces(s, area) {
+        canvas_set_clip(&mut a.screen, piece);
+        canvas_blit_fit(&mut a.screen, pic, on);
+    }
     a.screen.clip = clip;
+}
+
+/// `r` less what `cut` covers: up to four rects.
+fn rect_minus(r: Rect, cut: Rect) -> Vec<Rect> {
+    let c = rect_intersect(r, cut);
+    if rect_is_empty(c) {
+        return if rect_is_empty(r) { Vec::new() } else { vec![r] };
+    }
+    let parts = [
+        Rect { x: r.x, y: r.y, w: r.w, h: c.y - r.y },
+        Rect { x: r.x, y: c.y + c.h, w: r.w, h: r.y + r.h - (c.y + c.h) },
+        Rect { x: r.x, y: c.y, w: c.x - r.x, h: c.h },
+        Rect { x: c.x + c.w, y: c.y, w: r.x + r.w - (c.x + c.w), h: c.h },
+    ];
+    parts.into_iter().filter(|p| !rect_is_empty(*p)).collect()
+}
+
+/// The parts of `area` (screen px) the snip and its outline may be drawn on while placing: not the panel nor the
+/// pinned card, which stay over it as they stay over the page.
+pub(in crate::editor) fn place_pieces(s: &EditorState, area: Rect) -> Vec<Rect> {
+    let mut out = vec![area];
+    for cut in [s.panel, s.snip.card.band] {
+        if rect_is_empty(cut) {
+            continue;
+        }
+        out = out.into_iter().flat_map(|p| rect_minus(p, cut)).collect();
+    }
+    out
 }
 
 /// The open page's paper alone (what page_render draws under the strokes), page size; None when it cannot be
@@ -391,8 +391,15 @@ pub(in crate::editor) fn place_commit(a: &mut App) {
         return;
     }
     let Some(paper) = paper_alone(a) else {
-        // TRANSLATORS: a toast (one line): Place while the page's own picture paper is still being made.
-        app_toast(a, tr("The page isn't ready yet. Try again in a moment."), 4000);
+        let nb = ed_ref(a).nb.id.as_str().to_string();
+        if bg_pending(BgKind::Template, &nb) || bg_pending(BgKind::PageTemplate, &nb) {
+            // TRANSLATORS: a toast (one line): Place while the page's own picture paper is still being made.
+            app_toast(a, tr("The page isn't ready yet. Try again in a moment."), 4000);
+        } else {
+            qlog!("snip: %s: the open page's picture is missing or does not read: not placed", &nb);
+            // TRANSLATORS: a toast (one line): Place on a page whose picture paper is gone or damaged (it draws white).
+            app_toast(a, tr("Couldn't place the snip: the page's picture is missing."), 4000);
+        }
         return;
     };
     let (key, pic) = {
@@ -411,6 +418,7 @@ pub(in crate::editor) fn place_commit(a: &mut App) {
         return;
     };
     drop(pic);
+    // (listed before the page goes onto it: a page added after it then gets the notebook's paper, never the snip)
     if !snip_papers_add(&nb, id) {
         qlog!("snip: %s: snip-papers.txt not written (picture %06x)", &nb, id);
     }
@@ -430,7 +438,7 @@ pub(in crate::editor) fn place_commit(a: &mut App) {
         s.snip.pressed = None;
         place_clear(&mut s.snip);
     }
-    let k = paper_image(PAPER_ROLE_DOCUMENT, id);
+    let k = paper_image(PAPER_ROLE_TEMPLATE, id);
     if ed_ref(a).open_page().is_some_and(|p| p.paper != k) {
         apply_paper(a, k);
     } else {

@@ -7,7 +7,7 @@
 # page, the Snips viewer's Place puts the snip over the page at its own size, in the middle of the screen, with the
 # Smaller / Larger / Place / Cancel bar under it. A pen drag moves it (its outline follows, the pixels come back on
 # the lift); Larger grows it a step about its middle; Place makes it part of the page's paper: the page goes onto a
-# picture (a document page's paper, 0x51......) of the ruled lines with the snip on them, and the strokes stay
+# picture (an image paper of the template role, 0x50......, so a page added after it is ruled again) of the ruled lines with the snip on them, and the strokes stay
 # strokes (none here). Undo takes the snip off (the ruled paper again), Redo puts it back; ink written over it is
 # a stroke as on any page.
 clock 1700000000
@@ -54,6 +54,13 @@ expect editor.snip.mode is off
 expect editor.modal is none
 expect editor.strokes is 0
 shot 04-placed
+action new-page
+wait 400
+expect editor.page is 3
+expect editor.snip.paper is 00000001
+action previous-page
+wait 400
+expect editor.page is 2
 action undo
 wait 300
 expect editor.snip.paper is 00000001

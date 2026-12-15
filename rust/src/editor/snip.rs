@@ -90,6 +90,8 @@ pub(crate) struct SnipState {
     place_grab: Option<(f32, f32, Rect)>,
     /// Placing: a contact has moved the snip since it came down (its pixels are left out until the lift).
     place_moved: bool,
+    /// Placing: the press of a contact moving the snip (it moves only once past the tap slop).
+    place_press: Press,
     /// Placing: the snip's file name (for the log).
     place_file: String,
 }
@@ -442,6 +444,10 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         return false;
     }
     if mode == SnipMode::Placing {
+        // (the pinned card's buttons work while placing; the rest of its band takes nothing)
+        if card_down(a, ev) {
+            return true;
+        }
         return place::place_down(a, ev);
     }
     let old_box = box_dirty(a, ed_ref(a).snip.box_, RECT_EMPTY);
@@ -600,9 +606,15 @@ pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
         layout_bar(a);
     }
     if mode == SnipMode::Placing {
-        // (the view may have moved since: a pinch, a scroll)
+        // (the view may have moved since: a pinch, a scroll; the bar goes under the snip again then)
         let s = ed(a);
-        s.snip.box_ = snip_rect_on_screen(s, s.snip.place_rect);
+        let now = snip_rect_on_screen(s, s.snip.place_rect);
+        if now != s.snip.box_ {
+            s.snip.box_ = now;
+            if s.snip.place_grab.is_none() && s.snip.pressed.is_none() {
+                s.snip.bar = RECT_EMPTY;
+            }
+        }
     }
     let dpi = a.dpi;
     let (bx, bar, hits, pressed) = {
@@ -616,7 +628,12 @@ pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
     }
     if !rect_is_empty(bx) && rect_overlaps(r, rect_inflate(bx, box_pad(dpi))) {
         let px = |mm: f32| (mm_to_px(mm, dpi).round() as i32).max(1);
-        canvas_dash_rect(&mut a.screen, bx, px(0.35), px(2.0), px(1.2), px(0.2));
+        let pieces = if mode == SnipMode::Placing { place::place_pieces(ed_ref(a), r) } else { vec![r] };
+        for piece in pieces {
+            canvas_set_clip(&mut a.screen, piece);
+            canvas_dash_rect(&mut a.screen, bx, px(0.35), px(2.0), px(1.2), px(0.2));
+        }
+        canvas_set_clip(&mut a.screen, r);
     }
     if boxed && !rect_is_empty(bar) && rect_overlaps(r, bar) {
         let c = &mut a.screen;
@@ -3055,10 +3072,12 @@ mod tests {
             tap_bar(&mut a, "place");
             assert_eq!(probe(&mut a, "mode"), "off");
             let k = ed_ref(&a).open_page().unwrap().paper;
-            assert!(paper_is_document(k), "a placed page is on a document picture");
-            assert!(place::snip_papers_load(nb_a.id.as_str()).is_empty(), "nothing in the other notebook");
+            assert!(paper_is_image(k) && !paper_is_document(k), "a placed page is on a picture no document count takes");
+            let nbi = ed_ref(&a).nb.clone();
+            assert_eq!(store_new_page_paper(&nbi, k), nbi.paper, "a page added after it gets the notebook's paper");
+            assert!(snip_papers_load(nb_a.id.as_str()).is_empty(), "nothing in the other notebook");
             let nb = ed_ref(&a).nb.id.as_str().to_string();
-            assert_eq!(place::snip_papers_load(&nb), vec![paper_image_id(k)]);
+            assert_eq!(snip_papers_load(&nb), vec![paper_image_id(k)]);
             assert_eq!(a.toast.as_str(), tr("Snip placed. Undo takes it off."));
             assert_eq!(page_px(&a, r3.x + 60, r3.y + 40), 0, "the snip is in the page");
             assert_eq!(page_px(&a, r3.x - 5, r3.y + 40), 255, "and only where it was placed");
@@ -3155,7 +3174,7 @@ mod tests {
             assert_eq!(page_px(&a, r1.x + 30, r1.y + 30), 0, "the first snip stays");
             assert_eq!(page_px(&a, r2.x + 30, r2.y + 30), 0, "the second is beside it");
             let nb = ed_ref(&a).nb.id.as_str().to_string();
-            assert_eq!(place::snip_papers_load(&nb), vec![paper_image_id(k1), paper_image_id(k2)]);
+            assert_eq!(snip_papers_load(&nb), vec![paper_image_id(k1), paper_image_id(k2)]);
         });
     }
 
@@ -3191,6 +3210,80 @@ mod tests {
             tap(&mut a, "view.place");
             assert!(!ed_ref(&a).snip.sheet.open);
             assert_eq!(probe(&mut a, "mode"), "placing");
+        });
+    }
+
+    #[test]
+    fn a_tap_or_jitter_moves_nothing_the_card_buttons_still_work() {
+        with_temp_root("place-slop", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 60, 60, 1.0);
+            card_pin(&mut a, &file);
+            assert!(!rect_is_empty(ed_ref(&a).snip.card.band));
+            snip_place_begin(&mut a, &file, None);
+            let r0 = ed_ref(&a).snip.place_rect;
+            // A contact far from the snip that jitters a few pixels: no move, no hidden pixels.
+            assert!(snip_down(&mut a, &down(300.0, 1800.0), false));
+            snip_pointer(&mut a, 1, &mov(303.0, 1802.0));
+            assert!(!ed_ref(&a).snip.place_moved);
+            snip_pointer(&mut a, 2, &up(303.0, 1802.0));
+            assert_eq!(ed_ref(&a).snip.place_rect, r0);
+            // The card's Close works while placing: the card goes, placing stays.
+            let (cx, cy) = snip_point(ed_ref(&a), "card.close").expect("card close");
+            assert!(snip_down(&mut a, &down(cx, cy), false));
+            assert!(ed_ref(&a).snip.place_grab.is_none(), "a card button is no grab");
+            snip_pointer(&mut a, 2, &up(cx, cy));
+            assert!(ed_ref(&a).snip.card.pin.is_none());
+            assert_eq!(probe(&mut a, "mode"), "placing");
+        });
+    }
+
+    #[test]
+    fn the_snip_is_never_drawn_over_the_panel_or_the_card() {
+        let mut a = test_app();
+        {
+            let s = ed(&mut a);
+            s.snip.card.band = Rect { x: 0, y: 0, w: 1000, h: 200 };
+        }
+        let pieces = place::place_pieces(ed_ref(&a), Rect { x: 0, y: 0, w: 1000, h: 1400 });
+        let panel = ed_ref(&a).panel;
+        let band = ed_ref(&a).snip.card.band;
+        let area: i32 = pieces.iter().map(|p| p.w * p.h).sum();
+        assert_eq!(area, 1000 * 1400 - 1000 * 200 - panel.w * (panel.y + panel.h - 200));
+        for p in &pieces {
+            assert!(!rect_overlaps(*p, panel) && !rect_overlaps(*p, band), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_whose_picture_is_gone_says_so() {
+        with_temp_root("place-gone", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 60, 60, 1.0);
+            ed(&mut a).open_page_mut().unwrap().paper = paper_image(PAPER_ROLE_TEMPLATE, 0x00beef);
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "placing", "a template page takes a snip");
+            tap_bar(&mut a, "place");
+            assert_eq!(a.toast.as_str(), tr("Couldn't place the snip: the page's picture is missing."));
+            assert_eq!(probe(&mut a, "mode"), "placing", "nothing changed: the snip is still to place");
+        });
+    }
+
+    #[test]
+    fn the_placed_list_keeps_what_it_holds() {
+        with_temp_root("place-list", |_| {
+            let (a, nb_a, _) = source_app();
+            let nb = ed_ref(&a).nb.id.as_str().to_string();
+            assert!(snip_papers_add(&nb, 0x12));
+            let mut dir = String::new();
+            assert_eq!(store_notebook_dir(&nb, &mut dir, 600), 0);
+            let path = format!("{dir}/{SNIP_PAPERS_FILE}");
+            std::fs::write(&path, "000012\n# a note\n0000ab").unwrap();
+            assert!(snip_papers_add(&nb, 0x34));
+            assert!(snip_papers_add(&nb, 0x34), "twice is once");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "000012\n# a note\n0000ab\n000034\n");
+            assert_eq!(snip_papers_load(&nb), vec![0x12, 0xab, 0x34]);
+            assert!(snip_papers_load(nb_a.id.as_str()).is_empty());
         });
     }
 }

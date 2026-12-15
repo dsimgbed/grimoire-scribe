@@ -1959,13 +1959,15 @@ does not read.
 - **A placed snip** (phase B, the viewer's Place) is no file of its own: the page's paper alone (lines, a template, an
   earlier placed snip; never the ink) with the snip's pixels over it is kept as one of the notebook's pictures,
   `bg/<id>.png` (gray, the page's size, written atomically), under a key of its own kind in `bg/index.ini` (a photo's
-  key of the pixels' content hash mixed with a constant, so it never meets a photo's), and the page goes onto it as a
-  document page's paper (`0x51` and the id), one paper change in the page's history. Nothing else of the page
-  changes; an older Grimoire draws such a page as it draws any imported page. `notebooks/<id>/snip-papers.txt` (at
-  most a line a picture, written atomically) lists the ids of the pictures placing made, one id of 6 hex digits a
-  line: a page on one of them takes another snip; a page on any other document picture (a PDF's or a Zotero PDF's
-  page, a photo) is refused. Gone or unreadable, the list is empty: placed pages then take no more snips, and
-  nothing else changes. A copy of the notebook (Files, the Library's Copy) may leave it out, with the same result.
+  key of the pixels' content hash mixed with a constant, so it never meets a photo's), and the page goes onto it as an
+  image paper of the template role (`0x50` and the id, as Ask's answer pages: nothing that counts a document's pages
+  counts it), one paper change in the page's history. Nothing else of the page changes; an older Grimoire draws such
+  a page as it draws any template page. `notebooks/<id>/snip-papers.txt` (a line a picture, written atomically, the
+  lines already there kept) lists the ids of the pictures placing made, one id of 6 hex digits a line: a page added
+  after a page on one of them gets the notebook's paper, not the snip (as after an answer page). A page on a
+  document's picture (a PDF's or a Zotero PDF's page, a photo) takes no snip. Gone, the list is empty: a page added
+  after a placed page then gets its picture, as after a template page; a list that is there but does not read is
+  never written over. A copy of the notebook (Files, the Library's Copy) may leave it out, with the same result.
 
 ### Pixel art draft: `root/pixel-draft.txt` (2.4)
 
