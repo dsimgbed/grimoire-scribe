@@ -381,6 +381,201 @@ fn prepare_overflow_pages_and_empty() {
     check!(std::fs::read_dir(&dir2).unwrap().count() == 0);
 }
 
+// ---- applying a queued file to its notebook ----
+
+use grimoire::ai_answers::{encode_png_gray, stroke_is_answered};
+use grimoire::ai_job::{ai_env, ai_is_answer_paper};
+use grimoire::prelude::*;
+use grimoire::send_record::page_kind;
+
+const NB: &str = "spain";
+const PW: i32 = 620;
+const PH: i32 = 826;
+const DPI: f32 = 100.0;
+const STAMP_A: &str = "20261215T100000";
+const STAMP_B: &str = "20261215T110000";
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// A fresh store holding the fixture notebook `spain` (pages 1 2 3 4); the Ask dir and the send dir are its own.
+/// Returns the feedback store dir (`<send>/feedback`).
+fn apply_fx(tag: &str) -> PathBuf {
+    let base = Path::new(&tl_tmp()).join(format!("coach-apply-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    assert_eq!(store_init(root.to_str().unwrap()), 0);
+    store_set_device(DPI, PW, PH);
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/nb_spain"), &root.join("notebooks").join(NB));
+    std::fs::create_dir_all(base.join("ai")).unwrap();
+    std::env::set_var("GRIMOIRE_AI_DIR", base.join("ai"));
+    std::env::set_var("GRIMOIRE_SEND_DIR", base.join("send"));
+    feedback_dir(&base.join("send"))
+}
+
+fn nb_load() -> NotebookInfo {
+    let mut nb = NotebookInfo::default();
+    assert_eq!(store_load_info(NB, &mut nb), 0);
+    nb
+}
+
+/// A picture of the page size with a bar at `y`: each `y` is another picture.
+fn write_pic(path: &Path, y: usize) {
+    let mut px = vec![255u8; (PW * PH) as usize];
+    for row in y..y + 20 {
+        for x in 50..400 {
+            px[row * PW as usize + x] = 0;
+        }
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, encode_png_gray(&px, PW, PH)).unwrap();
+}
+
+/// Queues a file `stamp` for `spain` with one insert per (after page id, bar y, mark number; 0 = no mark).
+fn queue_file(dir: &Path, stamp: &str, page_order: Vec<u32>, ins: &[(u32, usize, u32)]) -> Queued {
+    let png_dir = dir.join("pending").join(format!("{NB}-{stamp}"));
+    let inserts: Vec<PendingInsert> = ins
+        .iter()
+        .enumerate()
+        .map(|(i, (after, y, n))| {
+            let png = png_dir.join(format!("{i}.png"));
+            write_pic(&png, *y);
+            PendingInsert { after_page_id: *after, png, name: format!("Coach {i}"), bg_key: None, items: if *n > 0 { vec![mark(*n, *after, 0)] } else { Vec::new() } }
+        })
+        .collect();
+    let q = Queued { stamp: stamp.to_string(), nb_id: NB.to_string(), notebook: "Spain 1492".to_string(), page_order, remarks: inserts.len() as u32, inserts };
+    check!(queue_write(dir, &q) == 0);
+    q
+}
+
+fn apply_puts_pages_after_marked_pages() {
+    let dir = apply_fx("after");
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(1, 100, 1), (3, 200, 2)]);
+    let mut nb = nb_load();
+    check!(feedback_apply(&mut nb, &dir) == Ok(2));
+    // [1, F1, 2, 3, F2, 4]
+    check!(nb.page_ids.len() == 6 && nb.page_ids[0] == 1 && nb.page_ids[2] == 2 && nb.page_ids[3] == 3 && nb.page_ids[5] == 4);
+    let (f1, f2) = (nb.page_ids[1], nb.page_ids[4]);
+    let marks = marks_all(&dir, NB);
+    check!(marks.len() == 1);
+    let m = &marks[0];
+    check!(m.items.len() == 2);
+    check!(m.items.iter().any(|it| it.n == 1 && it.page_id == 1 && it.answer_page_id == f1));
+    check!(m.items.iter().any(|it| it.n == 2 && it.page_id == 3 && it.answer_page_id == f2));
+    check!(m.answer_pages.get(&f1) == Some(&1) && m.answer_pages.get(&f2) == Some(&3));
+    check!(m.pictures.len() == 2);
+    // the queue is empty and its pictures are gone
+    check!(queue_list(&dir, NB).is_empty());
+    check!(!dir.join("pending").join(format!("{NB}-{STAMP_A}")).exists());
+    // a second run has nothing to do
+    check!(feedback_apply(&mut nb, &dir) == Ok(0) && nb.page_ids.len() == 6);
+}
+
+fn apply_deleted_page_goes_after_earlier_survivor() {
+    let dir = apply_fx("deleted");
+    let mut nb = nb_load();
+    check!(store_delete_page(&mut nb, 2) == 0); // page 3 goes
+    check!(nb.page_ids == vec![1, 2, 4]);
+    // 3 is gone: its remark's page goes after 2 (the nearest earlier page of the order that is there), its mark is dropped;
+    // 7 is no page of the order at all: its page goes to the end
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(3, 100, 1), (7, 200, 2)]);
+    check!(feedback_apply(&mut nb, &dir) == Ok(2));
+    check!(nb.page_ids.len() == 5 && nb.page_ids[1] == 2 && nb.page_ids[3] == 4);
+    check!(nb.page_ids[2] != 3 && nb.page_ids[4] != 3);
+    let marks = marks_all(&dir, NB);
+    check!(marks.len() == 1 && marks[0].items.is_empty());
+    check!(marks[0].pictures.len() == 2);
+    // the first goes right after page 2 and the second to the end
+    check!(marks[0].answer_pages.get(&nb.page_ids[2]) == Some(&2));
+    check!(marks[0].answer_pages.get(&nb.page_ids[4]) == Some(&u32::MAX));
+    check!(queue_list(&dir, NB).is_empty());
+    // a page of the order that is gone with nothing before it that is there: the end
+    let dir = apply_fx("deleted-first");
+    let mut nb = nb_load();
+    check!(store_delete_page(&mut nb, 0) == 0); // page 1 goes
+    queue_file(&dir, STAMP_A, vec![1, 2], &[(1, 100, 1)]);
+    check!(feedback_apply(&mut nb, &dir) == Ok(1));
+    check!(nb.page_ids.len() == 4 && nb.page_ids[..3] == [2, 3, 4]);
+}
+
+fn apply_two_queued_in_order_and_leaves_ask_result() {
+    let dir = apply_fx("two");
+    // an Ask result waiting in the Ask dir, which the feedback never touches
+    let jobs = ai_env().ai_dir.join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    std::fs::write(jobs.join("spain.result"), "status = done\nsent = 0\ninserts = 0\npages = 0\n").unwrap();
+    // queued out of order: the older stamp goes in first whatever the file system lists first
+    queue_file(&dir, STAMP_B, vec![1, 2, 3], &[(2, 300, 1)]);
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(1, 100, 1)]);
+    let mut nb = nb_load();
+    check!(feedback_apply(&mut nb, &dir) == Ok(2));
+    // [1, Fa, 2, Fb, 3, 4]
+    check!(nb.page_ids.len() == 6 && nb.page_ids[0] == 1 && nb.page_ids[2] == 2 && nb.page_ids[4] == 3);
+    let marks = marks_all(&dir, NB);
+    check!(marks.len() == 2);
+    // (the states are in stamp order: A's mark is on page 1, B's on page 2... and each is number 1, as numbers restart per file)
+    check!(marks[0].items.len() == 1 && marks[0].items[0].page_id == 1 && marks[0].items[0].answer_page_id == nb.page_ids[1]);
+    check!(marks[1].items.len() == 1 && marks[1].items[0].page_id == 2 && marks[1].items[0].answer_page_id == nb.page_ids[3]);
+    check!(marks[0].items[0].n == 1 && marks[1].items[0].n == 1);
+    check!(jobs.join("spain.result").exists());
+    check!(queue_list(&dir, NB).is_empty());
+}
+
+fn feedback_marks_do_not_count_as_answered() {
+    let dir = apply_fx("not-answered");
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(1, 100, 1)]);
+    let mut nb = nb_load();
+    check!(feedback_apply(&mut nb, &dir) == Ok(1));
+    let ai = &ai_env().ai_dir;
+    // (box_k of `mark()` is [10, 20, 300, 400])
+    check!(!stroke_is_answered(&answers_load(ai, NB), 1, [10, 20, 300, 400]));
+    check!(marks_all(&dir, NB)[0].items.len() == 1);
+    check!(!ai.join("answers").join("spain.ini").exists());
+}
+
+fn new_page_after_feedback_page_gets_notebook_paper() {
+    let dir = apply_fx("paper");
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(1, 100, 1)]);
+    let mut nb = nb_load();
+    check!(feedback_apply(&mut nb, &dir) == Ok(1));
+    let fpaper = store_page_paper(&nb, 1);
+    check!(paper_is_image(fpaper) && !paper_is_document(fpaper));
+    check!(ai_is_answer_paper(&nb, fpaper));
+    check!(!ai_is_answer_paper(&nb, store_page_paper(&nb, 0)));
+    // the info file calls it a feedback page (not an answer page), and the others ink
+    check!(page_kind(&nb, 1, &dir) == "feedback");
+    check!(page_kind(&nb, 0, &dir) == "ink" && page_kind(&nb, 2, &dir) == "ink");
+}
+
+fn damaged_queue_entry_is_left() {
+    let dir = apply_fx("damaged");
+    // a file that says it had 3 remarks but whose inserts could not be read: kept, not dropped, nothing added
+    let q = Queued { stamp: STAMP_A.to_string(), nb_id: NB.to_string(), notebook: "Spain 1492".to_string(), page_order: vec![1, 2], inserts: Vec::new(), remarks: 3 };
+    check!(queue_write(&dir, &q) == 0);
+    // a good one after it still goes in
+    queue_file(&dir, STAMP_B, vec![1, 2, 3], &[(2, 300, 1)]);
+    let mut nb = nb_load();
+    check!(feedback_apply(&mut nb, &dir) == Ok(1));
+    check!(nb.page_ids.len() == 5);
+    let left = queue_list(&dir, NB);
+    check!(left.len() == 1 && left[0].stamp == STAMP_A && left[0].remarks == 3);
+    // and one with no remarks at all is just dropped
+    let e = Queued { stamp: "20261215T120000".to_string(), nb_id: NB.to_string(), notebook: String::new(), page_order: Vec::new(), inserts: Vec::new(), remarks: 0 };
+    check!(queue_write(&dir, &e) == 0);
+    check!(feedback_apply(&mut nb, &dir) == Ok(0));
+    check!(queue_list(&dir, NB).len() == 1);
+}
+
 #[test]
 fn test_coach_feedback() {
     run!(parses_spec_example);
@@ -401,5 +596,11 @@ fn test_coach_feedback() {
     run!(prepare_groups_and_numbers);
     run!(prepare_unknown_page_last_and_title_fallback);
     run!(prepare_overflow_pages_and_empty);
+    run!(apply_puts_pages_after_marked_pages);
+    run!(apply_deleted_page_goes_after_earlier_survivor);
+    run!(apply_two_queued_in_order_and_leaves_ask_result);
+    run!(feedback_marks_do_not_count_as_answered);
+    run!(new_page_after_feedback_page_gets_notebook_paper);
+    run!(damaged_queue_entry_is_left);
     done();
 }

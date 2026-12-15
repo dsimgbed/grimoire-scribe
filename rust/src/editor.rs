@@ -35,6 +35,7 @@ const LINK_BOX_MIN_MM: f32 = 5.0;
 mod select;
 use select::*;
 mod ask; // fork: Ask
+mod feedback; // fork: Coach
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -6427,6 +6428,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     // Zotero citation badges live on the page and show whether or not the link areas are on.
     zotero_badges_draw(a, r);
     ask::ai_badges_paint(a, r); // fork: Ask
+    feedback::feedback_badges_paint(a, r); // fork: Coach
     // Floating Back-to-essay / 1-tap Cite bar on Zotero-bound PDF notebooks.
     zotero_bar_draw(a, r);
     // The Find sheet's card of rows and keyboard, where r meets them.
@@ -7746,6 +7748,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     arrive_readonly(a);
     first_open_tip(a);
     ask::ask_on_open(a); // fork: Ask
+    feedback::feedback_on_open(a); // fork: Coach
     nav_jumped(a);
 }
 
@@ -11906,6 +11909,9 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 fn link_follow(a: &mut App, x: f32, y: f32) {
     if ask::ask_follow(a, x, y) { // fork: Ask
         return; // fork: Ask
+    }
+    if feedback::feedback_follow(a, x, y) { // fork: Coach
+        return; // fork: Coach
     }
     if ed_ref(a).sel.state == crate::editor::select::SelState::Off {
         if let Some(z) = zotero_badge_under(a, x, y) {

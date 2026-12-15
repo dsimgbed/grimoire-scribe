@@ -585,6 +585,38 @@ fn feedback_is_queued() {
     let post = tree_post(&j);
     check!(post.contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json") && post.contains("to-kindle/done/a.pdf"));
     check!(!j.env.import_dir.join("feedback").exists());
+    // the result file carries the feedback to the UI's toast
+    let t = fetch_take_result(&j.env, "manual").expect("a result");
+    check!(t.feedback == r.feedback && t.feedback_missing == 0 && t.feedback_bad == 0 && t.fetched == 1);
+    check!(fetch_result_message(&t, false).as_deref() == Some("Fetched 1 PDF; Coach feedback for Spain 1492: 2 remarks"));
+}
+
+fn feedback_toasts() {
+    let fb = |v: &[(&str, u32)]| FetchResult { feedback: v.iter().map(|(n, k)| (n.to_string(), *k)).collect(), ..Default::default() };
+    // the first notebook's name, every file's remarks summed, singular and plural; an automatic run speaks too
+    for manual in [true, false] {
+        check!(fetch_result_message(&fb(&[("Spain 1492", 3)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 3 remarks"));
+        check!(fetch_result_message(&fb(&[("Spain 1492", 1)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 1 remark"));
+        check!(fetch_result_message(&fb(&[("Spain 1492", 3), ("Other", 4)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 7 remarks"));
+    }
+    // a file for a notebook that is not here
+    let missing = FetchResult { feedback_missing: 1, ..Default::default() };
+    check!(fetch_result_message(&missing, true).as_deref() == Some("Feedback for a notebook that isn't here"));
+    check!(fetch_result_message(&missing, false).as_deref() == Some("Feedback for a notebook that isn't here"));
+    // one that could be used wins over one that could not
+    let both = FetchResult { feedback: vec![("A".to_string(), 2)], feedback_missing: 1, ..Default::default() };
+    check!(fetch_result_message(&both, true).as_deref() == Some("Coach feedback for A: 2 remarks"));
+    // with PDFs: after them; the manual run's "Nothing new" is not said beside feedback
+    let with_pdf = FetchResult { fetched: 2, feedback: vec![("A".to_string(), 2)], ..Default::default() };
+    check!(fetch_result_message(&with_pdf, false).as_deref() == Some("Fetched 2 PDFs; Coach feedback for A: 2 remarks"));
+    check!(fetch_result_message(&FetchResult { already: 1, already_name: "x.pdf".into(), ..fb(&[("A", 2)]) }, true).as_deref() == Some("Coach feedback for A: 2 remarks"));
+    // an error, or a full storage, is said first
+    let err = FetchResult { error: Some(SendError::Offline), ..fb(&[("A", 2)]) };
+    check!(fetch_result_message(&err, true).as_deref() == Some("Fetch failed: no Wi-Fi or GitHub unreachable"));
+    let full = FetchResult { no_space: "b.pdf".into(), ..fb(&[("A", 2)]) };
+    check!(fetch_result_message(&full, false).as_deref() == Some("Not enough space for b.pdf"));
+    // nothing for feedback: as before
+    check!(fetch_result_message(&FetchResult::default(), false).is_none());
 }
 
 fn bad_feedback_is_moved_not_applied() {
@@ -736,6 +768,7 @@ fn test_github_fetch() {
     run!(offered_only_with_fetch);
     run!(queue_runs_in_background);
     run!(feedback_is_queued);
+    run!(feedback_toasts);
     run!(bad_feedback_is_moved_not_applied);
     run!(missing_notebook_counts);
     run!(feedback_download_error_leaves_it);

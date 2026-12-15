@@ -819,6 +819,25 @@ fn one_line(s: &str) -> String {
     s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
+/// The result file's lines for the coach feedback this run queued (fork: Coach): how many files, for each its
+/// notebook's name and remarks, and how many were for a notebook that is not here or could not be used.
+fn feedback_result_lines(res: &FetchResult) -> String {
+    let mut t = format!("feedback = {}\nfeedback_missing = {}\nfeedback_bad = {}\n", res.feedback.len(), res.feedback_missing, res.feedback_bad);
+    for (i, (name, remarks)) in res.feedback.iter().enumerate() {
+        t.push_str(&format!("feedback.{i}.name = {}\nfeedback.{i}.remarks = {remarks}\n", one_line(name)));
+    }
+    t
+}
+
+/// The files `feedback_result_lines` listed, read back (fork: Coach). At most `FEEDBACK_LIST_MAX` are read.
+fn feedback_from_result(get: &dyn Fn(&str) -> String) -> Vec<(String, u32)> {
+    let n: usize = get("feedback").parse().unwrap_or(0);
+    (0..n.min(FEEDBACK_LIST_MAX)).map(|i| (get(&format!("feedback.{i}.name")), get(&format!("feedback.{i}.remarks")).parse().unwrap_or(0))).collect()
+}
+
+/// A run lists at most this many feedback files in its result (a few, in practice; the cap bounds the file).
+const FEEDBACK_LIST_MAX: usize = 1000;
+
 /// Runs the fetch (in the child, or a test's process) and writes `jobs/fetch-<mode>.result`.
 pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     let mut res = FetchResult::default();
@@ -837,7 +856,7 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     qlog!("fetch: %d fetched, %s", res.fetched as i32, status);
     if mode_ok(mode) {
         let text = format!(
-            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\nno_space_sha = {}\nalready = {}\nalready_name = {}\ntruncated = {}\ndetail = {}\n",
+            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\nno_space_sha = {}\nalready = {}\nalready_name = {}\ntruncated = {}\ndetail = {}\n{}",
             res.fetched,
             if res.moved { "yes" } else { "no" },
             one_line(&res.repo),
@@ -846,7 +865,8 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
             res.already,
             one_line(&res.already_name),
             if res.truncated { "yes" } else { "no" },
-            detail
+            detail,
+            feedback_result_lines(&res) // fork: Coach
         );
         let p = result_file(env, mode);
         let ok = p.parent().is_some_and(|d| mkdir_p(&d.to_string_lossy()) == 0) && write_file_atomic(&p.to_string_lossy(), text.as_bytes()) == 0;
@@ -889,7 +909,9 @@ pub fn fetch_take_result(env: &FetchEnv, mode: &str) -> Option<FetchResult> {
         already: get("already").parse().unwrap_or(0),
         already_name: get("already_name"),
         truncated: get("truncated") == "yes",
-        ..Default::default()
+        feedback: feedback_from_result(&get), // fork: Coach
+        feedback_missing: get("feedback_missing").parse().unwrap_or(0),
+        feedback_bad: get("feedback_bad").parse().unwrap_or(0),
     })
 }
 
@@ -915,9 +937,38 @@ fn error_text(e: &SendError, repo: &str) -> String {
     msg
 }
 
-/// The toast for a finished fetch, if any. An automatic one speaks only when it brought something or a PDF did
-/// not fit; a manual one always, an error first (never hidden behind the space warning).
+/// The toast for the coach feedback a run queued (fork: Coach): the first notebook's name and the remarks of
+/// every file, or, when there is none of that, a file for a notebook that is not on this Kindle. None for neither.
+fn feedback_message(r: &FetchResult) -> Option<String> {
+    if let Some((name, _)) = r.feedback.first() {
+        let remarks: u32 = r.feedback.iter().map(|(_, n)| *n).sum();
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a study coach's feedback came for a notebook; %s is the notebook's name and %d how many remarks it holds. It goes into the notebook when it is opened.
+        return Some(cformat!(ng_("Coach feedback for %s: %d remark", "Coach feedback for %s: %d remarks", remarks as i64), name.as_str(), remarks as i32));
+    }
+    // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a study coach's feedback file came, but the notebook it is for is not on this Kindle (it was deleted or never sent from here).
+    (r.feedback_missing > 0).then(|| tr("Feedback for a notebook that isn't here").to_string())
+}
+
+/// The toast for a finished fetch, if any: the PDFs' (`fetch_pdf_message`), and the coach feedback's after
+/// "Fetched %d PDF; " when both came. Feedback only gives way to an error or a full storage.
 pub fn fetch_result_message(r: &FetchResult, manual: bool) -> Option<String> {
+    let pdf = fetch_pdf_message(r, manual);
+    let Some(fb) = feedback_message(r) else { return pdf };
+    if (r.error.is_some() && manual) || !r.no_space.is_empty() {
+        return pdf;
+    }
+    let n = r.fetched;
+    if n > 0 {
+        // (the same sentence the failure case uses: "Fetched 2 PDFs; <what else>")
+        return Some(cformat!(ng_("Fetched %d PDF; %s", "Fetched %d PDFs; %s", n as i64), n as i32, fb.as_str()));
+    }
+    // (nothing else came, so a manual run's "Nothing new" or "already fetched" would be wrong beside it)
+    Some(fb)
+}
+
+/// The toast for a finished fetch's PDFs, if any. An automatic one speaks only when it brought something or a PDF
+/// did not fit; a manual one always, an error first (never hidden behind the space warning).
+fn fetch_pdf_message(r: &FetchResult, manual: bool) -> Option<String> {
     let n = r.fetched;
     if manual {
         if let Some(e) = &r.error {

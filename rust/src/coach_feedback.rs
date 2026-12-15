@@ -168,7 +168,7 @@ pub fn feedback_parse(bytes: &[u8]) -> Result<Feedback, String> {
 // feedback file's numbers restart at 1, so they could not share one). Every write is atomic.
 
 use crate::ai_answers::{answers_load_file, answers_save_file, NotebookAnswers};
-use crate::ai_job::{items_parse, items_text, PendingInsert};
+use crate::ai_job::{apply_inserts_into, items_parse, items_text, PendingInsert};
 use std::path::{Path, PathBuf};
 
 /// A queued file is at most this big (the `.result` it is read from).
@@ -328,6 +328,76 @@ pub fn marks_save(dir: &Path, nb_id: &str, stamp: &str, a: &NotebookAnswers) -> 
 /// Whether picture `image_id` (a `bg/<id>.png`) is one a feedback page was given.
 pub fn is_feedback_picture(dir: &Path, nb_id: &str, image_id: u32) -> bool {
     marks_all(dir, nb_id).iter().any(|a| a.pictures.contains(&image_id))
+}
+
+// ---- putting a queued file into its notebook ----
+
+/// `<send_dir>/feedback` of this device (`send_env`: what Send and Fetch use).
+pub fn feedback_store_dir() -> PathBuf {
+    feedback_dir(&crate::send_job::send_env().send_dir)
+}
+
+/// Where the page of a remark goes when the page it points at is `after`: that page when `nb` still has it, else
+/// the nearest page before it in the file's `page_order` that `nb` still has, else `u32::MAX` (the end of the
+/// notebook: `apply_inserts` puts an insert after a page it cannot find at the end). The bool is whether it
+/// moved: such a remark has lost its page, so it has no mark.
+fn feedback_anchor(nb: &NotebookInfo, order: &[u32], after: u32) -> (u32, bool) {
+    if nb.page_ids.contains(&after) {
+        return (after, false);
+    }
+    let anchor = order.iter().position(|&p| p == after).and_then(|i| order[..i].iter().rev().find(|p| nb.page_ids.contains(p)).copied()).unwrap_or(u32::MAX);
+    (anchor, true)
+}
+
+/// Puts every file queued for `nb` into it, oldest stamp first (`queue_list`): the pages of each go after the page
+/// their remarks point at (`feedback_anchor`), as picture pages like Ask's (`apply_inserts_into`), the marks are
+/// saved as that file's own (`marks_save`), and only then is the entry taken out of the queue. Returns how many
+/// pages went in and the error that stopped the run, if one did; what was done stays done. A file that goes in
+/// again after a crash adds no page twice (a page already on its picture is its page). The notebook may be open:
+/// `nb` is its info (the page list, names and last page are written; the editor reads them again).
+/// An entry that says it had remarks but holds no page (a damaged queue file) is left where it is, never dropped.
+pub fn feedback_apply_counted(nb: &mut NotebookInfo, dir: &Path) -> (u32, Option<String>) {
+    let nb_id = nb.id.as_str().to_string();
+    let mut total = 0u32;
+    for q in queue_list(dir, &nb_id) {
+        if q.inserts.is_empty() && q.remarks > 0 {
+            qlog!("coach: feedback %s of %s has %d remarks but no readable page; left in the queue", q.stamp.as_str(), nb_id.as_str(), q.remarks as i32);
+            continue;
+        }
+        let inserts: Vec<PendingInsert> = q
+            .inserts
+            .iter()
+            .map(|ins| {
+                let (after, moved) = feedback_anchor(nb, &q.page_order, ins.after_page_id);
+                // (a remark whose page is gone is not shown: it has no mark to number)
+                PendingInsert { after_page_id: after, items: if moved { Vec::new() } else { ins.items.clone() }, ..ins.clone() }
+            })
+            .collect();
+        let mut state = NotebookAnswers::default();
+        let (added, failure) = match apply_inserts_into(nb, &mut state, &inserts) {
+            Ok(r) => r,
+            Err(e) => return (total, Some(e)),
+        };
+        total += added;
+        // (also after a failure: the pages that did go in are known as feedback pages, and a later run rebuilds the state)
+        let saved = marks_save(dir, &nb_id, &q.stamp, &state) == 0;
+        if let Some(e) = failure {
+            return (total, Some(e));
+        }
+        if !saved {
+            return (total, Some("cannot save the feedback marks".to_string()));
+        }
+        queue_drop(dir, &q);
+    }
+    (total, None)
+}
+
+/// `feedback_apply_counted` as a Result: the pages added, or the error that stopped it.
+pub fn feedback_apply(nb: &mut NotebookInfo, dir: &Path) -> Result<u32, String> {
+    match feedback_apply_counted(nb, dir) {
+        (n, None) => Ok(n),
+        (_, Some(e)) => Err(e),
+    }
 }
 
 // ---- preparing a fetched file ----

@@ -1237,7 +1237,10 @@ pub fn ai_is_answer_paper(nb: &NotebookInfo, paper: PaperKind) -> bool {
         return false;
     }
     let env = ai_env();
-    env.ai_dir.is_dir() && answers_load(&env.ai_dir, nb.id.as_str()).pictures.contains(&paper_image_id(paper))
+    let id = paper_image_id(paper);
+    (env.ai_dir.is_dir() && answers_load(&env.ai_dir, nb.id.as_str()).pictures.contains(&id))
+        // (a coach feedback page is no template either; its marks are not Ask's) // fork: Coach
+        || crate::coach_feedback::is_feedback_picture(&crate::coach_feedback::feedback_store_dir(), nb.id.as_str(), id)
 }
 
 /// Whether `bytes` start like a PNG with a header of a sane size (a cheap check, no decoding).
@@ -1505,7 +1508,6 @@ pub(crate) fn after_deleted(after: u32, deleted: &[u32], old_ids: &[u32]) -> u32
 
 /// `apply_inserts` for the feedback store: the inserts go into `nb` and are recorded in `state` (the caller
 /// saves it), no tag. fork: Coach
-#[allow(dead_code)] // its caller is the coach apply (coach_feedback), still to come
 pub(crate) fn apply_inserts_into(nb: &mut NotebookInfo, state: &mut NotebookAnswers, inserts: &[PendingInsert]) -> Result<(u32, Option<String>), String> {
     let id = nb.id; // (Copy: the borrow of nb ends here)
     apply_inserts(nb, id.as_str(), state, inserts, None)
