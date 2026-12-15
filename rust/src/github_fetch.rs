@@ -974,7 +974,7 @@ fn fetch_pdf_message(r: &FetchResult, manual: bool) -> Option<String> {
         if let Some(e) = &r.error {
             let why = error_text(e, &r.repo);
             if n > 0 {
-                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, then the rest failed; %s is the failure sentence ("Fetch failed: ...").
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, then the rest failed or coach feedback came; %s is either the failure sentence ("Fetch failed: ...") or the coach feedback sentence ("Coach feedback for ...").
                 return Some(cformat!(ng_("Fetched %d PDF; %s", "Fetched %d PDFs; %s", n as i64), n as i32, why.as_str()));
             }
             return Some(why);

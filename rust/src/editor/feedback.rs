@@ -7,8 +7,7 @@
 
 use super::*;
 use crate::ai_answers::{badge_rects, NotebookAnswers};
-use crate::ai_job::ai_added_message;
-use crate::coach_feedback::{feedback_apply_counted, feedback_store_dir, marks_all, queue_list};
+use crate::coach_feedback::{feedback_apply_queued, feedback_store_dir, marks_all, queue_list};
 use std::cell::RefCell;
 
 // The marks of the open notebook (one state per applied feedback file), kept so a paint reads no file.
@@ -34,20 +33,30 @@ pub(super) fn feedback_on_open(a: &mut App) {
     }
     let nb_id = ed_ref(a).nb.id.as_str().to_string();
     let dir = feedback_store_dir();
-    if !queue_list(&dir, &nb_id).is_empty() {
+    let queue = queue_list(&dir, &nb_id);
+    // (an entry with no page to insert, damaged for good, stays queued but must not save, reload and log at every open)
+    if queue.iter().any(|q| !q.inserts.is_empty()) {
         // (the marks are read inside, before the editor composes the new pages: the badges are there at once)
         let done = ask::apply_open(a, |nb, _env| {
-            let r = feedback_apply_counted(nb, &dir);
+            let r = feedback_apply_queued(nb, &dir, &queue);
             marks_reload(nb.id.as_str());
             r
         });
         match done {
-            Ok(n) if n > 0 => app_toast(a, &ai_added_message(n), 4000),
+            Ok(n) if n > 0 => app_toast(a, &feedback_added_message(n), 4000),
             Ok(_) => {}
             Err(e) => qlog!("coach: could not add the waiting feedback: %s", e.as_str()),
         }
+    } else if queue.iter().any(|q| q.remarks > 0) {
+        qlog!("coach: the feedback waiting for %s has no readable page; left in the queue", nb_id.as_str());
     }
     marks_reload(&nb_id);
+}
+
+/// The toast for feedback pages that were put into the open notebook.
+fn feedback_added_message(pages: u32) -> String {
+    // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the study coach's remarks were added to the notebook as new pages (%d of them), each after the page it is about.
+    cformat!(ng_("%d coach feedback page added", "%d coach feedback pages added", pages as i64), pages as i32)
 }
 
 /// The page badge `n` of `st` leads to, when the notebook still has it.

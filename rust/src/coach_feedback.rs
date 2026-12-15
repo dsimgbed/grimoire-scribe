@@ -357,9 +357,15 @@ fn feedback_anchor(nb: &NotebookInfo, order: &[u32], after: u32) -> (u32, bool) 
 /// `nb` is its info (the page list, names and last page are written; the editor reads them again).
 /// An entry that says it had remarks but holds no page (a damaged queue file) is left where it is, never dropped.
 pub fn feedback_apply_counted(nb: &mut NotebookInfo, dir: &Path) -> (u32, Option<String>) {
+    let queue = queue_list(dir, nb.id.as_str());
+    feedback_apply_queued(nb, dir, &queue)
+}
+
+/// `feedback_apply_counted` for a queue the caller has already listed (`queue_list(dir, nb.id)`).
+pub fn feedback_apply_queued(nb: &mut NotebookInfo, dir: &Path, queue: &[Queued]) -> (u32, Option<String>) {
     let nb_id = nb.id.as_str().to_string();
     let mut total = 0u32;
-    for q in queue_list(dir, &nb_id) {
+    for q in queue {
         if q.inserts.is_empty() && q.remarks > 0 {
             qlog!("coach: feedback %s of %s has %d remarks but no readable page; left in the queue", q.stamp.as_str(), nb_id.as_str(), q.remarks as i32);
             continue;
@@ -387,7 +393,7 @@ pub fn feedback_apply_counted(nb: &mut NotebookInfo, dir: &Path) -> (u32, Option
         if !saved {
             return (total, Some("cannot save the feedback marks".to_string()));
         }
-        queue_drop(dir, &q);
+        queue_drop(dir, q);
     }
     (total, None)
 }
@@ -405,8 +411,15 @@ pub fn feedback_apply(nb: &mut NotebookInfo, dir: &Path) -> Result<u32, String> 
 // What Fetch does with a file it downloaded: the remarks become answer-page pictures (Ask's typesetter), left in
 // the queue for the notebook to take when it is next open (the UI applies them; this runs in the fetch child).
 
-use crate::ai_answers::{strip_undrawable, typeset_pages, Block, MarkItem};
+use crate::ai_answers::{strip_undrawable, typeset_pages_with, Block, MarkItem};
 use crate::ai_job::{ai_marks_blocks, pictures_to_inserts, AnswerItem};
+
+/// The footer of a feedback page: `n` of `total` pages of one file's remarks on one marked page.
+pub fn feedback_footer(n: usize, total: usize) -> String {
+    // TRANSLATORS: footer of a typeset coach feedback page, centred at 37 px in a 1500 px line: the page
+    // number and the page count (the first %d is the page, the second the count), e.g. "Coach feedback · 2/3".
+    cformat!(tr("Coach feedback · %d/%d"), n as i32, total as i32)
+}
 
 /// The heading and page name of a file that gave no title.
 const DEFAULT_TITLE: &str = "Coach feedback";
@@ -459,7 +472,7 @@ pub fn feedback_prepare(dir: &Path, fb: &Feedback, stamp: &str, size: (i32, i32)
             }
             let mut blocks = vec![Block::Heading(title.clone())];
             blocks.extend(ai_marks_blocks(&shown, &[], &[]));
-            let typeset = typeset_pages(&blocks, size.0, size.1, dpi);
+            let typeset = typeset_pages_with(&blocks, size.0, size.1, dpi, &feedback_footer);
             inserts.extend(pictures_to_inserts(&work, &typeset, size, &mut k, page, &name, marks)?);
         }
         Ok::<_, String>(inserts)

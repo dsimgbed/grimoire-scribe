@@ -576,6 +576,11 @@ fn damaged_queue_entry_is_left() {
     check!(queue_list(&dir, NB).len() == 1);
 }
 
+fn feedback_footer_is_its_own() {
+    check!(feedback_footer(2, 3) == "Coach feedback · 2/3");
+    check!(!feedback_footer(1, 1).contains("Answers"));
+}
+
 #[test]
 fn test_coach_feedback() {
     run!(parses_spec_example);
@@ -602,5 +607,6 @@ fn test_coach_feedback() {
     run!(feedback_marks_do_not_count_as_answered);
     run!(new_page_after_feedback_page_gets_notebook_paper);
     run!(damaged_queue_entry_is_left);
+    run!(feedback_footer_is_its_own);
     done();
 }

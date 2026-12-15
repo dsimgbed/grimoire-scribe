@@ -12,7 +12,7 @@ tap library notebook.spain
 expect screen is editor
 # 4 pages and 2 feedback pages: [1, 2, F1, 3, F2, 4]
 expect editor.pages is 6
-expect toast is 2 answer pages added
+expect toast is 2 coach feedback pages added
 expect editor.page is 1
 tap panel next
 expect editor.page is 2
