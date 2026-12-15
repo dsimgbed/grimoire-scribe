@@ -329,3 +329,127 @@ pub fn marks_save(dir: &Path, nb_id: &str, stamp: &str, a: &NotebookAnswers) -> 
 pub fn is_feedback_picture(dir: &Path, nb_id: &str, image_id: u32) -> bool {
     marks_all(dir, nb_id).iter().any(|a| a.pictures.contains(&image_id))
 }
+
+// ---- preparing a fetched file ----
+//
+// What Fetch does with a file it downloaded: the remarks become answer-page pictures (Ask's typesetter), left in
+// the queue for the notebook to take when it is next open (the UI applies them; this runs in the fetch child).
+
+use crate::ai_answers::{strip_undrawable, typeset_pages, Block, MarkItem};
+use crate::ai_job::{ai_marks_blocks, pictures_to_inserts, AnswerItem};
+
+/// The heading and page name of a file that gave no title.
+const DEFAULT_TITLE: &str = "Coach feedback";
+/// A page's name is the file's title cut to this many characters (Ask cuts its labels the same).
+const NAME_MAX: usize = 60;
+
+/// Typesets `fb` into pictures and lists them as inserts. The remarks are grouped by page, the pages in
+/// `page_order` order (a page the order does not list goes after them, in the file's order), numbered 1..n across
+/// the file, and within a page in the file's order. Each group is one answer page's worth of blocks (a heading
+/// with the file's title, then Ask's block per remark), put after its page; a group that needs more pages makes
+/// `name (2)`, ... after the first, and only the first carries the group's marks. The marks' `answer_page_id` is
+/// 0: it is set when the page goes in. The PNGs are written to `<dir>/pending/<nb_id>-<stamp>/`, made afresh.
+/// `size` and `dpi` are the notebook's page size and dpi. A file with no remarks, or a notebook id or stamp that
+/// is no path part, is an `Err` (and nothing is made).
+pub fn feedback_prepare(dir: &Path, fb: &Feedback, stamp: &str, size: (i32, i32), dpi: f32) -> Result<Queued, String> {
+    if fb.remarks.is_empty() {
+        return Err("feedback file has no remarks".into());
+    }
+    let base = queue_base(&fb.notebook_id, stamp).ok_or("notebook id or stamp is not a safe name")?;
+    // the pages with remarks: those of `page_order` first (in its order), then the others as they come
+    let mut pages: Vec<u32> = Vec::new();
+    for &p in &fb.page_order {
+        if !pages.contains(&p) && fb.remarks.iter().any(|r| r.page_id == p) {
+            pages.push(p);
+        }
+    }
+    for r in &fb.remarks {
+        if !pages.contains(&r.page_id) {
+            pages.push(r.page_id);
+        }
+    }
+    let title = strip_undrawable(fb.title.trim());
+    let title = if title.is_empty() { DEFAULT_TITLE.to_string() } else { title };
+    let name: String = title.chars().take(NAME_MAX).collect();
+
+    let work = dir.join("pending").join(base);
+    let _ = std::fs::remove_dir_all(&work);
+    if crate::util::mkdir_p(&work.to_string_lossy()) != 0 {
+        return Err("cannot make the feedback folder".into());
+    }
+    let made = (|| {
+        let (mut n, mut k) = (1u32, 0u32);
+        let mut inserts = Vec::new();
+        for page in pages {
+            let (mut shown, mut marks) = (Vec::new(), Vec::new());
+            for r in fb.remarks.iter().filter(|r| r.page_id == page) {
+                shown.push(AnswerItem { n, question: r.heading.clone(), quote: r.quote.clone(), answer: r.body_md.clone(), source_kind: String::new() });
+                marks.push(MarkItem { n, page_id: page, box_k: r.box_k, answer_page_id: 0, quote: strip_undrawable(&r.quote) });
+                n += 1;
+            }
+            let mut blocks = vec![Block::Heading(title.clone())];
+            blocks.extend(ai_marks_blocks(&shown, &[], &[]));
+            let typeset = typeset_pages(&blocks, size.0, size.1, dpi);
+            inserts.extend(pictures_to_inserts(&work, &typeset, size, &mut k, page, &name, marks)?);
+        }
+        Ok::<_, String>(inserts)
+    })();
+    match made {
+        Ok(inserts) => Ok(Queued { stamp: stamp.to_string(), nb_id: fb.notebook_id.clone(), notebook: fb.notebook.clone(), page_order: fb.page_order.clone(), inserts, remarks: fb.remarks.len() as u32 }),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work);
+            Err(e)
+        }
+    }
+}
+
+/// What became of a fetched feedback file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ingested {
+    /// prepared and queued: the notebook's name on this Kindle and the number of remarks
+    Queued { notebook: String, remarks: u32 },
+    /// the notebook it is for is not on this Kindle
+    Missing,
+    /// refused (the text says why): not valid, or could not be prepared or queued
+    Bad(String),
+}
+
+/// The stamp of the feedback file `file_name` (`<notebook_id>-<stamp>.feedback.json`): what follows the id and
+/// precedes the suffix. A name of another shape gets the blob's short sha.
+fn file_stamp(file_name: &str, notebook_id: &str, sha: &str) -> String {
+    const SUFFIX: &str = ".feedback.json";
+    let stem = file_name.len().checked_sub(SUFFIX.len()).filter(|&i| file_name.is_char_boundary(i) && file_name[i..].eq_ignore_ascii_case(SUFFIX)).map(|i| &file_name[..i]);
+    let stamp = stem.and_then(|s| s.strip_prefix(notebook_id)).and_then(|s| s.strip_prefix('-')).filter(|s| path_part_ok(s));
+    stamp.map_or_else(|| sha.chars().take(12).collect(), str::to_string)
+}
+
+/// Takes the fetched file `bytes` (named `file_name`, blob `sha`) into the queue under `dir`: parsed, its
+/// notebook looked up in the store (the page size and dpi come from there), prepared and queued.
+pub fn feedback_ingest(dir: &Path, bytes: &[u8], file_name: &str, sha: &str) -> Ingested {
+    let fb = match feedback_parse(bytes) {
+        Ok(fb) => fb,
+        Err(e) => return Ingested::Bad(e),
+    };
+    let mut nb = Box::<NotebookInfo>::default();
+    if store_load_info(&fb.notebook_id, &mut nb) != 0 {
+        return Ingested::Missing;
+    }
+    let stamp = file_stamp(file_name, &fb.notebook_id, sha);
+    let (mut w, mut h) = (0, 0);
+    store_notebook_page_size(&nb, &mut w, &mut h);
+    let dpi = if store_dpi() > 0.0 { store_dpi() } else { 300.0 };
+    let queued = feedback_prepare(dir, &fb, &stamp, (w, h), dpi).and_then(|q| match queue_write(dir, &q) {
+        0 => Ok(q),
+        _ => {
+            queue_drop(dir, &q);
+            Err("cannot write the feedback queue".to_string())
+        }
+    });
+    match queued {
+        Ok(q) => {
+            let name = nb.name.as_str();
+            Ingested::Queued { notebook: if name.is_empty() { fb.notebook } else { name.to_string() }, remarks: q.remarks }
+        }
+        Err(e) => Ingested::Bad(e),
+    }
+}

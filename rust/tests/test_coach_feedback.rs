@@ -269,6 +269,118 @@ fn store_refuses_bad_ids() {
     check!(!dir.parent().unwrap().join("evil.ini").exists());
 }
 
+// ---- Fetch picks feedback up ----
+
+use grimoire::github_fetch::{fetch_pick, TreeBlob};
+
+fn blob(path: &str, sha: &str, size: u64) -> TreeBlob {
+    TreeBlob { path: path.to_string(), sha: sha.to_string(), size, mode: "100644".to_string() }
+}
+
+fn pick_routes_feedback() {
+    let blobs = vec![
+        blob("to-kindle/a.pdf", "aaa", 100),
+        blob("to-kindle/feedback/n-1.feedback.json", "fb1", 300),
+        blob("to-kindle/done/feedback/n-0.feedback.json", "fb0", 300),
+        blob("to-kindle/feedback/n-2.feedback.json", "fb2", 300),
+        blob("to-kindle/feedback/notes.txt", "fb3", 5),
+        blob("to-kindle/Readings/feedback/n-9.feedback.json", "fb9", 300),
+    ];
+    let (picks, left, fb) = fetch_pick(&blobs, "to-kindle/", &["fb2".to_string()]);
+    check!(picks.len() == 1 && picks[0].blob.path == "to-kindle/a.pdf");
+    check!(fb.len() == 1 && fb[0].path == "to-kindle/feedback/n-1.feedback.json");
+    // one fetched before still sits there: its move is due again
+    check!(left.len() == 1 && left[0].path == "to-kindle/feedback/n-2.feedback.json");
+}
+
+fn rm(page: u32, page_id: u32, heading: &str, body: &str, box_k: [u16; 4]) -> Remark {
+    Remark { page, page_id, box_k, quote: format!("quote of {heading}"), heading: heading.to_string(), body_md: body.to_string() }
+}
+
+fn fb_of(page_order: Vec<u32>, title: &str, remarks: Vec<Remark>) -> Feedback {
+    Feedback { notebook_id: "nb1".into(), notebook: "Digital Surveillance".into(), sent_at: "2026-12-14T10:48:20Z".into(), page_order, title: title.into(), remarks }
+}
+
+const STAMP: &str = "20261215T101500";
+
+fn is_png(p: &Path) -> bool {
+    std::fs::read(p).is_ok_and(|b| b.starts_with(b"\x89PNG"))
+}
+
+fn prepare_groups_and_numbers() {
+    let dir = store_dir("prepare");
+    let fb = fb_of(
+        vec![12, 13, 41],
+        "Coach: Stage 2a brainstorm",
+        vec![
+            rm(3, 41, "First on 41", "Body **one**.", [10, 20, 300, 400]),
+            rm(1, 12, "On twelve", "Body two.", [1, 2, 3, 4]),
+            rm(3, 41, "Second on 41", "- a\n- b", [500, 600, 700, 800]),
+        ],
+    );
+    let q = feedback_prepare(&dir, &fb, STAMP, (620, 826), 100.0).expect("prepares");
+    check!(q.stamp == STAMP && q.nb_id == "nb1" && q.notebook == "Digital Surveillance");
+    check!(q.page_order == vec![12, 13, 41] && q.remarks == 3);
+    check!(q.inserts.len() == 2);
+    // page order first (12, then 41), numbered 1..n across the file; within a page, file order
+    let (a, b) = (&q.inserts[0], &q.inserts[1]);
+    check!(a.after_page_id == 12 && b.after_page_id == 41);
+    check!(a.name == "Coach: Stage 2a brainstorm" && b.name == "Coach: Stage 2a brainstorm");
+    check!(a.items.len() == 1 && a.items[0].n == 1 && a.items[0].page_id == 12);
+    check!(a.items[0].box_k == [1, 2, 3, 4] && a.items[0].answer_page_id == 0 && a.items[0].quote == "quote of On twelve");
+    check!(b.items.iter().map(|m| m.n).collect::<Vec<_>>() == vec![2, 3]);
+    check!(b.items.iter().all(|m| m.page_id == 41 && m.answer_page_id == 0));
+    check!(b.items[0].box_k == [10, 20, 300, 400] && b.items[1].box_k == [500, 600, 700, 800]);
+    check!(b.items[1].quote == "quote of Second on 41");
+    // the pictures are in pending/<nb>-<stamp>/, and exist
+    let work = dir.join("pending").join(format!("nb1-{STAMP}"));
+    check!(q.inserts.iter().all(|i| i.png.starts_with(&work) && is_png(&i.png) && i.bg_key.is_some()));
+    check!(a.png != b.png);
+    // and it queues and reads back whole
+    check!(queue_write(&dir, &q) == 0);
+    check!(queue_list(&dir, "nb1") == vec![q]);
+}
+
+fn prepare_unknown_page_last_and_title_fallback() {
+    let dir = store_dir("prepare-unknown");
+    let fb = fb_of(
+        vec![12, 13],
+        "",
+        vec![rm(9, 99, "gone one", "x", [1, 1, 9, 9]), rm(2, 13, "known", "y", [2, 2, 8, 8]), rm(9, 98, "gone two", "z", [3, 3, 7, 7]), rm(9, 99, "gone one again", "w", [4, 4, 6, 6])],
+    );
+    let q = feedback_prepare(&dir, &fb, STAMP, (620, 826), 100.0).expect("prepares");
+    // known pages first; the pages not in page_order after, in the file's order
+    check!(q.inserts.iter().map(|i| i.after_page_id).collect::<Vec<_>>() == vec![13, 99, 98]);
+    check!(q.inserts[0].items.iter().map(|m| m.n).collect::<Vec<_>>() == vec![1]);
+    check!(q.inserts[1].items.iter().map(|m| m.n).collect::<Vec<_>>() == vec![2, 3]);
+    check!(q.inserts[2].items.iter().map(|m| m.n).collect::<Vec<_>>() == vec![4]);
+    check!(q.inserts.iter().all(|i| i.name == "Coach feedback"));
+}
+
+fn prepare_overflow_pages_and_empty() {
+    let dir = store_dir("prepare-overflow");
+    let long = "A sentence that runs on and on to fill the page with words. ".repeat(60);
+    let fb = fb_of(vec![5], "Coach: long", (1..=3).map(|i| rm(1, 5, &format!("Long {i}"), &long, [1, 1, 9, 9])).collect());
+    let q = feedback_prepare(&dir, &fb, STAMP, (620, 826), 100.0).expect("prepares");
+    check!(q.inserts.len() >= 2);
+    check!(q.inserts[0].name == "Coach: long" && q.inserts[1].name == "Coach: long (2)");
+    check!(q.inserts.iter().all(|i| i.after_page_id == 5 && is_png(&i.png)));
+    // the marks go with the group's first page only
+    check!(q.inserts[0].items.len() == 3 && q.inserts[1..].iter().all(|i| i.items.is_empty()));
+    // a rerun starts the work dir afresh
+    let stale = dir.join("pending").join(format!("nb1-{STAMP}")).join("stale.png");
+    std::fs::write(&stale, b"x").unwrap();
+    check!(feedback_prepare(&dir, &fb, STAMP, (620, 826), 100.0).is_ok());
+    check!(!stale.exists());
+    // nothing to say, or a stamp that is no path part: refused, and nothing made
+    check!(feedback_prepare(&dir, &fb_of(vec![5], "t", Vec::new()), STAMP, (620, 826), 100.0).is_err());
+    let dir2 = store_dir("prepare-bad");
+    let one = fb_of(vec![5], "t", vec![rm(1, 5, "h", "b", [1, 1, 9, 9])]);
+    check!(feedback_prepare(&dir2, &one, "../x", (620, 826), 100.0).is_err());
+    check!(feedback_prepare(&dir2, &one, "", (620, 826), 100.0).is_err());
+    check!(std::fs::read_dir(&dir2).unwrap().count() == 0);
+}
+
 #[test]
 fn test_coach_feedback() {
     run!(parses_spec_example);
@@ -285,5 +397,9 @@ fn test_coach_feedback() {
     run!(marks_round_trip);
     run!(answers_file_pair_matches_old);
     run!(store_refuses_bad_ids);
+    run!(pick_routes_feedback);
+    run!(prepare_groups_and_numbers);
+    run!(prepare_unknown_page_last_and_title_fallback);
+    run!(prepare_overflow_pages_and_empty);
     done();
 }
