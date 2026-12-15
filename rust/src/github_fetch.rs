@@ -82,7 +82,7 @@ pub struct FetchResult {
     pub feedback: Vec<(String, u32)>,
     /// fork: Coach — feedback files for a notebook that is not on this Kindle (fetched and moved all the same)
     pub feedback_missing: usize,
-    /// fork: Coach — feedback files that could not be used (not valid, or not preparable): fetched and moved all the same
+    /// fork: Coach — feedback files that could not be used (not valid, or empty): fetched and moved all the same
     pub feedback_bad: usize,
 }
 

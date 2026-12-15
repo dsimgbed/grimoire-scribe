@@ -631,6 +631,39 @@ fn missing_notebook_counts() {
     check!(tree_post(&j).contains("to-kindle/done/feedback/no-such-notebook-20261215T101500.feedback.json"));
 }
 
+fn empty_feedback_is_bad() {
+    let j = fb_job("fbempty", true);
+    let body = r#"{"schema":1,"notebook_id":"spain","notebook":"Spain","sent_at":"2026-12-14T10:48:20Z","page_order":[1,2],"title":"t","remarks":[]}"#;
+    std::fs::write(j.blobs.join("fb1"), body).unwrap();
+    set_tree(&[(&fb_path("spain"), "fb1", body.len())]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.moved && r.feedback.is_empty() && r.feedback_bad == 1);
+    check!(fetched_load(&j.env.send_dir) == vec!["fb1".to_string()]);
+    check!(tree_post(&j).contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json"));
+}
+
+fn feedback_retry_when_not_queued() {
+    let j = fb_job("fbretry", true);
+    let body = fb_json(1, "spain");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    set_tree(&[(&fb_path("spain"), "fb1", body.len())]);
+    // (pending/ is a plain file: the queue cannot be written here)
+    let fdir = feedback_dir(&j.env.send_dir);
+    std::fs::create_dir_all(&fdir).unwrap();
+    std::fs::write(fdir.join("pending"), b"x").unwrap();
+    let r = fetch_run(&j.env, "manual");
+    check!(r.feedback.is_empty() && r.feedback_bad == 0 && r.feedback_missing == 0);
+    check!(!fetched_load(&j.env.send_dir).contains(&"fb1".to_string()));
+    check!(!tree_post(&j).contains("done/feedback"));
+    // once the store can be written again, the next check fetches and queues it
+    std::fs::remove_file(fdir.join("pending")).unwrap();
+    let before = calls(&j).iter().filter(|l| l.contains("/git/blobs/fb1")).count();
+    let r = fetch_run(&j.env, "manual");
+    check!(calls(&j).iter().filter(|l| l.contains("/git/blobs/fb1")).count() == before + 1);
+    check!(r.feedback.len() == 1 && queue_list(&fdir, "spain").len() == 1);
+    check!(fetched_load(&j.env.send_dir).contains(&"fb1".to_string()));
+}
+
 fn feedback_download_error_leaves_it() {
     let j = fb_job("fberr", true);
     // (no blob file: the fake answers 404 for it)
@@ -706,6 +739,8 @@ fn test_github_fetch() {
     run!(bad_feedback_is_moved_not_applied);
     run!(missing_notebook_counts);
     run!(feedback_download_error_leaves_it);
+    run!(empty_feedback_is_bad);
+    run!(feedback_retry_when_not_queued);
     run!(feedback_leftover_is_only_moved);
     run!(feedback_counts_toward_the_cap);
     done();

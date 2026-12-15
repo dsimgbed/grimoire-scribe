@@ -432,6 +432,10 @@ pub fn feedback_ingest(dir: &Path, bytes: &[u8], file_name: &str, sha: &str) -> 
         Ok(fb) => fb,
         Err(e) => return Ingested::Bad(e),
     };
+    // (an empty file can never be prepared: refused here, so it is not tried again for ever as a Retry)
+    if fb.remarks.is_empty() {
+        return Ingested::Bad("feedback file has no remarks".into());
+    }
     let mut nb = Box::<NotebookInfo>::default();
     if store_load_info(&fb.notebook_id, &mut nb) != 0 {
         return Ingested::Missing;
