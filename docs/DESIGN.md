@@ -2399,6 +2399,12 @@ it came from.
   gone (no job making it) says so instead of "not ready". Cancel, Back, another page or notebook, a sheet or a turn
   leaves the page as it was. A picture under a colour template is kept gray. Probes: `editor.snip.mode` `placing`,
   `editor.snip.place`, `editor.snip.paper`.
+- **Pick-up** (a first slice of phase A): in Snip mode, a tap (a drag under 3 mm) on the last snip placed on the
+  open page picks it up again: placing begins with it where it is, and Place puts it onto the paper it was first
+  placed onto, so it moves rather than copies (Undo puts it back). The placed list's record of the picture says
+  which paper, where and which file; only the last snip placed on a page can be picked up (earlier ones are in the
+  paper under it), and the old picture stays on screen under the outline until Place. A snip file gone since says
+  so.
 - **Hooks in upstream files**, each line marked `// fork: Snip`: `editor.rs` (`mod snip`, `EditorState.snip`,
   `Owner::Snip` = 30, the tool button state `TB_SNIP` = -200 and the picker's Snips button `P_PICK_SNIPS` = 201, the
   pointer, back, shortcut, tick, compose, probe and point entry points, the card's relayout on open and turn, its no-ink

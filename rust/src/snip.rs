@@ -625,7 +625,7 @@ fn snip_papers_path(nb: &str) -> Option<String> {
 
 fn snip_papers_parse(text: &str) -> Vec<u32> {
     text.lines()
-        .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
+        .filter_map(|l| u32::from_str_radix(l.split_whitespace().next().unwrap_or(""), 16).ok())
         .filter(|&id| id != 0 && id <= 0xFF_FFFF)
         .collect()
 }
@@ -639,9 +639,46 @@ pub fn snip_papers_load(nb: &str) -> Vec<u32> {
     }
 }
 
-/// Adds picture `id` to notebook `nb`'s list (atomically, the lines already there kept as they are). Whether the
-/// list holds it now: false, and the file left alone, when it is there but does not read.
-pub fn snip_papers_add(nb: &str, id: u32) -> bool {
+/// What the list says of a placed picture (phase A, pick-up): the paper it was placed onto, where the snip went (page
+/// px), its scale and its file. A line of only the id (an earlier build's) has none of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnipPlaced {
+    pub id: u32,
+    pub base: PaperKind,
+    pub rect: Rect,
+    pub scale: f32,
+    pub file: String,
+}
+
+/// The line `<id> <base, 8 hex> <x>,<y>,<w>,<h> <scale> <file>` (the file last: it may hold spaces).
+pub fn snip_placed_line(p: &SnipPlaced) -> String {
+    format!("{:06x} {:08x} {},{},{},{} {} {}", p.id, p.base.0, p.rect.x, p.rect.y, p.rect.w, p.rect.h, p.scale, p.file)
+}
+
+fn snip_placed_parse(line: &str) -> Option<SnipPlaced> {
+    let mut it = line.splitn(5, ' ');
+    let id = u32::from_str_radix(it.next()?, 16).ok()?;
+    let base = PaperKind(u32::from_str_radix(it.next()?, 16).ok()?);
+    let r: Vec<i32> = it.next()?.split(',').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let scale: f32 = it.next()?.parse().ok()?;
+    let file = it.next()?.trim_end().to_string();
+    if r.len() != 4 || r[2] < 1 || r[3] < 1 || !(scale > 0.0) || file.is_empty() || file.contains('/') {
+        return None;
+    }
+    Some(SnipPlaced { id, base, rect: Rect { x: r[0], y: r[1], w: r[2], h: r[3] }, scale, file })
+}
+
+/// The list's record of placed picture `id` in notebook `nb` (its last), or None.
+pub fn snip_placed_find(nb: &str, id: u32) -> Option<SnipPlaced> {
+    let path = snip_papers_path(nb)?;
+    let data = std::fs::read(&path).ok()?;
+    String::from_utf8_lossy(&data).lines().filter_map(snip_placed_parse).filter(|p| p.id == id).last()
+}
+
+/// Adds picture `id` to notebook `nb`'s list (atomically, the lines already there kept as they are), with its
+/// record when given. Whether the list holds it now: false, and the file left alone, when it is there but does not
+/// read.
+pub fn snip_papers_add_placed(nb: &str, id: u32, rec: Option<&SnipPlaced>) -> bool {
     let Some(path) = snip_papers_path(nb) else { return false };
     let mut text = match std::fs::read(&path) {
         Ok(data) => String::from_utf8_lossy(&data).into_owned(),
@@ -654,8 +691,17 @@ pub fn snip_papers_add(nb: &str, id: u32) -> bool {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&format!("{id:06x}\n"));
+    match rec {
+        Some(r) => text.push_str(&snip_placed_line(&SnipPlaced { id, ..r.clone() })),
+        None => text.push_str(&format!("{id:06x}")),
+    }
+    text.push('\n');
     write_file_atomic(&path, text.as_bytes()) == 0
+}
+
+/// Adds picture `id` to notebook `nb`'s list with no record (see snip_papers_add_placed).
+pub fn snip_papers_add(nb: &str, id: u32) -> bool {
+    snip_papers_add_placed(nb, id, None)
 }
 
 /// Whether `paper` is a picture a placed snip made in notebook `nb`: a page added after such a page gets the

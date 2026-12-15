@@ -74,3 +74,26 @@ pen leave
 wait 200
 expect editor.strokes is 1
 shot 06-ink-over
+# Phase A, pick-up: in Snip mode a tap on the placed snip picks it up where it is; moved and placed again, it goes
+# onto the ruled paper it was first placed onto (the old spot clean), the ink stays a stroke
+action snip
+wait 200
+expect editor.snip.mode is armed
+pen down 600 600
+pen up 600 600
+pen leave
+wait 200
+expect editor.snip.mode is placing
+expect editor.snip.place is 269 475 1063 450
+pen down 600 600
+pen move 600 900
+pen move 600 1300
+pen up 600 1300
+pen leave
+wait 200
+expect editor.snip.place is 269 1175 1063 450
+tap panel snip.place
+wait 400
+expect editor.snip.mode is off
+expect editor.strokes is 1
+shot 07-picked-up-moved

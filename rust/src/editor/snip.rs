@@ -92,8 +92,10 @@ pub(crate) struct SnipState {
     place_moved: bool,
     /// Placing: the press of a contact moving the snip (it moves only once past the tap slop).
     place_press: Press,
-    /// Placing: the snip's file name (for the log).
+    /// Placing: the snip's file name (for the log and the placed list's record).
     place_file: String,
+    /// Placing a picked-up snip (phase A): the paper it was first placed onto, which Place puts it onto again.
+    place_base: Option<PaperKind>,
 }
 
 impl SnipState {
@@ -563,6 +565,12 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         if !rect_is_empty(dirty) {
             compose(a, dirty);
             app_invalidate(a, dirty, RefreshMode::Ui);
+        }
+        // Phase A: a tap on the last snip placed on this page picks it up again.
+        if !touch_cancelled(ev) {
+            let (mut px, mut py) = (0.0, 0.0);
+            to_page(ed_ref(a), ev.x, ev.y, &mut px, &mut py);
+            place::place_pick_up(a, px, py);
         }
         return;
     }
@@ -3284,6 +3292,49 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "000012\n# a note\n0000ab\n000034\n");
             assert_eq!(snip_papers_load(&nb), vec![0x12, 0xab, 0x34]);
             assert!(snip_papers_load(nb_a.id.as_str()).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_placed_snip_is_picked_up_and_moved_not_copied() {
+        with_temp_root("place-pickup", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 80, 60, 1.0);
+            let paper0 = ed_ref(&a).open_page().unwrap().paper;
+            snip_place_begin(&mut a, &file, None);
+            let r1 = ed_ref(&a).snip.place_rect;
+            tap_bar(&mut a, "place");
+            let k1 = ed_ref(&a).open_page().unwrap().paper;
+            let nb = ed_ref(&a).nb.id.as_str().to_string();
+            let rec = snip_placed_find(&nb, paper_image_id(k1)).expect("its record");
+            assert_eq!((rec.base, rec.rect, rec.file.as_str()), (paper0, r1, file.as_str()));
+
+            // A tap beside it in Snip mode picks nothing up; a tap on it does, where it is.
+            snip_mode_enter(&mut a);
+            assert!(snip_down(&mut a, &down((r1.x - 50) as f32, (r1.y + 10) as f32), false));
+            snip_pointer(&mut a, 2, &up((r1.x - 50) as f32, (r1.y + 10) as f32));
+            assert_eq!(probe(&mut a, "mode"), "armed");
+            assert!(snip_down(&mut a, &down((r1.x + 10) as f32, (r1.y + 10) as f32), false));
+            snip_pointer(&mut a, 2, &up((r1.x + 10) as f32, (r1.y + 10) as f32));
+            assert_eq!(probe(&mut a, "mode"), "placing");
+            assert_eq!(ed_ref(&a).snip.place_rect, r1);
+            assert_eq!(a.toast.as_str(), tr("Move the snip, then tap Place."));
+
+            // Moved and placed: on the paper it was first placed onto, so the old spot is clean.
+            assert!(snip_down(&mut a, &down((r1.x + 10) as f32, (r1.y + 10) as f32), false));
+            snip_pointer(&mut a, 1, &mov((r1.x + 10) as f32, (r1.y + 410) as f32));
+            snip_pointer(&mut a, 2, &up((r1.x + 10) as f32, (r1.y + 410) as f32));
+            let r2 = ed_ref(&a).snip.place_rect;
+            assert_eq!(r2.y, r1.y + 400);
+            tap_bar(&mut a, "place");
+            assert_eq!(page_px(&a, r1.x + 40, r1.y + 30), 255, "the old spot is clean");
+            assert_eq!(page_px(&a, r2.x + 40, r2.y + 30), 0, "the snip is in its new spot");
+            let k2 = ed_ref(&a).open_page().unwrap().paper;
+            let rec2 = snip_placed_find(&nb, paper_image_id(k2)).expect("its record");
+            assert_eq!((rec2.base, rec2.rect), (paper0, r2), "still on the first paper");
+            // Undo puts it back where it was.
+            undo_redo(&mut a, true);
+            assert_eq!(ed_ref(&a).open_page().unwrap().paper, k1);
         });
     }
 }

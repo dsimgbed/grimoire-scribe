@@ -30,6 +30,7 @@ pub(in crate::editor) fn place_clear(st: &mut SnipState) {
     st.place_grab = None;
     st.place_moved = false;
     st.place_press = Press::default();
+    st.place_base = None;
     st.place_file.clear();
 }
 
@@ -101,15 +102,7 @@ pub(in crate::editor) fn snip_place_begin(a: &mut App, file: &str, meta: Option<
             return;
         }
     };
-    if ed_ref(a).snip.mode != SnipMode::Off {
-        snip_mode_leave(a);
-    }
-    sel_off(a);
-    close_front(a, true);
-    let (pgw, pgh, pid) = {
-        let s = ed_ref(a);
-        (s.pgw, s.pgh, s.open_pid())
-    };
+    let (pgw, pgh) = (ed_ref(a).pgw, ed_ref(a).pgh);
     // At the size it had on its source page: a snip taken at 2x zoom is twice its page size in pixels.
     let (lo, hi) = scale_bounds(&pic, pgw, pgh, a.dpi);
     let want = meta.filter(|m| m.zoom > 0.0).map_or(1.0, |m| 1.0 / m.zoom);
@@ -134,6 +127,21 @@ pub(in crate::editor) fn snip_place_begin(a: &mut App, file: &str, meta: Option<
     let (mut cx, mut cy) = (0.0, 0.0);
     to_page(ed_ref(a), (view.x + view.w / 2) as f32, ((top + bottom) / 2) as f32, &mut cx, &mut cy);
     let r = clamp_to_page(Rect { x: cx.round() as i32 - w / 2, y: cy.round() as i32 - h / 2, w, h }, pgw, pgh);
+    place_start(a, pic, file, r, scale, None);
+    // TRANSLATORS: a toast (one line) when a snip is put over the page from the Snips viewer: it is moved with a
+    // finger or the pen before Place makes it part of the page.
+    app_toast(a, tr("Drag the snip where it goes, then tap Place."), 4000);
+}
+
+/// Placing begins: snip `pic` (file `file`) at page rect `r` and `scale`, to go onto `base` (a pick-up: the paper the
+/// snip was first placed onto) or onto the page's paper as it is (None).
+fn place_start(a: &mut App, pic: Canvas, file: &str, r: Rect, scale: f32, base: Option<PaperKind>) {
+    if ed_ref(a).snip.mode != SnipMode::Off {
+        snip_mode_leave(a);
+    }
+    sel_off(a);
+    close_front(a, true);
+    let pid = ed_ref(a).open_pid();
     let (aw, ah) = (a.w, a.h);
     {
         let s = ed(a);
@@ -153,6 +161,7 @@ pub(in crate::editor) fn snip_place_begin(a: &mut App, file: &str, meta: Option<
         s.snip.place = Some(pic);
         s.snip.place_scale = scale;
         s.snip.place_file = file.to_string();
+        s.snip.place_base = base;
     }
     let d = place_set(a, r);
     layout_bar(a);
@@ -160,9 +169,40 @@ pub(in crate::editor) fn snip_place_begin(a: &mut App, file: &str, meta: Option<
     compose(a, dirty);
     app_invalidate(a, dirty, RefreshMode::Ui);
     repaint_panel(a, RefreshMode::Ui);
-    // TRANSLATORS: a toast (one line) when a snip is put over the page from the Snips viewer: it is moved with a
-    // finger or the pen before Place makes it part of the page.
-    app_toast(a, tr("Drag the snip where it goes, then tap Place."), 4000);
+}
+
+/// Phase A (pick-up): a tap in Snip mode at page point (`px`, `py`) on the last snip placed on this page picks it
+/// up again: placing begins with it where it is, and Place puts it onto the paper it was first placed onto (so it
+/// is moved, not copied). Whether it did. Only the last snip placed on a page can be picked up (the ones before are
+/// in its picture); a page whose record is gone (an earlier build's list, a copied notebook) has none.
+pub(in crate::editor) fn place_pick_up(a: &mut App, px: f32, py: f32) -> bool {
+    let (nb, k) = {
+        let s = ed_ref(a);
+        let Some(p) = s.open_page().filter(|_| s.open) else { return false };
+        (s.nb.clone(), p.paper)
+    };
+    if !snip_is_placed_paper(&nb, k) {
+        return false;
+    }
+    let Some(rec) = snip_placed_find(nb.id.as_str(), paper_image_id(k)) else { return false };
+    let (x, y) = (px.floor() as i32, py.floor() as i32);
+    if !rect_contains(rec.rect, x, y) || place_refusal(a).is_some() || refuse_readonly(a) {
+        return false;
+    }
+    let pic = match snip_read(&rec.file) {
+        Ok((pic, _)) if pic.w > 0 && pic.h > 0 => pic,
+        _ => {
+            // TRANSLATORS: a toast (one line): a tap on a placed snip in Snip mode, whose snip file is gone (renamed or
+            // deleted in the Snips tray), so it cannot be picked up again.
+            app_toast(a, tr("This snip's file is gone: it can't be moved."), 4000);
+            return true;
+        }
+    };
+    place_start(a, pic, &rec.file, rec.rect, rec.scale, Some(rec.base));
+    // TRANSLATORS: a toast (one line) when a placed snip is picked up again in Snip mode: it is moved or sized, and
+    // Place puts it down in its new place.
+    app_toast(a, tr("Move the snip, then tap Place."), 4000);
+    true
 }
 
 /// A contact down on the page (not the bar, not the panel) while placing: it moves the snip.
@@ -310,7 +350,7 @@ pub(in crate::editor) fn place_pieces(s: &EditorState, area: Rect) -> Vec<Rect> 
 /// drawn as it is (a picture not made yet, no memory).
 fn paper_alone(a: &App) -> Option<Canvas> {
     let s = ed_ref(a);
-    let k = s.open_page()?.paper;
+    let k = s.snip.place_base.unwrap_or(s.open_page()?.paper);
     let mut full = Canvas::default();
     if canvas_init(&mut full, s.pgw, s.pgh) != 0 {
         return None;
@@ -419,7 +459,17 @@ pub(in crate::editor) fn place_commit(a: &mut App) {
     };
     drop(pic);
     // (listed before the page goes onto it: a page added after it then gets the notebook's paper, never the snip)
-    if !snip_papers_add(&nb, id) {
+    let rec = {
+        let s = ed_ref(a);
+        SnipPlaced {
+            id,
+            base: s.snip.place_base.unwrap_or_else(|| s.open_page().map_or(PaperKind::default(), |p| p.paper)),
+            rect: s.snip.place_rect,
+            scale: s.snip.place_scale,
+            file: s.snip.place_file.clone(),
+        }
+    };
+    if !snip_papers_add_placed(&nb, id, Some(&rec)) {
         qlog!("snip: %s: snip-papers.txt not written (picture %06x)", &nb, id);
     }
     qlog!("snip: %s placed on %s as bg/%06x.png", &ed_ref(a).snip.place_file, &nb, id);
