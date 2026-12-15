@@ -626,7 +626,7 @@ fn fetch_used(res: &FetchResult) -> usize {
 /// fork: Coach — fetches the feedback files `blobs` (at most up to `cap`, counting the PDFs too) and queues them
 /// (`coach_feedback::feedback_ingest`). Every file that was downloaded is remembered in fetched.tsv and moved to
 /// done/, whether it was queued, is for a notebook that is not here, or was refused; one that could not be
-/// downloaded is neither (it is tried again next time). Returns whether the network is gone.
+/// downloaded, or not queued here (a full disk), is neither (it is tried again next time). Returns whether the network is gone.
 #[allow(clippy::too_many_arguments)]
 fn fetch_feedback(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult, cap: usize, blobs: &[TreeBlob], moves: &mut Vec<TreeBlob>, err: &mut Option<SendError>) -> bool {
     let dir = feedback_dir(&env.send_dir);
@@ -669,6 +669,11 @@ fn fetch_feedback(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut 
             Ingested::Bad(why) => {
                 qlog!("fetch: %s refused: %s", b.path.as_str(), why.as_str());
                 res.feedback_bad += 1;
+            }
+            Ingested::Retry(why) => {
+                // (neither remembered nor moved: the next check downloads it again)
+                qlog!("fetch: %s not queued, tried again next time: %s", b.path.as_str(), why.as_str());
+                continue;
             }
         }
         if fetched_append(&env.send_dir, &d.repo, &b.path, &b.sha) != 0 {

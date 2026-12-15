@@ -410,8 +410,10 @@ pub enum Ingested {
     Queued { notebook: String, remarks: u32 },
     /// the notebook it is for is not on this Kindle
     Missing,
-    /// refused (the text says why): not valid, or could not be prepared or queued
+    /// refused (the text says why): not valid
     Bad(String),
+    /// valid, but it could not be prepared or queued here (a full disk, say): not remembered, tried again next time
+    Retry(String),
 }
 
 /// The stamp of the feedback file `file_name` (`<notebook_id>-<stamp>.feedback.json`): what follows the id and
@@ -450,6 +452,6 @@ pub fn feedback_ingest(dir: &Path, bytes: &[u8], file_name: &str, sha: &str) -> 
             let name = nb.name.as_str();
             Ingested::Queued { notebook: if name.is_empty() { fb.notebook } else { name.to_string() }, remarks: q.remarks }
         }
-        Err(e) => Ingested::Bad(e),
+        Err(e) => Ingested::Retry(e),
     }
 }
