@@ -1042,7 +1042,7 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
 // ---- the result file ----
 
 /// `n,page,x0,y0,x1,y1[,hex of the quote]` joined by `;` (the quote in hex so no separator can break the line).
-fn items_text(items: &[MarkItem]) -> String {
+pub(crate) fn items_text(items: &[MarkItem]) -> String {
     items
         .iter()
         .map(|i| {
@@ -1057,7 +1057,7 @@ fn items_text(items: &[MarkItem]) -> String {
         .join(";")
 }
 
-fn items_parse(s: &str) -> Vec<MarkItem> {
+pub(crate) fn items_parse(s: &str) -> Vec<MarkItem> {
     s.split(';')
         .filter_map(|t| {
             let all: Vec<&str> = t.split(',').map(str::trim).collect();
@@ -1501,6 +1501,14 @@ pub(crate) fn after_deleted(after: u32, deleted: &[u32], old_ids: &[u32]) -> u32
         };
     }
     after
+}
+
+/// `apply_inserts` for the feedback store: the inserts go into `nb` and are recorded in `state` (the caller
+/// saves it), no tag. fork: Coach
+#[allow(dead_code)] // its caller is the coach apply (coach_feedback), still to come
+pub(crate) fn apply_inserts_into(nb: &mut NotebookInfo, state: &mut NotebookAnswers, inserts: &[PendingInsert]) -> Result<(u32, Option<String>), String> {
+    let id = nb.id; // (Copy: the borrow of nb ends here)
+    apply_inserts(nb, id.as_str(), state, inserts, None)
 }
 
 /// The pages of `inserts` put into `nb`, named, and recorded in `state` (the caller saves it): how many were

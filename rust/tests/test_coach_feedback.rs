@@ -128,6 +128,147 @@ fn feedback_blob_names() {
     check!(!is_feedback_blob("feedback/sub/x.feedback.json"));
 }
 
+// ---- the store ----
+
+use grimoire::ai_answers::{answers_load, answers_load_file, answers_save, answers_save_file, MarkItem, NotebookAnswers};
+use grimoire::ai_job::PendingInsert;
+use std::path::{Path, PathBuf};
+
+/// A fresh empty dir of its own under the test tmp.
+fn store_dir(name: &str) -> PathBuf {
+    let d = Path::new(&tl_tmp()).join(format!("coach-store-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn mark(n: u32, page_id: u32, answer_page_id: u32) -> MarkItem {
+    MarkItem { n, page_id, box_k: [10, 20, 300, 400], answer_page_id, quote: "a; quote, with = separators".to_string() }
+}
+
+fn queued(stamp: &str, nb_id: &str, png_dir: &Path) -> Queued {
+    Queued {
+        stamp: stamp.to_string(),
+        nb_id: nb_id.to_string(),
+        notebook: "Digital Surveillance".to_string(),
+        page_order: vec![12, 13, 41, 42],
+        inserts: vec![
+            PendingInsert { after_page_id: 41, png: png_dir.join("0.png"), name: "Coach: same bucket".to_string(), bg_key: Some(0xdead_beef), items: vec![mark(1, 41, 0), mark(2, 41, 0)] },
+            PendingInsert { after_page_id: 41, png: png_dir.join("1.png"), name: "Coach: same bucket (2)".to_string(), bg_key: None, items: Vec::new() },
+        ],
+        remarks: 2,
+    }
+}
+
+fn queue_round_trip() {
+    let dir = store_dir("queue");
+    let nb = "20261209-155313-8680";
+    let pdir = dir.join("pending").join(format!("{nb}-20261215T101500"));
+    let q1 = queued("20261215T101500", nb, &pdir);
+    let q0 = queued("20261214T080000", nb, &dir.join("pending").join(format!("{nb}-20261214T080000")));
+    let other = queued("20261213T000000", "other-nb", &dir.join("pending").join("other-nb-20261213T000000"));
+    check!(queue_write(&dir, &q1) == 0);
+    check!(queue_write(&dir, &q0) == 0);
+    check!(queue_write(&dir, &other) == 0);
+    check!(dir.join("pending").join(format!("{nb}-20261215T101500.result")).is_file());
+    // oldest first, and only this notebook's
+    check!(queue_list(&dir, nb) == vec![q0.clone(), q1.clone()]);
+    check!(queue_list(&dir, "other-nb") == vec![other.clone()]);
+    check!(queue_list(&dir, "no-such").is_empty());
+    check!(queue_list(&dir.join("nowhere"), nb).is_empty());
+    // a write again replaces it
+    let mut q1b = q1.clone();
+    q1b.remarks = 5;
+    check!(queue_write(&dir, &q1b) == 0);
+    check!(queue_list(&dir, nb) == vec![q0.clone(), q1b.clone()]);
+    // drop removes the result and the png dir, and nothing else
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("0.png"), b"x").unwrap();
+    queue_drop(&dir, &q1b);
+    check!(!pdir.exists());
+    check!(queue_list(&dir, nb) == vec![q0.clone()]);
+    check!(queue_list(&dir, "other-nb") == vec![other]);
+    queue_drop(&dir, &q1b); // again: nothing to do
+    check!(feedback_dir(Path::new("/a/send")) == Path::new("/a/send/feedback"));
+}
+
+fn marks_round_trip() {
+    let dir = store_dir("marks");
+    let nb = "20261209-155313-8680";
+    let mut a = NotebookAnswers::default();
+    a.items.push(mark(1, 41, 77));
+    a.answer_pages.insert(77, 41);
+    a.pictures.insert(77);
+    a.next_n = 2;
+    check!(marks_save(&dir, nb, "20261215T101500", &a) == 0);
+    check!(dir.join("marks").join(nb).join("20261215T101500.ini").is_file());
+    let all = marks_all(&dir, nb);
+    check!(all.len() == 1 && all[0] == a);
+    check!(is_feedback_picture(&dir, nb, 77));
+    check!(!is_feedback_picture(&dir, nb, 78));
+    check!(!is_feedback_picture(&dir, "other-nb", 77));
+    check!(marks_all(&dir, "other-nb").is_empty());
+    // a second feedback file's marks are another state; numbers restart per file
+    let mut b = NotebookAnswers::default();
+    b.items.push(mark(1, 42, 90));
+    b.pictures.insert(90);
+    b.next_n = 2;
+    check!(marks_save(&dir, nb, "20261216T000000", &b) == 0);
+    let all = marks_all(&dir, nb);
+    check!(all.len() == 2 && all.contains(&a) && all.contains(&b));
+    check!(is_feedback_picture(&dir, nb, 90));
+    // never in Ask's answers dir
+    check!(!dir.join("answers").exists());
+}
+
+fn answers_file_pair_matches_old() {
+    let dir = store_dir("pair");
+    let mut a = NotebookAnswers::default();
+    a.items.push(mark(1, 41, 77));
+    a.fingerprints.insert(41, 0xabc);
+    a.answer_pages.insert(77, 41);
+    a.pictures.insert(77);
+    a.continuations.insert(78);
+    a.digest_pages.insert(79, "recap".to_string());
+    a.stats.insert(41, (12, 34));
+    a.next_n = 2;
+    check!(answers_save(&dir, "nb-pair", &a) == 0);
+    let path = dir.join("answers/nb-pair.ini");
+    let mut loaded = answers_load_file(&path);
+    check!(loaded == { let mut b = answers_load(&dir, "nb-pair"); b.prompts = loaded.prompts.clone(); b });
+    // the by-path save writes the same bytes
+    let path2 = dir.join("elsewhere/x.ini");
+    check!(answers_save_file(&path2, &loaded) == 0);
+    check!(std::fs::read(&path).unwrap() == std::fs::read(&path2).unwrap());
+    loaded.prompts = a.prompts.clone();
+    check!(loaded == a);
+    check!(answers_load_file(&dir.join("missing.ini")) == NotebookAnswers::default());
+}
+
+fn store_refuses_bad_ids() {
+    let dir = store_dir("bad");
+    let pdir = dir.join("pending").join("x");
+    let a = NotebookAnswers::default();
+    let bad = ["", ".", "..", "a/b", "a\\b", "../evil", "a..b", "a\0b", "a\nb", "a\tb", "a\u{7f}b", "/abs"];
+    for id in bad {
+        let q = queued("20261215T101500", id, &pdir);
+        check!(queue_write(&dir, &q) == -1);
+        check!(queue_list(&dir, id).is_empty());
+        queue_drop(&dir, &q);
+        check!(marks_save(&dir, id, "20261215T101500", &a) == -1);
+        check!(marks_save(&dir, "nb", id, &a) == -1);
+        check!(marks_all(&dir, id).is_empty());
+        check!(!is_feedback_picture(&dir, id, 1));
+        let q = queued(id, "nb", &pdir);
+        check!(queue_write(&dir, &q) == -1);
+        queue_drop(&dir, &q);
+    }
+    // nothing was made, inside or outside the store
+    check!(!dir.join("pending").exists() && !dir.join("marks").exists());
+    check!(std::fs::read_dir(&dir).unwrap().count() == 0);
+    check!(!dir.parent().unwrap().join("evil.ini").exists());
+}
+
 #[test]
 fn test_coach_feedback() {
     run!(parses_spec_example);
@@ -140,5 +281,9 @@ fn test_coach_feedback() {
     run!(rejects_other_schema);
     run!(rejects_malformed);
     run!(feedback_blob_names);
+    run!(queue_round_trip);
+    run!(marks_round_trip);
+    run!(answers_file_pair_matches_old);
+    run!(store_refuses_bad_ids);
     done();
 }

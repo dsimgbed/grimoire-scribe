@@ -159,3 +159,173 @@ pub fn feedback_parse(bytes: &[u8]) -> Result<Feedback, String> {
     }
     Ok(Feedback { notebook_id, notebook, sent_at, page_order, title, remarks })
 }
+
+// ---- the store ----
+//
+// `<send_dir>/feedback/`: `pending/<nb_id>-<stamp>.result` (+ `pending/<nb_id>-<stamp>/` with the PNGs) is a
+// fetched file's pages, prepared and waiting for the notebook to be open to take them; `marks/<nb_id>/<stamp>.ini`
+// is one applied file's badges, an Ask-style answer state kept apart from Ask's own `answers/<nb_id>.ini` (a
+// feedback file's numbers restart at 1, so they could not share one). Every write is atomic.
+
+use crate::ai_answers::{answers_load_file, answers_save_file, NotebookAnswers};
+use crate::ai_job::{items_parse, items_text, PendingInsert};
+use std::path::{Path, PathBuf};
+
+/// A queued file is at most this big (the `.result` it is read from).
+const QUEUE_MAX: usize = 1 << 20;
+/// At most this many inserts are read from one queued file.
+const INSERTS_MAX: usize = 1000;
+/// At most this many page ids are read from a queued file's `order`.
+const ORDER_MAX: usize = 100_000;
+
+/// A feedback file prepared and waiting to be put into its notebook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    /// the feedback file's UTC stamp (`yyyymmddThhmmss`): names the queue entry and its marks, and orders the queue
+    pub stamp: String,
+    pub nb_id: String,
+    /// the notebook's name as the file gave it
+    pub notebook: String,
+    /// the page ids in the order the file says they had
+    pub page_order: Vec<u32>,
+    /// the pages to insert; the PNGs are in `pending/<nb_id>-<stamp>/`
+    pub inserts: Vec<PendingInsert>,
+    /// how many remarks the file had
+    pub remarks: u32,
+}
+
+/// `<send_dir>/feedback`.
+pub fn feedback_dir(send_dir: &Path) -> PathBuf {
+    send_dir.join("feedback")
+}
+
+/// A notebook id or a stamp becomes part of a path: no empty, `.` or `..`, no separator, no `..` inside, no
+/// control character (as `answers_path` refuses an id).
+fn path_part_ok(s: &str) -> bool {
+    !(s.is_empty() || s == "." || s.contains('/') || s.contains('\\') || s.contains("..") || s.chars().any(char::is_control))
+}
+
+fn queue_base(nb_id: &str, stamp: &str) -> Option<String> {
+    (path_part_ok(nb_id) && path_part_ok(stamp)).then(|| format!("{nb_id}-{stamp}"))
+}
+
+/// A value on one line: a control character (a line break) becomes a space.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn kv(out: &mut String, k: &str, v: &str) {
+    out.push_str(k);
+    out.push_str(" = ");
+    out.push_str(&one_line(v));
+    out.push('\n');
+}
+
+/// Queues `q` (its `.result` file, written atomically; the PNGs it names are the caller's to have put in place).
+/// 0 on success, -1 on a bad notebook id or stamp or a failed write.
+pub fn queue_write(dir: &Path, q: &Queued) -> i32 {
+    let Some(base) = queue_base(&q.nb_id, &q.stamp) else { return -1 };
+    let pending = dir.join("pending");
+    if crate::util::mkdir_p(&pending.to_string_lossy()) != 0 {
+        return -1;
+    }
+    let mut out = String::new();
+    kv(&mut out, "nb", &q.nb_id);
+    kv(&mut out, "stamp", &q.stamp);
+    kv(&mut out, "notebook", &q.notebook);
+    kv(&mut out, "remarks", &q.remarks.to_string());
+    kv(&mut out, "order", &q.page_order.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+    kv(&mut out, "inserts", &q.inserts.len().to_string());
+    for (i, ins) in q.inserts.iter().enumerate() {
+        kv(&mut out, &format!("insert.{i}.after"), &ins.after_page_id.to_string());
+        kv(&mut out, &format!("insert.{i}.png"), &ins.png.to_string_lossy());
+        kv(&mut out, &format!("insert.{i}.name"), &ins.name);
+        kv(&mut out, &format!("insert.{i}.items"), &items_text(&ins.items));
+        if let Some(k) = ins.bg_key {
+            kv(&mut out, &format!("insert.{i}.key"), &format!("{k:x}"));
+        }
+    }
+    crate::util::write_file_atomic(&pending.join(format!("{base}.result")).to_string_lossy(), out.as_bytes())
+}
+
+/// One `.result` file read back. None: unreadable, or not this notebook's, or not this stamp's.
+fn queue_read(path: &Path, nb_id: &str, stamp: &str) -> Option<Queued> {
+    let bytes = crate::util::read_file_max(&path.to_string_lossy(), QUEUE_MAX)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let kv: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim(), v.trim()))).collect();
+    let get = |k: &str| kv.iter().rev().find(|(key, _)| *key == k).map_or("", |(_, v)| *v);
+    if get("nb") != nb_id || get("stamp") != stamp {
+        return None;
+    }
+    let mut inserts = Vec::new();
+    for i in 0..get("inserts").parse::<usize>().unwrap_or(0).min(INSERTS_MAX) {
+        let (Ok(after), png) = (get(&format!("insert.{i}.after")).parse::<u32>(), get(&format!("insert.{i}.png"))) else { continue };
+        if png.is_empty() {
+            continue;
+        }
+        inserts.push(PendingInsert {
+            after_page_id: after,
+            png: PathBuf::from(png),
+            name: get(&format!("insert.{i}.name")).to_string(),
+            bg_key: u64::from_str_radix(get(&format!("insert.{i}.key")), 16).ok(),
+            items: items_parse(get(&format!("insert.{i}.items"))),
+        });
+    }
+    let page_order = get("order").split(',').filter_map(|t| t.trim().parse::<u32>().ok()).take(ORDER_MAX).collect();
+    Some(Queued { stamp: stamp.to_string(), nb_id: nb_id.to_string(), notebook: get("notebook").to_string(), page_order, inserts, remarks: get("remarks").parse().unwrap_or(0) })
+}
+
+/// The files queued for `nb_id`, oldest first (by stamp). An unreadable one is left out.
+pub fn queue_list(dir: &Path, nb_id: &str) -> Vec<Queued> {
+    if !path_part_ok(nb_id) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir.join("pending")) else { return Vec::new() };
+    let prefix = format!("{nb_id}-");
+    let mut out: Vec<Queued> = rd
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name().into_string().ok()?;
+            let stamp = name.strip_prefix(&prefix)?.strip_suffix(".result")?;
+            if !path_part_ok(stamp) {
+                return None;
+            }
+            queue_read(&e.path(), nb_id, stamp)
+        })
+        .collect();
+    out.sort_by(|a, b| a.stamp.cmp(&b.stamp));
+    out
+}
+
+/// Takes `q` out of the queue: its `.result` file and its PNG dir. What is not there is no error.
+pub fn queue_drop(dir: &Path, q: &Queued) {
+    let Some(base) = queue_base(&q.nb_id, &q.stamp) else { return };
+    let pending = dir.join("pending");
+    let _ = std::fs::remove_file(pending.join(format!("{base}.result")));
+    let _ = std::fs::remove_dir_all(pending.join(&base));
+}
+
+fn marks_dir(dir: &Path, nb_id: &str) -> Option<PathBuf> {
+    path_part_ok(nb_id).then(|| dir.join("marks").join(nb_id))
+}
+
+/// Every applied feedback file's state for `nb_id` (`marks/<nb_id>/*.ini`), oldest stamp first.
+pub fn marks_all(dir: &Path, nb_id: &str) -> Vec<NotebookAnswers> {
+    let Some(md) = marks_dir(dir, nb_id) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(md) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ini")).collect();
+    files.sort();
+    files.iter().map(|p| answers_load_file(p)).collect()
+}
+
+/// Saves the state of the feedback file `stamp` for `nb_id` (`marks/<nb_id>/<stamp>.ini`), atomically. 0 on
+/// success, -1 on a bad id or stamp or a failed write.
+pub fn marks_save(dir: &Path, nb_id: &str, stamp: &str, a: &NotebookAnswers) -> i32 {
+    let (Some(md), true) = (marks_dir(dir, nb_id), path_part_ok(stamp)) else { return -1 };
+    answers_save_file(&md.join(format!("{stamp}.ini")), a)
+}
+
+/// Whether picture `image_id` (a `bg/<id>.png`) is one a feedback page was given.
+pub fn is_feedback_picture(dir: &Path, nb_id: &str, image_id: u32) -> bool {
+    marks_all(dir, nb_id).iter().any(|a| a.pictures.contains(&image_id))
+}
