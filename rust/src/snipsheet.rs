@@ -2,8 +2,8 @@
 //!
 //! Structure mirrors `stickersheet.rs`: tiles newest first in the Paper sheet's rect and grid,
 //! previews decoded and downsampled one per tick while no contact is down, Edit with Rename
-//! (keyboard) and Delete (with confirmation for 2+), plus a full-sheet viewer with Pin, Go to
-//! source and Close.
+//! (keyboard) and Delete (with confirmation for 2+), plus a full-sheet viewer with Pin, Place
+//! (phase B: onto the open page), Go to source and Close.
 
 use crate::prelude::*;
 
@@ -22,6 +22,8 @@ pub const SN_HIT_ASK_KEEP: i32 = 9;
 pub const SN_HIT_VIEW_PIN: i32 = 10;
 pub const SN_HIT_VIEW_SOURCE: i32 = 11;
 pub const SN_HIT_VIEW_CLOSE: i32 = 12;
+/// Viewer's Place (phase B): puts the snip onto the open page's paper.
+pub const SN_HIT_VIEW_PLACE: i32 = 13;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SnResult {
@@ -38,6 +40,8 @@ pub enum SnResult {
     Pin,
     /// Viewer's Go to source tapped: metadata is in `s.picked_meta`.
     Source,
+    /// Viewer's Place tapped (phase B): file name in `s.picked_file`, metadata in `s.picked_meta`.
+    Place,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -312,33 +316,39 @@ fn draw_viewer(s: &mut SnipSheet, a: &mut App) -> Rect {
         }
     }
 
-    // TRANSLATORS: button in the Snips viewer (about 380 px at 44 px): pins the snip as a card over the page.
+    // TRANSLATORS: button in the Snips viewer (about 300 px at 44 px): pins the snip as a card over the page.
     let lbl_pin = c_("snip", "Pin");
+    // TRANSLATORS: button in the Snips viewer (about 300 px at 44 px): puts the snip onto the open page, where it is
+    // moved and sized before it becomes part of the page's paper.
+    let lbl_place = c_("snip", "Place");
     // TRANSLATORS: button in the Snips viewer (about 380-480 px at 44 px): opens the source notebook and page.
     let lbl_src = tr("Go to source");
-    // TRANSLATORS: button in the Snips viewer (about 380 px at 44 px): closes the viewer back to the Snips tray.
+    // TRANSLATORS: button in the Snips viewer (about 300 px at 44 px): closes the viewer back to the Snips tray.
     let lbl_close = tr("Close");
     let gap = ui_px(24.0);
-    let avail = (in_.w - 2 * gap).max(3);
-    let third = avail / 3;
-    let n_pin = ui_button_need_w(bh, IconKind::None, lbl_pin, ButtonStyle::Primary);
+    let avail = (in_.w - 3 * gap).max(4);
+    let quarter = avail / 4;
+    // Go to source has the longest label: it takes what it needs (up to half the row), the other three share the rest.
     let n_src = ui_button_need_w(bh, IconKind::None, lbl_src, ButtonStyle::Plain);
-    let n_cls = ui_button_need_w(bh, IconKind::None, lbl_close, ButtonStyle::Plain);
-    let w_src = third.max(n_src).min((avail - n_pin.min(third) - n_cls.min(third)).max(third));
-    let rem = (avail - w_src).max(0);
-    let w_pin = rem / 2;
-    let w_cls = rem - w_pin;
+    let w_src = quarter.max(n_src).min(avail / 2);
+    let rest = (avail - w_src).max(3);
+    let w_pin = rest / 3;
+    let w_place = rest / 3;
+    let w_cls = rest - w_pin - w_place;
 
     let r_pin = Rect { x: in_.x, y: by, w: w_pin, h: bh };
-    let r_src = Rect { x: r_pin.x + w_pin + gap, y: by, w: w_src, h: bh };
+    let r_place = Rect { x: r_pin.x + w_pin + gap, y: by, w: w_place, h: bh };
+    let r_src = Rect { x: r_place.x + w_place + gap, y: by, w: w_src, h: bh };
     let r_cls = Rect { x: r_src.x + w_src + gap, y: by, w: w_cls, h: bh };
 
     let has_meta = s.view_meta.is_some();
     ui_button(c, r_pin, IconKind::None, lbl_pin, ButtonStyle::Primary);
+    ui_button(c, r_place, IconKind::None, lbl_place, ButtonStyle::Plain);
     ui_button(c, r_src, IconKind::None, lbl_src, if has_meta { ButtonStyle::Plain } else { ButtonStyle::Disabled });
     ui_button(c, r_cls, IconKind::None, lbl_close, ButtonStyle::Plain);
 
     hits_add(&mut s.hits, r_pin, SN_HIT_VIEW_PIN, 0);
+    hits_add(&mut s.hits, r_place, SN_HIT_VIEW_PLACE, 0);
     if has_meta {
         hits_add(&mut s.hits, r_src, SN_HIT_VIEW_SOURCE, 0);
     }
@@ -703,6 +713,13 @@ fn tap_up(s: &mut SnipSheet, a: &mut App, dirty: &mut Rect) -> SnResult {
             *dirty = s.rect;
             SnResult::Pin
         }
+        SN_HIT_VIEW_PLACE => {
+            s.picked_file = s.view_file.clone();
+            s.picked_meta = s.view_meta.clone();
+            s.open = false;
+            *dirty = s.rect;
+            SnResult::Place
+        }
         SN_HIT_VIEW_SOURCE if s.view_meta.is_some() => {
             s.picked_file = s.view_file.clone();
             s.picked_meta = s.view_meta.clone();
@@ -879,7 +896,7 @@ pub fn snipsheet_probe(s: &SnipSheet, key: &str) -> Option<String> {
 }
 
 /// Named tap points under `snips.*`: `tile.N`, `prev`, `next`, `cancel`, `edit`, `rename`,
-/// `delete`, `ask.delete`, `ask.keep`, `view.pin`, `view.source`, `view.close`.
+/// `delete`, `ask.delete`, `ask.keep`, `view.pin`, `view.place`, `view.source`, `view.close`.
 pub fn snipsheet_point(s: &SnipSheet, name: &str) -> Option<(f32, f32)> {
     if !s.open {
         return None;
@@ -895,6 +912,7 @@ pub fn snipsheet_point(s: &SnipSheet, name: &str) -> Option<(f32, f32)> {
         "ask.keep" => (SN_HIT_ASK_KEEP, 0),
         "view.pin" => (SN_HIT_VIEW_PIN, 0),
         "view.source" => (SN_HIT_VIEW_SOURCE, 0),
+        "view.place" => (SN_HIT_VIEW_PLACE, 0),
         "view.close" => (SN_HIT_VIEW_CLOSE, 0),
         _ => (SN_HIT_TILE, name.strip_prefix("tile.")?.parse::<i32>().ok()?),
     };

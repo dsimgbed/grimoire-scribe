@@ -8,6 +8,9 @@
 
 use super::*;
 
+mod place; // phase B: a snip placed onto the open page's paper
+pub(super) use place::snip_place_begin;
+
 /// Minimum box width and height in millimetres; a smaller drag is treated as a tap and ignored.
 pub(crate) const SNIP_MIN_MM: f32 = 3.0;
 /// Show the "Saving snip…" toast only when the captured box exceeds one million pixels.
@@ -17,6 +20,10 @@ const SNIP_SAVING_TOAST_PX: i64 = 1_000_000;
 const B_SAVE: i32 = 1;
 const B_PIN: i32 = 2;
 const B_CANCEL: i32 = 3;
+/// Placing's bar (phase B): Smaller / Larger / Place / Cancel (Cancel is `B_CANCEL`).
+const B_SMALLER: i32 = 4;
+const B_LARGER: i32 = 5;
+const B_PLACE: i32 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SnipMode {
@@ -26,6 +33,8 @@ pub(crate) enum SnipMode {
     Dragging,
     Boxed,
     Saving,
+    /// Phase B: a snip from the tray is over the page, to be moved and sized, then placed onto its paper.
+    Placing,
 }
 
 #[derive(Default)]
@@ -71,6 +80,18 @@ pub(crate) struct SnipState {
     card_press: Press,
     /// Page rect of the snip Go to source last opened (for `editor.snip.source_rect`).
     go_rect: Rect,
+    /// Placing (phase B): the snip's pixels, decoded once when placing began.
+    place: Option<Canvas>,
+    /// Placing: where the snip goes, in page px (its size is the picture's times `place_scale`).
+    place_rect: Rect,
+    /// Placing: page px per snip px.
+    place_scale: f32,
+    /// Placing: a contact moving the snip: where it came down (screen px) and `place_rect` then.
+    place_grab: Option<(f32, f32, Rect)>,
+    /// Placing: a contact has moved the snip since it came down (its pixels are left out until the lift).
+    place_moved: bool,
+    /// Placing: the snip's file name (for the log).
+    place_file: String,
 }
 
 impl SnipState {
@@ -154,6 +175,7 @@ fn snip_stale_clear(a: &mut App) -> bool {
     hits_clear(&mut s.snip.hits);
     s.snip.pin_after = false;
     s.snip.pressed = None;
+    place::place_clear(&mut s.snip);
     if !rect_is_empty(dirty) {
         compose(a, dirty);
         app_invalidate(a, dirty, RefreshMode::Ui);
@@ -197,6 +219,7 @@ pub(super) fn snip_mode_enter(a: &mut App) {
     s.snip.pin_after = false;
     s.snip.pending = None;
     s.snip.pressed = None;
+    place::place_clear(&mut s.snip);
     if !rect_is_empty(old) {
         compose(a, old);
         app_invalidate(a, old, RefreshMode::Ui);
@@ -223,6 +246,7 @@ pub(super) fn snip_mode_leave(a: &mut App) {
     s.snip.pin_after = false;
     s.snip.pending = None;
     s.snip.pressed = None;
+    place::place_clear(&mut s.snip);
     if !rect_is_empty(dirty) {
         compose(a, dirty);
         app_invalidate(a, dirty, RefreshMode::Ui);
@@ -282,14 +306,20 @@ fn layout_bar(a: &mut App) {
             lo = lo.max(pn.x + pn.w + ui_px(10.0));
         }
     }
-    let bw = ((hi - lo - 4 * m) / 3).min(ui_px(240.0)).max(ui_px(160.0));
-    let w = 3 * bw + 4 * m;
+    let ids: &[i32] = if s.snip.mode == SnipMode::Placing {
+        &[B_SMALLER, B_LARGER, B_PLACE, B_CANCEL]
+    } else {
+        &[B_SAVE, B_PIN, B_CANCEL]
+    };
+    let n = ids.len() as i32;
+    let bw = ((hi - lo - (n + 1) * m) / n).min(ui_px(240.0)).max(ui_px(160.0));
+    let w = n * bw + (n + 1) * m;
     let want = bx.x + bx.w / 2 - w / 2;
     let x = clampi(want, lo, (hi - w).max(lo));
     s.snip.bar = Rect { x, y, w, h };
     hits_clear(&mut s.snip.hits);
     let mut at = x + m;
-    for id in [B_SAVE, B_PIN, B_CANCEL] {
+    for &id in ids {
         hits_add(&mut s.snip.hits, Rect { x: at, y: y + m, w: bw, h: bh }, id, 0);
         at += bw + m;
     }
@@ -303,6 +333,12 @@ fn bar_label(id: i32) -> &'static str {
         B_PIN => c_("snip", "Pin"),
         // TRANSLATORS: Snip mode's bar under the dragged box (a button, about 240 px at 44 px): discards the box and leaves Snip mode.
         B_CANCEL => c_("snip", "Cancel"),
+        // TRANSLATORS: the bar while a snip is being placed onto the page (a button, about 240 px at 44 px): makes the snip smaller.
+        B_SMALLER => c_("snip", "Smaller"),
+        // TRANSLATORS: the bar while a snip is being placed onto the page (a button, about 240 px at 44 px): makes the snip larger.
+        B_LARGER => c_("snip", "Larger"),
+        // TRANSLATORS: the bar while a snip is being placed onto the page (a button, about 240 px at 44 px): makes the snip part of the page's paper (Undo takes it off).
+        B_PLACE => c_("snip", "Place"),
         _ => "",
     }
 }
@@ -385,7 +421,7 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         return card_down(a, ev);
     }
     let (x, y) = (ev.x as i32, ev.y as i32);
-    if mode == SnipMode::Boxed {
+    if matches!(mode, SnipMode::Boxed | SnipMode::Placing) {
         let hit = hits_find(&ed_ref(a).snip.hits, ev.x, ev.y).copied();
         if let Some(h) = hit {
             let s = ed(a);
@@ -404,6 +440,9 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
     // The panel's own taps still work while Snip mode is active.
     if rect_contains(ed_ref(a).panel, x, y) {
         return false;
+    }
+    if mode == SnipMode::Placing {
+        return place::place_down(a, ev);
     }
     let old_box = box_dirty(a, ed_ref(a).snip.box_, RECT_EMPTY);
     let old_bar = ed_ref(a).snip.bar;
@@ -450,6 +489,9 @@ fn snip_button_pointer(a: &mut App, ph: i32, ev: &InEvent) {
             B_SAVE => snip_commit(a, false),
             B_PIN => snip_commit(a, true),
             B_CANCEL => snip_mode_leave(a),
+            B_SMALLER => place::place_resize(a, false),
+            B_LARGER => place::place_resize(a, true),
+            B_PLACE => place::place_commit(a),
             _ => {}
         }
     } else if !rect_is_empty(r) {
@@ -477,6 +519,10 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
     }
     if ed_ref(a).snip.pressed.is_some() {
         snip_button_pointer(a, ph, ev);
+        return;
+    }
+    if ed_ref(a).snip.place_grab.is_some() {
+        place::place_pointer(a, ph, ev);
         return;
     }
     if ed_ref(a).snip.mode != SnipMode::Dragging {
@@ -546,11 +592,17 @@ pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
         return;
     }
     let mode = ed_ref(a).snip.mode;
-    if !matches!(mode, SnipMode::Dragging | SnipMode::Boxed) {
+    if !matches!(mode, SnipMode::Dragging | SnipMode::Boxed | SnipMode::Placing) {
         return;
     }
-    if mode == SnipMode::Boxed && rect_is_empty(ed_ref(a).snip.bar) {
+    let boxed = matches!(mode, SnipMode::Boxed | SnipMode::Placing);
+    if boxed && rect_is_empty(ed_ref(a).snip.bar) {
         layout_bar(a);
+    }
+    if mode == SnipMode::Placing {
+        // (the view may have moved since: a pinch, a scroll)
+        let s = ed(a);
+        s.snip.box_ = snip_rect_on_screen(s, s.snip.place_rect);
     }
     let dpi = a.dpi;
     let (bx, bar, hits, pressed) = {
@@ -559,18 +611,21 @@ pub(super) fn snip_draw_over(a: &mut App, r: Rect) {
     };
     let clip = a.screen.clip;
     canvas_set_clip(&mut a.screen, r);
+    if mode == SnipMode::Placing {
+        place::place_draw_pixels(a, r);
+    }
     if !rect_is_empty(bx) && rect_overlaps(r, rect_inflate(bx, box_pad(dpi))) {
         let px = |mm: f32| (mm_to_px(mm, dpi).round() as i32).max(1);
         canvas_dash_rect(&mut a.screen, bx, px(0.35), px(2.0), px(1.2), px(0.2));
     }
-    if mode == SnipMode::Boxed && !rect_is_empty(bar) && rect_overlaps(r, bar) {
+    if boxed && !rect_is_empty(bar) && rect_overlaps(r, bar) {
         let c = &mut a.screen;
         ui_frame(c, bar, ui_px(24.0), 255, true, 0);
         ui_frame(c, bar, ui_px(24.0), 0, false, ui_px(6.0));
         for h in hits {
             let st = if pressed == Some(h.r) {
                 ButtonStyle::Selected
-            } else if h.id == B_SAVE {
+            } else if h.id == B_SAVE || h.id == B_PLACE {
                 ButtonStyle::Primary
             } else {
                 ButtonStyle::Plain
@@ -718,7 +773,7 @@ pub(super) fn snip_back(a: &mut App) -> bool {
     if snip_stale_clear(a) {
         return false;
     }
-    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed) {
+    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed | SnipMode::Placing) {
         snip_mode_leave(a);
         return true;
     }
@@ -764,6 +819,7 @@ pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
                 SnipMode::Dragging => "dragging",
                 SnipMode::Boxed => "boxed",
                 SnipMode::Saving => "saving",
+                SnipMode::Placing => "placing",
             };
             csnprintf!(out, cap, "%s", name);
             0
@@ -810,6 +866,30 @@ pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
             }
             0
         }
+        "place" => {
+            // Placing: where the snip goes on the page ("x y w h", page px), empty when not placing.
+            let s = ed_ref(a);
+            if s.snip.mode != SnipMode::Placing {
+                csnprintf!(out, cap, "%s", "");
+            } else {
+                let r = s.snip.place_rect;
+                csnprintf!(out, cap, "%d %d %d %d", r.x, r.y, r.w, r.h);
+            }
+            0
+        }
+        "paper" => {
+            // The open page's paper value in hex (phase B: placing changes it), empty with no page open.
+            let s = ed_ref(a);
+            match s.open_page() {
+                Some(p) if s.open => {
+                    csnprintf!(out, cap, "%08x", p.paper.0);
+                }
+                _ => {
+                    csnprintf!(out, cap, "%s", "");
+                }
+            }
+            0
+        }
         "card_side" => {
             let side = ed_ref(a).snip.card.pin.as_ref().map_or("", |p| if p.bottom { "bottom" } else { "top" });
             csnprintf!(out, cap, "%s", side);
@@ -838,13 +918,13 @@ pub(super) fn snip_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
             .find(|h| h.id == id)
             .map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32));
     }
-    if s.snip.mode != SnipMode::Boxed {
-        return None;
-    }
-    let id = match name {
-        "save" => B_SAVE,
-        "pin" => B_PIN,
-        "cancel" => B_CANCEL,
+    let id = match (s.snip.mode, name) {
+        (SnipMode::Boxed, "save") => B_SAVE,
+        (SnipMode::Boxed, "pin") => B_PIN,
+        (SnipMode::Boxed | SnipMode::Placing, "cancel") => B_CANCEL,
+        (SnipMode::Placing, "smaller") => B_SMALLER,
+        (SnipMode::Placing, "larger") => B_LARGER,
+        (SnipMode::Placing, "place") => B_PLACE,
         _ => return None,
     };
     s.snip.hits.h.iter().find(|h| h.id == id).map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32))
@@ -1368,7 +1448,7 @@ pub(super) fn snips_open(a: &mut App) {
     if !ed_ref(a).open {
         return;
     }
-    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed) {
+    if matches!(ed_ref(a).snip.mode, SnipMode::Armed | SnipMode::Dragging | SnipMode::Boxed | SnipMode::Placing) {
         snip_mode_leave(a);
     }
     crate::snipsheet::snipsheet_open(&mut ed(a).snip.sheet);
@@ -1431,6 +1511,14 @@ pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) 
                 }
                 None => snip_source_gone(a),
             }
+        }
+        SnResult::Place => {
+            let file = ed_ref(a).snip.sheet.picked_file.clone();
+            let meta = ed_ref(a).snip.sheet.picked_meta.clone();
+            crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
+            compose(a, d);
+            app_invalidate(a, d, RefreshMode::Ui);
+            snip_place_begin(a, &file, meta.as_ref());
         }
         SnResult::Cancel => {
             crate::snipsheet::snipsheet_close(&mut ed(a).snip.sheet);
@@ -2900,6 +2988,209 @@ mod tests {
             assert!(on.y >= band.y + band.h, "the rect scrolls to below the card: {on:?} band {band:?}");
             assert!(on.y + on.h <= a.h);
             assert_eq!(full_composes(), before, "bring_into_view composes nothing itself");
+        });
+    }
+
+    // ---- phase B: placing a snip onto the page ----
+
+    /// A snip of a `w` x `h` black box (zoom `zoom` at capture) written to the test root: its file name.
+    fn write_box_snip(nb: &NotebookInfo, w: i32, h: i32, zoom: f32) -> String {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, w, h), 0);
+        canvas_fill(&mut c, Rect { x: 0, y: 0, w, h }, 0);
+        let m = SnipMeta { zoom, ..source_meta(nb, nb.page_ids[0], Rect { x: 0, y: 0, w, h }) };
+        snip_write(&c, &m).expect("snip written")
+    }
+
+    fn probe(a: &mut App, key: &str) -> String {
+        let mut out = String::new();
+        assert_eq!(snip_probe(a, key, &mut out, 128), 0, "probe {key}");
+        out
+    }
+
+    fn tap_bar(a: &mut App, name: &str) {
+        let (x, y) = snip_point(ed_ref(a), name).unwrap_or_else(|| panic!("bar button {name}"));
+        assert!(snip_down(a, &down(x, y), false));
+        snip_pointer(a, 2, &up(x, y));
+    }
+
+    fn page_px(a: &App, x: i32, y: i32) -> u8 {
+        let c = &ed_ref(a).page_canvas;
+        c.px[(y * c.stride + x) as usize]
+    }
+
+    #[test]
+    fn place_moves_sizes_and_becomes_the_paper_undo_takes_it_off() {
+        with_temp_root("place", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 120, 80, 1.0);
+            let paper0 = probe(&mut a, "paper");
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "placing");
+            let r0 = ed_ref(&a).snip.place_rect;
+            assert_eq!((r0.w, r0.h), (120, 80), "a 1x snip goes at its own size");
+            let mut out = String::new();
+            assert_eq!(editor_probe(&mut a, "modal", &mut out, 64), 0);
+            assert_eq!(out, "snip");
+
+            // A contact on the page moves it (not the panel, not the bar).
+            let (gx, gy) = ((r0.x + 10) as f32, (r0.y + 10) as f32);
+            assert!(snip_down(&mut a, &down(gx, gy), false));
+            snip_pointer(&mut a, 1, &mov(gx - 100.0, gy - 200.0));
+            snip_pointer(&mut a, 2, &up(gx - 100.0, gy - 200.0));
+            let r1 = ed_ref(&a).snip.place_rect;
+            assert_eq!((r1.x, r1.y, r1.w, r1.h), (r0.x - 100, r0.y - 200, 120, 80));
+            assert_eq!(ed_ref(&a).owner, Owner::None);
+
+            // Larger, then Smaller, about its middle.
+            tap_bar(&mut a, "larger");
+            let r2 = ed_ref(&a).snip.place_rect;
+            assert_eq!((r2.w, r2.h), (150, 100));
+            tap_bar(&mut a, "smaller");
+            let r3 = ed_ref(&a).snip.place_rect;
+            assert_eq!((r3.w, r3.h), (120, 80));
+            assert!((r3.x + r3.w / 2 - (r1.x + r1.w / 2)).abs() <= 1);
+
+            // Place: the page's paper is a picture with the box on it, listed as placing's.
+            tap_bar(&mut a, "place");
+            assert_eq!(probe(&mut a, "mode"), "off");
+            let k = ed_ref(&a).open_page().unwrap().paper;
+            assert!(paper_is_document(k), "a placed page is on a document picture");
+            assert!(place::snip_papers_load(nb_a.id.as_str()).is_empty(), "nothing in the other notebook");
+            let nb = ed_ref(&a).nb.id.as_str().to_string();
+            assert_eq!(place::snip_papers_load(&nb), vec![paper_image_id(k)]);
+            assert_eq!(a.toast.as_str(), tr("Snip placed. Undo takes it off."));
+            assert_eq!(page_px(&a, r3.x + 60, r3.y + 40), 0, "the snip is in the page");
+            assert_eq!(page_px(&a, r3.x - 5, r3.y + 40), 255, "and only where it was placed");
+
+            // Undo puts the old paper back.
+            undo_redo(&mut a, true);
+            assert_eq!(probe(&mut a, "paper"), paper0);
+            assert_eq!(page_px(&a, r3.x + 60, r3.y + 40), 255);
+            undo_redo(&mut a, false);
+            assert_eq!(ed_ref(&a).open_page().unwrap().paper, k);
+        });
+    }
+
+    #[test]
+    fn a_zoomed_snip_goes_at_its_page_size_held_to_the_page() {
+        with_temp_root("place-zoom", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 200, 100, 2.0);
+            snip_place_begin(&mut a, &file, Some(&SnipMeta { zoom: 2.0, ..source_meta(&nb_a, 1, RECT_EMPTY) }));
+            let r = ed_ref(&a).snip.place_rect;
+            assert_eq!((r.w, r.h), (100, 50), "a snip taken at 2x goes at half its pixels");
+            // Dragged far off the page, it stays on it.
+            let (gx, gy) = ((r.x + 5) as f32, (r.y + 5) as f32);
+            assert!(snip_down(&mut a, &down(gx, gy), false));
+            snip_pointer(&mut a, 1, &mov(gx - 5000.0, gy - 5000.0));
+            snip_pointer(&mut a, 2, &up(gx - 5000.0, gy - 5000.0));
+            let r = ed_ref(&a).snip.place_rect;
+            assert_eq!((r.x, r.y), (0, 0));
+            // Larger stops at the page.
+            for _ in 0..40 {
+                tap_bar(&mut a, "larger");
+            }
+            let (pgw, pgh) = (ed_ref(&a).pgw, ed_ref(&a).pgh);
+            let r = ed_ref(&a).snip.place_rect;
+            assert!(r.w <= pgw && r.h <= pgh && r.x >= 0 && r.y >= 0 && r.x + r.w <= pgw && r.y + r.h <= pgh, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn cancel_back_and_a_cancelled_move_leave_the_page_as_it_was() {
+        with_temp_root("place-cancel", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 60, 60, 1.0);
+            let paper0 = probe(&mut a, "paper");
+            snip_place_begin(&mut a, &file, None);
+            let r0 = ed_ref(&a).snip.place_rect;
+            assert!(snip_down(&mut a, &down((r0.x + 5) as f32, (r0.y + 5) as f32), false));
+            snip_pointer(&mut a, 1, &mov((r0.x + 205) as f32, (r0.y + 5) as f32));
+            snip_cancel(&mut a);
+            assert_eq!(ed_ref(&a).snip.place_rect, r0, "a cancelled contact puts it back");
+            assert_eq!(probe(&mut a, "mode"), "placing");
+            tap_bar(&mut a, "cancel");
+            assert_eq!(probe(&mut a, "mode"), "off");
+            assert_eq!(probe(&mut a, "paper"), paper0);
+
+            snip_place_begin(&mut a, &file, None);
+            assert!(snip_back(&mut a));
+            assert_eq!(probe(&mut a, "mode"), "off");
+            assert_eq!(probe(&mut a, "paper"), paper0);
+            assert!(ed_ref(&a).snip.place.is_none(), "the pixels go with the mode");
+        });
+    }
+
+    #[test]
+    fn an_imported_page_is_refused_a_placed_one_takes_another() {
+        with_temp_root("place-refuse", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 60, 60, 1.0);
+            // A page on a document's picture placing did not make: refused, nothing changes.
+            let k = paper_image(PAPER_ROLE_DOCUMENT, 0x00abcd);
+            let was = ed_ref(&a).open_page().unwrap().paper;
+            ed(&mut a).open_page_mut().unwrap().paper = k;
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "off");
+            assert_eq!(a.toast.as_str(), tr("Snips can't go onto an imported page."));
+            ed(&mut a).open_page_mut().unwrap().paper = was;
+
+            // A placed page takes a second snip, over the first.
+            snip_place_begin(&mut a, &file, None);
+            let r1 = ed_ref(&a).snip.place_rect;
+            tap_bar(&mut a, "place");
+            let k1 = ed_ref(&a).open_page().unwrap().paper;
+            app_toast_dismiss(&mut a);
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "placing");
+            let r = ed_ref(&a).snip.place_rect;
+            assert!(snip_down(&mut a, &down((r.x + 5) as f32, (r.y + 5) as f32), false));
+            snip_pointer(&mut a, 1, &mov((r.x + 305) as f32, (r.y + 5) as f32));
+            snip_pointer(&mut a, 2, &up((r.x + 305) as f32, (r.y + 5) as f32));
+            let r2 = ed_ref(&a).snip.place_rect;
+            tap_bar(&mut a, "place");
+            let k2 = ed_ref(&a).open_page().unwrap().paper;
+            assert_ne!(k1, k2);
+            assert_eq!(page_px(&a, r1.x + 30, r1.y + 30), 0, "the first snip stays");
+            assert_eq!(page_px(&a, r2.x + 30, r2.y + 30), 0, "the second is beside it");
+            let nb = ed_ref(&a).nb.id.as_str().to_string();
+            assert_eq!(place::snip_papers_load(&nb), vec![paper_image_id(k1), paper_image_id(k2)]);
+        });
+    }
+
+    #[test]
+    fn a_zotero_pdf_and_a_read_only_page_are_refused() {
+        with_temp_root("place-zotero", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 60, 60, 1.0);
+            ed(&mut a).zotero_src = Some(Default::default());
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "off");
+            assert_eq!(a.toast.as_str(), tr("Snips can't go onto a Zotero PDF's pages."));
+            ed(&mut a).zotero_src = None;
+            ed(&mut a).open_page_mut().unwrap().readonly = true;
+            snip_place_begin(&mut a, &file, None);
+            assert_eq!(probe(&mut a, "mode"), "off");
+        });
+    }
+
+    #[test]
+    fn the_viewer_place_button_starts_placing() {
+        with_temp_root("place-viewer", |_| {
+            let (mut a, nb_a, _) = source_app();
+            write_box_snip(&nb_a, 60, 60, 1.0);
+            snips_open(&mut a);
+            let tap = |a: &mut App, name: &str| {
+                let (x, y) = crate::snipsheet::snipsheet_point(&ed_ref(a).snip.sheet, name).unwrap_or_else(|| panic!("{name}"));
+                assert!(snip_down(a, &down(x, y), false));
+                snip_pointer(a, 2, &up(x, y));
+            };
+            tap(&mut a, "tile.0");
+            assert!(ed_ref(&a).snip.sheet.viewer);
+            tap(&mut a, "view.place");
+            assert!(!ed_ref(&a).snip.sheet.open);
+            assert_eq!(probe(&mut a, "mode"), "placing");
         });
     }
 }

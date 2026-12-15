@@ -2381,6 +2381,19 @@ it came from.
   does, so Back returns (the reading history), and the page opens fitted like any page. A source gone says so and
   moves nothing. The card stays; when it would cover the snipped area (the top of a page, the card on top) it moves
   to the other side. `editor.snip.source_rect` reads where the area is on screen.
+- **Place** (phase B; the viewer's fourth button, hit `SN_HIT_VIEW_PLACE` 13, `SnResult::Place`;
+  `editor/snip/place.rs`): `SnipMode::Placing` puts the snip over the open page at the size it had on its source page
+  (its capture zoom undone, held to the page), in the middle of the page area the screen shows (clear of the card),
+  with a Smaller / Larger / Place / Cancel bar under it (`B_SMALLER` 4, `B_LARGER` 5, `B_PLACE` 6). A contact on the
+  page (not the bar or the panel) moves it: its outline follows with fast refreshes and its pixels are left out until
+  the lift, then drawn again with one refresh. Smaller and Larger step by 1.25 about its middle, from a 3 mm side to
+  the page. Place draws the page's paper alone at the page's size, the snip over it (`canvas_blit_fit`), keeps that
+  as a picture of the notebook and puts the page onto it with `apply_paper` (Undo and Redo as for a photo; a
+  read-only page is refused as always); the strokes stay strokes, over it. A Zotero PDF's pages and pages imported
+  from a document are refused (their paper is the document's page: the Zotero highlights and sync are keyed by it);
+  a page placing made takes another snip, over the first (`snip-papers.txt`, docs/FORMAT.md Snips). Cancel, Back,
+  another page or notebook, a sheet or a turn leaves the page as it was. A picture under a colour template is kept
+  gray. Probes: `editor.snip.mode` `placing`, `editor.snip.place`, `editor.snip.paper`.
 - **Hooks in upstream files**, each line marked `// fork: Snip`: `editor.rs` (`mod snip`, `EditorState.snip`,
   `Owner::Snip` = 30, the tool button state `TB_SNIP` = -200 and the picker's Snips button `P_PICK_SNIPS` = 201, the
   pointer, back, shortcut, tick, compose, probe and point entry points, the card's relayout on open and turn, its no-ink
