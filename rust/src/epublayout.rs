@@ -546,6 +546,11 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
 
 /// Page `n` (from 1) as w x h gray pixels; None past the last page or without the memory.
 pub fn render_page(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    render_page_with(laid, n, images, true)
+}
+
+/// `render_page`, with or without the page number in the footer (an Anki card's area has none). // fork: Anki
+pub fn render_page_with(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>, footer: bool) -> Option<Vec<u8>> {
     let ops = laid.pages.get(n.checked_sub(1)?)?;
     let mut c = Canvas::default();
     if canvas_init(&mut c, laid.w, laid.h) != 0 {
@@ -569,11 +574,13 @@ pub fn render_page(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>) -> 
                 }
             }
         }
-        let dpi = (laid.h as f32 / 2480.0 * 300.0).max(72.0);
-        let fpx = mm(2.6, dpi) as f32;
-        let label = format!("{n}");
-        let fw = font_measure(FontFace::Regular, fpx, &label);
-        font_draw(&mut c, FontFace::Regular, fpx, (laid.w - fw) / 2, laid.h - mm(7.0, dpi), &label, 80);
+        if footer {
+            let dpi = (laid.h as f32 / 2480.0 * 300.0).max(72.0);
+            let fpx = mm(2.6, dpi) as f32;
+            let label = format!("{n}");
+            let fw = font_measure(FontFace::Regular, fpx, &label);
+            font_draw(&mut c, FontFace::Regular, fpx, (laid.w - fw) / 2, laid.h - mm(7.0, dpi), &label, 80);
+        }
     });
     Some(c.px)
 }
