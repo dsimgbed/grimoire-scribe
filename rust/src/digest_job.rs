@@ -619,7 +619,8 @@ fn plan_for(env: &AiEnv, nb: &NotebookInfo, digest: &Digest, settings: &crate::a
     let docs = document_pages(nb);
     let doc_pages: Vec<bool> = nb.page_ids.iter().map(|&pid| docs.contains(&pid)).collect();
     let answers = answers_load(&env.ai_dir, nb.id.as_str());
-    let skip_pages: Vec<bool> = nb.page_ids.iter().map(|&pid| answers.answer_pages.contains_key(&pid) || answers.digest_pages.contains_key(&pid)).collect();
+    let fb = crate::coach_feedback::feedback_page_ids(nb, &crate::coach_feedback::feedback_store_dir()); // fork: Coach
+    let skip_pages: Vec<bool> = nb.page_ids.iter().map(|&pid| answers.answer_pages.contains_key(&pid) || answers.digest_pages.contains_key(&pid) || fb.contains(&pid)).collect(); // fork: Coach
     let mut nav = Nav::default();
     nav_init(&mut nav);
     let _ = nav_load(nb.id.as_str(), &mut nav);

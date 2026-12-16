@@ -78,9 +78,22 @@ fn text(bytes: &[u8], toks: &[JsonTok], obj: i32, key: &str, max_chars: usize) -
     (s.chars().count() <= max_chars).then_some(s)
 }
 
-/// A non-negative integer field.
+/// A whole number from 0 to `u32::MAX`, read from the token's own digits (an `i32` read would clamp). Not a
+/// number, a sign, a fraction, an exponent or out of range: None. (The Python side writes plain ints.)
+fn u32_tok(bytes: &[u8], tok: &JsonTok) -> Option<u32> {
+    if tok.type_ != JsonType::Number {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes.get(tok.start as usize..tok.end as usize)?).ok()?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// A non-negative integer field, strictly (see `u32_tok`).
 fn uint(bytes: &[u8], toks: &[JsonTok], obj: i32, key: &str) -> Option<u32> {
-    u32::try_from(jint(bytes, toks, obj, key)?).ok()
+    u32_tok(bytes, jtok(bytes, toks, obj, key)?.1)
 }
 
 /// The `i`-th value of the array at token `arr`, when it is an item of type `want`.
@@ -138,11 +151,7 @@ pub fn feedback_parse(bytes: &[u8]) -> Result<Feedback, String> {
     let mut page_order = Vec::with_capacity(at.size.max(0) as usize);
     for i in 0..at.size {
         let t = item(toks, po, i, JsonType::Number).ok_or("page_order must hold whole numbers")?;
-        let mut x = 0;
-        if !json_int(bytes, &toks[t as usize], &mut x) {
-            return Err("page_order must hold whole numbers".into());
-        }
-        page_order.push(u32::try_from(x).map_err(|_| "page_order must hold whole numbers")?);
+        page_order.push(u32_tok(bytes, &toks[t as usize]).ok_or("page_order must hold whole numbers")?);
     }
 
     let (rs, at) = jtok(bytes, toks, 0, "remarks").ok_or("remarks is missing")?;
@@ -323,6 +332,24 @@ pub fn marks_all(dir: &Path, nb_id: &str) -> Vec<NotebookAnswers> {
 pub fn marks_save(dir: &Path, nb_id: &str, stamp: &str, a: &NotebookAnswers) -> i32 {
     let (Some(md), true) = (marks_dir(dir, nb_id), path_part_ok(stamp)) else { return -1 };
     answers_save_file(&md.join(format!("{stamp}.ini")), a)
+}
+
+/// The ids of `nb`'s pages whose paper is a picture a feedback page was given (fork: Coach). Reads the marks
+/// files once; none means no page is stat-ed. Ask and the digest treat these like their own answer pages: the
+/// coach's words, not the reader's ink.
+pub fn feedback_page_ids(nb: &NotebookInfo, dir: &Path) -> std::collections::HashSet<u32> {
+    let pics: std::collections::HashSet<u32> = marks_all(dir, nb.id.as_str()).into_iter().flat_map(|a| a.pictures).collect();
+    let mut out = std::collections::HashSet::new();
+    if pics.is_empty() {
+        return out;
+    }
+    for (i, &pid) in nb.page_ids.iter().enumerate() {
+        let paper = store_page_paper(nb, i as i32);
+        if paper_is_image(paper) && !paper_is_document(paper) && pics.contains(&paper_image_id(paper)) {
+            out.insert(pid);
+        }
+    }
+    out
 }
 
 /// Whether picture `image_id` (a `bg/<id>.png`) is one a feedback page was given.

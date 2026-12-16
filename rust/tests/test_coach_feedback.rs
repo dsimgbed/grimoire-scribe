@@ -38,6 +38,47 @@ fn parses_spec_example() {
     check!(r.body_md == "Light **Markdown**.\n- a\n- b");
 }
 
+fn page_numbers_are_exact_u32() {
+    let with = |page_id: &str, order: &str| {
+        let r = format!(r#"{{"page":3,"page_id":{page_id},"box":[173,161,255,923],"quote":"q","heading":"h","body_md":"b"}}"#);
+        let f = file("nb1", 1, &r).replace("[12,13,41,42]", order);
+        feedback_parse(f.as_bytes())
+    };
+    check!(with("4294967295", "[12,13,41,42]").is_ok_and(|f| f.remarks[0].page_id == u32::MAX));
+    check!(with("4294967296", "[12,13,41,42]").is_err());
+    check!(with("2147483648", "[12,13,41,42]").is_ok_and(|f| f.remarks[0].page_id == 2_147_483_648));
+    check!(with("-1", "[12,13,41,42]").is_err());
+    check!(with("41.0", "[12,13,41,42]").is_err());
+    check!(with("4.1e1", "[12,13,41,42]").is_err());
+    check!(with("41", "[12,13,41,4294967295]").is_ok_and(|f| f.page_order[3] == u32::MAX));
+    check!(with("41", "[12,13,41,4294967296]").is_err());
+    check!(with("41", "[12,13,41,-2]").is_err());
+    check!(with("41", "[12,13,41,2.5]").is_err());
+}
+
+/// What css-hq's CLI writes (`css_hq.feedback.render`: indent 2, ensure_ascii off, trailing newline), shared with
+/// the Python side's tests of the same file.
+fn cli_fixture_parses() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coach/cli_render.feedback.json");
+    let bytes = std::fs::read(&path).unwrap();
+    check!(bytes.ends_with(b"}\n") && bytes.starts_with(b"{\n  \"schema\": 1,"));
+    let f = feedback_parse(&bytes).expect("the CLI's own output parses");
+    check!(f.notebook_id == "20261209-155313-8680");
+    check!(f.notebook == "Surveillance \u{2014} \u{e9}");
+    check!(f.sent_at == "2026-12-14T10:48:20Z");
+    check!(f.title == "Coach: Stage 2a brainstorm \u{2014} \u{e9}");
+    check!(f.page_order == vec![12, 13, 41, u32::MAX]);
+    check!(f.remarks.len() == 2);
+    let (a, b) = (&f.remarks[0], &f.remarks[1]);
+    check!(a.page == 3 && a.page_id == 41 && a.box_k == [161, 173, 923, 255]);
+    check!(a.quote == "Countering false info" && a.heading == "M\u{ea}me bucket \u{2014} deepfakes");
+    check!(a.body_md == "Light **Markdown**.\n\t- a: \u{e9} \u{2014} ok\n\t- b");
+    check!(b.page == 4 && b.page_id == u32::MAX && b.box_k == [20, 10, 400, 300]);
+    check!(b.quote.is_empty());
+    check!(b.heading == "\u{67e}\u{69a}\u{62a}\u{648} note");
+    check!(b.body_md == "A drawing: \u{67e}\u{69a}\u{62a}\u{648} means Pashto.\nLast line.");
+}
+
 fn box_conversion() {
     check!(box_to_k([173, 161, 255, 923]) == Some([161, 173, 923, 255]));
     check!(box_to_k([0, 0, 1000, 1000]) == Some([0, 0, 1000, 1000]));
@@ -576,6 +617,46 @@ fn damaged_queue_entry_is_left() {
     check!(queue_list(&dir, NB).len() == 1);
 }
 
+fn ask_context_skips_feedback_pages() {
+    use grimoire::ai_context::plan_ask;
+    use grimoire::ai_presets::*;
+    let preset = Preset {
+        id: "t".into(),
+        label: "T".into(),
+        output: OutputKind::Marks,
+        pages: PagesSel::ThisPage,
+        context: ContextLevel::Nearby,
+        web: false,
+        placement: Placement::After,
+        model: None,
+        thinking: None,
+        prompt: "p".into(),
+    };
+    let wide = AiSettings { nearby_radius: 3, ..AiSettings::default() };
+    let ctx = |nb: &NotebookInfo, at: i32, a: &NotebookAnswers| -> Vec<u32> { plan_ask(nb, at, &preset, PagesSel::ThisPage, ContextLevel::Nearby, &wide, a).context_pages.iter().map(|r| r.page_id).collect() };
+    let dir = apply_fx("ask-ctx");
+    let mut nb = nb_load();
+    // no feedback yet: the notes page (2) and the document pages are all context for page 1
+    let none = NotebookAnswers::default();
+    check!(ctx(&nb, 0, &none) == vec![2, 3, 4]);
+    queue_file(&dir, STAMP_A, vec![1, 2, 3], &[(1, 100, 1), (3, 200, 2)]);
+    check!(feedback_apply(&mut nb, &dir) == Ok(2));
+    // [1, F1, 2, 3, F2, 4]: the coach's pages are not the reader's, so they are not context either
+    let (f1, f2) = (nb.page_ids[1], nb.page_ids[4]);
+    let c = ctx(&nb, 0, &none);
+    check!(!c.contains(&f1) && !c.contains(&f2));
+    check!(c == vec![2, 3, 4]);
+    check!(feedback_page_ids(&nb, &dir) == [f1, f2].into_iter().collect());
+    // standing on a feedback page, the others are no context either, and an Ask answer page still goes as before
+    let mut ans = NotebookAnswers::default();
+    ans.answer_pages.insert(3, 1);
+    let c = ctx(&nb, 0, &ans);
+    check!(!c.contains(&f1) && !c.contains(&f2) && !c.contains(&3));
+    // without the marks files nothing is a feedback page: the same pictures would count as the reader's
+    std::fs::remove_dir_all(dir.join("marks")).unwrap();
+    check!(feedback_page_ids(&nb, &dir).is_empty());
+}
+
 fn feedback_footer_is_its_own() {
     check!(feedback_footer(2, 3) == "Coach feedback · 2/3");
     check!(!feedback_footer(1, 1).contains("Answers"));
@@ -584,6 +665,8 @@ fn feedback_footer_is_its_own() {
 #[test]
 fn test_coach_feedback() {
     run!(parses_spec_example);
+    run!(page_numbers_are_exact_u32);
+    run!(cli_fixture_parses);
     run!(box_conversion);
     run!(rejects_bad_box);
     run!(rejects_too_many_remarks);
@@ -607,6 +690,7 @@ fn test_coach_feedback() {
     run!(feedback_marks_do_not_count_as_answered);
     run!(new_page_after_feedback_page_gets_notebook_paper);
     run!(damaged_queue_entry_is_left);
+    run!(ask_context_skips_feedback_pages);
     run!(feedback_footer_is_its_own);
     done();
 }

@@ -11907,7 +11907,7 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 // growth to a finger's 7 mm too), then a document link (a planner's tab, its growth too), then a web link (2.2: its
 // card): Grimoire's own links to pages win over a web link's area wherever they reach.
 fn link_follow(a: &mut App, x: f32, y: f32) {
-    // (feedback badges are the top layer: painted over Ask's, so their taps come first)
+    // (feedback badges are the top layer: painted over Ask's, so their taps come first) // fork: Coach
     if feedback::feedback_follow(a, x, y) { // fork: Coach
         return; // fork: Coach
     }
