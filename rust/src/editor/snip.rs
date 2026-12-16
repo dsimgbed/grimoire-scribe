@@ -441,8 +441,9 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
             return true;
         }
     }
-    // The panel's own taps still work while Snip mode is active.
-    if rect_contains(ed_ref(a).panel, x, y) {
+    // The panel's own taps still work while Snip mode is active, and so do the widgets' (a snip being placed is
+    // drawn under them).
+    if rect_contains(ed_ref(a).panel, x, y) || ed_ref(a).widgets.hit(x, y).is_some() {
         return false;
     }
     if mode == SnipMode::Placing {
@@ -461,6 +462,8 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         s.owner = Owner::Snip;
         s.snip.mode = SnipMode::Dragging;
         s.snip.drag0 = (ev.x, ev.y);
+        // (only a tap picks a placed snip up: a thin drag is not one, however small its box)
+        press_begin(&mut s.snip.press, ev.x, ev.y, ev.t_ms);
         s.snip.box_ = next;
         s.snip.bar = RECT_EMPTY;
         hits_clear(&mut s.snip.hits);
@@ -544,6 +547,7 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         (s.snip.box_, s.snip.drag0)
     };
     let now_box = drag_box(a, drag0, (ev.x, ev.y));
+    press_move(&mut ed(a).snip.press, ev.x, ev.y);
     if ph != 2 {
         ed(a).snip.box_ = now_box;
         let dirty = box_dirty(a, was, now_box);
@@ -566,8 +570,9 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
             compose(a, dirty);
             app_invalidate(a, dirty, RefreshMode::Ui);
         }
-        // Phase A: a tap on the last snip placed on this page picks it up again.
-        if !touch_cancelled(ev) {
+        // Phase A: a tap on the last snip placed on this page picks it up again (a tap: a straight line drawn
+        // across it makes no box, and picks nothing up).
+        if !touch_cancelled(ev) && !ed_ref(a).snip.press.moved {
             let (mut px, mut py) = (0.0, 0.0);
             to_page(ed_ref(a), ev.x, ev.y, &mut px, &mut py);
             place::place_pick_up(a, px, py);
@@ -3335,6 +3340,74 @@ mod tests {
             // Undo puts it back where it was.
             undo_redo(&mut a, true);
             assert_eq!(ed_ref(&a).open_page().unwrap().paper, k1);
+        });
+    }
+
+    /// A straight line drawn in Snip mode makes no box; ending on a placed snip, it picks nothing up (only a tap
+    /// does), and the page is left as it was.
+    #[test]
+    fn a_line_drawn_onto_a_placed_snip_picks_nothing_up() {
+        with_temp_root("place-line", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 80, 60, 1.0);
+            snip_place_begin(&mut a, &file, None);
+            let r1 = ed_ref(&a).snip.place_rect;
+            tap_bar(&mut a, "place");
+            let k1 = ed_ref(&a).open_page().unwrap().paper;
+            snip_mode_enter(&mut a);
+            let y = (r1.y + r1.h / 2) as f32;
+            for (x0, y0) in [((r1.x - 300) as f32, y), ((r1.x + 10) as f32, y + 300.0)] {
+                assert!(snip_down(&mut a, &down(x0, y0), false));
+                snip_pointer(&mut a, 1, &mov((r1.x + 10) as f32, y));
+                snip_pointer(&mut a, 2, &up((r1.x + 10) as f32, y));
+                assert_eq!(probe(&mut a, "mode"), "armed", "from {x0},{y0}");
+                assert_eq!(ed_ref(&a).open_page().unwrap().paper, k1);
+            }
+            // A tap there still picks it up.
+            assert!(snip_down(&mut a, &down((r1.x + 10) as f32, y), false));
+            snip_pointer(&mut a, 2, &up((r1.x + 10) as f32, y));
+            assert_eq!(probe(&mut a, "mode"), "placing");
+        });
+    }
+
+    /// A widget stays over a snip being placed, as the panel and the pinned card do, and its contacts are its own.
+    #[test]
+    fn a_widget_stays_over_a_snip_being_placed() {
+        static DEF: crate::widgets::WidgetDef = crate::widgets::WidgetDef {
+            id: "test.snip-over",
+            name: "Over",
+            icon: IconKind::None,
+            default_w: 400.0,
+            default_h: 300.0,
+            min_w: 400.0,
+            min_h: 300.0,
+            max_w: 400.0,
+            max_h: 300.0,
+            resizable: false,
+            version: "",
+            author: "",
+            description: "",
+        };
+        with_temp_root("place-widget", |_| {
+            let (mut a, nb_a, _) = source_app();
+            let file = write_box_snip(&nb_a, 80, 60, 1.0);
+            snip_place_begin(&mut a, &file, None);
+            let on = ed_ref(&a).snip.box_;
+            let mut f = crate::widgets::WidgetFrame::new(&DEF);
+            f.layout.x = on.x + on.w / 2;
+            f.layout.y = on.y + on.h / 2;
+            ed(&mut a).widgets.frames.push(f);
+            let w = ed_ref(&a).widgets.frames[0].rect();
+            let area = Rect { x: 0, y: 0, w: a.w, h: a.h };
+            for p in place::place_pieces(ed_ref(&a), area) {
+                assert!(!rect_overlaps(p, w), "{p:?} is under the widget {w:?}");
+            }
+            // A contact on the widget is not the snip's: it is not grabbed and does not move.
+            let (x, y) = ((w.x + 10) as f32, (w.y + 10) as f32);
+            assert!(rect_contains(on, x as i32, y as i32), "the widget is over the snip there");
+            assert!(!snip_down(&mut a, &down(x, y), false));
+            assert!(ed_ref(&a).snip.place_grab.is_none());
+            assert_eq!(probe(&mut a, "mode"), "placing");
         });
     }
 }

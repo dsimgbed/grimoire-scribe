@@ -2394,13 +2394,13 @@ it came from.
   lists the pictures, and `store_new_page_paper` (a `// fork: Snip` hook in `store.rs`, beside Ask's) gives a page
   added after a placed page the notebook's paper. A Zotero PDF's pages and pages on a document's picture are refused
   (their paper is the document's page: the Zotero highlights and sync are keyed by it); a placed page takes another
-  snip, over the first. A contact moves the snip only past the tap slop; the panel and the pinned card stay drawn over
-  it (and the card's buttons work); after a pinch or scroll the bar goes under the snip again. A page whose picture is
+  snip, over the first. A contact moves the snip only past the tap slop; the panel, the pinned card and the widgets
+  stay drawn over it (and their buttons work: a contact on a widget is the widget's in every Snip mode); after a pinch or scroll the bar goes under the snip again. A page whose picture is
   gone (no job making it) says so instead of "not ready". Cancel, Back, another page or notebook, a sheet or a turn
   leaves the page as it was. A picture under a colour template is kept gray. Probes: `editor.snip.mode` `placing`,
   `editor.snip.place`, `editor.snip.paper`.
-- **Pick-up** (a first slice of phase A): in Snip mode, a tap (a drag under 3 mm) on the last snip placed on the
-  open page picks it up again: placing begins with it where it is, and Place puts it onto the paper it was first
+- **Pick-up** (a first slice of phase A): in Snip mode, a tap (a contact that never moves past the tap slop) on the last snip
+  placed on the open page picks it up again (a straight line drawn onto it makes no box and picks nothing up): placing begins with it where it is, and Place puts it onto the paper it was first
   placed onto, so it moves rather than copies (Undo puts it back). The placed list's record of the picture says
   which paper, where and which file; only the last snip placed on a page can be picked up (earlier ones are in the
   paper under it), and the old picture stays on screen under the outline until Place. A snip file gone since says

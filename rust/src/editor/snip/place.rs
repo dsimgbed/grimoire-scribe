@@ -13,7 +13,6 @@
 //! paper (store_new_page_paper) and not the snip. A page on a document's picture (a PDF's, a Zotero PDF's, a photo)
 //! is refused. The page's picture is gray: a colour template under a placed snip loses its colour.
 
-use super::super::*;
 use super::*;
 
 /// How much one tap on Smaller or Larger changes the snip's size.
@@ -333,11 +332,12 @@ fn rect_minus(r: Rect, cut: Rect) -> Vec<Rect> {
     parts.into_iter().filter(|p| !rect_is_empty(*p)).collect()
 }
 
-/// The parts of `area` (screen px) the snip and its outline may be drawn on while placing: not the panel nor the
-/// pinned card, which stay over it as they stay over the page.
+/// The parts of `area` (screen px) the snip and its outline may be drawn on while placing: not the panel, the
+/// pinned card nor the widgets, which stay over it as they stay over the page.
 pub(in crate::editor) fn place_pieces(s: &EditorState, area: Rect) -> Vec<Rect> {
     let mut out = vec![area];
-    for cut in [s.panel, s.snip.card.band] {
+    let widgets = s.widgets.frames.iter().map(|f| f.rect());
+    for cut in [s.panel, s.snip.card.band].into_iter().chain(widgets) {
         if rect_is_empty(cut) {
             continue;
         }
