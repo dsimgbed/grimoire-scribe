@@ -20,7 +20,7 @@
 //! registers it for one notebook's paper, and `bgimage_render` calls [`paper_paint`] under the strokes.
 
 use crate::canvas::Canvas;
-use crate::epublayout::{layout, render_page_with, Laid};
+use crate::epublayout::{layout_at_dpi, render_page_with, Laid};
 use crate::epubparse::{blocks_of, tokenize, Align, Block, Book, Chapter, Css, Kind, Span, Tok};
 use crate::i18n::tr;
 use crate::paper::PaperKind;
@@ -194,7 +194,9 @@ pub fn card_layout(html: &str, media_dir: &Path, w: i32, h: i32, pool: &mut PicP
         }
     }
     let book = Book { title: String::new(), chapters: vec![Chapter { path: "card".to_string(), blocks }], toc: Vec::new(), images };
-    let laid = layout(&book, w, h);
+    // text at the page's size: the dpi from the width (the card spans the page's width, 1860 px at 300 dpi), not
+    // from the card area's height, which is a fraction of a page
+    let laid = layout_at_dpi(&book, w, h, (w as f32 / 1860.0 * 300.0).max(72.0));
     CardLayout { laid, images: book.images }
 }
 

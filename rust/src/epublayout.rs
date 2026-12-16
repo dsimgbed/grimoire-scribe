@@ -307,11 +307,17 @@ impl Pager<'_> {
 
 /// Lays the book out at w x h pixels (dpi from the height: 2480 px is the Scribe's 300 dpi).
 pub fn layout(book: &Book, w: i32, h: i32) -> Laid {
-    literata(|| layout_in(book, w.max(200), h.max(200)))
+    let (w, h) = (w.max(200), h.max(200));
+    literata(|| layout_in(book, w, h, (h as f32 / 2480.0 * 300.0).max(72.0)))
 }
 
-fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
-    let dpi = (h as f32 / 2480.0 * 300.0).max(72.0);
+/// Lays the book out at w x h pixels with text sized for `dpi`, whatever the height: an area shorter than a page
+/// (an Anki card's) keeps the text a page has. // fork: Anki
+pub fn layout_at_dpi(book: &Book, w: i32, h: i32, dpi: f32) -> Laid {
+    literata(|| layout_in(book, w.max(200), h.max(200), dpi.max(72.0)))
+}
+
+fn layout_in(book: &Book, w: i32, h: i32, dpi: f32) -> Laid {
     let margin = mm(12.0, dpi);
     let g = Geom { left: margin, right: w - margin, top: mm(11.0, dpi), bottom: h - mm(14.0, dpi), body: mm(3.3, dpi) as f32 };
     let mut pg = Pager { g: &g, pages: Vec::new(), text: Vec::new(), links: Vec::new(), y: g.top, full: false };

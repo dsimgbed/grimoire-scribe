@@ -56,6 +56,16 @@ fn no_page_number_footer() {
 }
 
 #[test]
+fn card_area_text_is_page_size() {
+    // the card area is about 40% of the Scribe's 2480 px page: its text must be the size a full page's is (3.3 mm at
+    // 300 dpi, about 39 px), not shrunk with the area's height
+    let mut p = pool();
+    let l = card_layout("<p>Hello card</p>", media(), 1860, 990, &mut p);
+    let px = ops(&l.laid).find_map(|o| match o { Op::Text { px, .. } => Some(*px), _ => None }).expect("a text run");
+    assert!(px >= 35.0, "card body text is {px} px at a 1860x990 area");
+}
+
+#[test]
 fn pashto_card_uses_arabic_ops() {
     let mut p = pool();
     let l = card_layout("شتمنه<br>", media(), 1200, 1500, &mut p);
