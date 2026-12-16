@@ -83,9 +83,12 @@ tap panel anki.keep
 expect editor.anki.keep is 0
 tap panel anki.clear
 expect editor.strokes is 0
-# Tray is not built yet: it shows its count and does nothing
+# The Tray shows its count (0: no card was highlighted); its sheet opens and Close shuts it (zz_anki_tray has the rest)
 expect editor.anki.tray is 0
 tap panel anki.tray
+waitfor editor.anki.tray.loaded is 1
+expect editor.anki.tray.items is 0
+tap panel anki.tray.close
 expect editor.anki.side is front
 # a long answer takes two pages: the arrows page it
 tap panel anki.show

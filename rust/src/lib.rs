@@ -120,6 +120,7 @@ pub mod ai_answers; // Ask: typesets an answer into page pictures (answer state 
 pub mod anki_sync; // Anki review: the anki-sync helper runner, session and background worker // fork: Anki
 pub mod anki_decks; // Anki review: the Library modal (sign-in, deck list, full-sync choice) and the launcher's cache // fork: Anki
 pub mod anki_card; // Anki review: a card's HTML drawn as gray pixels, the paper-paint registry // fork: Anki
+pub mod anki_tray; // Anki review: the Mistakes tray (snapshots of highlighted cards, its sheet, Save as notebook) // fork: Anki
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask

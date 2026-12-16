@@ -7844,7 +7844,7 @@ fn home_app(a: &mut App, app: i32) {
             open_modal(a, Modal::Zotero);
         }
         APP_VOCAB => { lib(a).modal = Modal::None; crate::vocab_review::vocab_open(&mut lib(a).vocab); open_modal(a, Modal::Vocab); } // fork: Vocab
-        APP_ANKI => { lib(a).modal = Modal::None; crate::anki_decks::anki_decks_open(&mut lib(a).anki); open_modal(a, Modal::Anki); } // fork: Anki
+        APP_ANKI => library_open_anki_decks(a), // fork: Anki
         3 => {
             // The Package Store is a Library sheet of its own: it opens without the Settings stack.
             library_app_used(a, 3);
@@ -11811,6 +11811,9 @@ fn graph_tick(a: &mut App, now: u32) {
         redraw(a, RefreshMode::Ui);
     }
 }
+
+/// Opens the Anki deck list (the Home row's Anki, and the review's Back to decks). // fork: Anki
+pub fn library_open_anki_decks(a: &mut App) { lib(a).modal = Modal::None; crate::anki_decks::anki_decks_open(&mut lib(a).anki); open_modal(a, Modal::Anki); } // fork: Anki
 
 /// A notebook the Graph opened is closing back to it (editor.rs: Back with nothing before it, or the Library
 /// button): the Library shows the Graph again as it enters.

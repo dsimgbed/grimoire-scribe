@@ -19,6 +19,7 @@
 use super::*;
 use crate::anki_card::{card_render, paper_set, CardPicture};
 use crate::anki_decks::{anki_cache_get, anki_cache_set};
+use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TraySheet, TsResult};
 use crate::anki_sync::*;
 use crate::picwork::PicPool;
 use crate::sandbox::mono_ms;
@@ -51,6 +52,8 @@ const B_EASY: i32 = 12;
 const B_PREV: i32 = 13;
 const B_NEXT: i32 = 14;
 const B_DECKS: i32 = 15;
+/// The Mistakes tray sheet's controls come after these: its own id plus this.
+const TRAY_BASE: i32 = 1000;
 
 /// Bumped for every card shown and when the session ends: the render thread skips what is older.
 static GEN: AtomicU64 = AtomicU64::new(0);
@@ -157,6 +160,12 @@ pub(crate) struct AnkiReview {
     press: Press,
     /// A contact that began on a control or the band is down.
     active: bool,
+    /// The Mistakes tray: its sheet, the cards it holds (read when the review starts and when its writer finishes a
+    /// job), the writer jobs counted so far, and the card whose snapshot the last answer made (an undo takes it back).
+    tray: TraySheet,
+    tray_n: usize,
+    tray_jobs: u64,
+    last_snap: Option<i64>,
 }
 
 fn mm(a: &App, v: f32) -> i32 {
@@ -195,10 +204,10 @@ fn label(id: i32) -> &'static str {
     }
 }
 
-/// The Mistakes tray's button (Task 8 fills the count and the sheet): "Tray 0" until then.
-fn tray_label() -> String {
+/// The Mistakes tray's button: "Tray 3".
+fn tray_label(n: usize) -> String {
     // TRANSLATORS: Anki review's tool strip (a button about 280 px wide at 34 px): the tray of cards answered wrong; %d is how many it holds.
-    cformat!(tr("Tray %d"), 0)
+    cformat!(tr("Tray %d"), n.min(i32::MAX as usize) as i32)
 }
 
 fn left_label(n: u32) -> String {
@@ -260,6 +269,10 @@ fn card_page_rect(s: &EditorState) -> Rect {
 fn controls(a: &App) -> Vec<(i32, Rect)> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
     let st = &s.anki;
+    if st.tray.open {
+        // (the tray's sheet is over everything: its controls are the only ones)
+        return st.tray.controls().iter().map(|(id, r)| (TRAY_BASE + id, *r)).collect();
+    }
     let Some(g) = geom(a) else { return Vec::new() };
     let mut v: Vec<(i32, Rect)> = Vec::new();
     let gap = mm(a, 2.0);
@@ -460,6 +473,12 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
     if !keep && clear_strokes(a) {
         draw_page(a, Rect { x: 0, y: 0, w: ed_ref(a).pgw, h: ed_ref(a).pgh });
     }
+    {
+        // (the cards the tray holds from earlier sessions; the writer's finished jobs are counted from here)
+        let st = &mut ed(a).anki;
+        st.tray_n = tray_count();
+        st.tray_jobs = tray_jobs_done();
+    }
     let all = Rect { x: 0, y: 0, w: a.w, h: a.h };
     compose(a, all);
     app_invalidate(a, all, RefreshMode::Ui);
@@ -472,7 +491,8 @@ pub(super) fn anki_close(a: &mut App) {
     if !s.anki.on {
         return;
     }
-    let st = std::mem::take(&mut s.anki);
+    let mut st = std::mem::take(&mut s.anki);
+    st.tray.close();
     GEN.fetch_add(1, Ordering::Relaxed);
     paper_set(&st.nb, PaperKind(st.paper), None);
     let sync = st.touched && wifi_may_be_up();
@@ -566,9 +586,52 @@ fn show_done(a: &mut App) {
     show_text(a, Phase::Done, format!("<p><b>{}</b></p>", esc(&done_label(n))));
 }
 
-/// What the Mistakes tray (Task 8) takes before the answer's ink is cleared: the card answered, the rating given,
-/// and the page still holding what was written. Task 8 snapshots here.
-fn before_answer_clear(_a: &mut App, _card: &CardView, _rating: u8) {}
+/// The card's front as plain words: its tags off, a few entities decoded, white space as single spaces.
+fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(2000));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' if in_tag => in_tag = false,
+            _ if in_tag => {}
+            _ => out.push(ch),
+        }
+        if out.len() > 4000 {
+            break;
+        }
+    }
+    let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the Mistakes tray takes once the helper has the answer and before the ink is cleared: when the page holds
+/// highlighter ink, the card as shown (the side's pixels) and every stroke go to the tray's writer thread. Pen ink alone
+/// keeps nothing, whatever the rating (the owner's rule).
+fn before_answer_clear(a: &mut App, card: &CardView, _rating: u8) {
+    ed(a).anki.last_snap = None;
+    let s = ed_ref(a);
+    let s_ok = s.nb.id.as_str() == s.anki.nb;
+    let Some(page) = s.open_page().filter(|_| s_ok) else { return };
+    // (a cheap look first: most cards have no highlighter ink, and the strokes are cloned only for those that do)
+    if !page.strokes.iter().any(|k| HIGHLIGHTER_TIPS.contains(&k.tool)) {
+        return;
+    }
+    let strokes: Vec<Stroke> = page.strokes.iter().map(|k| (**k).clone()).collect();
+    if !wants_snapshot(&strokes) {
+        return;
+    }
+    let st = &s.anki;
+    let shown = st.shown.or(st.want);
+    let Some(pic) = shown.and_then(|(sd, pg)| st.cache.iter().find(|(c_sd, c_pg, _)| *c_sd == sd && *c_pg == pg)).map(|(_, _, p)| p) else { return };
+    let front = plain_text(&card.q);
+    if tray_add_async(card.id, &st.deck_name, &front, &pic.gray, pic.w, pic.h, &strokes) {
+        ed(a).anki.last_snap = Some(card.id);
+    }
+}
 
 /// The page's strokes taken off, silently (no undo step, no redraw): true when there were any. The next draw of the
 /// page shows it.
@@ -659,6 +722,9 @@ pub(super) fn anki_tick(a: &mut App, _now: u32) {
     while let Some(done) = ed_ref(a).anki.done_rx.as_ref().and_then(|r| r.try_recv().ok()) {
         on_rendered(a, done);
     }
+    if ed_ref(a).anki.on {
+        tray_tick(a);
+    }
 }
 
 fn on_rendered(a: &mut App, d: RenderDone) {
@@ -702,11 +768,15 @@ fn on_event(a: &mut App, evt: Evt) {
             app_toast(a, &e.message(), 5000);
             redraw_band(a);
         }
-        Evt::Undone(Ok(_)) => {
+        Evt::Undone(Ok(id)) => {
             {
                 let st = &mut ed(a).anki;
                 st.reviewed = st.reviewed.saturating_sub(1);
                 st.touched = true;
+                // (the answer is taken back: the snapshot it made goes too)
+                if st.last_snap.take() == Some(id) {
+                    tray_forget_async(id);
+                }
             }
             ask_next(a);
         }
@@ -834,8 +904,7 @@ fn tap(a: &mut App, id: i32) {
                 }
             }
         }
-        // (the Mistakes tray is Task 8's: it shows its count and does nothing yet)
-        B_TRAY => {}
+        B_TRAY => tray_open(a),
         B_SHOW => show_answer(a),
         B_AGAIN => grade(a, 1),
         B_HARD => grade(a, 2),
@@ -843,8 +912,102 @@ fn tap(a: &mut App, id: i32) {
         B_EASY => grade(a, 4),
         B_PREV => page_to(a, -1),
         B_NEXT => page_to(a, 1),
-        B_DECKS => panel_act(a, Hit { id: P_LIBRARY, ..Default::default() }),
+        B_DECKS => {
+            // (the Library, then its Anki deck list again: where the review began)
+            panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
+            if a.scr == ScreenId::Library {
+                crate::library::library_open_anki_decks(a); // fork: Anki
+            }
+        }
+        i if i >= TRAY_BASE => tray_tap(a, i - TRAY_BASE),
         _ => {}
+    }
+}
+
+// ---- the Mistakes tray ----
+
+/// Where the tray's sheet may sit: the screen but for the editor's panel, which is drawn over the page.
+fn tray_area(a: &App) -> Rect {
+    let mut r = Rect { x: 0, y: 0, w: a.w, h: a.h };
+    let Some(s) = a.ed.as_deref() else { return r };
+    let p = s.panel;
+    if !rect_is_empty(p) {
+        let gap = mm(a, 2.0);
+        if p.x + p.w / 2 > a.w / 2 {
+            r.w = (p.x - gap).max(a.w / 2);
+        } else {
+            let x = (p.x + p.w + gap).min(a.w / 2);
+            r = Rect { x, y: 0, w: a.w - x, h: a.h };
+        }
+    }
+    r
+}
+
+fn tray_redraw(a: &mut App) {
+    let r = ed_ref(a).anki.tray.rect();
+    if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
+}
+
+fn tray_open(a: &mut App) {
+    if ed_ref(a).anki.tray.open {
+        return;
+    }
+    let (area, dpi) = (tray_area(a), a.dpi);
+    ed(a).anki.tray.open(area, dpi);
+    tray_redraw(a);
+}
+
+fn tray_close(a: &mut App) {
+    let r = ed_ref(a).anki.tray.rect();
+    ed(a).anki.tray.close();
+    if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
+}
+
+/// The tray's count read again (the sheet cleared it, or the writer finished a card): true when it changed.
+fn tray_recount(a: &mut App) -> bool {
+    let n = tray_count();
+    let st = &mut ed(a).anki;
+    let changed = st.tray_n != n;
+    st.tray_n = n;
+    changed
+}
+
+fn tray_result(a: &mut App, r: TsResult) {
+    match r {
+        TsResult::None => {}
+        TsResult::Close => tray_close(a),
+        TsResult::Changed => {
+            if tray_recount(a) {
+                redraw_band(a);
+            }
+            tray_redraw(a);
+        }
+    }
+}
+
+fn tray_tap(a: &mut App, id: i32) {
+    let r = with_modal(a, |s| &mut s.anki.tray, |t, a| t.tap(a, id));
+    tray_result(a, r);
+}
+
+/// The tick's share: the writer's finished jobs change the count, the sheet's threads bring rows and pictures.
+fn tray_tick(a: &mut App) {
+    let jobs = tray_jobs_done();
+    if jobs != ed_ref(a).anki.tray_jobs {
+        ed(a).anki.tray_jobs = jobs;
+        if tray_recount(a) {
+            redraw_band(a);
+        }
+    }
+    let r = with_modal(a, |s| &mut s.anki.tray, |t, a| t.poll(a));
+    if r == TsResult::Changed {
+        tray_redraw(a);
     }
 }
 
@@ -862,7 +1025,8 @@ pub(super) fn anki_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         return false;
     }
     let hit = controls(a).into_iter().rev().find(|(_, r)| rect_contains(*r, x, y));
-    let in_band = geom(a).is_some_and(|g| rect_contains(g.band, x, y));
+    // (the tray's sheet takes every contact, as the Ask sheet does; the panel's own taps went on above)
+    let in_band = s.anki.tray.open || geom(a).is_some_and(|g| rect_contains(g.band, x, y));
     if hit.is_none() && !in_band {
         return false;
     }
@@ -933,7 +1097,11 @@ pub(super) fn band_cuts_pinch(s: &EditorState, ev: &InEvent, a_band: Option<Rect
 
 /// The band's rect, for `band_cuts_pinch`.
 pub(super) fn band_rect(a: &App) -> Option<Rect> {
-    a.ed.as_deref().filter(|s| s.anki.on).and_then(|_| geom(a)).map(|g| g.band)
+    let s = a.ed.as_deref().filter(|s| s.anki.on)?;
+    if s.anki.tray.open {
+        return Some(s.anki.tray.rect());
+    }
+    geom(a).map(|g| g.band)
 }
 
 /// `clip` without the band, keeping live fast ink off it.
@@ -950,11 +1118,22 @@ pub(super) fn live_clip(a: &App, clip: Rect) -> Rect {
     }
 }
 
-/// Draws the header and the control band over the page where `r` reaches them (inside `compose`).
+/// Draws the header and the control band over the page where `r` reaches them, and the tray's sheet over those
+/// (inside `compose`).
 pub(super) fn anki_draw(a: &mut App, r: Rect) {
     if !a.ed.as_deref().is_some_and(|s| s.anki.on) {
         return;
     }
+    draw_parts(a, r);
+    if ed_ref(a).anki.tray.open {
+        let pressed = ed_ref(a).anki.pressed.map(|(pr, _)| pr);
+        let sheet = std::mem::take(&mut ed(a).anki.tray);
+        sheet.draw(&mut a.screen, r, pressed);
+        ed(a).anki.tray = sheet;
+    }
+}
+
+fn draw_parts(a: &mut App, r: Rect) {
     let Some(g) = geom(a) else { return };
     let head_r = Rect { x: g.card.x, y: g.card.y, w: g.card.w, h: g.head.y + g.head.h - g.card.y };
     let (want_head, want_band) = (rect_overlaps(r, head_r), rect_overlaps(r, g.band));
@@ -964,7 +1143,7 @@ pub(super) fn anki_draw(a: &mut App, r: Rect) {
     let ctrls = controls(a);
     let (title, pager) = (title_rect(a), pager_text_rect(a));
     let cur = a.settings.current_tool;
-    let tray = tray_label();
+    let tray = tray_label(ed_ref(a).anki.tray_n);
     let st = &ed_ref(a).anki;
     let line = {
         let mut l = st.deck_name.replace("::", " · ");
@@ -1070,7 +1249,8 @@ pub(super) fn anki_probe(a: &App, key: &str) -> Option<String> {
         "anki.answers" => st.answers.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","),
         "anki.pages" => st.pages.to_string(),
         "anki.page" => (st.page + 1).to_string(),
-        "anki.tray" => "0".to_string(),
+        "anki.tray" => st.tray_n.to_string(),
+        k if k.starts_with("anki.tray.") => return st.tray.probe(&k["anki.tray.".len()..]),
         "anki.error" => st.msg.clone(),
         "anki.band" => geom(a).map_or(String::new(), |g| format!("{} {} {} {}", g.band.x, g.band.y, g.band.w, g.band.h)),
         "anki.card_area" => geom(a).map_or(String::new(), |g| format!("{} {} {} {}", g.card.x, g.card.y, g.card.w, g.card.h)),
@@ -1087,6 +1267,10 @@ pub(super) fn anki_probe(a: &App, key: &str) -> Option<String> {
 
 /// The centre of a control for `tap panel anki.NAME`.
 pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
+    // (`tray.item.2`, `tray.clear`, `tray.save`, `tray.close`, ...: the open sheet's controls)
+    if let Some(ctl) = name.strip_prefix("tray.") {
+        return a.ed.as_deref()?.anki.tray.point(ctl);
+    }
     let id = match name {
         "pen" => B_PEN,
         "hl" => B_HL,
