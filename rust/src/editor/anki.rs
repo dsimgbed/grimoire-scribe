@@ -330,6 +330,24 @@ fn session_notebook() -> Result<String, String> {
 
 // ---- threads ----
 
+/// How long a review waits for a sync that holds the collection (the helper's lock) before it gives up.
+const BUSY_WAIT_MS: u64 = 120_000;
+
+/// Starts the helper's session, waiting while another of its commands (a background Sync the deck list or the last
+/// session started) holds the collection: the helper refuses a second writer with Busy, and the review begins once
+/// the sync is over instead of stopping.
+fn start_waiting(deck: i64) -> Result<AnkiSession, AnkiError> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match AnkiSession::start(deck) {
+            Err(AnkiError::Busy) if (t0.elapsed().as_millis() as u64) < BUSY_WAIT_MS => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn session_thread(deck: i64, rx: Receiver<Cmd>, tx: Sender<Evt>) {
     let mut sess: Option<Result<AnkiSession, AnkiError>> = None;
     while let Ok(cmd) = rx.recv() {
@@ -346,7 +364,7 @@ fn session_thread(deck: i64, rx: Receiver<Cmd>, tx: Sender<Evt>) {
             }
             return;
         }
-        let s = sess.get_or_insert_with(|| AnkiSession::start(deck));
+        let s = sess.get_or_insert_with(|| start_waiting(deck));
         let evt = match (s, cmd) {
             (Ok(s), Cmd::Next) => Evt::Card(s.next()),
             (Ok(s), Cmd::Answer { id, rating, ms }) => Evt::Answered(s.answer(id, rating, ms)),
@@ -556,6 +574,10 @@ fn before_answer_clear(_a: &mut App, _card: &CardView, _rating: u8) {}
 /// page shows it.
 fn clear_strokes(a: &mut App) -> bool {
     let s = ed(a);
+    // (only ever the review notebook's ink: never a page of a notebook the owner opened another way)
+    if s.nb.id.as_str() != s.anki.nb {
+        return false;
+    }
     let Some(ip) = s.page_ix() else { return false };
     let Some(page) = s.hist[ip].page.as_deref_mut() else { return false };
     if page.strokes.is_empty() {
@@ -852,7 +874,7 @@ pub(super) fn anki_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
             press_begin(&mut s.anki.press, ev.x, ev.y, ev.t_ms);
             s.anki.pressed = Some((r, id));
             compose(a, r);
-            app_invalidate(a, r, RefreshMode::Fast);
+            app_invalidate(a, r, RefreshMode::Ui);
         }
         None => s.anki.pressed = None,
     }
@@ -887,7 +909,7 @@ pub(super) fn anki_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         tap(a, id);
     } else {
         compose(a, r);
-        app_invalidate(a, r, if cancelled { RefreshMode::Fast } else { RefreshMode::Ui });
+        app_invalidate(a, r, RefreshMode::Ui);
     }
 }
 
