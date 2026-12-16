@@ -167,12 +167,10 @@ pub fn anki_cache_read() -> (u32, i64) {
     (cache_parse(&text, "due").map_or(0, |v| v.clamp(0, i64::from(u32::MAX)) as u32), cache_parse(&text, "last_sync").unwrap_or(0))
 }
 
-/// Sets `due=` and/or `last_sync=` in the cache, keeping every other line (Task 7's `keep_ink=` among them), and
-/// writes it atomically. A failure is not an error: the launcher just shows the older number.
+/// Sets `due=` and/or `last_sync=` in the cache, keeping every other line (the review's `keep_ink=` and
+/// `notebook=` among them), and writes it atomically. A failure is not an error: the launcher just shows the
+/// older number.
 pub fn anki_cache_update(due: Option<u32>, last_sync: Option<i64>) {
-    let path = cache_file();
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out = String::new();
     let mut set: Vec<(&str, String)> = Vec::new();
     if let Some(d) = due {
         set.push(("due", d.to_string()));
@@ -180,6 +178,24 @@ pub fn anki_cache_update(due: Option<u32>, last_sync: Option<i64>) {
     if let Some(t) = last_sync {
         set.push(("last_sync", t.to_string()));
     }
+    cache_set(&set);
+}
+
+/// The text after `key=` in the cache (the review's `notebook=`), None when there is no such line.
+pub fn anki_cache_get(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(cache_file()).ok()?;
+    text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()))
+}
+
+/// Sets a `key=value` line in the cache (`keep_ink=1`, `notebook=ID`), keeping every other line.
+pub fn anki_cache_set(key: &str, value: &str) {
+    cache_set(&[(key, value.to_string())]);
+}
+
+fn cache_set(set: &[(&str, String)]) {
+    let path = cache_file();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out = String::new();
     for line in old.lines() {
         let key = line.split_once('=').map_or("", |(k, _)| k.trim());
         if set.iter().any(|(k, _)| *k == key) {
@@ -188,7 +204,7 @@ pub fn anki_cache_update(due: Option<u32>, last_sync: Option<i64>) {
         out.push_str(line);
         out.push('\n');
     }
-    for (k, v) in &set {
+    for (k, v) in set {
         out.push_str(&format!("{k}={v}\n"));
     }
     if out != old {

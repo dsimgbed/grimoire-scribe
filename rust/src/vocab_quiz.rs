@@ -221,7 +221,7 @@ pub fn quiz_feedback_blocks(dir: &Path, ids: &[u32], grades: &[QuizGrade]) -> Ve
 }
 
 /// Picture `png` as the template-role (0) paper of page `index` of `nb` (the picture in the notebook's bg/).
-fn put_picture(nb: &mut NotebookInfo, index: i32, png: &[u8]) -> Result<(), String> {
+pub(crate) fn put_picture(nb: &mut NotebookInfo, index: i32, png: &[u8]) -> Result<(), String> { // fork: Anki (pub(crate): the Anki review's page paper)
     let mut pic = BgPicture::default();
     let mut why = "";
     if bgimage_decode(png, &mut pic, &mut why) != 0 {
