@@ -117,6 +117,7 @@ pub mod net_curl; // a generic curl runner: a secret header through -K, and base
 pub mod ai_gemini; // Ask: the Gemini request body and response parser (pure) // fork: Ask
 pub mod ai_presets; // Ask: the query presets and settings files, with their defaults (pure) // fork: Ask
 pub mod ai_answers; // Ask: typesets an answer into page pictures (answer state comes later) // fork: Ask
+pub mod anki_sync; // Anki review: the anki-sync helper runner, session and background worker // fork: Anki
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
