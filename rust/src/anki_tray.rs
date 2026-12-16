@@ -42,13 +42,60 @@ const PNG_MAX: u64 = 16 << 20;
 
 // ---- what is kept ----
 
+/// How near (page px, about 3 mm at 300 dpi) an erase stroke's path must pass a highlighter point to count as having
+/// rubbed it out.
+const ERASE_REACH_PX: f32 = 36.0;
+
 /// Whether the page's strokes hold highlighter ink worth a snapshot: a stroke of the highlighter (or its Shader tip)
-/// that no later erase stroke has swept over whole (an erase stroke whose reach holds the stroke's). Pen ink alone, and
-/// no ink, are not.
+/// that later erase strokes have not rubbed out, that is, not every point of it lies within `ERASE_REACH_PX` of a later
+/// erase stroke's path. (Where in doubt a card is kept: a wide eraser scribble elsewhere, whose box only happens to
+/// hold the highlight, leaves it.) Pen ink alone, and no ink, are not.
 pub fn wants_snapshot(strokes: &[Stroke]) -> bool {
     strokes.iter().enumerate().any(|(i, s)| {
-        HIGHLIGHTER_TIPS.contains(&s.tool) && !strokes[i + 1..].iter().any(|e| stroke_is_erase(e) && rect_contains_rect(e.bbox, s.bbox))
+        if !HIGHLIGHTER_TIPS.contains(&s.tool) {
+            return false;
+        }
+        let erases: Vec<&Stroke> = strokes[i + 1..].iter().filter(|e| stroke_is_erase(e) && !rect_is_empty(rect_intersect(e.bbox, s.bbox))).collect();
+        if erases.is_empty() || s.pts.is_empty() {
+            return true;
+        }
+        let reach2 = ERASE_REACH_PX * ERASE_REACH_PX;
+        !s.pts.iter().all(|p| erases.iter().any(|e| path_dist2(&e.pts, p.x, p.y) <= reach2))
     })
+}
+
+/// The squared distance from (x, y) to the nearest point of the path through `pts` (its segments, not only its
+/// samples: a fast sweep leaves samples far apart).
+fn path_dist2(pts: &[PenSample], x: f32, y: f32) -> f32 {
+    let seg = |a: &PenSample, b: &PenSample| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 { (((x - a.x) * dx + (y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let (px, py) = (a.x + t * dx - x, a.y + t * dy - y);
+        px * px + py * py
+    };
+    match pts {
+        [] => f32::INFINITY,
+        [p] => (p.x - x).powi(2) + (p.y - y).powi(2),
+        _ => pts.windows(2).map(|w| seg(&w[0], &w[1])).fold(f32::INFINITY, f32::min),
+    }
+}
+
+/// A front in Arabic script (Pashto) on one line of `r`, shaped right to left and set against the right edge as it
+/// reads; cut from the end, a character at a time, until it fits. (font.rs has no Arabic letters: drawn through it,
+/// the text would be boxes.)
+fn draw_front_rtl(c: &mut Canvas, text: &str, px: f32, r: Rect) {
+    use crate::ai_script::{draw_run, line_metrics, shape_rtl};
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut chars: Vec<char> = line.chars().take(FRONT_MAX).collect();
+    let mut run = shape_rtl(&chars.iter().collect::<String>(), px);
+    while run.width > r.w && chars.len() > 1 {
+        chars.pop();
+        run = shape_rtl(&chars.iter().collect::<String>(), px);
+    }
+    let (asc, desc) = line_metrics(px);
+    let baseline = r.y + (r.h - (asc + desc)).max(0) / 2 + asc;
+    draw_run(c, &run, px, r.x + (r.w - run.width).max(0), baseline, 0);
 }
 
 // ---- files ----
@@ -932,7 +979,11 @@ impl TraySheet {
             Rect { y: text.y + text.h - line as i32, h: line as i32, ..text },
         );
         ui_text(c, FontFace::Bold, small, small * 0.7, top, &deck, 1, false, 0);
-        ui_text(c, FontFace::Regular, ui_text_size() * 0.85, small * 0.8, mid, &row.front, 2, false, 0);
+        if row.front.chars().any(crate::ai_script::is_arabic_script) {
+            draw_front_rtl(c, &row.front, ui_text_size() * 0.85, mid);
+        } else {
+            ui_text(c, FontFace::Regular, ui_text_size() * 0.85, small * 0.8, mid, &row.front, 2, false, 0);
+        }
         ui_text(c, FontFace::Regular, small * 0.9, small * 0.6, low, &row_time(row.time), 1, false, 80);
     }
 }

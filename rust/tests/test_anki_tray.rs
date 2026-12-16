@@ -41,9 +41,14 @@ fn highlight() -> Stroke {
     stroke(TOOL_HIGHLIGHTER, &[(100.0, 100.0), (200.0, 102.0), (300.0, 104.0)])
 }
 
-/// An erase stroke that sweeps a rectangle round the highlighter stroke above.
+/// An erase stroke that rubs back and forth along the highlighter stroke above.
 fn erase_over() -> Stroke {
-    stroke(TOOL_ERASER, &[(40.0, 60.0), (360.0, 60.0), (360.0, 150.0), (40.0, 150.0), (40.0, 60.0)])
+    stroke(TOOL_ERASER, &[(90.0, 96.0), (320.0, 106.0), (90.0, 104.0), (320.0, 100.0)])
+}
+
+/// A wide erase stroke that loops round the highlighter stroke (its box holds it) without passing over it.
+fn erase_round() -> Stroke {
+    stroke(TOOL_ERASER, &[(20.0, 20.0), (380.0, 20.0), (380.0, 190.0), (20.0, 190.0), (20.0, 20.0)])
 }
 
 fn erase_elsewhere() -> Stroke {
@@ -86,6 +91,8 @@ fn erased_highlight_counts_as_none() {
     check!(!wants_snapshot(&[highlight(), erase_over()]));
     check!(!wants_snapshot(&[pen(), highlight(), erase_over()]));
     check!(wants_snapshot(&[highlight(), erase_elsewhere()]));
+    // an eraser that only went round it (its box holds the highlight) leaves it: where in doubt, the card is kept
+    check!(wants_snapshot(&[highlight(), erase_round()]));
     check!(wants_snapshot(&[erase_over(), highlight()]));
     // two highlighter strokes, one erased: one remains
     let second = stroke(TOOL_HIGHLIGHTER, &[(100.0, 400.0), (300.0, 402.0)]);
