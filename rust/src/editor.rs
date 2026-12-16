@@ -35,6 +35,8 @@ const LINK_BOX_MIN_MM: f32 = 5.0;
 mod select;
 use select::*;
 mod ask; // fork: Ask
+mod anki; // fork: Anki
+pub use anki::anki_review_start; // fork: Anki
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -18229,6 +18231,7 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// The headless runner's "editor.*" keys, asked without the prefix (app_probe's contract);
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
+    if let Some(v) = anki::anki_probe(key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Anki
     if let Some(k) = key.strip_prefix("ask.") { // fork: Ask
         return ask::ask_probe(a, k, out, cap); // fork: Ask
     }

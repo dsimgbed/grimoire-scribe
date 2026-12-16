@@ -399,6 +399,39 @@ fn bg_single_flight() {
     check!(matches!(wait_bg(), Some(AnkiBgDone::Status(Err(AnkiError::NotInstalled)))));
 }
 
+/// A finished job's answer is never dropped by a new job, a job's Debug leaves a password out, and a
+/// job that is dropped (refused, never run) has wiped it.
+fn bg_keeps_results_and_hides_the_password() {
+    let dir = setup("bg-keep");
+    anki_bg_reset();
+    check!(anki_bg_start(AnkiBgJob::Status));
+    let t0 = std::time::Instant::now();
+    while anki_bg_busy() && t0.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // (finished, not collected: nothing new starts over it)
+    check!(!anki_bg_start(AnkiBgJob::Decks));
+    check!(!anki_bg_start(AnkiBgJob::Login { email: "me@example.com".to_string(), password: "hunter-two".to_string() }));
+    check!(matches!(wait_bg(), Some(AnkiBgDone::Status(Ok(_)))));
+    check!(anki_bg_poll().is_none());
+    check!(!calls(&dir).contains("hunter-two"));
+    // Debug
+    let job = AnkiBgJob::Login { email: "me@example.com".to_string(), password: "hunter-two".to_string() };
+    let shown = format!("{job:?}");
+    check!(shown.contains("me@example.com"));
+    check!(!shown.contains("hunter-two"));
+    check!(shown.contains("redacted"));
+    // Dropped: the password is gone from the String's own bytes.
+    let mut job = std::mem::ManuallyDrop::new(AnkiBgJob::Login { email: "e".to_string(), password: "hunter-two".to_string() });
+    unsafe { std::mem::ManuallyDrop::drop(&mut job) };
+    check!(matches!(&*job, AnkiBgJob::Login { password, .. } if password.is_empty()));
+    check!(matches!(wait_after_nothing(), None));
+}
+
+fn wait_after_nothing() -> Option<AnkiBgDone> {
+    anki_bg_poll()
+}
+
 fn wait_bg() -> Option<AnkiBgDone> {
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_secs() < 10 {
@@ -425,6 +458,7 @@ fn test_anki_sync() {
     run!(session_errors_and_drop);
     run!(dead_helper_does_not_raise_sigpipe);
     run!(bg_single_flight);
+    run!(bg_keeps_results_and_hides_the_password);
     anki_set_test_config(None);
     done();
 }

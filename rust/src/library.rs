@@ -67,6 +67,7 @@ enum Modal {
     Zotero = 398,
     Send = 399, // fork: Send to GitHub (send_sheet.rs)
     Vocab = 396, // fork: Vocab — the vocabulary review screen (vocab_review.rs)
+    Anki = 394, // fork: Anki — sign-in, deck list and full-sync choice (anki_decks.rs)
     /// Settings > Pen > Ink edges (2.3, #320, Rust only; a number of its own, beside Darker lines'): Smooth or Solid, as
     /// the eraser's list
     InkEdges = 386,
@@ -111,6 +112,8 @@ enum KbPurpose {
     WifiEapPassword = 8, // the Wi-Fi sheet's masked enterprise password entry
     /// The home's global search (2.3, issue #209): filters as the text is typed
     Search = 9,
+    AnkiEmail = 10,    // fork: Anki — the sign-in's e-mail field
+    AnkiPassword = 11, // fork: Anki — the sign-in's masked password field
 }
 
 const H_NONE: i32 = 0;
@@ -325,6 +328,7 @@ const H_APP_PKG_BASE: i32 = 30_000;
 // no upstream app uses: 5 is free too). Named without H_: it is an H_APP argument, not a control id.
 const APP_ZOTERO: i32 = 4;
 const APP_VOCAB: i32 = 5; // fork: Vocab — the vocabulary review's launcher (built-in app id 5)
+const APP_ANKI: i32 = 8; // fork: Anki — the Anki deck list's launcher (built-in app id 8: 6 is What's new, 7 About device)
 // Send to GitHub (fork): a notebook's menu row, Send to... (numbered clear of the home's 270-283 and the C's ids).
 const H_MORE_SEND: i32 = 350;
 // Settings > Wi-Fi's top controls and lists: Nearby/Saved (arg: 0 or 1), Rescan, Other... (a hidden
@@ -661,6 +665,7 @@ pub struct LibraryState {
     pub zotero: ZoteroView,
     pub send: SendSheet, // fork: Send to GitHub (Modal::Send)
     pub vocab: crate::vocab_review::VocabReview, // fork: Vocab (Modal::Vocab)
+    pub anki: crate::anki_decks::AnkiDecks, // fork: Anki (Modal::Anki)
     /// A picture came from the worker (an installed app's bundled icon: appicon.rs; a Package Store picture:
     /// packagestore.rs; 2.3, issue #236) and the screen that shows it has not been drawn again yet (a press was
     /// held: its lift comes first).
@@ -819,6 +824,7 @@ fn home_apps(s: &Settings) -> Vec<HomeApp> {
         out.insert(3.min(out.len()), HomeApp { icon: AppIcon::glyph(IconKind::Library), label: "Zotero".to_string(), arg: APP_ZOTERO });
     }
     if let Some(label) = crate::vocab_review::vocab_launcher() { out.insert(3.min(out.len()), HomeApp { icon: AppIcon::glyph(IconKind::Check), label, arg: APP_VOCAB }); } // fork: Vocab
+    if let Some(label) = crate::anki_decks::anki_launcher_label() { let at = out.iter().position(|h| h.arg == APP_VOCAB).map_or(3.min(out.len()), |i| i + 1); out.insert(at, HomeApp { icon: AppIcon::glyph(IconKind::Copy), label, arg: APP_ANKI }); } // fork: Anki
     out
 }
 
@@ -7838,6 +7844,7 @@ fn home_app(a: &mut App, app: i32) {
             open_modal(a, Modal::Zotero);
         }
         APP_VOCAB => { lib(a).modal = Modal::None; crate::vocab_review::vocab_open(&mut lib(a).vocab); open_modal(a, Modal::Vocab); } // fork: Vocab
+        APP_ANKI => { lib(a).modal = Modal::None; crate::anki_decks::anki_decks_open(&mut lib(a).anki); open_modal(a, Modal::Anki); } // fork: Anki
         3 => {
             // The Package Store is a Library sheet of its own: it opens without the Settings stack.
             library_app_used(a, 3);
@@ -8739,6 +8746,7 @@ fn draw_modal(a: &mut App) {
         }
         Modal::Send => { let mut ss = std::mem::take(&mut lib(a).send); send_sheet_draw(&mut ss, a, Rect::new(0, 0, a.w, a.h)); lib(a).send = ss; } // fork: Send to GitHub
         Modal::Vocab => { let mut vr = std::mem::take(&mut lib(a).vocab); crate::vocab_review::review_draw(&mut vr, a); lib(a).vocab = vr; } // fork: Vocab
+        Modal::Anki => { let mut ad = std::mem::take(&mut lib(a).anki); crate::anki_decks::anki_decks_draw(&mut ad, a); lib(a).anki = ad; } // fork: Anki
         Modal::None => {}
     }
 }
@@ -9118,6 +9126,7 @@ fn close_modal(a: &mut App) {
     }
     if was == Modal::Send { lib(a).send.open = false; } // fork: Send to GitHub
     if was == Modal::Vocab { lib(a).vocab.open = false; } // fork: Vocab
+    if was == Modal::Anki { crate::anki_decks::anki_decks_close(&mut lib(a).anki); } // fork: Anki
     if was == Modal::Store {
         crate::packagestore::store_leave(a);
     }
@@ -9311,6 +9320,22 @@ fn create_notebook(a: &mut App) {
     app_toast(a, tr("Couldn't create notebook (storage full?)"), 3000);
 }
 
+/// The Anki sign-in's keyboard ended (fork: Anki): what was typed goes into its field, the keyboard's own copy is
+/// wiped, and the deck screen comes back.
+fn anki_kb_finished(a: &mut App, ok: bool, secret: bool) {
+    let s = lib(a);
+    let mut txt = s.kb.text.as_str().to_string();
+    s.kb.text.clear();
+    s.kb.caret = 0;
+    s.kb.anchor = 0;
+    if ok {
+        crate::anki_decks::anki_decks_set_field(&mut s.anki, secret, &txt);
+    }
+    crate::anki_sync::wipe_string(&mut txt);
+    s.modal = Modal::Anki;
+    redraw(a, RefreshMode::Ui);
+}
+
 fn kb_finished(a: &mut App, ok: bool) {
     // The home's search: the text stays in the field after the keyboard goes, and the grid already
     // followed each typed key (the Keyboard arm of library_event_in).
@@ -9331,6 +9356,7 @@ fn kb_finished(a: &mut App, ok: bool) {
     let txt = s.kb.text.as_str().to_string();
     let it = target_item(s);
     let kbp = s.kbp;
+    if matches!(kbp, KbPurpose::AnkiEmail | KbPurpose::AnkiPassword) { anki_kb_finished(a, ok, kbp == KbPurpose::AnkiPassword); return; } // fork: Anki
     if kbp == KbPurpose::WifiName {
         let parent = if s.kb_parent == Modal::Kb { Modal::Wifi } else { s.kb_parent };
         let name = s.kb.text.as_bytes().to_vec();
@@ -9464,6 +9490,7 @@ fn kb_finished(a: &mut App, ok: bool) {
                 }
             }
             KbPurpose::WifiPassword | KbPurpose::WifiName | KbPurpose::WifiEapUser | KbPurpose::WifiEapPassword | KbPurpose::Search => {}
+            KbPurpose::AnkiEmail | KbPurpose::AnkiPassword => {} // fork: Anki
             KbPurpose::RenameFolder => {
                 if let Some(it) = it.filter(|it| it.is_folder) {
                     let mut dest = FixedStr::new();
@@ -11698,6 +11725,7 @@ pub fn library_back(a: &mut App) -> bool {
         Modal::Zotero => close_modal(a),
         Modal::Send => close_modal(a), // fork: Send to GitHub
         Modal::Vocab => close_modal(a), // fork: Vocab
+        Modal::Anki => close_modal(a), // fork: Anki
         Modal::Store => crate::packagestore::store_back(a),
         Modal::New | Modal::Settings | Modal::More | Modal::FolderMore | Modal::Move | Modal::Delete
         | Modal::Exit | Modal::Merge | Modal::FilesMore | Modal::Apps | Modal::Add | Modal::Sort => close_modal(a),
@@ -12210,6 +12238,15 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
         match r { VrResult::Close => close_modal(a), VrResult::Changed => redraw(a, RefreshMode::Ui), VrResult::OpenSource(id, pid) => { close_modal(a); crate::editor::editor_open_notebook_at(a, &id, pid, false); } VrResult::Quiz => match vocab_quiz_make() { Ok(id) => { close_modal(a); crate::editor::editor_open_notebook(a, &id); } Err(m) => { redraw(a, RefreshMode::Ui); app_toast(a, &m, 6000); } }, VrResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
         return;
     }
+    if modal == Modal::Anki { // fork: Anki
+        use crate::anki_decks::*;
+        let (mut d, mut ad) = (Rect::default(), std::mem::take(&mut lib(a).anki));
+        let r = anki_decks_pointer(&mut ad, a, ev, &mut d);
+        let email = anki_decks_email(&ad).to_string();
+        lib(a).anki = ad;
+        match r { AdResult::Close => close_modal(a), AdResult::Changed => redraw(a, RefreshMode::Ui), AdResult::StartReview { deck_id, deck_name } => { close_modal(a); crate::editor::anki_review_start(a, deck_id, &deck_name); } AdResult::EditField { secret: true } => open_kb_secret(a, KbPurpose::AnkiPassword, anki_kb_title(true)), AdResult::EditField { secret: false } => open_kb(a, KbPurpose::AnkiEmail, anki_kb_title(false), email.as_bytes()), AdResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
+        return;
+    }
     if modal == Modal::Send { // fork: Send to GitHub
         let (mut d, mut ss) = (Rect::default(), std::mem::take(&mut lib(a).send));
         let r = send_sheet_pointer(&mut ss, a, ev, &mut d);
@@ -12511,6 +12548,7 @@ pub fn library_tick(a: &mut App, now: u32) {
         app_keyboard_tick(a, &mut kb, now);
         lib(a).kb = kb;
     }
+    if lib(a).modal == Modal::Anki && crate::anki_decks::anki_decks_tick(&mut lib(a).anki) == crate::anki_decks::AdResult::Changed { redraw(a, RefreshMode::Ui); } // fork: Anki
     if lib(a).modal == Modal::Zotero {
         let mut zv = std::mem::take(&mut lib(a).zotero);
         let changed = zotero_view_tick(&mut zv, a, now);
@@ -13029,6 +13067,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         csnprintf!(out, cap, "zotero");
     } else if key == "sheet" && s.modal == Modal::Send { csnprintf!(out, cap, "send"); // fork: Send to GitHub
     } else if let Some(k) = key.strip_prefix("send.") { csnprintf!(out, cap, "%s", &send_sheet_probe(&s.send, k).unwrap_or_default()); // fork: Send to GitHub
+    } else if key == "sheet" && s.modal == Modal::Anki { csnprintf!(out, cap, "anki"); // fork: Anki
+    } else if let Some(k) = key.strip_prefix("anki.") { csnprintf!(out, cap, "%s", &crate::anki_decks::anki_decks_probe(&s.anki, k).unwrap_or_default()); // fork: Anki
     } else if let Some(k) = key.strip_prefix("vocab.") { csnprintf!(out, cap, "%s", &crate::vocab_review::review_probe(&s.vocab, k).unwrap_or_default()); // fork: Vocab
     } else if key == "sheet" && s.modal == Modal::FolderLook {
         csnprintf!(out, cap, "folder-look");
@@ -13149,6 +13189,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
         }
         if s.modal == Modal::Send { csnprintf!(out, cap, "%s", &send_sheet_hit_name(&s.send, x, y)); return 0; } // fork: Send to GitHub
         if s.modal == Modal::Vocab { csnprintf!(out, cap, "%s", &crate::vocab_review::review_hit_name(&s.vocab, x, y)); return 0; } // fork: Vocab
+        if s.modal == Modal::Anki { csnprintf!(out, cap, "%s", &crate::anki_decks::anki_decks_hit_name(&s.anki, x, y)); return 0; } // fork: Anki
         let hit = hits_find(&s.hits, x as f32, y as f32);
         let mut name = String::new();
         if let Some(hit) = hit {
@@ -13277,7 +13318,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 } else {
                     // (arg 2, Settings, has no launcher since #319; it keeps its name, so a check that the row
                     // has no `app.settings` sees one that came back)
-                    name.push_str(["files", "share", "settings", "store", "zotero", "", "whats-new", "about"].get(hit.arg as usize).copied().unwrap_or(""));
+                    name.push_str(["files", "share", "settings", "store", "zotero", "", "whats-new", "about", "anki"].get(hit.arg as usize).copied().unwrap_or("")); // fork: Anki (arg 8)
                 }
             }
             if matches!(hit.id, H_GESTURE_GROUP | H_BUTTON_GROUP) {
@@ -17892,6 +17933,7 @@ pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
         return (s.modal==Modal::Zotero && !s.files.open).then(||zotero_view_control_point(&s.zotero,n)).flatten();
     }
     if let Some(n) = name.strip_prefix("vocab.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Vocab).then(||crate::vocab_review::review_control_point(&s.vocab,n)).flatten();} // fork: Vocab
+    if name.starts_with("anki.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Anki).then(||crate::anki_decks::anki_decks_point(&s.anki,name).map(|(x,y)|(x as f32,y as f32))).flatten();} // fork: Anki
     if name.starts_with("send.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Send && !s.files.open).then(||send_sheet_control_point(&s.send,name)).flatten();} // fork: Send to GitHub
     // Its From a notebook... pick (issue #195), named as the editor's pick of a notebook's pages: elsewhere.book.ID,
     // elsewhere.page.N, elsewhere.back, ...

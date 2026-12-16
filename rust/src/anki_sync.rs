@@ -511,9 +511,11 @@ fn wipe(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-fn wipe_string(s: String) {
-    let mut v = s.into_bytes();
-    wipe(&mut v);
+/// Overwrites a String that held the password, in place, and empties it.
+pub(crate) fn wipe_string(s: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8, so the String stays valid.
+    wipe(unsafe { s.as_bytes_mut() });
+    s.clear();
 }
 
 fn spawn_helper(cfg: &AnkiConfig, args: &[&str], stdin_piped: bool) -> Result<std::process::Child, AnkiError> {
@@ -1007,7 +1009,8 @@ impl Drop for AnkiSession {
 
 // ---- single-flight background worker for the one-shots ----
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A one-shot for the background worker. Not `Clone`, and its `Debug` leaves the password out: a `Login`
+/// holds the password only until the job is dropped, which wipes it (run, refused or never started).
 pub enum AnkiBgJob {
     Status,
     Decks,
@@ -1016,6 +1019,28 @@ pub enum AnkiBgJob {
     FullUpload,
     Login { email: String, password: String },
     Logout,
+}
+
+impl std::fmt::Debug for AnkiBgJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnkiBgJob::Status => f.write_str("Status"),
+            AnkiBgJob::Decks => f.write_str("Decks"),
+            AnkiBgJob::Sync => f.write_str("Sync"),
+            AnkiBgJob::FullDownload => f.write_str("FullDownload"),
+            AnkiBgJob::FullUpload => f.write_str("FullUpload"),
+            AnkiBgJob::Logout => f.write_str("Logout"),
+            AnkiBgJob::Login { email, .. } => f.debug_struct("Login").field("email", email).field("password", &"<redacted>").finish(),
+        }
+    }
+}
+
+impl Drop for AnkiBgJob {
+    fn drop(&mut self) {
+        if let AnkiBgJob::Login { password, .. } = self {
+            wipe_string(password);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1044,28 +1069,26 @@ fn finish_bg(id: u64, done: AnkiBgDone) {
 }
 
 fn run_job(job: AnkiBgJob) -> AnkiBgDone {
-    match job {
+    match &job {
         AnkiBgJob::Status => AnkiBgDone::Status(anki_status()),
         AnkiBgJob::Decks => AnkiBgDone::Decks(anki_decks()),
         AnkiBgJob::Sync => AnkiBgDone::Sync(anki_sync()),
         AnkiBgJob::FullDownload => AnkiBgDone::Done(anki_full_download()),
         AnkiBgJob::FullUpload => AnkiBgDone::Done(anki_full_upload_confirmed()),
         AnkiBgJob::Logout => AnkiBgDone::Done(anki_logout()),
-        AnkiBgJob::Login { email, password } => {
-            let r = anki_login(&email, &password);
-            wipe_string(password);
-            AnkiBgDone::Done(r)
-        }
+        AnkiBgJob::Login { email, password } => AnkiBgDone::Done(anki_login(email, password)),
     }
 }
 
-/// Starts `job` on a thread of its own. False when another job is running (single flight) or no
-/// thread could be made. Collect the answer with `anki_bg_poll`.
+/// Starts `job` on a thread of its own. False when another job is running (single flight), when a
+/// finished one has not been collected yet (its answer is never silently dropped: `anki_bg_poll` it
+/// first), or when no thread could be made; the job (and a login's password) is dropped, wiped, then.
+/// Collect the answer with `anki_bg_poll`.
 pub fn anki_bg_start(job: AnkiBgJob) -> bool {
     let id = BG_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     {
         let Ok(mut g) = BG_STATE.lock() else { return false };
-        if matches!(*g, Some(BgState::Running(_))) {
+        if g.is_some() {
             return false;
         }
         *g = Some(BgState::Running(id));
