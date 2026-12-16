@@ -48,4 +48,44 @@ fn cache_label_and_unknown_keys() {
 #[test]
 fn test_anki_decks() {
     run!(cache_label_and_unknown_keys);
+    run!(reopen_while_a_job_runs);
+    done();
+}
+
+/// Closing the modal while its job still runs and opening it again must not leave it stuck on Checking: the old
+/// job's answer is collected (its due count kept for the launcher) and the new visit's jobs run.
+fn reopen_while_a_job_runs() {
+    let root = PathBuf::from(tl_tmp()).join(format!("anki-decks-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    check!(grimoire::store::store_init(root.to_str().unwrap()) == 0);
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/anki");
+    let dir = root.join("fake");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["status.json", "decks.json", "sync.json"] {
+        std::fs::copy(fixtures.join(f), dir.join(f)).unwrap();
+    }
+    std::env::set_var("FAKE_ANKI_DIR", &dir);
+    let fake = fixtures.join("fake-anki-sync.sh");
+    anki_set_test_config(Some(AnkiConfig { bin: fake.to_string_lossy().into_owned(), ..AnkiConfig::default() }));
+    while anki_bg_poll().is_some() {}
+
+    // The first visit's Status is slow; the modal closes before it answers.
+    std::fs::write(dir.join("status.sleep"), "1").unwrap();
+    let mut d = AnkiDecks::default();
+    anki_decks_open(&mut d);
+    check!(anki_bg_busy());
+    anki_decks_close(&mut d);
+    std::fs::remove_file(dir.join("status.sleep")).unwrap();
+
+    // Opened again while it still runs: once it is over, this visit's own jobs get the worker.
+    anki_decks_open(&mut d);
+    let t0 = std::time::Instant::now();
+    while anki_decks_probe(&d, "screen").as_deref() != Some("decks") && t0.elapsed().as_secs() < 15 {
+        anki_decks_tick(&mut d);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    check!(anki_decks_probe(&d, "screen").as_deref() == Some("decks"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
 }

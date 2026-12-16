@@ -288,6 +288,11 @@ fn pump(d: &mut AnkiDecks) -> bool {
         }
     }
     if d.running.is_none() && !anki_bg_busy() {
+        // A job this visit did not start (one an earlier visit left running when the modal closed) has finished:
+        // keep what it tells the launcher's cache, then let it go, or the worker would refuse every job after it.
+        if let Some(done) = anki_bg_poll() {
+            orphan_done(done);
+        }
         if let Some(&step) = d.queue.front() {
             if let Some(job) = job_for(d, step) {
                 if anki_bg_start(job) {
@@ -305,6 +310,16 @@ fn pump(d: &mut AnkiDecks) -> bool {
         }
     }
     changed
+}
+
+/// What a finished job that no screen is waiting for still tells the launcher's cache.
+fn orphan_done(done: AnkiBgDone) {
+    match done {
+        AnkiBgDone::Status(Ok(st)) => anki_cache_update(Some(st.due), Some(st.last_sync)),
+        AnkiBgDone::Decks(Ok((_, due))) => anki_cache_update(Some(due), None),
+        AnkiBgDone::Sync(Ok(SyncResult::Synced { .. })) => anki_cache_update(None, Some(now())),
+        _ => {}
+    }
 }
 
 fn now() -> i64 {
