@@ -171,6 +171,19 @@ fn tone(value: i16, ms: u64) -> Pcm {
     Pcm(vec![value; (ms * RATE as u64 / 1000) as usize * CHANNELS])
 }
 
+/// Pumps the engine every 100 ms from `from` (exclusive) to `to`: a thread that keeps up, as the real one does
+/// (a pump later than the 300 ms lead is a stall, which has its own tests), and all the events on the way.
+fn run(e: &mut Engine, from: u64, to: u64) -> Vec<AudioEvent> {
+    let mut events = Vec::new();
+    let mut t = from;
+    while t + 100 < to {
+        t += 100;
+        events.extend(e.pump(t));
+    }
+    events.extend(e.pump(to));
+    events
+}
+
 #[test]
 fn arm_writes_warmup_silence() {
     let (mut e, sh) = engine();
@@ -179,7 +192,7 @@ fn arm_writes_warmup_silence() {
     assert!(e.pump(0).is_empty());
     assert_eq!(sh.lock().unwrap().data.len(), chunks_for_ms(LEAD_MS) * CHUNK_BYTES);
     assert_eq!(chunks_for_ms(LEAD_MS), 8);
-    e.pump(1000);
+    run(&mut e, 0, 1000);
     assert_eq!(sh.lock().unwrap().data.len(), chunks_for_ms(1000 + LEAD_MS) * CHUNK_BYTES);
     assert!(sh.lock().unwrap().data.iter().all(|&b| b == 0));
 }
@@ -190,9 +203,7 @@ fn clip_follows_warmup() {
     e.play(vec![tone(1000, 500)], 7, 0);
     assert_eq!(e.playing(), Some(7));
     let mut events = e.pump(0);
-    for t in [2500, 3300, 3600, 5000] {
-        events.extend(e.pump(t));
-    }
+    events.extend(run(&mut e, 0, 5000));
     assert_eq!(events, vec![AudioEvent::Started(7), AudioEvent::Finished(7)]);
     assert_eq!(e.playing(), None);
     let s = stream(&sh);
@@ -208,10 +219,11 @@ fn finished_comes_when_the_last_frame_is_written() {
     let (mut e, _sh) = engine();
     e.play(vec![tone(1000, 500)], 7, 0);
     // The clip ends at 3500 ms of stream; the stream is written up to now + LEAD_MS.
-    let events = e.pump(3100);
+    let mut events = e.pump(0);
+    events.extend(run(&mut e, 0, 3100));
     assert_eq!(events, vec![AudioEvent::Started(7)]);
     assert_eq!(e.playing(), Some(7));
-    assert_eq!(e.pump(3300), vec![AudioEvent::Finished(7)]);
+    assert_eq!(run(&mut e, 3100, 3300), vec![AudioEvent::Finished(7)]);
 }
 
 #[test]
@@ -219,7 +231,7 @@ fn several_clips_play_in_order_with_one_start_and_one_finish() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 100), tone(2000, 100)], 3, 0);
     let mut events = e.pump(0);
-    events.extend(e.pump(4000));
+    events.extend(run(&mut e, 0, 4000));
     assert_eq!(events, vec![AudioEvent::Started(3), AudioEvent::Finished(3)]);
     let s = stream(&sh);
     let first = s.iter().position(|&v| v == 1000).unwrap();
@@ -233,13 +245,13 @@ fn play_replaces_mid_clip() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 2000)], 7, 0);
     assert_eq!(e.pump(0), vec![AudioEvent::Started(7)]);
-    assert!(e.pump(4000).is_empty());
+    assert!(run(&mut e, 0, 4000).is_empty());
     let before = sh.lock().unwrap().data.len();
     e.play(vec![tone(2000, 500)], 8, 4000);
     assert_eq!(e.playing(), Some(8));
     let events = e.pump(4040);
     assert_eq!(events, vec![AudioEvent::Finished(7), AudioEvent::Started(8)]);
-    let events = e.pump(5000);
+    let events = run(&mut e, 4040, 5000);
     assert_eq!(events, vec![AudioEvent::Finished(8)]);
     let s = stream(&sh);
     let at = before / 4;
@@ -268,9 +280,9 @@ fn a_stall_is_not_written_back_as_a_burst() {
 fn a_clip_playing_through_a_stall_resumes_where_it_was() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 2000)], 7, 0);
-    e.pump(3500);
+    run(&mut e, 0, 3500);
     e.pump(20_000); // a stall of 16 s in the middle of the clip
-    let events = e.pump(23_000);
+    let events = run(&mut e, 20_000, 23_000);
     assert!(events.contains(&AudioEvent::Finished(7)), "{events:?}");
     let s = stream(&sh);
     assert_eq!(s.iter().filter(|&&v| v == 1000).count(), (2000 * RATE as u64 / 1000) as usize, "no clip frame skipped");
@@ -283,7 +295,7 @@ fn a_clip_playing_through_a_stall_resumes_where_it_was() {
 fn stop_gives_silence_next_chunk() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 2000)], 7, 0);
-    e.pump(3500);
+    run(&mut e, 0, 3500);
     let before = sh.lock().unwrap().data.len();
     e.stop();
     assert_eq!(e.playing(), None);
@@ -300,9 +312,11 @@ fn idle_closes_after_60s() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 500)], 1, 0);
     e.pump(0);
-    assert_eq!(e.pump(3500), vec![AudioEvent::Finished(1)]); // the last frame is written at t = 3500
-    let t = 3500;
-    assert!(e.pump(t + 59_999).is_empty());
+    assert!(run(&mut e, 0, 3100).is_empty());
+    // The clip ends at 3500 ms of stream; it is written by the pump at 3200 ms (the stream runs 300 ms ahead).
+    assert_eq!(e.pump(3200), vec![AudioEvent::Finished(1)]);
+    let t = 3200;
+    assert!(run(&mut e, t, t + 59_999).is_empty());
     assert!(e.is_open());
     assert_eq!(e.pump(t + 60_000), vec![AudioEvent::Closed]);
     assert!(!e.is_open());
@@ -312,7 +326,7 @@ fn idle_closes_after_60s() {
     e.play(vec![tone(1000, 100)], 2, 70_000);
     e.pump(70_000);
     assert_eq!(sh.lock().unwrap().opens, 2);
-    e.pump(75_000);
+    run(&mut e, 70_000, 75_000);
     let s = stream(&sh);
     let new = &s[len / 4..];
     let warm = (WARMUP_MS * RATE as u64 / 1000) as usize;
@@ -325,7 +339,7 @@ fn an_armed_stream_with_no_sound_closes_too() {
     let (mut e, _sh) = engine();
     e.arm(0);
     e.pump(0);
-    assert!(e.pump(59_999).is_empty());
+    assert!(run(&mut e, 0, 59_999).is_empty());
     assert_eq!(e.pump(60_000), vec![AudioEvent::Closed]);
 }
 
@@ -347,7 +361,7 @@ fn sink_death_reports_output_once() {
     sh.lock().unwrap().fail_after = None;
     e.play(vec![tone(1000, 100)], 10, 200_000);
     let mut events = e.pump(200_000);
-    events.extend(e.pump(210_000));
+    events.extend(run(&mut e, 200_000, 210_000));
     assert_eq!(events, vec![AudioEvent::Started(10), AudioEvent::Finished(10)]);
     assert_eq!(sh.lock().unwrap().opens, 2);
 }
