@@ -99,8 +99,10 @@ expect editor.anki.audio is armed
 expect editor.anki.audio_plays is 8
 expect editor.anki.audio_hint is 0
 expect editor.at.anki.hint is
-# leaving ends the session's audio: the stream is closed and the player reaped (the review's keys are gone with the
-# session, so the checker looks at the fake player's pid file: build/scen/zz_anki_audio/sink.out.pid)
+# leaving ends the session's audio (the screen goes back to the library without an error). That the stream is closed
+# and the player reaped is checked by the unit tests: test_anki_review front_plays_and_end_leaves_no_player and
+# test_audio disarm_closes_and_reaps / drop_closes_and_reaps (the review's keys are gone with the session, so a
+# scenario has nothing to expect on)
 tap panel anki.back
 waitfor screen is library
 wait 3000
