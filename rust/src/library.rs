@@ -9353,10 +9353,10 @@ fn kb_finished(a: &mut App, ok: bool) {
         return;
     }
     let s = lib(a);
+    let kbp = s.kbp;
+    if matches!(kbp, KbPurpose::AnkiEmail | KbPurpose::AnkiPassword) { anki_kb_finished(a, ok, kbp == KbPurpose::AnkiPassword); return; } // fork: Anki (before the text is copied: it can be the password)
     let txt = s.kb.text.as_str().to_string();
     let it = target_item(s);
-    let kbp = s.kbp;
-    if matches!(kbp, KbPurpose::AnkiEmail | KbPurpose::AnkiPassword) { anki_kb_finished(a, ok, kbp == KbPurpose::AnkiPassword); return; } // fork: Anki
     if kbp == KbPurpose::WifiName {
         let parent = if s.kb_parent == Modal::Kb { Modal::Wifi } else { s.kb_parent };
         let name = s.kb.text.as_bytes().to_vec();
