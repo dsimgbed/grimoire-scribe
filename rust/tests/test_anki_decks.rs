@@ -53,6 +53,7 @@ fn test_anki_decks() {
     run!(up_to_date_when_nothing_moved);
     run!(failed_sync_clears_counts);
     run!(background_sync_after_a_review_keeps_counts);
+    run!(background_sync_finishing_while_open_updates_the_line);
     done();
 }
 
@@ -237,6 +238,40 @@ fn background_sync_after_a_review_keeps_counts() {
     let mut d = AnkiDecks::default();
     anki_decks_open(&mut d);
     check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+/// The sync that ends a review can still be running when the modal opens ("Checking Anki…"): when it finishes, the
+/// modal shows its numbers at once (Kindle test 2026-12-17: one card went up, 4 changes, but the line kept the older
+/// visit's "Up to date").
+fn background_sync_finishing_while_open_updates_the_line() {
+    let (_root, dir) = counts_setup("bg-open");
+    for (k, v) in [("last_sent", "0"), ("last_received", "0"), ("last_media_up", "0"), ("last_media_down", "0")] {
+        anki_cache_set(k, v);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(dir.join("status.json"), old_status().replace("1765900000", &now.to_string())).unwrap();
+    std::fs::write(dir.join("sync.delay"), "1").unwrap();
+    check!(anki_bg_start(AnkiBgJob::Sync));
+    let mut d = AnkiDecks::default();
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("Up to date"));
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_secs() < 10 {
+        anki_decks_tick(&mut d);
+        if anki_decks_probe(&d, "jobs").unwrap_or_default().contains("decks") && !anki_bg_busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..20 {
+        anki_decks_tick(&mut d);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    // (the modal's own Status found the sync fresh: no second sync)
+    check!(!anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
     anki_decks_close(&mut d);
     anki_set_test_config(None);
 }

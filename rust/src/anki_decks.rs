@@ -370,7 +370,14 @@ fn pump(d: &mut AnkiDecks) -> bool {
         // A job this visit did not start (one an earlier visit left running when the modal closed) has finished:
         // keep what it tells the launcher's cache, then let it go, or the worker would refuse every job after it.
         if let Some(done) = anki_bg_poll() {
+            // (the sync that ended a review finishing while the modal is open: the line shows its numbers now)
+            let synced = matches!(done, AnkiBgDone::Sync(_) | AnkiBgDone::Full(_));
             orphan_done(done);
+            if synced {
+                d.counts = anki_cache_counts();
+                d.last_sync = d.last_sync.max(anki_cache_read().1);
+                changed = true;
+            }
         }
         if let Some(&step) = d.queue.front() {
             if let Some(job) = job_for(d, step) {

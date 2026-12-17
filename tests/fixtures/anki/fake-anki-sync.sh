@@ -5,7 +5,8 @@
 #
 # One-shot commands print <dir>/<command>.json (nothing when it is missing), then exit with the
 # number in <command>.exit (default 0). Optional: <command>.stderr is printed on stderr first, and
-# <command>.sleep (seconds) is waited out before anything is printed.
+# <command>.sleep (seconds) is waited out and then nothing is printed (a helper that hangs), and
+# <command>.delay (seconds) is waited out before the answer is printed (a slow one).
 #
 # `serve` reads request lines on stdin and answers each with the next <dir>/serve-next-<n>.json
 # (n = 1, 2, ...), after waiting out <dir>/serve-next-<n>.sleep seconds when that file exists. A
@@ -58,6 +59,7 @@ if [ "$cmd" = login ]; then
     while IFS= read -r line; do echo "STDIN $line" >> "$log"; done
 fi
 [ -f "$dir/$cmd.sleep" ] && exec sleep "$(cat "$dir/$cmd.sleep")"
+[ -f "$dir/$cmd.delay" ] && sleep "$(cat "$dir/$cmd.delay")"
 [ -f "$dir/$cmd.stderr" ] && cat "$dir/$cmd.stderr" >&2
 [ -f "$dir/$cmd.json" ] && cat "$dir/$cmd.json"
 code=0
