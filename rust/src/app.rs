@@ -935,6 +935,7 @@ pub fn app_shutdown(a: &mut App) {
     settings_save(&a.settings);
     // The viewers stop before anything else is freed, and before bg_detach_rest: a detached export
     // must not hold a viewer's socket, and the headless runner waits for every child at exit.
+    crate::audio::audio_disarm(); // the sound player: its stream closed, its child reaped // fork: audio
     live_view_stop(a, false);
     for op in K_SCREENS.iter() {
         (op.free_)(a);

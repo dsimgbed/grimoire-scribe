@@ -106,3 +106,423 @@ fn too_long_is_too_big() {
     let mono = std::fs::read(fixture("mono22050.mp3")).unwrap();
     assert_eq!(decode_bytes(&mono, 0).unwrap_err(), AudioFail::TooBig);
 }
+
+// ---- the engine: one continuous stream, driven by a fake clock and a fake sink ----
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Shared {
+    data: Vec<u8>,
+    opens: usize,
+    closes: usize,
+    fail_after: Option<usize>,
+    refuse_open: bool,
+}
+
+struct FakeSink(Arc<Mutex<Shared>>);
+
+impl PcmSink for FakeSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut s = self.0.lock().unwrap();
+        if s.fail_after.is_some_and(|n| s.data.len() + bytes.len() > n) {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        s.data.extend_from_slice(bytes);
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0.lock().unwrap().closes += 1;
+    }
+}
+
+fn engine() -> (Engine, Arc<Mutex<Shared>>) {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let s2 = shared.clone();
+    let e = Engine::new(Box::new(move || {
+        let mut s = s2.lock().unwrap();
+        if s.refuse_open {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        s.opens += 1;
+        Ok(Box::new(FakeSink(s2.clone())) as Box<dyn PcmSink>)
+    }));
+    (e, shared)
+}
+
+const CHUNK_BYTES: usize = CHUNK_FRAMES * CHANNELS * 2;
+
+fn chunks_for_ms(ms: u64) -> usize {
+    (ms * RATE as u64 / 1000).div_ceil(CHUNK_FRAMES as u64) as usize
+}
+
+/// The written stream as left samples (both channels carry the same value in these tests).
+fn stream(sh: &Arc<Mutex<Shared>>) -> Vec<i16> {
+    let s = sh.lock().unwrap();
+    s.data.chunks_exact(4).map(|f| {
+        let (l, r) = (i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]]));
+        assert_eq!(l, r, "the test clips are the same in both channels");
+        l
+    }).collect()
+}
+
+fn tone(value: i16, ms: u64) -> Pcm {
+    Pcm(vec![value; (ms * RATE as u64 / 1000) as usize * CHANNELS])
+}
+
+#[test]
+fn arm_writes_warmup_silence() {
+    let (mut e, sh) = engine();
+    e.arm(0);
+    assert!(e.is_open());
+    assert!(e.pump(0).is_empty());
+    assert_eq!(sh.lock().unwrap().data.len(), chunks_for_ms(LEAD_MS) * CHUNK_BYTES);
+    assert_eq!(chunks_for_ms(LEAD_MS), 8);
+    e.pump(1000);
+    assert_eq!(sh.lock().unwrap().data.len(), chunks_for_ms(1000 + LEAD_MS) * CHUNK_BYTES);
+    assert!(sh.lock().unwrap().data.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn clip_follows_warmup() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 500)], 7, 0);
+    assert_eq!(e.playing(), Some(7));
+    let mut events = e.pump(0);
+    for t in [2500, 3300, 3600, 5000] {
+        events.extend(e.pump(t));
+    }
+    assert_eq!(events, vec![AudioEvent::Started(7), AudioEvent::Finished(7)]);
+    assert_eq!(e.playing(), None);
+    let s = stream(&sh);
+    let warm = (WARMUP_MS * RATE as u64 / 1000) as usize;
+    let len = (500 * RATE as u64 / 1000) as usize;
+    assert!(s[..warm].iter().all(|&v| v == 0), "warm-up silence first");
+    assert!(s[warm..warm + len].iter().all(|&v| v == 1000), "then the clip, whole");
+    assert!(s[warm + len..].iter().all(|&v| v == 0), "then silence again");
+}
+
+#[test]
+fn finished_comes_when_the_last_frame_is_written() {
+    let (mut e, _sh) = engine();
+    e.play(vec![tone(1000, 500)], 7, 0);
+    // The clip ends at 3500 ms of stream; the stream is written up to now + LEAD_MS.
+    let events = e.pump(3100);
+    assert_eq!(events, vec![AudioEvent::Started(7)]);
+    assert_eq!(e.playing(), Some(7));
+    assert_eq!(e.pump(3300), vec![AudioEvent::Finished(7)]);
+}
+
+#[test]
+fn several_clips_play_in_order_with_one_start_and_one_finish() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 100), tone(2000, 100)], 3, 0);
+    let mut events = e.pump(0);
+    events.extend(e.pump(4000));
+    assert_eq!(events, vec![AudioEvent::Started(3), AudioEvent::Finished(3)]);
+    let s = stream(&sh);
+    let first = s.iter().position(|&v| v == 1000).unwrap();
+    let n = (100 * RATE as u64 / 1000) as usize;
+    assert!(s[first..first + n].iter().all(|&v| v == 1000));
+    assert!(s[first + n..first + 2 * n].iter().all(|&v| v == 2000), "the second clip follows at once");
+}
+
+#[test]
+fn play_replaces_mid_clip() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 2000)], 7, 0);
+    assert_eq!(e.pump(0), vec![AudioEvent::Started(7)]);
+    assert!(e.pump(4000).is_empty());
+    let before = sh.lock().unwrap().data.len();
+    e.play(vec![tone(2000, 500)], 8, 4000);
+    assert_eq!(e.playing(), Some(8));
+    let events = e.pump(4040);
+    assert_eq!(events, vec![AudioEvent::Finished(7), AudioEvent::Started(8)]);
+    let events = e.pump(5000);
+    assert_eq!(events, vec![AudioEvent::Finished(8)]);
+    let s = stream(&sh);
+    let at = before / 4;
+    assert!(s[..at].iter().filter(|&&v| v == 1000).count() < (2000 * RATE as u64 / 1000) as usize, "A was cut");
+    assert!(s[at..].iter().all(|&v| v == 2000 || v == 0), "after the switch only B and silence");
+    assert_eq!(s[at..].iter().filter(|&&v| v == 2000).count(), (500 * RATE as u64 / 1000) as usize);
+    assert!(s.iter().all(|&v| v == 0 || v == 1000 || v == 2000), "nothing was summed");
+}
+
+#[test]
+fn stop_gives_silence_next_chunk() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 2000)], 7, 0);
+    e.pump(3500);
+    let before = sh.lock().unwrap().data.len();
+    e.stop();
+    assert_eq!(e.playing(), None);
+    let events = e.pump(3540);
+    assert_eq!(events, vec![AudioEvent::Finished(7)]);
+    let s = sh.lock().unwrap();
+    assert!(s.data.len() > before);
+    assert!(s.data[before..].iter().all(|&b| b == 0));
+    assert!(e.is_open(), "stopping a sound does not close the stream");
+}
+
+#[test]
+fn idle_closes_after_60s() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 500)], 1, 0);
+    e.pump(0);
+    assert_eq!(e.pump(3500), vec![AudioEvent::Finished(1)]); // the last frame is written at t = 3500
+    let t = 3500;
+    assert!(e.pump(t + 59_999).is_empty());
+    assert!(e.is_open());
+    assert_eq!(e.pump(t + 60_000), vec![AudioEvent::Closed]);
+    assert!(!e.is_open());
+    assert_eq!(sh.lock().unwrap().closes, 1);
+    assert!(e.pump(t + 61_000).is_empty());
+    let len = sh.lock().unwrap().data.len();
+    e.play(vec![tone(1000, 100)], 2, 70_000);
+    e.pump(70_000);
+    assert_eq!(sh.lock().unwrap().opens, 2);
+    e.pump(75_000);
+    let s = stream(&sh);
+    let new = &s[len / 4..];
+    let warm = (WARMUP_MS * RATE as u64 / 1000) as usize;
+    assert!(new[..warm].iter().all(|&v| v == 0), "a reopened stream warms up again");
+    assert!(new[warm..].iter().any(|&v| v == 1000));
+}
+
+#[test]
+fn an_armed_stream_with_no_sound_closes_too() {
+    let (mut e, _sh) = engine();
+    e.arm(0);
+    e.pump(0);
+    assert!(e.pump(59_999).is_empty());
+    assert_eq!(e.pump(60_000), vec![AudioEvent::Closed]);
+}
+
+#[test]
+fn sink_death_reports_output_once() {
+    let (mut e, sh) = engine();
+    sh.lock().unwrap().fail_after = Some(3 * CHUNK_BYTES);
+    e.play(vec![tone(1000, 500)], 9, 0);
+    let events = e.pump(0);
+    assert_eq!(events, vec![AudioEvent::Started(9), AudioEvent::Failed(9, AudioFail::Output)]);
+    assert!(!e.is_open());
+    assert_eq!(e.playing(), None);
+    for t in [40, 100, 5000, 100_000] {
+        assert!(e.pump(t).is_empty(), "nothing more at {t}");
+    }
+    e.arm(200_000);
+    assert!(!e.is_open(), "arm does not reopen a dead stream");
+    assert_eq!(sh.lock().unwrap().opens, 1, "no reopen by itself");
+    sh.lock().unwrap().fail_after = None;
+    e.play(vec![tone(1000, 100)], 10, 200_000);
+    let mut events = e.pump(200_000);
+    events.extend(e.pump(210_000));
+    assert_eq!(events, vec![AudioEvent::Started(10), AudioEvent::Finished(10)]);
+    assert_eq!(sh.lock().unwrap().opens, 2);
+}
+
+#[test]
+fn a_player_that_cannot_open_is_an_output_failure() {
+    let (mut e, sh) = engine();
+    sh.lock().unwrap().refuse_open = true;
+    e.play(vec![tone(1000, 100)], 4, 0);
+    assert_eq!(e.pump(0), vec![AudioEvent::Failed(4, AudioFail::Output)]);
+    assert!(!e.is_open());
+    assert!(e.pump(100).is_empty());
+}
+
+#[test]
+fn disarm_closes() {
+    let (mut e, sh) = engine();
+    e.arm(0);
+    e.pump(0);
+    e.disarm();
+    assert!(!e.is_open());
+    assert_eq!(sh.lock().unwrap().closes, 1);
+    assert!(e.pump(100).is_empty());
+    assert_eq!(sh.lock().unwrap().opens, 1);
+}
+
+#[test]
+fn a_play_with_no_clips_only_silences() {
+    let (mut e, sh) = engine();
+    e.play(Vec::new(), 5, 0);
+    assert_eq!(e.pump(0), vec![AudioEvent::Started(5), AudioEvent::Finished(5)]);
+    assert_eq!(sh.lock().unwrap().opens, 0, "nothing to play opens nothing");
+}
+
+// ---- the process: the audio thread and its child (GRIMOIRE_AUDIO_SINK names a fake player) ----
+
+// The tests below set environment variables and use the one global player: one at a time.
+static PROCESS: Mutex<()> = Mutex::new(());
+
+fn process_guard() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn fake_sink(dir: &Path) -> PathBuf {
+    let out = dir.join("out.pcm");
+    std::env::set_var("GRIMOIRE_AUDIO_SINK", fixture("fake-sink.sh"));
+    std::env::set_var("GRIMOIRE_AUDIO_OUT", &out);
+    std::env::remove_var("GRIMOIRE_AUDIO_DIE_AFTER");
+    out
+}
+
+fn media_dir(dir: &Path) -> PathBuf {
+    let m = dir.join("media");
+    std::fs::create_dir_all(&m).unwrap();
+    for f in ["mono22050.mp3", "stereo44100.mp3"] {
+        std::fs::copy(fixture(f), m.join(f)).unwrap();
+    }
+    m
+}
+
+fn pid_of(out: &Path) -> i32 {
+    let pidfile = PathBuf::from(format!("{}.pid", out.display()));
+    for _ in 0..500 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = s.trim().parse() {
+                return pid;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the fake player never wrote its pid");
+}
+
+/// `kill -0`: whether the process is there (a zombie still is).
+fn alive(pid: i32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn wait_events(want: impl Fn(&[AudioEvent]) -> bool, secs: u64) -> Vec<AudioEvent> {
+    let mut all = Vec::new();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        all.extend(audio_events());
+        if want(&all) {
+            return all;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("no such events in time: {all:?}");
+}
+
+#[test]
+fn fake_sink_receives_two_files_in_order() {
+    let _g = process_guard();
+    let dir = scratch("proc-two");
+    let out = fake_sink(&dir);
+    let media = media_dir(&dir);
+    let a = decode_file(&media.join("mono22050.mp3")).unwrap();
+    let b = decode_file(&media.join("stereo44100.mp3")).unwrap();
+    let _ = audio_events();
+    audio_play(&media, &["mono22050.mp3".into(), "stereo44100.mp3".into()], 5);
+    wait_events(|e| e.contains(&AudioEvent::Finished(5)), 10);
+    audio_disarm();
+    let bytes = std::fs::read(&out).unwrap();
+    let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let warm = (WARMUP_MS * RATE as u64 / 1000) as usize * CHANNELS;
+    assert!(samples.len() >= warm + a.0.len() + b.0.len());
+    assert!(samples[..warm].iter().all(|&s| s == 0), "the warm-up is silence");
+    assert_eq!(&samples[warm..warm + a.0.len()], &a.0[..], "file 1");
+    assert_eq!(&samples[warm + a.0.len()..warm + a.0.len() + b.0.len()], &b.0[..], "then file 2");
+}
+
+#[test]
+fn a_skipped_file_is_reported_and_the_rest_plays() {
+    let _g = process_guard();
+    let dir = scratch("proc-skip");
+    let out = fake_sink(&dir);
+    let media = media_dir(&dir);
+    let _ = audio_events();
+    audio_play(&media, &["absent.mp3".into(), "../x.mp3".into(), "mono22050.mp3".into()], 6);
+    let ev = wait_events(|e| e.contains(&AudioEvent::Finished(6)), 10);
+    audio_disarm();
+    assert!(ev.contains(&AudioEvent::Failed(6, AudioFail::Missing)));
+    assert!(ev.contains(&AudioEvent::Failed(6, AudioFail::Refused)));
+    assert!(ev.contains(&AudioEvent::Started(6)));
+    assert!(!ev.iter().any(|e| matches!(e, AudioEvent::Failed(_, AudioFail::Output))));
+    assert!(std::fs::metadata(&out).unwrap().len() > 0);
+}
+
+#[test]
+fn disarm_closes_and_reaps() {
+    let _g = process_guard();
+    let dir = scratch("proc-disarm");
+    let out = fake_sink(&dir);
+    audio_arm();
+    let pid = pid_of(&out);
+    assert!(alive(pid));
+    audio_disarm();
+    assert!(!alive(pid), "the player is reaped, not a zombie");
+    // The stream the player got was silence, and it ended with the input closed.
+    assert!(std::fs::read(&out).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn drop_closes_and_reaps() {
+    let _g = process_guard();
+    let dir = scratch("proc-drop");
+    let out = fake_sink(&dir);
+    let p = AudioPlayer::start().unwrap();
+    p.arm();
+    let pid = pid_of(&out);
+    assert!(alive(pid));
+    drop(p);
+    assert!(!alive(pid));
+}
+
+#[test]
+fn a_player_that_dies_is_one_output_failure() {
+    let _g = process_guard();
+    let dir = scratch("proc-die");
+    let _out = fake_sink(&dir);
+    std::env::set_var("GRIMOIRE_AUDIO_DIE_AFTER", "20000");
+    let media = media_dir(&dir);
+    let _ = audio_events();
+    audio_play(&media, &["mono22050.mp3".into()], 9);
+    let ev = wait_events(|e| e.iter().any(|x| matches!(x, AudioEvent::Failed(9, AudioFail::Output))), 10);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let more = audio_events();
+    audio_disarm();
+    std::env::remove_var("GRIMOIRE_AUDIO_DIE_AFTER");
+    let n = ev.iter().chain(more.iter()).filter(|e| matches!(e, AudioEvent::Failed(_, AudioFail::Output))).count();
+    assert_eq!(n, 1, "{ev:?} {more:?}");
+}
+
+#[test]
+fn headphones_come_from_the_environment_in_the_simulator() {
+    let _g = process_guard();
+    std::env::set_var("GRIMOIRE_AUDIO_HEADPHONES", "0");
+    audio_headphones_query();
+    for _ in 0..500 {
+        if audio_headphones().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(audio_headphones(), Some(false));
+    std::env::set_var("GRIMOIRE_AUDIO_HEADPHONES", "1");
+    audio_headphones_query();
+    for _ in 0..500 {
+        if audio_headphones().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(audio_headphones(), Some(true));
+    std::env::remove_var("GRIMOIRE_AUDIO_HEADPHONES");
+    audio_disarm();
+}
+
+#[test]
+fn available_only_with_a_player() {
+    let _g = process_guard();
+    std::env::remove_var("GRIMOIRE_AUDIO_SINK");
+    assert!(!audio_available(), "the simulator has no player of its own");
+    std::env::set_var("GRIMOIRE_AUDIO_SINK", fixture("fake-sink.sh"));
+    assert!(audio_available());
+    std::env::remove_var("GRIMOIRE_AUDIO_SINK");
+}
