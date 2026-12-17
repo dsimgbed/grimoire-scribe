@@ -59,7 +59,8 @@ const OWN_NOT_PICKED: [&[u8]; 2] = [b"PDFs", b"trash"];
 /// Grimoire's folders that hold the user's files (writes go only to what is inside them). The sticker library (2.4,
 /// issue #403): Files renames its stickers and moves them to the trash, and Restore puts them back. `notes` holds the
 /// text notes New text note makes (#405).
-const OWN_WRITABLE: [&[u8]; 6] = [b"import", b"templates", b"photos", b"fonts", b"stickers", b"notes"];
+/// (fork: Snip) the snip library: Files lists snips as pictures, renames and trashes them. // fork: Snip
+const OWN_WRITABLE: [&[u8]; 7] = [b"import", b"templates", b"photos", b"fonts", b"stickers", b"notes", b"snips"]; // fork: Snip
 /// The Kindle's documents folder at the storage root (2.4, issue #484): what is inside it, at any depth, is renamed and
 /// moved to the trash as what is inside Grimoire's folders for the user's files is (`FsStorage::write_zone`); never the
 /// folder itself, nor the folders the Kindle keeps in it (`KINDLE_KEPT`).
@@ -1802,7 +1803,8 @@ impl FsStorage {
         if comps.len() < gl + 2 || (comps.len() == gl + 2 && eq_nocase(comps[gl], b"import") && eq_nocase(comps[gl + 1], b"done")) {
             return None;
         }
-        ["import", "templates", "photos", "fonts", "stickers", "notes"].into_iter().find(|w| eq_nocase(comps[gl], w.as_bytes()))
+        // (fork: Snip) the snip library: Files lists snips as pictures, renames and trashes them // fork: Snip
+        ["import", "templates", "photos", "fonts", "stickers", "notes", "snips"].into_iter().find(|w| eq_nocase(comps[gl], w.as_bytes())) // fork: Snip
     }
 
     /// The allow-list's part in the Kindle's documents folder (2.4, issue #484): what is inside `documents` at the
@@ -2870,5 +2872,23 @@ short line\n";
         assert!(!holds(b"grimoire/import/Other.pdf", &[], false, Some(imp)));
         assert!(holds(b"grimoire/import/Other.pdf", &[], true, Some(imp)));
         assert!(!holds(b"grimoire/templates/a.png", &[], true, Some(imp)));
+    }
+
+    // (fork: Snip) the snip library: what is inside grimoire/snips is writable, never snips itself. // fork: Snip
+    #[test]
+    fn snips_is_an_own_writable_folder() {
+        let base = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let root = base.join(format!("grimoire-fsview-snips-{}", std::process::id()));
+        let g = root.join("grimoire");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(g.join("snips")).unwrap();
+        let st = FsStorage::open(root.to_str().unwrap(), g.to_str().unwrap()).unwrap();
+        let file = StoragePath::new(b"grimoire/snips/x.png").unwrap();
+        let dir = StoragePath::new(b"grimoire/snips").unwrap();
+        assert!(st.can_write(&file));
+        assert_eq!(st.own_zone(&file), Some("snips"));
+        assert!(!st.can_write(&dir));
+        assert_eq!(st.own_zone(&dir), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
