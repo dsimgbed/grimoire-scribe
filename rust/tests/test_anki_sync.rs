@@ -28,6 +28,7 @@ fn setup(name: &str) -> PathBuf {
         bin: dir.join("fake-anki-sync.sh").to_string_lossy().into_owned(),
         local_timeout_ms: 5_000,
         network_timeout_ms: 5_000,
+        sync_timeout_ms: 5_000,
         full_timeout_ms: 5_000,
         reply_timeout_ms: 5_000,
         ..AnkiConfig::default()
@@ -265,6 +266,7 @@ fn timeout_kills_child() {
         bin: dir.join("fake-anki-sync.sh").to_string_lossy().into_owned(),
         local_timeout_ms: 300,
         network_timeout_ms: 300,
+        sync_timeout_ms: 300,
         full_timeout_ms: 300,
         reply_timeout_ms: 300,
         ..AnkiConfig::default()
@@ -279,6 +281,24 @@ fn timeout_kills_child() {
     let t0 = std::time::Instant::now();
     check!(anki_sync() == Err(AnkiError::Timeout));
     check!(t0.elapsed().as_millis() < 3000);
+}
+
+/// A sync may run far longer than a login (a big media transfer still progressing): its limit is its own, and the
+/// default is as long as a full sync's.
+fn sync_has_its_own_longer_limit() {
+    let c = AnkiConfig::default();
+    check!(c.sync_timeout_ms > c.network_timeout_ms);
+    check!(c.sync_timeout_ms == ANKI_SYNC_TIMEOUT_MS && ANKI_SYNC_TIMEOUT_MS >= 600_000);
+    // (a short network limit does not cut a sync that is still working)
+    let dir = setup("synclimit");
+    anki_set_test_config(Some(AnkiConfig {
+        bin: dir.join("fake-anki-sync.sh").to_string_lossy().into_owned(),
+        network_timeout_ms: 300,
+        sync_timeout_ms: 5_000,
+        ..AnkiConfig::default()
+    }));
+    put(&dir, "sync.delay", "1");
+    check!(matches!(anki_sync(), Ok(SyncResult::Synced { .. })));
 }
 
 fn output_is_capped() {
@@ -493,6 +513,7 @@ fn test_anki_sync() {
     run!(password_never_on_argv);
     run!(stderr_is_scrubbed);
     run!(timeout_kills_child);
+    run!(sync_has_its_own_longer_limit);
     run!(output_is_capped);
     run!(session_next_answer_undo);
     run!(session_errors_and_drop);

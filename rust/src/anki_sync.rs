@@ -47,6 +47,9 @@ pub const ANKI_STDERR_MAX: usize = 64 * 1024;
 pub const ANKI_LOCAL_TIMEOUT_MS: u64 = 15_000;
 pub const ANKI_NETWORK_TIMEOUT_MS: u64 = 120_000;
 pub const ANKI_FULL_TIMEOUT_MS: u64 = 600_000;
+/// The wall limit of `sync`: a first or large media transfer can keep making progress for minutes, and the helper is
+/// killed when this runs out (the library itself drops a transfer that stalls for 30 s, so a dead network still ends).
+pub const ANKI_SYNC_TIMEOUT_MS: u64 = 600_000;
 /// How long a session waits for the reply to one request.
 pub const ANKI_REPLY_TIMEOUT_MS: u64 = 10_000;
 /// How long a session waits for the helper to leave after `quit`, before it is killed.
@@ -61,6 +64,8 @@ pub struct AnkiConfig {
     pub media_dir: String,
     pub local_timeout_ms: u64,
     pub network_timeout_ms: u64,
+    /// `sync` (which can carry a long media transfer), apart from the short network limit of login.
+    pub sync_timeout_ms: u64,
     pub full_timeout_ms: u64,
     pub reply_timeout_ms: u64,
 }
@@ -73,6 +78,7 @@ impl Default for AnkiConfig {
             media_dir: String::new(),
             local_timeout_ms: ANKI_LOCAL_TIMEOUT_MS,
             network_timeout_ms: ANKI_NETWORK_TIMEOUT_MS,
+            sync_timeout_ms: ANKI_SYNC_TIMEOUT_MS,
             full_timeout_ms: ANKI_FULL_TIMEOUT_MS,
             reply_timeout_ms: ANKI_REPLY_TIMEOUT_MS,
         }
@@ -773,7 +779,7 @@ pub fn anki_decks() -> Result<(Vec<DeckRow>, u32), AnkiError> {
 
 /// Syncs with AnkiWeb. Never does a full sync: when one is needed it says so (`FullRequired`).
 pub fn anki_sync() -> Result<SyncResult, AnkiError> {
-    let d = oneshot(&["sync"], |c| c.network_timeout_ms)?;
+    let d = oneshot(&["sync"], |c| c.sync_timeout_ms)?;
     match d.str(0, "result").as_deref() {
         Some("synced") => Ok(SyncResult::Synced {
             media_ok: d.str(0, "media").as_deref() != Some("failed"),
