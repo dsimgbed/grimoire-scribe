@@ -17,10 +17,17 @@
 //! the new one arrives. The thread that ends a session also starts a background Sync once the helper has let go of
 //! the collection.
 //!
+//! Sound. A card's sounds play through `ReviewAudio` (anki_audio.rs, which talks to the player, audio.rs): the front's
+//! when it shows and the answer's when it shows, as the deck's options say (`CardView.autoplay`, `replay_q`), and again
+//! from the header's Play button (a tap while it plays stops it). A front that is only a sound has a centred Play hint on
+//! the card. Grading, Undo, Back and the end of the session stop what plays; leaving and the end close the stream.
+//! The button's look is the only thing audio redraws.
+//!
 //! Refresh: FAST only for live ink and the pressed button (the editor does the ink), UI for the band and the paper,
 //! one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
 
 use super::*;
+use crate::anki_audio::{sounds_for, Note, ReviewAudio, Toast};
 use crate::anki_card::{card_render, paper_set, CardPicture};
 use crate::anki_decks::{anki_cache_get, anki_cache_set};
 use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TraySheet, TsResult};
@@ -54,6 +61,9 @@ const B_EASY: i32 = 12;
 const B_PREV: i32 = 13;
 const B_NEXT: i32 = 14;
 const B_DECKS: i32 = 15;
+/// The header's Play button, and the Play hint on a front that is only a sound.
+const B_PLAY: i32 = 16;
+const B_HINT: i32 = 17;
 /// The Mistakes tray sheet's controls come after these: its own id plus this.
 const TRAY_BASE: i32 = 1000;
 
@@ -166,6 +176,9 @@ pub(crate) struct AnkiReview {
     tray_n: usize,
     tray_jobs: u64,
     last_snap: Option<i64>,
+    /// The session's sound, and how many sounds a stop or a grade cut (the scenarios' `anki.audio_stops`).
+    audio: ReviewAudio,
+    stops: u32,
 }
 
 fn mm(a: &App, v: f32) -> i32 {
@@ -194,6 +207,8 @@ fn label(id: i32) -> &'static str {
         B_EASY => c_("anki", "Easy"),
         // TRANSLATORS: a button on the finished or failed Anki review (about 800 px wide at 44 px): back to the Library.
         B_DECKS => c_("anki", "Back to decks"),
+        // TRANSLATORS: Anki review's hint on a card that is only a sound (a button about 500 px wide at 44 px, a play triangle at its left): plays the card's sound.
+        B_HINT => c_("anki", "Play"),
         _ => "",
     }
 }
@@ -259,6 +274,44 @@ fn card_page_rect(s: &EditorState) -> Rect {
     Rect { x: 0, y: 0, w: s.pgw, h: s.pgh * CARD_PERCENT / 100 }
 }
 
+/// The sounds of the side on show: the front's, or the answer's (with the question's, as the deck says). Empty on a
+/// message card.
+fn side_sounds(st: &AnkiReview) -> Vec<String> {
+    match (st.phase, st.side, st.card.as_ref()) {
+        (Phase::Card, Some(Side::Front), Some(c)) => sounds_for(c, false),
+        (Phase::Card, Some(Side::Back), Some(c)) => sounds_for(c, true),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the header has a Play button: the side has sounds and this device can play them.
+fn play_shown(st: &AnkiReview) -> bool {
+    st.audio.available() && !side_sounds(st).is_empty()
+}
+
+/// Whether the front is only a sound (no words, no picture): the card area would be blank, so it gets a Play hint.
+fn hint_shown(st: &AnkiReview) -> bool {
+    let Some(c) = st.card.as_ref().filter(|_| st.phase == Phase::Card && st.side == Some(Side::Front) && !st.fresh) else { return false };
+    matches!(st.shown, Some((Side::Front, _)))
+        && st.audio.available()
+        && !c.sounds_q.is_empty()
+        && plain_text(&c.q).is_empty()
+        && !c.q.to_ascii_lowercase().contains("<img")
+}
+
+/// The Play button's place: at the header's right, left of the pager when there is one.
+fn play_rect(a: &App, g: &Geom, st: &AnkiReview) -> Rect {
+    let b = g.head.h;
+    let right = if st.phase == Phase::Card && st.pages > 1 { g.head.x + g.head.w - 2 * b - mm(a, 14.0) - mm(a, 2.0) } else { g.head.x + g.head.w };
+    Rect { x: right - b, y: g.head.y, w: b, h: b }
+}
+
+/// The Play hint's place: the middle of the card area.
+fn hint_rect(a: &App, g: &Geom) -> Rect {
+    let (w, h) = (mm(a, 60.0), mm(a, 18.0));
+    Rect { x: g.card.x + (g.card.w - w) / 2, y: g.card.y + (g.card.h - h) / 2, w, h }
+}
+
 /// Every control now: (id, rect). Row 1 is the tool strip, row 2 the answer buttons, the header the Back arrow and the pager.
 fn controls(a: &App) -> Vec<(i32, Rect)> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
@@ -292,6 +345,12 @@ fn controls(a: &App) -> Vec<(i32, Rect)> {
     }
     // (the header's Back arrow, at its left)
     v.push((B_BACK, Rect { x: g.head.x, y: g.head.y, w: g.head.h, h: g.head.h }));
+    if play_shown(st) {
+        v.push((B_PLAY, play_rect(a, &g, st)));
+    }
+    if hint_shown(st) {
+        v.push((B_HINT, hint_rect(a, &g)));
+    }
     if st.phase == Phase::Card && st.pages > 1 {
         let b = g.head.h;
         v.push((B_NEXT, Rect { x: g.head.x + g.head.w - b, y: g.head.y, w: b, h: b }));
@@ -306,11 +365,14 @@ fn pager_text_rect(a: &App) -> Option<Rect> {
     Some(Rect { x: g.head.x + g.head.w - b - mm(a, 14.0), y: g.head.y, w: mm(a, 14.0), h: b })
 }
 
-/// Where the header's deck name and count go: between the Back arrow and the pager.
+/// Where the header's deck name and count go: between the Back arrow and the Play button and pager.
 fn title_rect(a: &App) -> Option<Rect> {
     let g = geom(a)?;
     let st = &a.ed.as_deref()?.anki;
-    let right = if st.phase == Phase::Card && st.pages > 1 { g.head.x + g.head.w - 2 * g.head.h - mm(a, 14.0) - mm(a, 2.0) } else { g.head.x + g.head.w };
+    let mut right = if st.phase == Phase::Card && st.pages > 1 { g.head.x + g.head.w - 2 * g.head.h - mm(a, 14.0) - mm(a, 2.0) } else { g.head.x + g.head.w };
+    if play_shown(st) {
+        right = play_rect(a, &g, st).x - mm(a, 2.0);
+    }
     let left = g.head.x + g.head.h + mm(a, 2.0);
     Some(Rect { x: left, y: g.head.y, w: (right - left).max(0), h: g.head.h })
 }
@@ -462,6 +524,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
             keep,
             gen,
             busy: Some(Busy::Next),
+            audio: ReviewAudio::new(), // fork: audio
             cmd_tx: Some(cmd_tx),
             evt_rx: Some(evt_rx),
             req_tx: Some(req_tx),
@@ -496,6 +559,7 @@ pub(super) fn anki_close(a: &mut App) {
     }
     let mut st = std::mem::take(&mut s.anki);
     st.tray.close();
+    st.audio.end(); // (the sound stops, the stream closes, the player is reaped on its own thread) // fork: audio
     GEN.fetch_add(1, Ordering::Relaxed);
     paper_set(&st.nb, PaperKind(st.paper), None);
     let sync = st.touched && wifi_may_be_up();
@@ -555,6 +619,17 @@ fn show_card(a: &mut App, c: CardView) {
             send_render(a, side, 0, html);
         }
     }
+    // (the first card with sounds looks for the earbuds and arms the stream; the front plays when the deck says)
+    let note = {
+        let st = &mut ed(a).anki;
+        let any = st.card.as_ref().is_some_and(|c| !c.sounds_q.is_empty() || !c.sounds_a.is_empty());
+        st.audio.start(any);
+        match st.card.as_ref().filter(|c| c.autoplay) {
+            Some(c) => st.audio.play(sounds_for(c, false), false),
+            None => Note::default(),
+        }
+    };
+    audio_apply(a, note);
 }
 
 /// A card made of a message (the end, or why the review could not go on).
@@ -580,12 +655,14 @@ fn show_failed(a: &mut App, e: &AnkiError) {
     let title = tr("The review stopped");
     let msg = e.message();
     ed(a).anki.msg = msg.clone();
+    ed(a).anki.audio.end();
     show_text(a, Phase::Failed, format!("<p><b>{}</b></p><p>{}</p>", esc(title), esc(&msg)));
 }
 
 fn show_done(a: &mut App) {
     let n = ed_ref(a).anki.reviewed;
     ed(a).anki.card = None;
+    ed(a).anki.audio.end();
     show_text(a, Phase::Done, format!("<p><b>{}</b></p>", esc(&done_label(n))));
 }
 
@@ -726,6 +803,10 @@ pub(super) fn anki_tick(a: &mut App, _now: u32) {
         on_rendered(a, done);
     }
     if ed_ref(a).anki.on {
+        let note = ed(a).anki.audio.tick();
+        audio_apply(a, note);
+    }
+    if ed_ref(a).anki.on {
         tray_tick(a);
     }
 }
@@ -813,6 +894,54 @@ fn grade(a: &mut App, rating: u8) {
     if let Some(tx) = &st.cmd_tx {
         let _ = tx.send(Cmd::Answer { id, rating, ms });
     }
+    audio_stop(a); // (a sound that is still playing is cut, and the next card's does not overlap it) // fork: audio
+}
+
+// ---- sound ----
+
+/// What a call on the session's audio asks of the screen: its toast, and the Play button drawn again.
+fn audio_apply(a: &mut App, note: Note) {
+    match note.toast {
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): no Bluetooth headphones are connected to the Kindle, so a card's sound has nowhere to go.
+        Some(Toast::NoHeadphones) => app_toast(a, tr("Connect headphones in the Kindle's Bluetooth settings"), 4000),
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold): the Kindle's sound output failed during Anki review; turning Bluetooth off and on in the Kindle's settings usually brings it back.
+        Some(Toast::Stopped) => app_toast(a, tr("Audio stopped working: try turning Bluetooth off and on"), 4000),
+        None => {}
+    }
+    if note.changed {
+        audio_refresh(a);
+    }
+}
+
+/// The Play button and the hint drawn again (their look follows whether a sound plays): those rects only.
+fn audio_refresh(a: &mut App) {
+    for (id, r) in controls(a) {
+        if id == B_PLAY || id == B_HINT {
+            compose(a, r);
+            app_invalidate(a, r, RefreshMode::Ui);
+        }
+    }
+}
+
+/// Silences what plays (a grade, Undo, a tap on Play while it plays).
+fn audio_stop(a: &mut App) {
+    let st = &mut ed(a).anki;
+    let note = st.audio.stop();
+    if note.changed {
+        st.stops += 1;
+    }
+    audio_apply(a, note);
+}
+
+/// A tap on Play (the header's or the hint): stops what plays, or plays the side's sounds.
+fn play_tap(a: &mut App) {
+    if ed_ref(a).anki.audio.playing() {
+        audio_stop(a);
+        return;
+    }
+    let names = side_sounds(&ed_ref(a).anki);
+    let note = ed(a).anki.audio.play(names, true);
+    audio_apply(a, note);
 }
 
 fn show_answer(a: &mut App) {
@@ -824,8 +953,13 @@ fn show_answer(a: &mut App) {
     st.page = 0;
     st.pages = 1;
     st.want = Some((Side::Back, 0));
+    let note = match st.card.as_ref().filter(|c| c.autoplay) {
+        Some(c) => st.audio.play(sounds_for(c, true), false),
+        None => Note::default(),
+    };
     show_paper(a);
     redraw_band(a);
+    audio_apply(a, note);
 }
 
 fn page_to(a: &mut App, delta: i32) {
@@ -908,8 +1042,10 @@ fn tap(a: &mut App, id: i32) {
                 if let Some(tx) = &st.cmd_tx {
                     let _ = tx.send(Cmd::Undo);
                 }
+                audio_stop(a);
             }
         }
+        B_PLAY | B_HINT => play_tap(a),
         B_TRAY => tray_open(a),
         B_SHOW => show_answer(a),
         B_AGAIN => grade(a, 1),
@@ -1136,10 +1272,11 @@ fn draw_parts(a: &mut App, r: Rect) {
     let Some(g) = geom(a) else { return };
     let head_r = Rect { x: g.card.x, y: g.card.y, w: g.card.w, h: g.head.y + g.head.h - g.card.y };
     let (want_head, want_band) = (rect_overlaps(r, head_r), rect_overlaps(r, g.band));
-    if !want_head && !want_band {
+    let ctrls = controls(a);
+    let want_hint = ctrls.iter().any(|(id, br)| *id == B_HINT && rect_overlaps(r, *br));
+    if !want_head && !want_band && !want_hint {
         return;
     }
-    let ctrls = controls(a);
     let (title, pager) = (title_rect(a), pager_text_rect(a));
     let tray = tray_label(ed_ref(a).anki.tray_n);
     let st = &ed_ref(a).anki;
@@ -1154,6 +1291,7 @@ fn draw_parts(a: &mut App, r: Rect) {
     let btns: [String; 4] = st.card.as_ref().map(|c| c.buttons.clone()).unwrap_or_default();
     let pager_txt = (st.phase == Phase::Card && st.pages > 1).then(|| cformat!("%d/%d", (st.page + 1) as i32, st.pages as i32));
     let (keep, busy, pressed) = (st.keep, st.busy.is_some(), st.pressed.map(|(pr, _)| pr));
+    let sounding = st.audio.playing();
     let can_undo = !busy && st.reviewed > 0;
     let clip = a.screen.clip;
     canvas_set_clip(&mut a.screen, r);
@@ -1176,7 +1314,7 @@ fn draw_parts(a: &mut App, r: Rect) {
         if !rect_overlaps(r, br) {
             continue;
         }
-        let style = if pressed == Some(br) {
+        let style = if pressed == Some(br) || (sounding && matches!(id, B_PLAY | B_HINT)) {
             ButtonStyle::Selected
         } else {
             match id {
@@ -1191,6 +1329,25 @@ fn draw_parts(a: &mut App, r: Rect) {
             B_BACK => ui_button(c, br, IconKind::Back, "", ButtonStyle::Plain),
             B_PREV => ui_button(c, br, IconKind::Prev, "", ButtonStyle::Plain),
             B_NEXT => ui_button(c, br, IconKind::Next, "", ButtonStyle::Plain),
+            B_PLAY => {
+                ui_button(c, br, IconKind::None, "", style);
+                let side = (br.h as f32 * 0.42) as i32;
+                let tri = Rect { x: br.x + (br.w - side) / 2 + side / 8, y: br.y + (br.h - side) / 2, w: side, h: side };
+                play_triangle(c, tri, if style == ButtonStyle::Selected { 255 } else { 0 });
+            }
+            B_HINT => {
+                ui_button(c, br, IconKind::None, "", style);
+                let fg = if style == ButtonStyle::Selected { 255 } else { 0 };
+                let side = (br.h as f32 * 0.45) as i32;
+                let px = ui_text_size();
+                let (gap, tw) = (ui_px(16.0), font_measure(FontFace::Bold, px, label(id)).min(br.w / 2));
+                // (the triangle and the word, as one group in the middle of the button)
+                let x0 = br.x + (br.w - (side + gap + tw)) / 2;
+                let tri = Rect { x: x0, y: br.y + (br.h - side) / 2, w: side, h: side };
+                play_triangle(c, tri, fg);
+                let text = Rect { x: x0 + side + gap, y: br.y, w: tw + ui_px(8.0), h: br.h };
+                ui_text(c, FontFace::Bold, px, px * 0.7, text, label(id), 1, false, fg);
+            }
             B_TRAY => ui_button(c, br, IconKind::None, &tray, style),
             B_AGAIN | B_HARD | B_GOOD | B_EASY => {
                 // the name over the interval the helper says the answer would give
@@ -1208,6 +1365,18 @@ fn draw_parts(a: &mut App, r: Rect) {
         }
     }
     a.screen.clip = clip;
+}
+
+/// A filled play triangle, pointing right, in `r`.
+fn play_triangle(c: &mut Canvas, r: Rect, gray: u8) {
+    for row in 0..r.h {
+        // (the width tapers from the full side at the middle row to nothing at the top and the bottom)
+        let t = ((2 * row + 1 - r.h).abs() as f32) / r.h as f32;
+        let w = ((1.0 - t) * r.w as f32).round() as i32;
+        if w > 0 {
+            canvas_fill(c, Rect { x: r.x, y: r.y + row, w, h: 1 }, gray);
+        }
+    }
 }
 
 // ---- probes and scenario points ----
@@ -1248,6 +1417,13 @@ pub(super) fn anki_probe(a: &App, key: &str) -> Option<String> {
         "anki.tray" => st.tray_n.to_string(),
         k if k.starts_with("anki.tray.") => return st.tray.probe(&k["anki.tray.".len()..]),
         "anki.error" => st.msg.clone(),
+        // sound: off, armed, playing:<tag> or paused; the sounds asked for and their files; the sounds a stop or a grade cut; the audio toasts
+        "anki.audio" => st.audio.state(),
+        "anki.audio_plays" => st.audio.plays().to_string(),
+        "anki.audio_last" => st.audio.last(),
+        "anki.audio_stops" => st.stops.to_string(),
+        "anki.audio_toasts" => st.audio.toasts().to_string(),
+        "anki.audio_hint" => u8::from(hint_shown(st)).to_string(),
         "anki.band" => geom(a).map_or(String::new(), |g| format!("{} {} {} {}", g.band.x, g.band.y, g.band.w, g.band.h)),
         "anki.card_area" => geom(a).map_or(String::new(), |g| format!("{} {} {} {}", g.card.x, g.card.y, g.card.w, g.card.h)),
         // how many points of the page's strokes are inside the band (there must be none: a stroke ends above it)
@@ -1281,6 +1457,8 @@ pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
         "next" => B_NEXT,
         "back" => B_BACK,
         "decks" => B_DECKS,
+        "play" => B_PLAY,
+        "hint" => B_HINT,
         _ => return None,
     };
     controls(a).into_iter().find(|(i, _)| *i == id).map(|(_, r)| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))

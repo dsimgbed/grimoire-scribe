@@ -121,6 +121,7 @@ pub mod anki_sync; // Anki review: the anki-sync helper runner, session and back
 pub mod audio; // Anki audio: mp3 decoding and the player stream (general, for notebooks later) // fork: audio
 pub mod anki_decks; // Anki review: the Library modal (sign-in, deck list, full-sync choice) and the launcher's cache // fork: Anki
 pub mod anki_card; // Anki review: a card's HTML drawn as gray pixels, the paper-paint registry // fork: Anki
+pub mod anki_audio; // Anki review: what a session does with card sounds (the player is audio.rs) // fork: Anki
 pub mod anki_tray; // Anki review: the Mistakes tray (snapshots of highlighted cards, its sheet, Save as notebook) // fork: Anki
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask

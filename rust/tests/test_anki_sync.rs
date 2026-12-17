@@ -325,6 +325,30 @@ fn session_next_answer_undo() {
     );
 }
 
+fn card_parses_autoplay() {
+    // the deck's options: Anki's "don't play audio automatically" negated, and "skip question when replaying
+    // answer" negated; both come with every card
+    let dir = setup("autoplay");
+    put(&dir, "serve-next-1.json", r#"{"ok":true,"card":{"id":3,"counts":[1,2,3],"q":"","a":"","sounds_q":["a.mp3"],"sounds_a":["b.mp3"],"buttons":["a","b","c","d"],"autoplay":false,"replay_q":false}}"#);
+    put(&dir, "serve-next-2.json", r#"{"ok":true,"card":{"id":4,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"autoplay":true,"replay_q":true}}"#);
+    let mut s = AnkiSession::start(1_700_000_000_002).expect("start");
+    let c = s.next().expect("next").expect("a card");
+    check!(!c.autoplay && !c.replay_q);
+    let c = s.next().expect("next").expect("a card");
+    check!(c.autoplay && c.replay_q);
+    s.quit();
+}
+
+fn card_without_autoplay_keys_defaults_true() {
+    // an older helper sends neither: Anki's own defaults (play, and replay the question with the answer)
+    let dir = setup("autoplay_old");
+    put(&dir, "serve-next-1.json", r#"{"ok":true,"card":{"id":3,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"]}}"#);
+    let mut s = AnkiSession::start(1_700_000_000_002).expect("start");
+    let c = s.next().expect("next").expect("a card");
+    check!(c.autoplay && c.replay_q);
+    s.quit();
+}
+
 fn session_errors_and_drop() {
     // A helper that refuses the session (no deck, no collection, or the lock held) answers like a
     // one-shot and exits: the first request reports it.
@@ -495,6 +519,8 @@ fn test_anki_sync() {
     run!(timeout_kills_child);
     run!(output_is_capped);
     run!(session_next_answer_undo);
+    run!(card_parses_autoplay);
+    run!(card_without_autoplay_keys_defaults_true);
     run!(session_errors_and_drop);
     run!(dead_helper_does_not_raise_sigpipe);
     run!(bg_single_flight);

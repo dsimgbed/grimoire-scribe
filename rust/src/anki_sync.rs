@@ -832,6 +832,11 @@ pub struct CardView {
     pub a: String,
     pub sounds_q: Vec<String>,
     pub sounds_a: Vec<String>,
+    /// The deck's audio options (Anki's "don't play audio automatically" negated, and "skip question when replaying
+    /// answer" negated): whether a side's sounds play when it shows, and whether the answer replays the question's.
+    /// A helper that does not say gives Anki's defaults, both on.
+    pub autoplay: bool,
+    pub replay_q: bool,
     /// The intervals the four answer buttons would give, such as `<10m`, `4d`.
     pub buttons: [String; 4],
 }
@@ -854,6 +859,8 @@ fn parse_card(d: &Doc, card: i32) -> Result<CardView, AnkiError> {
         a: d.str(card, "a").ok_or_else(bad_unreadable)?,
         sounds_q: d.strings(card, "sounds_q").unwrap_or_default(),
         sounds_a: d.strings(card, "sounds_a").unwrap_or_default(),
+        autoplay: d.bool(card, "autoplay").unwrap_or(true),
+        replay_q: d.bool(card, "replay_q").unwrap_or(true),
         buttons,
     })
 }
