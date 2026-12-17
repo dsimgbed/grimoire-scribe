@@ -107,6 +107,23 @@ fn too_long_is_too_big() {
     assert_eq!(decode_bytes(&mono, 0).unwrap_err(), AudioFail::TooBig);
 }
 
+#[test]
+fn the_reservation_follows_the_header_and_cannot_overflow() {
+    // A file at the cap claims about 26 million frames: the reservation is those frames resampled, both channels,
+    // plus the tail (and decode_bytes only asks for it with try_reserve_exact: a refusal is not an abort).
+    assert_eq!(reserve_samples(44_100, 44_100), (44_100 + 2048) * 2);
+    assert_eq!(reserve_samples(22_050, 22_050), (44_100 + 2048) * 2);
+    assert_eq!(reserve_samples(600 * 44_100, 44_100), (600 * 44_100 + 2048) * 2);
+    assert_eq!(reserve_samples(600 * 8_000, 8_000), (600 * 44_100 + 2048) * 2);
+    // A nonsense header saturates instead of overflowing, and a zero rate is not a division by zero.
+    assert!(reserve_samples(u64::MAX, 8_000) >= (u64::MAX / 8_000) as usize);
+    assert_eq!(reserve_samples(u64::MAX, 1), usize::MAX);
+    let _ = reserve_samples(1, 0);
+    // The reservation the allocator cannot give is a refusal the decoder survives (the Vec just grows).
+    let mut v: Vec<i16> = Vec::new();
+    assert!(v.try_reserve_exact(reserve_samples(u64::MAX, 1)).is_err());
+}
+
 // ---- the engine: one continuous stream, driven by a fake clock and a fake sink ----
 
 use std::io;

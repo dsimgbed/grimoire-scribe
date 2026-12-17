@@ -150,6 +150,13 @@ pub fn decode_file(path: &Path) -> Result<Pcm, AudioFail> {
     decode_bytes(&data, MAX_SECONDS)
 }
 
+/// The i16 samples (both channels) to reserve for a file that says it holds `total` frames at `hz`, once resampled
+/// to RATE, with a little over for the resampler's tail. Saturating, so a nonsense header cannot overflow.
+pub fn reserve_samples(total: u64, hz: u32) -> usize {
+    let frames = (total.saturating_mul(u64::from(RATE)) / u64::from(hz.max(1))).saturating_add(2048);
+    usize::try_from(frames).unwrap_or(usize::MAX).saturating_mul(CHANNELS)
+}
+
 /// `decode_file`'s decoding, for the bytes of a whole mp3, with the time cap given (`decode_file` gives
 /// MAX_SECONDS; it is a parameter so that the cap can be tried on a short clip).
 pub fn decode_bytes(data: &[u8], max_seconds: u32) -> Result<Pcm, AudioFail> {
@@ -173,8 +180,9 @@ pub fn decode_bytes(data: &[u8], max_seconds: u32) -> Result<Pcm, AudioFail> {
     if let Some(total) = reader.total_samples() {
         // The length is known (and under the cap): one allocation of about the right size, not a Vec that
         // doubles its way there and briefly holds twice as much.
-        let frames = total.saturating_mul(u64::from(RATE)) / u64::from(hz) + 2048;
-        out.reserve_exact((frames as usize).saturating_mul(CHANNELS));
+        // (the length is the file's own claim, a VBR header a damaged or crafted file can lie in: when that much
+        // is not to be had it is not an abort, the Vec then grows as the frames really come)
+        let _ = out.try_reserve_exact(reserve_samples(total, hz));
     }
     let mut frames_in: u64 = 0;
     let mut buf = vec![0i16; 4096 * channels];
