@@ -2635,7 +2635,10 @@ mod tests {
     }
 
     fn source_app_in(orient: i32) -> (App, NotebookInfo, NotebookInfo) {
-        let (mut w, mut h) = (0, 0);
+        // (the simulated panel's size, turned; the sim build also sets its presented buffer up)
+        #[allow(unused_mut)]
+        let (mut w, mut h) = if orient % 2 == 1 { (2480, 1860) } else { (1860, 2480) };
+        #[cfg(feature = "sim")]
         crate::sim_sdl::display_set_orientation(orient, &mut w, &mut h);
         ui_init(300.0);
         assert_eq!(font_init(), 0);
