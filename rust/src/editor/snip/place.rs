@@ -210,6 +210,7 @@ pub(in crate::editor) fn place_down(a: &mut App, ev: &InEvent) -> bool {
     s.owner = Owner::Snip;
     s.snip.place_grab = Some((ev.x, ev.y, s.snip.place_rect));
     s.snip.place_moved = false;
+    s.snip.fast_dirty = RECT_EMPTY;
     press_begin(&mut s.snip.place_press, ev.x, ev.y, ev.t_ms);
     true
 }
@@ -247,6 +248,8 @@ pub(in crate::editor) fn place_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         if !rect_is_empty(d) {
             compose(a, d);
             app_invalidate(a, d, RefreshMode::Fast);
+            let s = ed(a);
+            s.snip.fast_dirty = rect_union(s.snip.fast_dirty, d);
         }
         return;
     }
@@ -262,8 +265,10 @@ pub(in crate::editor) fn place_pointer(a: &mut App, ph: i32, ev: &InEvent) {
     }
     let old_bar = ed_ref(a).snip.bar;
     let d = place_set(a, r);
-    // the box the pixels were left out of (place_set's dirty is only the last step's)
+    // the box the pixels were left out of, and all the move refreshed fast (place_set's dirty is only the last
+    // step's: where the snip set out from would stay dithered)
     let d = rect_union(d, box_dirty(a, ed_ref(a).snip.box_, RECT_EMPTY));
+    let d = rect_union(d, take_fast_dirty(a));
     layout_bar(a);
     let dirty = rect_union(rect_union(d, old_bar), ed_ref(a).snip.bar);
     compose(a, dirty);

@@ -92,6 +92,9 @@ pub(crate) struct SnipState {
     place_moved: bool,
     /// Placing: the press of a contact moving the snip (it moves only once past the tap slop).
     place_press: Press,
+    /// Screen px a contact under way (a Snip drag, a snip being moved) has refreshed fast: its lift refreshes them
+    /// again (a fast refresh leaves the page's grays dithered black and white, the rules too).
+    fast_dirty: Rect,
     /// Placing: the snip's file name (for the log and the placed list's record).
     place_file: String,
     /// Placing a picked-up snip (phase A): the paper it was first placed onto, which Place puts it onto again.
@@ -141,6 +144,11 @@ fn box_dirty(a: &App, was: Rect, now: Rect) -> Rect {
     let r0 = if rect_is_empty(was) { RECT_EMPTY } else { rect_inflate(was, pad) };
     let r1 = if rect_is_empty(now) { RECT_EMPTY } else { rect_inflate(now, pad) };
     rect_union(r0, r1)
+}
+
+/// The screen px the contact under way refreshed fast (`fast_dirty`), to be refreshed again: taken, so empty after.
+fn take_fast_dirty(a: &mut App) -> Rect {
+    std::mem::replace(&mut ed(a).snip.fast_dirty, RECT_EMPTY)
 }
 
 /// Dirty screen rect covering the current box outline and bar.
@@ -464,6 +472,7 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         s.snip.drag0 = (ev.x, ev.y);
         // (only a tap picks a placed snip up: a thin drag is not one, however small its box)
         press_begin(&mut s.snip.press, ev.x, ev.y, ev.t_ms);
+        s.snip.fast_dirty = old_box;
         s.snip.box_ = next;
         s.snip.bar = RECT_EMPTY;
         hits_clear(&mut s.snip.hits);
@@ -554,13 +563,17 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
         if !rect_is_empty(dirty) {
             compose(a, dirty);
             app_invalidate(a, dirty, RefreshMode::Fast);
+            let s = ed(a);
+            s.snip.fast_dirty = rect_union(s.snip.fast_dirty, dirty);
         }
         return;
     }
     ed(a).owner = Owner::None;
+    // (all the drag refreshed fast is refreshed again: a box dragged out and back leaves no dithered strip)
+    let swept = take_fast_dirty(a);
     let min = mm_to_px(SNIP_MIN_MM, a.dpi);
     if touch_cancelled(ev) || (now_box.w as f32) < min || (now_box.h as f32) < min {
-        let dirty = box_dirty(a, was, now_box);
+        let dirty = rect_union(box_dirty(a, was, now_box), swept);
         let s = ed(a);
         s.snip.mode = SnipMode::Armed;
         s.snip.box_ = RECT_EMPTY;
@@ -582,7 +595,7 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
     ed(a).snip.mode = SnipMode::Boxed;
     ed(a).snip.box_ = now_box;
     layout_bar(a);
-    let dirty = rect_union(box_dirty(a, was, now_box), ed_ref(a).snip.bar);
+    let dirty = rect_union(rect_union(box_dirty(a, was, now_box), swept), ed_ref(a).snip.bar);
     compose(a, dirty);
     app_invalidate(a, dirty, RefreshMode::Ui);
 }
@@ -1735,6 +1748,27 @@ mod tests {
         assert_eq!(s.snip.mode, SnipMode::Armed);
         assert!(rect_is_empty(s.snip.bar));
         assert!(s.snip.hits.h.is_empty());
+    }
+
+    /// Whether the refresh waiting (since `a.dirty` was cleared) is a Ui one covering `r`.
+    fn ui_refresh_covers(a: &App, r: Rect) -> bool {
+        let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
+        a.dirty_mode == RefreshMode::Ui && rect_union(a.dirty, r) == a.dirty
+    }
+
+    #[test]
+    fn a_drag_out_and_back_refreshes_all_it_swept() {
+        let mut a = test_app();
+        snip_mode_enter(&mut a);
+        assert!(snip_down(&mut a, &down(200.0, 200.0), true));
+        snip_pointer(&mut a, 1, &mov(1200.0, 1600.0));
+        let far = box_dirty(&a, ed_ref(&a).snip.box_, RECT_EMPTY);
+        snip_pointer(&mut a, 1, &mov(500.0, 500.0));
+        a.dirty = RECT_EMPTY;
+        snip_pointer(&mut a, 2, &up(500.0, 500.0));
+        assert_eq!(ed_ref(&a).snip.mode, SnipMode::Boxed);
+        assert!(ui_refresh_covers(&a, far), "the far box was refreshed only fast: {:?} {:?}", a.dirty, far);
+        assert!(rect_is_empty(ed_ref(&a).snip.fast_dirty));
     }
 
     #[test]
@@ -3126,6 +3160,27 @@ mod tests {
             let (pgw, pgh) = (ed_ref(&a).pgw, ed_ref(&a).pgh);
             let r = ed_ref(&a).snip.place_rect;
             assert!(r.w <= pgw && r.h <= pgh && r.x >= 0 && r.y >= 0 && r.x + r.w <= pgw && r.y + r.h <= pgh, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn a_long_move_refreshes_where_the_snip_set_out_from() {
+        with_temp_root("place-sweep", |_| {
+            let (mut a, nb_a, _) = source_app();
+            // (wider than its bar, as a snip of a drawing is: the bar under it then covers less than it did)
+            let file = write_box_snip(&nb_a, 1000, 200, 1.0);
+            snip_place_begin(&mut a, &file, None);
+            let start = box_dirty(&a, ed_ref(&a).snip.box_, RECT_EMPTY);
+            let r0 = ed_ref(&a).snip.place_rect;
+            let (gx, gy) = ((r0.x + 10) as f32, (r0.y + 10) as f32);
+            assert!(snip_down(&mut a, &down(gx, gy), false));
+            snip_pointer(&mut a, 1, &mov(gx + 200.0, gy - 400.0));
+            snip_pointer(&mut a, 1, &mov(gx + 400.0, gy - 800.0));
+            a.dirty = RECT_EMPTY;
+            snip_pointer(&mut a, 2, &up(gx + 400.0, gy - 800.0));
+            assert_ne!(ed_ref(&a).snip.place_rect, r0);
+            assert!(ui_refresh_covers(&a, start), "the start was refreshed only fast: {:?} {:?}", a.dirty, start);
+            assert!(rect_is_empty(ed_ref(&a).snip.fast_dirty));
         });
     }
 
