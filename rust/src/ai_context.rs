@@ -181,11 +181,12 @@ impl Book {
         let _ = nav_load_names(nb.id.as_str(), &mut nav);
         let n = nb.npages();
         let docs = document_pages(nb);
+        let fb = crate::coach_feedback::feedback_page_ids(nb, &crate::coach_feedback::feedback_store_dir()); // fork: Coach (coach feedback pages are not the reader's)
         let mut b = Book { ids: nb.page_ids.clone(), doc: Vec::new(), answer: Vec::new(), names: Vec::new() };
         for i in 0..n {
             let pid = nb.page_ids[i as usize];
             b.doc.push(docs.contains(&pid));
-            b.answer.push(a.answer_pages.contains_key(&pid) || a.digest_pages.contains_key(&pid)); // fork: Digest (the digest's own pages are not the reader's)
+            b.answer.push(a.answer_pages.contains_key(&pid) || a.digest_pages.contains_key(&pid) || fb.contains(&pid)); // fork: Digest (the digest's own pages are not the reader's) // fork: Coach
             let name = nav_name(&nav, pid);
             if !name.is_empty() {
                 b.names.push((i, name.to_string()));
@@ -260,7 +261,11 @@ pub fn empty_page_file_len() -> u64 {
 fn new_mark_candidates(nb: &NotebookInfo, a: &NotebookAnswers) -> HashSet<u32> {
     let empty = empty_page_file_len();
     let mut out = HashSet::new();
+    let fb = crate::coach_feedback::feedback_page_ids(nb, &crate::coach_feedback::feedback_store_dir()); // fork: Coach
     for &pid in &nb.page_ids {
+        if fb.contains(&pid) {
+            continue; // fork: Coach (a coach feedback page with a note on it is not a new mark to explain)
+        }
         if a.digest_pages.contains_key(&pid) {
             continue; // fork: Digest (a recap or an outline with a note on it is not a new mark to explain)
         }

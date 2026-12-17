@@ -305,10 +305,15 @@ pub fn anki_decks_open(d: &mut AnkiDecks) {
     anki_decks_close(d);
     // (an answer an earlier visit left uncollected is no answer to this one)
     // (its numbers still go to the cache: the sync that ended a review lands here)
+    // (a sync that wants a full sync starts this visit on the choice: nothing was synced)
+    let mut full = None;
     while let Some(done) = anki_bg_poll() {
-        orphan_done(done);
+        full = orphan_done(done).or(full);
     }
     *d = AnkiDecks { open: true, counts: anki_cache_counts(), ..AnkiDecks::default() };
+    if let Some((upload_ok, unsynced)) = full {
+        full_required(d, upload_ok, unsynced);
+    }
     d.queue.push_back(Step::Status);
     pump(d);
 }
@@ -372,11 +377,15 @@ fn pump(d: &mut AnkiDecks) -> bool {
         if let Some(done) = anki_bg_poll() {
             // (the sync that ended a review finishing while the modal is open: the line shows its numbers now)
             let synced = matches!(done, AnkiBgDone::Sync(_) | AnkiBgDone::Full(_));
-            orphan_done(done);
+            let full = orphan_done(done);
             if synced {
                 d.counts = anki_cache_counts();
                 d.last_sync = d.last_sync.max(anki_cache_read().1);
                 changed = true;
+            }
+            // (it wants a full sync: the choice screen at once, as for the modal's own sync)
+            if let Some((upload_ok, unsynced)) = full {
+                full_required(d, upload_ok, unsynced);
             }
         }
         if let Some(&step) = d.queue.front() {
@@ -400,8 +409,10 @@ fn pump(d: &mut AnkiDecks) -> bool {
 
 /// What a finished job that no screen is waiting for still tells the cache (the launcher's due count, the last
 /// sync's time and numbers). UI thread only (the store root is per thread); the sync that ends a review
-/// session (editor/anki.rs) is collected here by the next visit's open or pump.
-fn orphan_done(done: AnkiBgDone) {
+/// session (editor/anki.rs) is collected here by the next visit's open or pump. A sync that wants a full sync
+/// synced nothing: the cached numbers are dropped (they would describe an older sync), no sync time is written,
+/// and the answer is returned (upload allowed, reviews not on AnkiWeb) for the screen to offer the choice.
+fn orphan_done(done: AnkiBgDone) -> Option<(bool, u32)> {
     match done {
         AnkiBgDone::Status(Ok(st)) => anki_cache_update(Some(st.due), Some(st.last_sync)),
         AnkiBgDone::Decks(Ok((_, due))) => anki_cache_update(Some(due), None),
@@ -410,12 +421,26 @@ fn orphan_done(done: AnkiBgDone) {
             anki_cache_set_counts(counts.as_ref().map(SyncSummary::from_counts));
         }
         AnkiBgDone::Sync(Err(_)) => anki_cache_set_counts(None),
+        AnkiBgDone::Sync(Ok(SyncResult::FullRequired { upload_ok, unsynced, .. })) => {
+            anki_cache_set_counts(None);
+            return Some((upload_ok, unsynced));
+        }
         AnkiBgDone::Full(Ok(_)) => {
             anki_cache_update(None, Some(now()));
             anki_cache_set_counts(None);
         }
         _ => {}
     }
+    None
+}
+
+/// AnkiWeb wants a full sync (the modal's own sync or the one that ended a review): the choice screen, and no
+/// numbers of an older sync on the line.
+fn full_required(d: &mut AnkiDecks, upload_ok: bool, unsynced: u32) {
+    d.syncing = false;
+    d.upload_ok = upload_ok;
+    d.unsynced = unsynced;
+    d.screen = AdScreen::FullSync;
 }
 
 fn now() -> i64 {
@@ -433,7 +458,10 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
         (Step::Status, AnkiBgDone::Status(Ok(st))) => {
             anki_cache_update(Some(st.due), Some(st.last_sync));
             d.last_sync = st.last_sync;
-            d.unsynced = st.unsynced;
+            if d.screen != AdScreen::FullSync {
+                // (on the choice screen the sync's own count of reviews AnkiWeb lacks stays)
+                d.unsynced = st.unsynced;
+            }
             if !st.logged_in {
                 d.screen = AdScreen::SignIn;
             } else if !st.has_collection {
@@ -469,10 +497,7 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
             d.queue.push_back(Step::Decks);
         }
         (Step::Sync, AnkiBgDone::Sync(Ok(SyncResult::FullRequired { upload_ok, unsynced, .. }))) => {
-            d.syncing = false;
-            d.upload_ok = upload_ok;
-            d.unsynced = unsynced;
-            d.screen = AdScreen::FullSync;
+            full_required(d, upload_ok, unsynced);
         }
         (Step::Sync, AnkiBgDone::Sync(Err(e))) => {
             d.syncing = false;

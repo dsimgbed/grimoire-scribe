@@ -7,7 +7,7 @@
 use crate::prelude::*;
 use crate::send_config::{send_expand_path, send_load_destinations, PathVars};
 use crate::send_github::{gh_scrub, gh_upload, send_read_token, GhContent, GhUpload, SendError};
-use crate::send_record::{send_info_json, send_local_date, send_state_lookup, send_state_remember, send_utc_iso, SendInfo};
+use crate::send_record::{page_kind, send_info_json, send_local_date, send_state_lookup, send_state_remember, send_utc_iso, SendInfo};
 use std::path::{Path, PathBuf};
 
 pub struct SendEnv {
@@ -193,11 +193,16 @@ fn run_steps(env: &SendEnv, nb_id: &str, now: i64, res: &mut SendResult, token: 
         return Err(SendError::Export);
     }
 
+    // fork: Coach. Which page is which, so the coach's remarks can be placed back on the right pages.
+    let fb_dir = crate::coach_feedback::feedback_dir(&env.send_dir);
+    let page_kinds: Vec<String> = (0..nb.page_ids.len()).map(|i| page_kind(&nb, i, &fb_dir).to_string()).collect();
     let info = SendInfo {
         notebook_id: nb_id.to_string(),
         notebook: name.clone(),
         folder,
         page_count: res.pages,
+        page_ids: nb.page_ids.clone(),
+        page_kinds,
         sent_at: send_utc_iso(now),
         destination: d.key.clone(),
         ocr,

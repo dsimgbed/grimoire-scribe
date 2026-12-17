@@ -368,8 +368,9 @@ pub(super) fn ask_apply_open(a: &mut App) -> Result<u32, String> {
 /// What `ask_apply_open` and the digest's Use these chapters share: the open page and its links are written
 /// first, `change` alters the notebook behind the editor's back (pages added or deleted, names written), and then
 /// the editor's page list, names and history are read from disk again, the open page kept by its id. `change`
-/// says how many pages (or names) it added and the error that stopped it, if one did.
-fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job::AiEnv) -> (u32, Option<String>)) -> Result<u32, String> {
+/// says how many pages (or names) it added and the error that stopped it, if one did. `pub(super)`: the coach
+/// feedback (editor/feedback.rs) applies through it too. // fork: Coach
+pub(super) fn apply_open(a: &mut App, change: impl FnOnce(&mut NotebookInfo, &crate::ai_job::AiEnv) -> (u32, Option<String>)) -> Result<u32, String> {
     if !ed_ref(a).open {
         return Ok(0);
     }

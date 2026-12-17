@@ -103,6 +103,9 @@ pub const SHORTCUT_GRAY_INK: i32 = 123;
 pub const SHORTCUT_NEW_NOTE: i32 = 124;
 /// Go forward in the reading history (fork). 200, clear of upstream's ids (2.4 took 110 to 124).
 pub const SHORTCUT_GO_FORWARD: i32 = 200;
+/// (fork: Snip) 201 and 202, after Go forward's 200, clear of upstream's ids.
+pub const SHORTCUT_SNIP: i32 = 201; // fork: Snip
+pub const SHORTCUT_SNIPS: i32 = 202; // fork: Snip
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -253,7 +256,7 @@ static K_EDITING: [LearnRow; 12] = [
 
 // The selection's bar from a key, a button or a gesture (2.4): its second row's buttons, each acting with a
 // selection up.
-static K_SELECTION: [LearnRow; 5] = [
+static K_SELECTION: [LearnRow; 6] = [ // fork: Snip
     lr(
         // TRANSLATORS: (Buttons and Gestures sheets, a row as Previous / next tool, about 1100 px at 44 px in bold
         // with the buttons' names) the buttons or gestures that turn the selection a quarter turn counterclockwise
@@ -266,6 +269,7 @@ static K_SELECTION: [LearnRow; 5] = [
     lr(None, [SHORTCUT_FLIP_V, 0], IconKind::Copy),
     lr(None, [SHORTCUT_APPLY_PEN, 0], IconKind::Pencil),
     lr(None, [SHORTCUT_SAVE_STICKER, 0], IconKind::Image),
+    lr(None, [SHORTCUT_SNIP, 0], IconKind::Image), // fork: Snip
 ];
 
 // The pens' newer controls (2.4): the Highlighter's Shader tip, the Spray's patterns, saved pens, Gray ink.
@@ -398,7 +402,7 @@ static K_INDEX: [LearnRow; 8] = [
     lr(None, [SHORTCUT_LINK_AREAS, 0], IconKind::Eye),
 ];
 
-static K_MENUS: [LearnRow; 11] = [
+static K_MENUS: [LearnRow; 12] = [ // fork: Snip
     lr(None, [SHORTCUT_TOOL_PICKER, 0], IconKind::Grid),
     lr(None, [SHORTCUT_PAPER, 0], IconKind::Paper),
     lr(None, [SHORTCUT_DISPLAY, 0], IconKind::Brightness),
@@ -410,6 +414,7 @@ static K_MENUS: [LearnRow; 11] = [
     lr(None, [SHORTCUT_STATUS_CORNER, 0], IconKind::Clock),
     lr(None, [SHORTCUT_PIXEL, 0], IconKind::Grid),
     lr(None, [SHORTCUT_STICKERS, 0], IconKind::Image),
+    lr(None, [SHORTCUT_SNIPS, 0], IconKind::Image), // fork: Snip
 ];
 
 static K_SCREEN: [LearnRow; 10] = [
@@ -532,7 +537,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 99] = [
+pub static K_ACTIONS: [(&str, i32); 101] = [ // fork: Snip
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -629,6 +634,8 @@ pub static K_ACTIONS: [(&str, i32); 99] = [
     ("spray-pattern", SHORTCUT_SPRAY_PATTERN),
     ("gray-ink", SHORTCUT_GRAY_INK),
     ("new-note", SHORTCUT_NEW_NOTE),
+    ("snip", SHORTCUT_SNIP), // fork: Snip
+    ("snips", SHORTCUT_SNIPS), // fork: Snip
 ];
 
 /// The tools offered, by their action names: TOOL_PICKER's and the Shader's, the Highlighter's tip (2.4, #400:
@@ -648,7 +655,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER + 1] = [
     ("tool:shader", SHORTCUT_TOOL_BASE + 12),
 ];
 
-static ACTIONS: [ActionInfo; 110] = [
+static ACTIONS: [ActionInfo; 112] = [ // fork: Snip
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -1430,6 +1437,12 @@ static ACTIONS: [ActionInfo; 110] = [
         GROUP_MENUS, 0, ActionKind::Menu, SRC_ALL,
     ),
     ai(
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
+        // on a page: opens the Snips sheet, the saved snips; pressed again it closes it.
+        SHORTCUT_SNIPS, "snips", nc_("panel", "Snips"), Some("panel"), IconKind::Image,
+        GROUP_MENUS, 0, ActionKind::Menu, SRC_ALL,
+    ), // fork: Snip
+    ai(
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
         // word) with ink selected: the keyboard that names a sticker made of it, as the bar's Save sticker opens it.
         SHORTCUT_SAVE_STICKER, "save-sticker", nc_("select", "Save sticker"), Some("select"), IconKind::Image,
@@ -1465,6 +1478,12 @@ static ACTIONS: [ActionInfo; 110] = [
         SHORTCUT_APPLY_PEN, "apply-pen", nc_("select", "Apply pen"), Some("select"), IconKind::Pencil,
         GROUP_SELECTION, 0, ActionKind::OneShot, SRC_ALL,
     ),
+    ai(
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, Selection list, about 1100 px at 44 px in bold)
+        // on a page: starts Snip mode, a box dragged over the page saved as a picture.
+        SHORTCUT_SNIP, "snip", n_("Snip"), None, IconKind::Image,
+        GROUP_SELECTION, 0, ActionKind::OneShot, SRC_ALL,
+    ), // fork: Snip
     ai(
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
         // on a page: the tool picker with the keyboard that names the pen in use, to save it.
@@ -1634,6 +1653,8 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_FILES, PL_LIBRARY),
     (SHORTCUT_HOME, PL_LIBRARY),
     (SHORTCUT_NEW_NOTE, PL_LIBRARY),
+    (SHORTCUT_SNIP, PL_PAGE), // fork: Snip
+    (SHORTCUT_SNIPS, PL_PAGE), // fork: Snip
 ];
 
 /// The places an action acts in (PL_* bits): K_PLACES's, else a notebook page alone.
@@ -1778,6 +1799,8 @@ mod tests {
         for id in SHORTCUT_STICKERS..SHORTCUT_NEW_NOTE {
             assert_eq!(action_places(id), PL_PAGE, "{}", action_label(id));
         }
+        assert_eq!(action_places(SHORTCUT_SNIP), PL_PAGE); // fork: Snip
+        assert_eq!(action_places(SHORTCUT_SNIPS), PL_PAGE); // fork: Snip
     }
 
     /// The actions offered: all of them on the Kindle (every service, a front light); the light's (Light and Warmth)

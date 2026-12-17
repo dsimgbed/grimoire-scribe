@@ -5,6 +5,7 @@
 //! `<fetch>done/` in one commit. The import scan does the rest (its source.ini dedupe skips duplicates).
 //! Networking is net_curl's runner: the token reaches curl only through its `-K` file, never argv or a log.
 
+use crate::coach_feedback::{feedback_dir, feedback_ingest, is_feedback_blob, Ingested, FEEDBACK_MAX_BYTES};
 use crate::net_curl::{curl_run, CurlCall, NetError};
 use crate::prelude::*;
 use crate::send_config::{send_load_destinations, send_read_destinations, Destination};
@@ -77,6 +78,12 @@ pub struct FetchResult {
     pub truncated: bool,
     /// the last destination's `owner/name` (the Forbidden toast names it)
     pub repo: String,
+    /// fork: Coach — feedback files queued by this run: (the notebook's name, how many remarks)
+    pub feedback: Vec<(String, u32)>,
+    /// fork: Coach — feedback files for a notebook that is not on this Kindle (fetched and moved all the same)
+    pub feedback_missing: usize,
+    /// fork: Coach — feedback files that could not be used (not valid, or empty): fetched and moved all the same
+    pub feedback_bad: usize,
 }
 
 // ---- pure parts ----
@@ -149,21 +156,27 @@ pub fn fetch_done_path(prefix: &str, path: &str) -> String {
     format!("{prefix}done/{}", path.strip_prefix(prefix).unwrap_or(path))
 }
 
-/// The PDFs to fetch under `prefix` (not under its done/, at most 50 MB, blobs not in `fetched`), and the
-/// ones fetched before that still sit there (their move to done/ is due again).
-pub fn fetch_pick(blobs: &[TreeBlob], prefix: &str, fetched: &[String]) -> (Vec<FetchPick>, Vec<TreeBlob>) {
-    let (mut picks, mut left) = (Vec::new(), Vec::new());
+/// The PDFs to fetch under `prefix` (not under its done/, at most 50 MB, blobs not in `fetched`), the
+/// ones fetched before that still sit there (their move to done/ is due again; feedback files among them),
+/// and the coach feedback files to fetch (`feedback/<name>.feedback.json`, blobs not in `fetched`). // fork: Coach
+pub fn fetch_pick(blobs: &[TreeBlob], prefix: &str, fetched: &[String]) -> (Vec<FetchPick>, Vec<TreeBlob>, Vec<TreeBlob>) {
+    let (mut picks, mut left, mut feedback) = (Vec::new(), Vec::new(), Vec::new());
     for b in blobs {
         let Some(rel) = b.path.strip_prefix(prefix) else { continue };
         let first = rel.split('/').next().unwrap_or("");
         if rel.contains('/') && first.eq_ignore_ascii_case("done") {
             continue;
         }
-        if !is_pdf(rel.rsplit('/').next().unwrap_or("")) {
+        let is_feedback = is_feedback_blob(rel); // fork: Coach
+        if !is_feedback && !is_pdf(rel.rsplit('/').next().unwrap_or("")) {
             continue;
         }
         if fetched.contains(&b.sha) {
             left.push(b.clone());
+            continue;
+        }
+        if is_feedback {
+            feedback.push(b.clone());
             continue;
         }
         if b.size > SEND_MAX_PDF_BYTES {
@@ -173,7 +186,7 @@ pub fn fetch_pick(blobs: &[TreeBlob], prefix: &str, fetched: &[String]) -> (Vec<
         let (folder, name) = fetch_map(rel);
         picks.push(FetchPick { blob: b.clone(), folder, name });
     }
-    (picks, left)
+    (picks, left, feedback)
 }
 
 /// The `POST git/trees` body that moves `moves` (paths under `prefix`) to `<prefix>done/`.
@@ -504,7 +517,18 @@ impl Net<'_> {
         }
         // (a dot name: the import scan never lists it, so a half-written file is never taken)
         let tmp = dir.join(format!("{TMP_PREFIX}{}{TMP_SUFFIX}", p.blob.sha));
-        let url = format!("{GH_API}/repos/{repo}/git/blobs/{}", p.blob.sha);
+        self.get_blob(repo, &p.blob, &tmp)?;
+        let fin = unique_name(dir, &p.name);
+        if std::fs::rename(&tmp, &fin).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SendError::Other("cannot save the PDF".into()));
+        }
+        Ok(fin)
+    }
+
+    /// Downloads `blob` to the file `tmp` and checks it is as long as the listing said; a failure leaves no `tmp`.
+    fn get_blob(&mut self, repo: &str, blob: &TreeBlob, tmp: &Path) -> Result<(), SendError> {
+        let url = format!("{GH_API}/repos/{repo}/git/blobs/{}", blob.sha);
         let call = CurlCall {
             curl: self.curl,
             url: &url,
@@ -512,29 +536,36 @@ impl Net<'_> {
             secret_header: Some(("Authorization", &self.auth)),
             headers: vec!["Accept: application/vnd.github.raw".into(), "X-GitHub-Api-Version: 2022-11-28".into()],
             body_file: None,
-            out_file: &tmp,
+            out_file: tmp,
             header_out_file: None,
             work_dir: self.work,
-            timeout_s: (120 + p.blob.size / 50_000).min(1800) as u32,
-            max_filesize: Some(p.blob.size.saturating_add(FETCH_SIZE_SLACK)),
+            timeout_s: (120 + blob.size / 50_000).min(1800) as u32,
+            max_filesize: Some(blob.size.saturating_add(FETCH_SIZE_SLACK)),
         };
         let r = curl_run(&call);
-        qlog!("fetch: GET blob %s -> %s", p.blob.sha.as_str(), if r.is_ok() { "ok" } else { "failed" });
+        qlog!("fetch: GET blob %s -> %s", blob.sha.as_str(), if r.is_ok() { "ok" } else { "failed" });
         if let Err(e) = r {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             return Err(self.map(e, false));
         }
-        let got = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        if got != p.blob.size {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SendError::Other(format!("download of {} incomplete", p.name)));
+        let got = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+        if got != blob.size {
+            let _ = std::fs::remove_file(tmp);
+            return Err(SendError::Other(format!("download of {} incomplete", blob.path.rsplit('/').next().unwrap_or(""))));
         }
-        let fin = unique_name(dir, &p.name);
-        if std::fs::rename(&tmp, &fin).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SendError::Other("cannot save the PDF".into()));
+        Ok(())
+    }
+
+    /// fork: Coach — the content of the (small) blob `blob`, through a temp file in the work folder.
+    fn download_small(&mut self, repo: &str, blob: &TreeBlob) -> Result<Vec<u8>, SendError> {
+        if !sha_ok(&blob.sha) {
+            return Err(SendError::Other("bad blob sha".into()));
         }
-        Ok(fin)
+        let tmp = self.work.join(format!("{TMP_PREFIX}{}{TMP_SUFFIX}", blob.sha));
+        self.get_blob(repo, blob, &tmp)?;
+        let bytes = read_file_max(&tmp.to_string_lossy(), FEEDBACK_MAX_BYTES as usize + 1);
+        let _ = std::fs::remove_file(&tmp);
+        bytes.ok_or_else(|| SendError::Other("cannot read the download".into()))
     }
 
     /// One commit moving `moves` to done/, retried on a ref that moved meanwhile: the folder is listed again
@@ -587,6 +618,73 @@ fn unique_name(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem} {}{ext}", wall_time()))
 }
 
+/// What a run has fetched so far toward its cap: PDFs and coach feedback files alike. // fork: Coach
+fn fetch_used(res: &FetchResult) -> usize {
+    res.fetched + res.feedback.len() + res.feedback_missing + res.feedback_bad
+}
+
+/// fork: Coach — fetches the feedback files `blobs` (at most up to `cap`, counting the PDFs too) and queues them
+/// (`coach_feedback::feedback_ingest`). Every file that was downloaded is remembered in fetched.tsv and moved to
+/// done/, whether it was queued, is for a notebook that is not here, or was refused; one that could not be
+/// downloaded, or not queued here (a full disk), is neither (it is tried again next time). Returns whether the network is gone.
+#[allow(clippy::too_many_arguments)]
+fn fetch_feedback(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult, cap: usize, blobs: &[TreeBlob], moves: &mut Vec<TreeBlob>, err: &mut Option<SendError>) -> bool {
+    let dir = feedback_dir(&env.send_dir);
+    for b in blobs {
+        // (the same blob at a second path, fetched a moment ago: only its move)
+        if fetched.contains(&b.sha) {
+            moves.push(b.clone());
+            continue;
+        }
+        if fetch_used(res) >= cap {
+            qlog!("fetch: %d fetched, the rest waits for the next check", fetch_used(res) as i32);
+            break;
+        }
+        let name = b.path.rsplit('/').next().unwrap_or("");
+        let outcome = if b.size > FEEDBACK_MAX_BYTES {
+            Ingested::Bad(format!("feedback file is over {FEEDBACK_MAX_BYTES} bytes"))
+        } else {
+            match net.download_small(&d.repo, b) {
+                Ok(bytes) => feedback_ingest(&dir, &bytes, name, &b.sha),
+                Err(e) => {
+                    qlog!("fetch: %s not fetched", b.path.as_str());
+                    let offline = e == SendError::Offline;
+                    err.get_or_insert(e);
+                    if offline {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+        };
+        match outcome {
+            Ingested::Queued { notebook, remarks } => {
+                qlog!("fetch: %s -> queued, %d remark(s)", b.path.as_str(), remarks as i32);
+                res.feedback.push((notebook, remarks));
+            }
+            Ingested::Missing => {
+                qlog!("fetch: %s is for a notebook that is not on this Kindle", b.path.as_str());
+                res.feedback_missing += 1;
+            }
+            Ingested::Bad(why) => {
+                qlog!("fetch: %s refused: %s", b.path.as_str(), why.as_str());
+                res.feedback_bad += 1;
+            }
+            Ingested::Retry(why) => {
+                // (neither remembered nor moved: the next check downloads it again)
+                qlog!("fetch: %s not queued, tried again next time: %s", b.path.as_str(), why.as_str());
+                continue;
+            }
+        }
+        if fetched_append(&env.send_dir, &d.repo, &b.path, &b.sha) != 0 {
+            qlog!("fetch: could not remember %s in fetched.tsv", b.path.as_str());
+        }
+        fetched.push(b.sha.clone());
+        moves.push(b.clone());
+    }
+    false
+}
+
 // One destination: list, download the new PDFs (at most `cap`), move them (and earlier leftovers) to done/.
 fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<String>, res: &mut FetchResult, cap: usize) -> Result<(), SendError> {
     if !branch_ok(&d.branch) {
@@ -598,23 +696,28 @@ fn fetch_dest(env: &FetchEnv, d: &Destination, net: &mut Net, fetched: &mut Vec<
         qlog!("fetch: %s's listing is truncated; some files may be missed", d.repo.as_str());
         res.truncated = true;
     }
-    let (picks, mut moves) = fetch_pick(&blobs, &d.fetch, fetched);
+    let (picks, left, feedback) = fetch_pick(&blobs, &d.fetch, fetched);
+    // (a feedback file fetched before is only moved again: it is no "already fetched PDF")
+    let (feedback_left, mut moves): (Vec<TreeBlob>, Vec<TreeBlob>) = left.into_iter().partition(|b| is_feedback_blob(b.path.strip_prefix(d.fetch.as_str()).unwrap_or(&b.path)));
     if !moves.is_empty() {
         res.already += moves.len();
         if res.already_name.is_empty() {
             res.already_name = fetch_map(moves[0].path.strip_prefix(d.fetch.as_str()).unwrap_or(&moves[0].path)).1;
         }
     }
+    moves.extend(feedback_left);
     let mut err = None;
     let mut got = 0;
-    for p in &picks {
+    // fork: Coach — the coach's feedback files first (they are small); offline ends the whole run
+    let offline = fetch_feedback(env, d, net, fetched, res, cap, &feedback, &mut moves, &mut err);
+    for p in picks.iter().filter(|_| !offline) {
         // (the same blob at a second path, fetched a moment ago: only its move)
         if fetched.contains(&p.blob.sha) {
             moves.push(p.blob.clone());
             continue;
         }
-        if res.fetched + got >= cap {
-            qlog!("fetch: %d fetched, the rest waits for the next check", (res.fetched + got) as i32);
+        if fetch_used(res) + got >= cap {
+            qlog!("fetch: %d fetched, the rest waits for the next check", (fetch_used(res) + got) as i32);
             break;
         }
         let dir = if p.folder.is_empty() { env.import_dir.clone() } else { env.import_dir.join(&p.folder) };
@@ -716,6 +819,25 @@ fn one_line(s: &str) -> String {
     s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
 
+/// The result file's lines for the coach feedback this run queued (fork: Coach): how many files, for each its
+/// notebook's name and remarks, and how many were for a notebook that is not here or could not be used.
+fn feedback_result_lines(res: &FetchResult) -> String {
+    let mut t = format!("feedback = {}\nfeedback_missing = {}\nfeedback_bad = {}\n", res.feedback.len(), res.feedback_missing, res.feedback_bad);
+    for (i, (name, remarks)) in res.feedback.iter().enumerate() {
+        t.push_str(&format!("feedback.{i}.name = {}\nfeedback.{i}.remarks = {remarks}\n", one_line(name)));
+    }
+    t
+}
+
+/// The files `feedback_result_lines` listed, read back (fork: Coach). At most `FEEDBACK_LIST_MAX` are read.
+fn feedback_from_result(get: &dyn Fn(&str) -> String) -> Vec<(String, u32)> {
+    let n: usize = get("feedback").parse().unwrap_or(0);
+    (0..n.min(FEEDBACK_LIST_MAX)).map(|i| (get(&format!("feedback.{i}.name")), get(&format!("feedback.{i}.remarks")).parse().unwrap_or(0))).collect()
+}
+
+/// A run lists at most this many feedback files in its result (a few, in practice; the cap bounds the file).
+const FEEDBACK_LIST_MAX: usize = 1000;
+
 /// Runs the fetch (in the child, or a test's process) and writes `jobs/fetch-<mode>.result`.
 pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     let mut res = FetchResult::default();
@@ -734,7 +856,7 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
     qlog!("fetch: %d fetched, %s", res.fetched as i32, status);
     if mode_ok(mode) {
         let text = format!(
-            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\nno_space_sha = {}\nalready = {}\nalready_name = {}\ntruncated = {}\ndetail = {}\n",
+            "status = {status}\nfetched = {}\nmoved = {}\nrepo = {}\nno_space = {}\nno_space_sha = {}\nalready = {}\nalready_name = {}\ntruncated = {}\ndetail = {}\n{}",
             res.fetched,
             if res.moved { "yes" } else { "no" },
             one_line(&res.repo),
@@ -743,7 +865,8 @@ pub fn fetch_run(env: &FetchEnv, mode: &str) -> FetchResult {
             res.already,
             one_line(&res.already_name),
             if res.truncated { "yes" } else { "no" },
-            detail
+            detail,
+            feedback_result_lines(&res) // fork: Coach
         );
         let p = result_file(env, mode);
         let ok = p.parent().is_some_and(|d| mkdir_p(&d.to_string_lossy()) == 0) && write_file_atomic(&p.to_string_lossy(), text.as_bytes()) == 0;
@@ -786,6 +909,9 @@ pub fn fetch_take_result(env: &FetchEnv, mode: &str) -> Option<FetchResult> {
         already: get("already").parse().unwrap_or(0),
         already_name: get("already_name"),
         truncated: get("truncated") == "yes",
+        feedback: feedback_from_result(&get), // fork: Coach
+        feedback_missing: get("feedback_missing").parse().unwrap_or(0),
+        feedback_bad: get("feedback_bad").parse().unwrap_or(0),
     })
 }
 
@@ -811,15 +937,44 @@ fn error_text(e: &SendError, repo: &str) -> String {
     msg
 }
 
-/// The toast for a finished fetch, if any. An automatic one speaks only when it brought something or a PDF did
-/// not fit; a manual one always, an error first (never hidden behind the space warning).
+/// The toast for the coach feedback a run queued (fork: Coach): the first notebook's name and the remarks of
+/// every file, or, when there is none of that, a file for a notebook that is not on this Kindle. None for neither.
+fn feedback_message(r: &FetchResult) -> Option<String> {
+    if let Some((name, _)) = r.feedback.first() {
+        let remarks: u32 = r.feedback.iter().map(|(_, n)| *n).sum();
+        // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a study coach's feedback came for a notebook; %s is the notebook's name and %d how many remarks it holds. It goes into the notebook when it is opened.
+        return Some(cformat!(ng_("Coach feedback for %s: %d remark", "Coach feedback for %s: %d remarks", remarks as i64), name.as_str(), remarks as i32));
+    }
+    // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): a study coach's feedback file came, but the notebook it is for is not on this Kindle (it was deleted or never sent from here).
+    (r.feedback_missing > 0).then(|| tr("Feedback for a notebook that isn't here").to_string())
+}
+
+/// The toast for a finished fetch, if any: the PDFs' (`fetch_pdf_message`), and the coach feedback's after
+/// "Fetched %d PDF; " when both came. Feedback only gives way to an error or a full storage.
 pub fn fetch_result_message(r: &FetchResult, manual: bool) -> Option<String> {
+    let pdf = fetch_pdf_message(r, manual);
+    let Some(fb) = feedback_message(r) else { return pdf };
+    if (r.error.is_some() && manual) || !r.no_space.is_empty() {
+        return pdf;
+    }
+    let n = r.fetched;
+    if n > 0 {
+        // (the same sentence the failure case uses: "Fetched 2 PDFs; <what else>")
+        return Some(cformat!(ng_("Fetched %d PDF; %s", "Fetched %d PDFs; %s", n as i64), n as i32, fb.as_str()));
+    }
+    // (nothing else came, so a manual run's "Nothing new" or "already fetched" would be wrong beside it)
+    Some(fb)
+}
+
+/// The toast for a finished fetch's PDFs, if any. An automatic one speaks only when it brought something or a PDF
+/// did not fit; a manual one always, an error first (never hidden behind the space warning).
+fn fetch_pdf_message(r: &FetchResult, manual: bool) -> Option<String> {
     let n = r.fetched;
     if manual {
         if let Some(e) = &r.error {
             let why = error_text(e, &r.repo);
             if n > 0 {
-                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, then the rest failed; %s is the failure sentence ("Fetch failed: ...").
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold, or two lines): %d PDFs came from GitHub, then the rest failed or coach feedback came; %s is either the failure sentence ("Fetch failed: ...") or the coach feedback sentence ("Coach feedback for ...").
                 return Some(cformat!(ng_("Fetched %d PDF; %s", "Fetched %d PDFs; %s", n as i64), n as i32, why.as_str()));
             }
             return Some(why);

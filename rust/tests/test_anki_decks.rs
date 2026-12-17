@@ -54,6 +54,8 @@ fn test_anki_decks() {
     run!(failed_sync_clears_counts);
     run!(background_sync_after_a_review_keeps_counts);
     run!(background_sync_finishing_while_open_updates_the_line);
+    run!(background_full_required_while_open_shows_the_choice);
+    run!(background_full_required_before_open_shows_the_choice);
     done();
 }
 
@@ -272,6 +274,80 @@ fn background_sync_finishing_while_open_updates_the_line() {
     check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
     // (the modal's own Status found the sync fresh: no second sync)
     check!(!anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+const FULL_REQUIRED: &str = r#"{"ok":true,"result":"full_required","upload_ok":true,"download_ok":true,"unsynced":3,"server_message":""}"#;
+
+/// Sets the four cached counts (what an earlier sync said), a fresh Status (so the modal does not sync itself) and
+/// a helper whose sync wants a full sync.
+fn full_required_setup(name: &str) -> (PathBuf, PathBuf) {
+    let (root, dir) = counts_setup(name);
+    for (k, v) in [("last_sent", "6"), ("last_received", "5"), ("last_media_up", "1"), ("last_media_down", "1")] {
+        anki_cache_set(k, v);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(dir.join("status.json"), old_status().replace("1765900000", &now.to_string())).unwrap();
+    std::fs::write(dir.join("sync.json"), FULL_REQUIRED).unwrap();
+    (root, dir)
+}
+
+/// Ticks the modal until its Decks job has run and the worker is idle (or 10 s), then a few more times.
+fn tick_until_decks_loaded(d: &mut AnkiDecks) {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_secs() < 10 {
+        anki_decks_tick(d);
+        if anki_decks_probe(d, "jobs").unwrap_or_default().contains("decks") && !anki_bg_busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..20 {
+        anki_decks_tick(d);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The sync that ends a review can come back "full sync needed" while the modal is open: nothing synced, so the
+/// line must not keep the earlier sync's numbers, and the owner must see the choice at once (reviews done since
+/// would be lost if the full download were taken later without knowing).
+fn background_full_required_while_open_shows_the_choice() {
+    let (root, dir) = full_required_setup("bg-full-open");
+    std::fs::write(dir.join("sync.delay"), "1").unwrap();
+    check!(anki_bg_start(AnkiBgJob::Sync));
+    let mut d = AnkiDecks::default();
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "screen").as_deref() != Some("fullsync"));
+    tick_until_decks_loaded(&mut d);
+    check!(anki_decks_probe(&d, "screen").as_deref() == Some("fullsync"));
+    check!(anki_decks_probe(&d, "unsynced").as_deref() == Some("3"));
+    check!(anki_decks_probe(&d, "upload").as_deref() == Some("yes"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some(""));
+    check!(!anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    let ini = std::fs::read_to_string(root.join("anki/anki.ini")).unwrap();
+    check!(!ini.contains("last_sent"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+/// The same answer collected by the next visit's open (the modal was closed when it came): that visit starts on the
+/// choice too.
+fn background_full_required_before_open_shows_the_choice() {
+    let (_root, _dir) = full_required_setup("bg-full-closed");
+    check!(anki_bg_start(AnkiBgJob::Sync));
+    let t0 = std::time::Instant::now();
+    while anki_bg_busy() && t0.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut d = AnkiDecks::default();
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "screen").as_deref() == Some("fullsync"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some(""));
+    tick_until_decks_loaded(&mut d);
+    check!(anki_decks_probe(&d, "screen").as_deref() == Some("fullsync"));
+    check!(anki_decks_probe(&d, "unsynced").as_deref() == Some("3"));
+    check!(anki_decks_probe(&d, "decks").as_deref() == Some("3"));
     anki_decks_close(&mut d);
     anki_set_test_config(None);
 }

@@ -35,6 +35,8 @@ const LINK_BOX_MIN_MM: f32 = 5.0;
 mod select;
 use select::*;
 mod ask; // fork: Ask
+mod snip; // fork: Snip
+mod feedback; // fork: Coach
 mod anki; // fork: Anki
 pub use anki::{anki_review_start, anki_session_notebook}; // fork: Anki
 use std::collections::HashSet;
@@ -108,6 +110,7 @@ const P_WIDGET_MANAGE: i32 = 34;
 const P_PICK_SELECT: i32 = 66;
 /// the Ask button under the toolbar's others (ask.rs; fork: ids from 200 so upstream's new ones never collide)
 const P_ASK: i32 = 200; // fork: Ask
+const P_PICK_SNIPS: i32 = 201; // fork: Snip
 // Saved pens (2.4, #397, savedpens.rs): a pinned one on the panel (arg: its number), one in the picker (its number),
 // the picker's Save pen, and the held one's Rename, Delete and Done.
 const P_SAVED: i32 = 67;
@@ -175,16 +178,18 @@ pub(crate) enum Owner {
     ZoteroBar = 28, // fork: Zotero
     /// a contact that began on the Ask sheet (ask.rs)
     Ask = 29, // fork: Ask
-    /// a contact that began on Anki review's header or control band (editor/anki.rs); 30 is Snip's on feat/snip-phase-c
+    /// a contact that began on the Snips sheet, Snip mode, or the pinned snip card
+    Snip = 30, // fork: Snip
+    /// a contact that began on Anki review's header or control band (editor/anki.rs)
     Anki = 31, // fork: Anki
 }
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 32] = [ // fork: Zotero, Ask, Anki
+    const K: [&str; 32] = [ // fork: Zotero, Ask, Snip, Anki
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "reserved-30", "anki", // fork: Zotero, Ask, Anki (30: Snip's id on its branch)
+        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", "anki", // fork: Zotero, Ask, Snip, Anki
     ];
     K[o as usize]
 }
@@ -678,6 +683,7 @@ pub struct EditorState {
     zsheet: ZoteroSheet,
     /// the Ask sheet (Gemini), over the page while it is open
     asheet: crate::ai_sheet::AskSheet, // fork: Ask
+    snip: snip::SnipState, // fork: Snip
     anki: anki::AnkiReview, // fork: Anki
     /// this notebook's Zotero citation badges (zoterolinks.ini)
     zl: ZoteroLinksState,
@@ -3164,6 +3170,7 @@ const TB_GRID: i32 = -1;
 const TB_NONE: i32 = -2;
 /// Select mode is on: the tool button shows the lasso, selected (no pen is the one in use while it is).
 const TB_SELECT: i32 = -3;
+const TB_SNIP: i32 = -200; // fork: Snip
 
 // While the drawing tools draw white ink, the pen in use shows its icon hollow: white on white
 // paper shows nothing, and without a mark the pen would seem broken.
@@ -3204,6 +3211,7 @@ fn draw_panel(a: &mut App) {
         ui_frame(c, p, ui_px(22.0), 0, false, ui_px(2.0));
         let mut ir = rect_inflate(p, -ui_px(20.0));
         ir.h -= ui_px(12.0);
+        if snip::snip_shown(s) { snip::snip_icon(c, ir, 0); } else // fork: Snip
         if sel_mode_shown(s) {
             ui_icon(c, IconKind::Lasso, ir, 0);
         } else if draws_white(st, st.current_tool) {
@@ -3257,6 +3265,7 @@ fn draw_panel(a: &mut App) {
     // a tap still opens the picker, where a pen leaves Select mode)
     let selecting = sel_mode_shown(s);
     let dt_sel = dt_sel && !selecting;
+    if snip::snip_shown(s) { snip::snip_icon_button(c, rt); s.tool_button_shows = TB_SNIP; } else // fork: Snip
     if selecting {
         ui_button(c, rt, IconKind::Lasso, "", ButtonStyle::Selected);
         s.tool_button_shows = TB_SELECT;
@@ -3499,6 +3508,9 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     // stickers.rename, stickers.delete, stickers.ask.delete, stickers.ask.keep; Rename's keys, stickers.kb.KEY.
     if let Some(k)=name.strip_prefix("stickers.kb.") {return kb_key_point(&s.stk.kb, k);}
     if let Some(n)=name.strip_prefix("stickers.") {return stickersheet_point(&s.stk,n);}
+    if let Some(k) = name.strip_prefix("snips.kb.") { return kb_key_point(&s.snip.sheet.kb, k); } // fork: Snip
+    if let Some(n) = name.strip_prefix("snips.") { return crate::snipsheet::snipsheet_point(&s.snip.sheet, n); } // fork: Snip
+    if let Some(n) = name.strip_prefix("snip.") { return snip::snip_point(s, n); } // fork: Snip
     // The pixel editor (issue #406): pixel.cell.X.Y, pixel.tool.pencil, pixel.place ... (pixelart.rs pixel_point)
     if let Some(n)=name.strip_prefix("pixel.") {return pixel_point(&s.pix,n);}
     // The card's keyboard while it types a name: card.key.shift, card.key.t, card.key.done.
@@ -3602,6 +3614,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
             else if name=="picker.saved.done" {Some((P_SAVED_DONE,0))}
             else if let Some(n)=name.strip_prefix("picker.saved:") {n.parse::<i32>().ok().map(|n|(P_PICK_SAVED,n))}
             else if name=="picker.stickers" {Some((P_PICK_STICKERS,0))}
+            else if name=="picker.snips" {Some((P_PICK_SNIPS,0))} // fork: Snip
             else if name=="picker.symmetry" {Some((P_PICK_SYMMETRY,0))}
             else if let Some(control)=name.strip_prefix("shapes.") {
                 match control {"on"=>Some((P_SHAPES,0)),"hold"=>Some((P_SHAPE_HOLD,0)),"quads"=>Some((P_SHAPE_QUADS,0)),
@@ -4220,18 +4233,18 @@ fn touch_context(a: &App) {
     }
     let Some(s) = a.ed.as_deref() else { return };
     let pans = s.open && !sheet_open(s);
-    let keyboard_open = s.map_kb.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open;
+    let keyboard_open = s.map_kb.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open || s.snip.sheet.kb.open; // fork: Snip
     // The pen's hand rests on the page alone: nothing over it, and never on its panel or the strip.
     let ink = pans && a.scr == ScreenId::Editor && !keyboard_open && matches!(s.lm.state, LmState::Off | LmState::Armed | LmState::Lasso);
     let strip = if matches!(s.lm.state, LmState::Armed | LmState::Lasso) { s.lm.strip } else { RECT_EMPTY };
-    let keys = [&s.map_kb, &s.pv.kb, &s.find.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb].into_iter().find(|k| k.open).map_or(RECT_EMPTY, |k| k.area);
+    let keys = [&s.map_kb, &s.pv.kb, &s.find.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb, &s.snip.sheet.kb].into_iter().find(|k| k.open).map_or(RECT_EMPTY, |k| k.area); // fork: Snip
     input_touch_context(TgView {
         scrolls_v: pans && (a.h - status_reserved(a)) as f32 / s.zoom < s.pgh as f32 - 0.5,
         scrolls_h: pans && a.w as f32 / s.zoom < s.pgw as f32 - 0.5,
         zoom_ok: a.settings.pinch_zoom
             && !s.map_kb.open
             && !s.add_kb.open
-            && !(s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open),
+            && !(s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open), // fork: Snip
         gestures_on: a.settings.gestures,
         record: false,
         keyboard_open,
@@ -4290,6 +4303,7 @@ pub fn editor_fit_changed(a: &mut App, in_editor: bool) {
         return;
     }
     if in_editor && a.scr == ScreenId::Editor && ed_ref(a).open {
+        snip::card_relayout(a); // fork: Snip
         if a.w > a.h {
             view_reset(a);
             compose_all(a, RefreshMode::Full);
@@ -5602,7 +5616,7 @@ fn draw_tools(a: &mut App) {
         ui_icon(c, IconKind::Image, Rect { x: kb.x + ui_px(14.0), y: kb.y + (hh - hi) / 2, w: hi, h: hi }, 0);
         ui_text(c, FontFace::Caps, hs, hs, Rect { x: kb.x + lx, y: kb.y, w: kb.w - lx - pad, h: hh }, stk, 1, true, 0);
         hits_add(&mut s.tools_hits, kb, P_PICK_STICKERS, 0);
-        title_end = kb.x;
+        title_end = snip::picker_snips_button(c, s, kb, hh, hi, lx, pad, hs, w); // fork: Snip
     }
     let mut title = String::new();
     if s.pin_mode {
@@ -6206,6 +6220,7 @@ fn compose(a: &mut App, r: Rect) {
     sel_draw_halo(a, r);
     draw_area_wait(a, r);
     draw_card_border(a, r);
+    snip::card_draw(a, r); // fork: Snip
     anki::anki_draw(a, r); // fork: Anki
     draw_widgets(a, r);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
@@ -6434,6 +6449,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     // Zotero citation badges live on the page and show whether or not the link areas are on.
     zotero_badges_draw(a, r);
     ask::ai_badges_paint(a, r); // fork: Ask
+    feedback::feedback_badges_paint(a, r); // fork: Coach
     // Floating Back-to-essay / 1-tap Cite bar on Zotero-bound PDF notebooks.
     zotero_bar_draw(a, r);
     // The Find sheet's card of rows and keyboard, where r meets them.
@@ -6466,6 +6482,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     if ed_ref(a).asheet.open { // fork: Ask
         with_modal(a, |s| &mut s.asheet, |z, a| { crate::ai_sheet::ask_sheet_draw(z, a, r); }); // fork: Ask
     }
+    snip::snip_draw_over(a, r); // fork: Snip
     // The link-making strip, where the bar draws (the bar is never up with it).
     let st = ed_ref(a).lm.state;
     if st == LmState::Armed || st == LmState::Lasso {
@@ -7636,6 +7653,7 @@ fn close_notebook(a: &mut App) {
     canvas_free(&mut s.image_prev); // (it may have drawn a picture white: made again from the file)
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     s.picture_missing = false;
     s.white_caches = false;
     s.noted.clear();
@@ -7755,6 +7773,8 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     arrive_readonly(a);
     first_open_tip(a);
     ask::ask_on_open(a); // fork: Ask
+    snip::card_relayout(a); // fork: Snip
+    feedback::feedback_on_open(a); // fork: Coach
     nav_jumped(a);
 }
 
@@ -9188,6 +9208,7 @@ fn sheet_open(s: &EditorState) -> bool {
         || s.find.open
         || s.zsheet.open
         || s.asheet.open // fork: Ask
+        || s.snip.sheet_up() // fork: Snip
         || s.lt.open
         || s.card.open
         || s.qs.open
@@ -9210,6 +9231,7 @@ pub fn editor_pen_not_ink(a: &App) -> bool {
             || s.find.open
             || s.zsheet.open
             || s.asheet.open || s.asheet.box_mode // fork: Ask
+            || s.snip.takes_pen() // fork: Snip
             || s.card.open
             || s.qs.open
             || s.lm.state != LmState::Off
@@ -9266,6 +9288,7 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
     out.clip = rect_intersect(page_on_screen(a), Rect { x: 0, y: status_reserved(a), w: a.w, h: a.h - status_reserved(a) ,
         },
     );
+    out.clip = snip::card_live_clip(a, out.clip); // fork: Snip
     out.clip = anki::live_clip(a, out.clip); // fork: Anki
     out.exclude = s.panel;
 }
@@ -11914,6 +11937,10 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 // growth to a finger's 7 mm too), then a document link (a planner's tab, its growth too), then a web link (2.2: its
 // card): Grimoire's own links to pages win over a web link's area wherever they reach.
 fn link_follow(a: &mut App, x: f32, y: f32) {
+    // (feedback badges are the top layer: painted over Ask's, so their taps come first) // fork: Coach
+    if feedback::feedback_follow(a, x, y) { // fork: Coach
+        return; // fork: Coach
+    }
     if ask::ask_follow(a, x, y) { // fork: Ask
         return; // fork: Ask
     }
@@ -12640,6 +12667,7 @@ fn tools_tap(a: &mut App) {
             close_tools(a);
             stickers_open(a);
         }
+        P_PICK_SNIPS => { close_tools(a); snip::snips_open(a); } // fork: Snip
         P_PIN_MODE => {
             let s = ed(a);
             s.pin_mode = !s.pin_mode;
@@ -14389,6 +14417,7 @@ fn front_menu(s: &EditorState) -> i32 {
     if s.stk.open {
         return SHORTCUT_STICKERS;
     }
+    if s.snip.sheet.open { return SHORTCUT_SNIPS; } // fork: Snip
     if s.widgets_open {
         return SHORTCUT_CLOSE_MENU;
     }
@@ -14416,6 +14445,7 @@ fn menu_action(action: i32) -> bool {
         || action == SHORTCUT_PEN_FEEL
         || action == SHORTCUT_LIBRARY
         || action == SHORTCUT_STICKERS
+        || action == SHORTCUT_SNIPS // fork: Snip
         || action == SHORTCUT_CLOSE_MENU
 }
 
@@ -14475,6 +14505,7 @@ fn close_front(a: &mut App, draw: bool) {
             r = rect_union(r, s.stk.kb.area);
         }
     }
+    if s.snip.sheet.open { r = rect_union(r, snip::snips_close_rect(s)); } // fork: Snip
     if s.dm.open {
         r = rect_union(r, s.dm.rect);
     }
@@ -14507,6 +14538,7 @@ fn open_menu(a: &mut App, action: i32) {
         ),
         // (the tool picker's Stickers, 2.4: the sheet over the page, a read-only page refusing it)
         SHORTCUT_STICKERS => stickers_open(a),
+        SHORTCUT_SNIPS => snip::snips_toggle(a), // fork: Snip
         // Nothing in front: a link being made is not made.
         SHORTCUT_CLOSE_MENU if ed(a).lm.state != LmState::Off => link_cancel(a),
         _ => {}
@@ -14539,7 +14571,7 @@ pub fn editor_keyboard_area(a: &App) -> Option<Rect> {
     if !s.open {
         return None;
     }
-    [&s.map_kb, &s.pv.kb, &s.find.kb, &s.zsheet.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb].into_iter().find(|k| k.open && !rect_is_empty(k.area)).map(|k| k.area)
+    [&s.map_kb, &s.pv.kb, &s.find.kb, &s.zsheet.kb, &s.lm.kb, &s.card.kb, &s.add_kb, &s.sp_kb, &s.stk.kb, &s.stn.kb, &s.snip.sheet.kb].into_iter().find(|k| k.open && !rect_is_empty(k.area)).map(|k| k.area) // fork: Snip
 }
 
 /// Where a key pressed on the notebook acts (actions.rs app_place): its Graph, its Pages view, else the page.
@@ -14753,6 +14785,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
             return false;
         }
     }
+    if let Some(handled) = snip::snips_shortcut(a, action) { return handled; } // fork: Snip
     let Some(s) = a.ed.as_deref_mut() else { return false ;
     };
     // A saved pen's keyboard over the tool picker (2.4): Close menu and Back close it, nothing named; nothing else
@@ -15035,6 +15068,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
         return nav_go(a, crate::navhistory::Dir::Back);
     } else if action == SHORTCUT_GO_FORWARD {
         return nav_go(a, crate::navhistory::Dir::Forward);
+    } else if action == SHORTCUT_SNIP { snip::snip_mode_enter(a); // fork: Snip
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -15153,6 +15187,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
 /// being placed; and with nothing above the page, back to the Library as the toolbar's Library button goes
 /// (saving first; to the Graph a notebook was opened from).
 fn editor_back(a: &mut App) -> bool {
+    if snip::snip_back(a) { return true; } // fork: Snip
     let s = ed_ref(a);
     if s.pv.open {
         if !s.pv.picking && with_pv(a, |pv, a, nb, nav| pagesview_back(pv, a, nb, nav)) {
@@ -15634,6 +15669,7 @@ pub fn editor_free(a: &mut App) {
     musicbuild_free(&mut s.mb);
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     a.ed = None;
 }
 
@@ -15665,6 +15701,7 @@ fn close_sheets(a: &mut App) {
     s.widgets_open = false;
     tplsheet_close(&mut s.ts);
     stickersheet_close(&mut s.stk);
+    crate::snipsheet::snipsheet_close(&mut s.snip.sheet); // fork: Snip
     pixel_close(&mut s.pix);
     s.stn = StickerNaming::default();
 }
@@ -15763,6 +15800,7 @@ pub fn editor_enter(a: &mut App) {
     // (the quick sizes card was placed for the screen it was opened on: a turn or a wake closes it, silently, in
     // this redraw)
     ed(a).qs = QuickSize::default();
+    snip::card_relayout(a); // fork: Snip
     compose(a, Rect { x: 0, y: 0, w: a.w, h: a.h ,
         },
     );
@@ -15886,7 +15924,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
         // legacy one's, with the zoom setting). Regrab sends value 1 (zoom) or 2 (pan).
         let classified = ev.value != 0;
         // (The bar does not pan or zoom the page behind it.)
-        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) {
+        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
             return;
         }
         let regrab = s.pinching;
@@ -16066,6 +16104,7 @@ fn corner_sheet_open(s: &EditorState) -> bool {
         || s.lb.open
         || s.zsheet.open
         || s.asheet.open // fork: Ask
+        || s.snip.sheet.open // fork: Snip
         || (s.find.open && s.find.mode != FindMode::Pick)
 }
 
@@ -16149,7 +16188,7 @@ fn fs_can_arm(a: &App, in_links_bar: bool) -> bool {
     if gesturemap_shapes(&a.gestures).is_empty() && !gesturemap_has_onefinger(&a.gestures) {
         return false;
     }
-    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open /* fork: Ask */ || s.lt.open || s.card.open || s.qs.open
+    if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.snip.sheet.open /* fork: Snip */ || s.find.open || s.zsheet.open || s.asheet.open /* fork: Ask */ || s.lt.open || s.card.open || s.qs.open
         || s.lm.state != LmState::Off || s.pv.kb.open || s.find.kb.open || s.zsheet.kb.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open
     {
         return false;
@@ -16645,7 +16684,7 @@ pub fn editor_event(a: &mut App, ev: &InEvent) {
 /// Whether a gesture on the page (or Space, which does what two fingers up do) is refused now: no page open, or
 /// a keyboard of the Pages view, Find, New page..., the long-press card or the count pad being typed on.
 fn gestures_refused(s: &EditorState) -> bool {
-    !s.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open
+    !s.open || s.pv.kb.open || s.find.open || s.lm.kb.open || s.card.kb.open || s.add_kb.open || s.sp_kb.open || s.stk.kb.open || s.stn.kb.open || s.snip.sheet.kb.open // fork: Snip
 }
 
 fn editor_gesture(a: &mut App, ev: &InEvent) {
@@ -16869,6 +16908,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             ask::ask_down(a, ev, pen); // fork: Ask
             return; // fork: Ask
         }
+        if snip::snip_down(a, ev, pen) { return; } // fork: Snip
         if anki::anki_down(a, ev, pen) { return; } // fork: Anki
         let s = ed(a); // fork: Anki
         // The Zotero sheet takes every contact while it is up, like Find: a contact outside it closes it
@@ -17208,6 +17248,7 @@ fn owner_cancel(a: &mut App) {
         Owner::Erase => erase_end(a),
         Owner::Lasso => lasso_cancel(a),
         Owner::Select => sel_cancel(a),
+        Owner::Snip => snip::snip_cancel(a), // fork: Snip
         Owner::Anki => anki::anki_cancel(a), // fork: Anki
         Owner::Map if !ed_ref(a).map.open => {}
         _ => {
@@ -17229,6 +17270,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::PenDrag => {}
         Owner::Draw => {
             if ph == 1 {
+                if snip::card_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
                 if anki::band_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Anki
                 draw_sample(a, ev);
             } else {
@@ -17236,6 +17278,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             }
         }
         Owner::Erase => {
+            if snip::card_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
             if anki::band_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Anki
             erase_segment(a, ev.x, ev.y, ev.pressure);
             if ph == 2 {
@@ -17346,6 +17389,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             find_result(a, r, d);
         }
         Owner::Ask => ask::ask_move(a, ph, ev), // fork: Ask
+        Owner::Snip => snip::snip_pointer(a, ph, ev), // fork: Snip
         Owner::Anki => anki::anki_pointer(a, ph, ev), // fork: Anki
         Owner::Zotero => {
             let mut d = RECT_EMPTY;
@@ -17966,6 +18010,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
     if s.open && s.owner == Owner::None && s.stk.open && with_modal(a, |s| &mut s.stk, |stk, a| stickersheet_tick(stk, a, now, &mut d)) {
         app_invalidate(a, d, RefreshMode::Ui);
     }
+    snip::snip_tick(a, now); // fork: Snip
     anki::anki_tick(a, now); // fork: Anki
     // (and its Rename's keyboard: a held delete's repeats, its grayscale refresh once typing pauses)
     let s = ed(a);
@@ -19104,8 +19149,10 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
             "templates"
         } else if s.stk.open {
             "stickers"
+        } else if s.snip.sheet.open { if s.snip.sheet.viewer { "snip-view" } else { "snips" } // fork: Snip
         } else if s.paper_open {
             "paper"
+        } else if s.snip.mode != snip::SnipMode::Off { "snip" // fork: Snip
         } else {
             "none"
         };
@@ -19322,6 +19369,8 @@ pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32
         // the Stickers sheet over the page (issue #403; app_probe answers stickers.count, of the folder)
         let Some(v) = stickersheet_probe(&s.stk, k) else { return -1 };
         csnprintf!(out, cap, "%s", &v);
+    } else if let Some(k) = key.strip_prefix("snips.") { let Some(v) = crate::snipsheet::snipsheet_probe(&s.snip.sheet, k) else { return -1 }; csnprintf!(out, cap, "%s", &v); // fork: Snip
+    } else if let Some(k) = key.strip_prefix("snip.") { return snip::snip_probe(a, k, out, cap); // fork: Snip
     } else if key == "panel" {
         csnprintf!(out, cap, "%s", if s.collapsed { "collapsed" } else { "expanded" });
     } else if key == "panel_rect" {
@@ -24591,6 +24640,8 @@ mod tests {
         assert_eq!(owner_name(Owner::AddPad),"add-pad");
         assert_eq!(Owner::QuickSize as i32, 22);
         assert_eq!(owner_name(Owner::QuickSize),"quick-size");
+        assert_eq!(Owner::Snip as i32, 30); // fork: Snip
+        assert_eq!(owner_name(Owner::Snip), "snip"); // fork: Snip
         assert_eq!(Owner::Anki as i32, 31); // fork: Anki
         assert_eq!(owner_name(Owner::Anki), "anki"); // fork: Anki
     }

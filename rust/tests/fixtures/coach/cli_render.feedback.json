@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "notebook_id": "20261209-155313-8680",
+  "notebook": "Surveillance — é",
+  "sent_at": "2026-12-14T10:48:20Z",
+  "page_order": [
+    12,
+    13,
+    41,
+    4294967295
+  ],
+  "title": "Coach: Stage 2a brainstorm — é",
+  "remarks": [
+    {
+      "page": 3,
+      "page_id": 41,
+      "box": [
+        173,
+        161,
+        255,
+        923
+      ],
+      "quote": "Countering false info",
+      "heading": "Même bucket — deepfakes",
+      "body_md": "Light **Markdown**.\n\t- a: é — ok\n\t- b"
+    },
+    {
+      "page": 4,
+      "page_id": 4294967295,
+      "box": [
+        10,
+        20,
+        300,
+        400
+      ],
+      "quote": "",
+      "heading": "پښتو note",
+      "body_md": "A drawing: پښتو means Pashto.\nLast line."
+    }
+  ]
+}

@@ -1346,9 +1346,20 @@ fn answers_path(ai_dir: &Path, nb_id: &str) -> Option<std::path::PathBuf> {
 /// Reads a notebook's answer state. A missing or unreadable file, or a bad id, is the empty state; a damaged
 /// line is skipped. `next_n` is never left at or below a number already used.
 pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
+    let prompts = crate::ai_prompts::prompts_load(ai_dir, nb_id); // fork: Ask (on every path: a box can exist before any answer)
+    let mut a = match answers_path(ai_dir, nb_id) {
+        Some(path) => answers_load_file(&path),
+        None => NotebookAnswers::default(),
+    };
+    a.prompts = prompts;
+    a
+}
+
+/// Reads an answer state from `path` (no prompts: they are `answers_load`'s). A missing or unreadable file is
+/// the empty state; a damaged line is skipped. `next_n` is never left at or below a number already used.
+/// fork: Coach (the feedback store keeps one such file per feedback file)
+pub fn answers_load_file(path: &Path) -> NotebookAnswers {
     let mut a = NotebookAnswers::default();
-    a.prompts = crate::ai_prompts::prompts_load(ai_dir, nb_id); // fork: Ask (on every path: a box can exist before any answer)
-    let Some(path) = answers_path(ai_dir, nb_id) else { return a };
     let Some(bytes) = crate::util::read_file_max(&path.to_string_lossy(), ANSWERS_FILE_MAX) else { return a };
     let text = String::from_utf8_lossy(&bytes);
     let mut next_n = 1u32;
@@ -1429,6 +1440,12 @@ pub fn answers_load(ai_dir: &Path, nb_id: &str) -> NotebookAnswers {
 /// on a bad id or a failed write.
 pub fn answers_save(ai_dir: &Path, nb_id: &str, a: &NotebookAnswers) -> i32 {
     let Some(path) = answers_path(ai_dir, nb_id) else { return -1 };
+    answers_save_file(&path, a)
+}
+
+/// Writes an answer state to `path` (its dir is made if missing), atomically. 0 on success, -1 on a failed
+/// write. fork: Coach
+pub fn answers_save_file(path: &Path, a: &NotebookAnswers) -> i32 {
     if let Some(dir) = path.parent() {
         if std::fs::create_dir_all(dir).is_err() {
             return -1;

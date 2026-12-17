@@ -1644,7 +1644,7 @@ pub fn store_note_papers_in(bgdir: &str, pids: &[u32], papers: &[PaperKind]) -> 
 /// then the notebook's own paper (Blank if that is a document page's too). A template stays.
 pub fn store_new_page_paper(nb: &NotebookInfo, after: PaperKind) -> PaperKind {
     // An answer page (Ask) is a template-role picture only so Zotero ink sync does not count it, not a template.
-    if !paper_is_document(after) && !crate::ai_job::ai_is_answer_paper(nb, after) { // fork: Ask
+    if !paper_is_document(after) && !crate::ai_job::ai_is_answer_paper(nb, after) && !crate::snip::snip_is_placed_paper(nb, after) { // fork: Ask, Snip
         return after;
     }
     if paper_is_document(nb.paper) {
