@@ -53,13 +53,14 @@ fn tree_parse() {
 
 fn tree_pick() {
     let (blobs, _) = fetch_parse_tree(TREE.as_bytes()).unwrap();
-    let (picks, left) = fetch_pick(&blobs, "to-kindle/", &["hhh".to_string()]);
+    let (picks, left, fb) = fetch_pick(&blobs, "to-kindle/", &["hhh".to_string()]);
     let paths: Vec<&str> = picks.iter().map(|p| p.blob.path.as_str()).collect();
     check!(paths == vec!["to-kindle/a.pdf", "to-kindle/Readings/B.PDF", "to-kindle/Readings/Week 1/c.pdf"]);
     check!(picks[0].folder.is_empty() && picks[0].name == "a.pdf");
     check!(picks[1].folder == "Readings" && picks[1].name == "B.PDF");
     check!(picks[2].folder == "Readings" && picks[2].name == "c.pdf");
     check!(left.len() == 1 && left[0].path == "to-kindle/seen.pdf");
+    check!(fb.is_empty());
 }
 
 fn folder_mapping() {
@@ -515,6 +516,232 @@ fn queue_runs_in_background() {
     std::env::remove_var("GRIMOIRE_SEND_CURL");
 }
 
+// ---- coach feedback (docs/superpowers/specs/2026-12-15-coach-feedback-to-scribe-design.md §5) ----
+
+use grimoire::coach_feedback::{feedback_dir, queue_list};
+
+const FB_STAMP: &str = "20261215T101500";
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// A feedback file for notebook `nb` with two remarks on page ids 2 and 3 (the fixture notebook has pages 1..4).
+fn fb_json(schema: u32, nb: &str) -> String {
+    format!(
+        r#"{{"schema":{schema},"notebook_id":"{nb}","notebook":"Spain","sent_at":"2026-12-14T10:48:20Z","page_order":[1,2,3,4],"title":"Coach: Spain","remarks":[
+{{"page":3,"page_id":3,"box":[100,100,300,900],"quote":"three","heading":"On three","body_md":"Body **three**."}},
+{{"page":2,"page_id":2,"box":[200,100,400,900],"quote":"two","heading":"On two","body_md":"Body two."}}]}}"#
+    )
+}
+
+/// The job's store with the fixture notebook `spain` in it (or without, when `with_nb` is false).
+fn fb_job(tag: &str, with_nb: bool) -> J {
+    let j = job(tag, "x/ok", true);
+    let root = j.env.send_dir.parent().unwrap().join("root");
+    check!(grimoire::prelude::store_init(root.to_str().unwrap()) == 0);
+    grimoire::prelude::store_set_device(100.0, 620, 826);
+    if with_nb {
+        copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ai/nb_spain"), &root.join("notebooks").join("spain"));
+    }
+    j
+}
+
+fn fb_path(nb: &str) -> String {
+    format!("to-kindle/feedback/{nb}-{FB_STAMP}.feedback.json")
+}
+
+fn tree_post(j: &J) -> String {
+    calls(j).iter().find(|l| l.contains("\"POST\"") && l.contains("/git/trees")).cloned().unwrap_or_default()
+}
+
+fn feedback_is_queued() {
+    let j = fb_job("fbq", true);
+    let body = fb_json(1, "spain");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    set_tree(&[("to-kindle/a.pdf", "aaa", PDF_A.len()), (&fb_path("spain"), "fb1", body.len())]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.moved && r.fetched == 1);
+    check!(r.feedback == vec![("Spain 1492".to_string(), 2)] && r.feedback_missing == 0);
+    let fdir = feedback_dir(&j.env.send_dir);
+    let q = queue_list(&fdir, "spain");
+    check!(q.len() == 1 && q[0].stamp == FB_STAMP && q[0].remarks == 2 && q[0].page_order == vec![1, 2, 3, 4]);
+    check!(q[0].inserts.iter().map(|i| i.after_page_id).collect::<Vec<_>>() == vec![2, 3]);
+    check!(q[0].inserts.iter().all(|i| i.png.is_file() && i.png.starts_with(fdir.join("pending"))));
+    // downloaded with the feedback size cap (not the PDF's 50 MB), left no temp file, and nothing in import/
+    let c = calls(&j);
+    check!(c.iter().filter(|l| l.contains("/git/blobs/fb1")).count() == 1);
+    check!(names_in(&j.env.send_dir.join("fetch-tmp")).iter().all(|n| !n.contains("fb1")));
+    check!(fetched_load(&j.env.send_dir).contains(&"fb1".to_string()) && fetched_load(&j.env.send_dir).contains(&"aaa".to_string()));
+    let post = tree_post(&j);
+    check!(post.contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json") && post.contains("to-kindle/done/a.pdf"));
+    check!(!j.env.import_dir.join("feedback").exists());
+    // the result file carries the feedback to the UI's toast
+    let t = fetch_take_result(&j.env, "manual").expect("a result");
+    check!(t.feedback == r.feedback && t.feedback_missing == 0 && t.feedback_bad == 0 && t.fetched == 1);
+    check!(fetch_result_message(&t, false).as_deref() == Some("Fetched 1 PDF; Coach feedback for Spain 1492: 2 remarks"));
+}
+
+fn feedback_toasts() {
+    let fb = |v: &[(&str, u32)]| FetchResult { feedback: v.iter().map(|(n, k)| (n.to_string(), *k)).collect(), ..Default::default() };
+    // the first notebook's name, every file's remarks summed, singular and plural; an automatic run speaks too
+    for manual in [true, false] {
+        check!(fetch_result_message(&fb(&[("Spain 1492", 3)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 3 remarks"));
+        check!(fetch_result_message(&fb(&[("Spain 1492", 1)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 1 remark"));
+        check!(fetch_result_message(&fb(&[("Spain 1492", 3), ("Other", 4)]), manual).as_deref() == Some("Coach feedback for Spain 1492: 7 remarks"));
+    }
+    // a file for a notebook that is not here
+    let missing = FetchResult { feedback_missing: 1, ..Default::default() };
+    check!(fetch_result_message(&missing, true).as_deref() == Some("Feedback for a notebook that isn't here"));
+    check!(fetch_result_message(&missing, false).as_deref() == Some("Feedback for a notebook that isn't here"));
+    // one that could be used wins over one that could not
+    let both = FetchResult { feedback: vec![("A".to_string(), 2)], feedback_missing: 1, ..Default::default() };
+    check!(fetch_result_message(&both, true).as_deref() == Some("Coach feedback for A: 2 remarks"));
+    // with PDFs: after them; the manual run's "Nothing new" is not said beside feedback
+    let with_pdf = FetchResult { fetched: 2, feedback: vec![("A".to_string(), 2)], ..Default::default() };
+    check!(fetch_result_message(&with_pdf, false).as_deref() == Some("Fetched 2 PDFs; Coach feedback for A: 2 remarks"));
+    check!(fetch_result_message(&FetchResult { already: 1, already_name: "x.pdf".into(), ..fb(&[("A", 2)]) }, true).as_deref() == Some("Coach feedback for A: 2 remarks"));
+    // an error, or a full storage, is said first
+    let err = FetchResult { error: Some(SendError::Offline), ..fb(&[("A", 2)]) };
+    check!(fetch_result_message(&err, true).as_deref() == Some("Fetch failed: no Wi-Fi or GitHub unreachable"));
+    let full = FetchResult { no_space: "b.pdf".into(), ..fb(&[("A", 2)]) };
+    check!(fetch_result_message(&full, false).as_deref() == Some("Not enough space for b.pdf"));
+    // nothing for feedback: as before
+    check!(fetch_result_message(&FetchResult::default(), false).is_none());
+}
+
+fn bad_feedback_is_moved_not_applied() {
+    let j = fb_job("fbbad", true);
+    let body = fb_json(9, "spain");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    // not even JSON, and one over the size cap (never downloaded)
+    std::fs::write(j.blobs.join("fb2"), b"not json").unwrap();
+    set_tree(&[
+        (&fb_path("spain"), "fb1", body.len()),
+        ("to-kindle/feedback/spain-20261215T111500.feedback.json", "fb2", 8),
+        ("to-kindle/feedback/spain-20261215T121500.feedback.json", "fb3", 300_000),
+    ]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.moved && r.fetched == 0);
+    check!(r.feedback.is_empty() && r.feedback_missing == 0);
+    check!(queue_list(&feedback_dir(&j.env.send_dir), "spain").is_empty());
+    check!(!feedback_dir(&j.env.send_dir).join("pending").exists() || names_in(&feedback_dir(&j.env.send_dir).join("pending")).is_empty());
+    let mut got = fetched_load(&j.env.send_dir);
+    got.sort();
+    check!(got == vec!["fb1".to_string(), "fb2".to_string(), "fb3".to_string()]);
+    let post = tree_post(&j);
+    check!(post.contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json"));
+    check!(post.contains("to-kindle/done/feedback/spain-20261215T111500.feedback.json"));
+    check!(post.contains("to-kindle/done/feedback/spain-20261215T121500.feedback.json"));
+    check!(!calls(&j).iter().any(|l| l.contains("/git/blobs/fb3")));
+    // moved already: the next listing has nothing to fetch or move
+    set_tree(&[("to-kindle/done/feedback/spain-20261215T101500.feedback.json", "fb1", 10)]);
+    let before = calls(&j).len();
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none() && !calls(&j)[before..].iter().any(|l| l.contains("/git/blobs/") || l.contains("\"PATCH\"")));
+}
+
+fn missing_notebook_counts() {
+    let j = fb_job("fbmiss", true);
+    let body = fb_json(1, "no-such-notebook");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    set_tree(&[(&fb_path("no-such-notebook"), "fb1", body.len())]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.moved);
+    check!(r.feedback_missing == 1 && r.feedback.is_empty());
+    check!(queue_list(&feedback_dir(&j.env.send_dir), "no-such-notebook").is_empty());
+    check!(fetched_load(&j.env.send_dir) == vec!["fb1".to_string()]);
+    check!(tree_post(&j).contains("to-kindle/done/feedback/no-such-notebook-20261215T101500.feedback.json"));
+}
+
+fn empty_feedback_is_bad() {
+    let j = fb_job("fbempty", true);
+    let body = r#"{"schema":1,"notebook_id":"spain","notebook":"Spain","sent_at":"2026-12-14T10:48:20Z","page_order":[1,2],"title":"t","remarks":[]}"#;
+    std::fs::write(j.blobs.join("fb1"), body).unwrap();
+    set_tree(&[(&fb_path("spain"), "fb1", body.len())]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_none() && r.moved && r.feedback.is_empty() && r.feedback_bad == 1);
+    check!(fetched_load(&j.env.send_dir) == vec!["fb1".to_string()]);
+    check!(tree_post(&j).contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json"));
+}
+
+fn feedback_retry_when_not_queued() {
+    let j = fb_job("fbretry", true);
+    let body = fb_json(1, "spain");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    set_tree(&[(&fb_path("spain"), "fb1", body.len())]);
+    // (pending/ is a plain file: the queue cannot be written here)
+    let fdir = feedback_dir(&j.env.send_dir);
+    std::fs::create_dir_all(&fdir).unwrap();
+    std::fs::write(fdir.join("pending"), b"x").unwrap();
+    let r = fetch_run(&j.env, "manual");
+    check!(r.feedback.is_empty() && r.feedback_bad == 0 && r.feedback_missing == 0);
+    check!(!fetched_load(&j.env.send_dir).contains(&"fb1".to_string()));
+    check!(!tree_post(&j).contains("done/feedback"));
+    // once the store can be written again, the next check fetches and queues it
+    std::fs::remove_file(fdir.join("pending")).unwrap();
+    let before = calls(&j).iter().filter(|l| l.contains("/git/blobs/fb1")).count();
+    let r = fetch_run(&j.env, "manual");
+    check!(calls(&j).iter().filter(|l| l.contains("/git/blobs/fb1")).count() == before + 1);
+    check!(r.feedback.len() == 1 && queue_list(&fdir, "spain").len() == 1);
+    check!(fetched_load(&j.env.send_dir).contains(&"fb1".to_string()));
+}
+
+fn feedback_download_error_leaves_it() {
+    let j = fb_job("fberr", true);
+    // (no blob file: the fake answers 404 for it)
+    set_tree(&[(&fb_path("spain"), "fb404", 300)]);
+    let r = fetch_run(&j.env, "manual");
+    check!(r.error.is_some() && !r.moved);
+    check!(r.feedback.is_empty() && r.feedback_missing == 0);
+    check!(fetched_load(&j.env.send_dir).is_empty());
+    check!(!calls(&j).iter().any(|l| l.contains("\"PATCH\"")));
+}
+
+fn feedback_leftover_is_only_moved() {
+    let j = fb_job("fbleft", true);
+    let body = fb_json(1, "spain");
+    std::fs::write(j.blobs.join("fb1"), &body).unwrap();
+    check!(fetched_append(&j.env.send_dir, "x/ok", &fb_path("spain"), "fb1") == 0);
+    set_tree(&[(&fb_path("spain"), "fb1", body.len())]);
+    let r = fetch_run(&j.env, "manual");
+    // moved again, without a download, and not reported as an "already fetched" PDF
+    check!(r.error.is_none() && r.moved && r.already == 0 && r.already_name.is_empty());
+    check!(r.feedback.is_empty() && r.feedback_missing == 0);
+    check!(!calls(&j).iter().any(|l| l.contains("/git/blobs/")));
+    check!(tree_post(&j).contains("to-kindle/done/feedback/spain-20261215T101500.feedback.json"));
+}
+
+fn feedback_counts_toward_the_cap() {
+    let j = fb_job("fbcap", true);
+    let mut entries = Vec::new();
+    for i in 0..3 {
+        std::fs::write(j.blobs.join(format!("s{i}")), PDF_A).unwrap();
+        entries.push((format!("to-kindle/p{i}.pdf"), format!("s{i}"), PDF_A.len()));
+    }
+    for i in 0..4 {
+        std::fs::write(j.blobs.join(format!("f{i}")), fb_json(9, "spain")).unwrap();
+        entries.push((format!("to-kindle/feedback/spain-2026121{i}T101500.feedback.json"), format!("f{i}"), fb_json(9, "spain").len()));
+    }
+    let e: Vec<(&str, &str, usize)> = entries.iter().map(|(p, s, n)| (p.as_str(), s.as_str(), *n)).collect();
+    set_tree(&e);
+    let r = fetch_run(&j.env, "auto");
+    check!(r.error.is_none());
+    // 3 PDFs and 4 feedback files make 7: an automatic run takes 5 of them
+    check!(fetched_load(&j.env.send_dir).len() == FETCH_AUTO_MAX);
+    let r = fetch_run(&j.env, "manual");
+    check!(fetched_load(&j.env.send_dir).len() == 7 && r.error.is_none());
+}
+
 #[test]
 fn test_github_fetch() {
     run!(cfg_fetch_key);
@@ -540,5 +767,14 @@ fn test_github_fetch() {
     run!(reuploads_and_listing);
     run!(offered_only_with_fetch);
     run!(queue_runs_in_background);
+    run!(feedback_is_queued);
+    run!(feedback_toasts);
+    run!(bad_feedback_is_moved_not_applied);
+    run!(missing_notebook_counts);
+    run!(feedback_download_error_leaves_it);
+    run!(empty_feedback_is_bad);
+    run!(feedback_retry_when_not_queued);
+    run!(feedback_leftover_is_only_moved);
+    run!(feedback_counts_toward_the_cap);
     done();
 }

@@ -108,11 +108,36 @@ pub struct SendInfo {
     pub notebook: String,
     pub folder: String,
     pub page_count: i32,
+    // fork: Coach. The notebook's page ids and kinds, in PDF page order (the info file stays schema 1:
+    // the OCR Action ignores keys it does not know).
+    pub page_ids: Vec<u32>,
+    pub page_kinds: Vec<String>,
     pub sent_at: String,
     pub destination: String,
     pub ocr: bool,
     pub prompt: String,
     pub grimoire_version: String,
+}
+
+// fork: Coach. `"name":[a, b]` for the info file's one-line arrays.
+fn json_array(name: &str, items: impl Iterator<Item = String>) -> String {
+    format!("\"{name}\":[{}]", items.collect::<Vec<_>>().join(", "))
+}
+
+/// What page `i` of `nb` is, for the info file's `page_kinds`: `"feedback"` when its picture is one a coach
+/// feedback page was given (checked first: a feedback picture may also count as an answer paper), `"answer"`
+/// when it is an Ask answer page, else `"ink"`. Re-reads the marks files: once per page.
+pub fn page_kind(nb: &NotebookInfo, i: usize, fb_dir: &Path) -> &'static str {
+    let paper = store_page_paper(nb, i as i32);
+    if paper_is_image(paper) && !paper_is_document(paper) {
+        if crate::coach_feedback::is_feedback_picture(fb_dir, nb.id.as_str(), paper_image_id(paper)) {
+            return "feedback";
+        }
+        if crate::ai_job::ai_is_answer_paper(nb, paper) {
+            return "answer";
+        }
+    }
+    "ink"
 }
 
 /// The info file: schema first, one key per line, 2-space indent, trailing newline.
@@ -123,6 +148,8 @@ pub fn send_info_json(i: &SendInfo) -> String {
         json_field("notebook", &i.notebook),
         json_field("folder", &i.folder),
         json_int_field("page_count", i.page_count as i64),
+        json_array("page_ids", i.page_ids.iter().map(|id| id.to_string())),
+        json_array("page_kinds", i.page_kinds.iter().map(|k| crate::zotero_bridge::json_quote(k))),
         json_field("sent_at", &i.sent_at),
         json_field("destination", &i.destination),
         json_bool_field("ocr", i.ocr),

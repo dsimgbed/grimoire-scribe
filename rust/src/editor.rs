@@ -36,6 +36,7 @@ mod select;
 use select::*;
 mod ask; // fork: Ask
 mod snip; // fork: Snip
+mod feedback; // fork: Coach
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -6441,6 +6442,7 @@ fn draw_menus(a: &mut App, r: Rect) {
     // Zotero citation badges live on the page and show whether or not the link areas are on.
     zotero_badges_draw(a, r);
     ask::ai_badges_paint(a, r); // fork: Ask
+    feedback::feedback_badges_paint(a, r); // fork: Coach
     // Floating Back-to-essay / 1-tap Cite bar on Zotero-bound PDF notebooks.
     zotero_bar_draw(a, r);
     // The Find sheet's card of rows and keyboard, where r meets them.
@@ -7763,6 +7765,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     first_open_tip(a);
     ask::ask_on_open(a); // fork: Ask
     snip::card_relayout(a); // fork: Snip
+    feedback::feedback_on_open(a); // fork: Coach
     nav_jumped(a);
 }
 
@@ -11924,6 +11927,10 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 // growth to a finger's 7 mm too), then a document link (a planner's tab, its growth too), then a web link (2.2: its
 // card): Grimoire's own links to pages win over a web link's area wherever they reach.
 fn link_follow(a: &mut App, x: f32, y: f32) {
+    // (feedback badges are the top layer: painted over Ask's, so their taps come first) // fork: Coach
+    if feedback::feedback_follow(a, x, y) { // fork: Coach
+        return; // fork: Coach
+    }
     if ask::ask_follow(a, x, y) { // fork: Ask
         return; // fork: Ask
     }

@@ -1,0 +1,16 @@
+nb = spain
+stamp = 20261215T101500
+notebook = Spain 1492
+remarks = 3
+order = 1,2,3,4
+inserts = 2
+insert.0.after = 2
+insert.0.png = tests/scenarios/coach_fixture/feedback/pending/spain-20261215T101500/answer-1.png
+insert.0.name = Coach: Stage 2a
+insert.0.items = 1,2,370,395,600,425,74686520746578742074686520636f616368206d61726b6564;2,2,370,500,600,530,74686520746578742074686520636f616368206d61726b6564
+insert.0.key = a0d68051ee8f743a
+insert.1.after = 3
+insert.1.png = tests/scenarios/coach_fixture/feedback/pending/spain-20261215T101500/answer-2.png
+insert.1.name = Coach: Stage 2a
+insert.1.items = 3,3,200,300,500,340,74686520746578742074686520636f616368206d61726b6564
+insert.1.key = a4944caecd728176
