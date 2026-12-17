@@ -3,9 +3,13 @@
 //! The "Anki review" notebook has one page on white image paper (the card is never written into it: the card is
 //! painted over that paper by `anki_card::paper_paint`, from the registry `anki_card::paper_set` fills). The top
 //! 40% of the page is the card, the writing area below it takes the owner's own pen, highlighter and eraser, and
-//! a control band at the bottom holds the tool strip (Pen, Highlighter, Eraser, Clear, Keep ink, Undo, Tray) and
-//! Show answer, then Again, Hard, Good, Easy. Pen strokes that reach the band end there and a tap in the band
-//! never draws (`band_cuts`, `live_clip`, `anki_down`, the same hook sites Snip's pinned card uses).
+//! a control band at the bottom holds the tool strip (Clear, Keep ink, Undo grade, Tray: the editor's own left panel
+//! picks the pen, highlighter and eraser) and Show answer, then Again, Hard, Good, Easy. The card's header has a
+//! Back arrow at its left. Back, as the browser gestures and keys do it (Go back, Back), ends the session like Back
+//! to decks (with the tray up it closes the tray first); Go forward and the page-turn actions do nothing in review,
+//! so the session notebook keeps its one page, and its places never enter the reading history (`anki_shortcut`,
+//! `here_place`'s guard). Pen strokes that reach the band end there and a tap in the band never draws (`band_cuts`,
+//! `live_clip`, `anki_down`, the same hook sites Snip's pinned card uses).
 //!
 //! Threads. The helper's review session (`AnkiSession`) lives on a thread of its own and is talked to through
 //! channels: the UI thread never waits for it, and never drops it (its Drop can wait about 2 s). Cards are laid out
@@ -37,9 +41,7 @@ const CARD_PERCENT: i32 = 40;
 const FULL_EVERY: u32 = 10;
 
 // control ids (hit ids; `anki_point` names them)
-const B_PEN: i32 = 1;
-const B_HL: i32 = 2;
-const B_ERASER: i32 = 3;
+const B_BACK: i32 = 1;
 const B_CLEAR: i32 = 4;
 const B_KEEP: i32 = 5;
 const B_UNDO: i32 = 6;
@@ -147,8 +149,6 @@ pub(crate) struct AnkiReview {
     gen: u64,
     busy: Option<Busy>,
     keep: bool,
-    /// The pen the Pen button picks (the last plain pen in use).
-    pen: ToolKind,
     /// Something was answered or undone: a Sync follows the session.
     touched: bool,
     msg: String,
@@ -176,18 +176,12 @@ fn mm(a: &App, v: f32) -> i32 {
 
 fn label(id: i32) -> &'static str {
     match id {
-        // TRANSLATORS: Anki review's tool strip (a button about 230 px wide at 34 px): the pen the owner writes with.
-        B_PEN => c_("anki", "Pen"),
-        // TRANSLATORS: Anki review's tool strip (a button about 330 px wide at 34 px): the highlighter.
-        B_HL => c_("anki", "Highlighter"),
-        // TRANSLATORS: Anki review's tool strip (a button about 270 px wide at 34 px): the eraser.
-        B_ERASER => c_("anki", "Eraser"),
         // TRANSLATORS: Anki review's tool strip (a button about 250 px wide at 34 px): takes all the writing off the page.
         B_CLEAR => c_("anki", "Clear"),
         // TRANSLATORS: Anki review's tool strip (a button about 320 px wide at 34 px): when on, what was written stays on the page for the next card.
         B_KEEP => c_("anki", "Keep ink"),
-        // TRANSLATORS: Anki review's tool strip (a button about 250 px wide at 34 px): takes back the last answer given.
-        B_UNDO => c_("anki", "Undo"),
+        // TRANSLATORS: Anki review's tool strip (a button about 300 px wide at 34 px): takes back the last Again, Hard, Good or Easy given (Anki's undo; the ink is not touched).
+        B_UNDO => c_("anki", "Undo grade"),
         // TRANSLATORS: Anki review's answer buttons (about 380 px wide at 44 px): shows the other side of the card.
         B_SHOW => c_("anki", "Show answer"),
         // TRANSLATORS: Anki's answer button (about 400 px wide at 44 px): the card was not remembered; it comes back soon.
@@ -256,7 +250,7 @@ fn geom(a: &App) -> Option<Geom> {
     let row2 = Rect { x: band.x + m, y: row1.y + h1 + pad, w: band.w - 2 * m, h: h2 };
     let ch = ((s.pgh * CARD_PERCENT / 100) as f32 * s.zoom).round() as i32;
     let card = Rect { x: page.x, y: page.y, w: page.w, h: ch.min((band.y - page.y).max(0)) };
-    let head = Rect { x: card.x + mm(a, 12.0), y: card.y + mm(a, 3.5), w: card.w - 2 * mm(a, 12.0), h: mm(a, 7.5) };
+    let head = Rect { x: card.x + mm(a, 12.0), y: card.y + mm(a, 5.0), w: card.w - 2 * mm(a, 12.0), h: mm(a, 7.5) };
     Some(Geom { card, band, row1, row2, head })
 }
 
@@ -265,7 +259,7 @@ fn card_page_rect(s: &EditorState) -> Rect {
     Rect { x: 0, y: 0, w: s.pgw, h: s.pgh * CARD_PERCENT / 100 }
 }
 
-/// Every control now: (id, rect). Row 1 is the tool strip, row 2 the answer buttons, the header the pager.
+/// Every control now: (id, rect). Row 1 is the tool strip, row 2 the answer buttons, the header the Back arrow and the pager.
 fn controls(a: &App) -> Vec<(i32, Rect)> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
     let st = &s.anki;
@@ -276,9 +270,9 @@ fn controls(a: &App) -> Vec<(i32, Rect)> {
     let Some(g) = geom(a) else { return Vec::new() };
     let mut v: Vec<(i32, Rect)> = Vec::new();
     let gap = mm(a, 2.0);
-    let weights: [(i32, f32); 7] = [(B_PEN, 1.0), (B_HL, 1.5), (B_ERASER, 1.2), (B_CLEAR, 1.1), (B_KEEP, 1.4), (B_UNDO, 1.1), (B_TRAY, 1.2)];
+    let weights: [(i32, f32); 4] = [(B_CLEAR, 1.0), (B_KEEP, 1.3), (B_UNDO, 1.5), (B_TRAY, 1.2)];
     let total: f32 = weights.iter().map(|w| w.1).sum();
-    let room = (g.row1.w - 6 * gap) as f32;
+    let room = (g.row1.w - (weights.len() as i32 - 1) * gap) as f32;
     let mut x = g.row1.x;
     for (i, (id, wt)) in weights.iter().enumerate() {
         let w = if i == weights.len() - 1 { g.row1.x + g.row1.w - x } else { (room * wt / total).round() as i32 };
@@ -296,6 +290,8 @@ fn controls(a: &App) -> Vec<(i32, Rect)> {
         Phase::Done | Phase::Failed => v.push((B_DECKS, g.row2)),
         Phase::Loading => {}
     }
+    // (the header's Back arrow, at its left)
+    v.push((B_BACK, Rect { x: g.head.x, y: g.head.y, w: g.head.h, h: g.head.h }));
     if st.phase == Phase::Card && st.pages > 1 {
         let b = g.head.h;
         v.push((B_NEXT, Rect { x: g.head.x + g.head.w - b, y: g.head.y, w: b, h: b }));
@@ -310,19 +306,20 @@ fn pager_text_rect(a: &App) -> Option<Rect> {
     Some(Rect { x: g.head.x + g.head.w - b - mm(a, 14.0), y: g.head.y, w: mm(a, 14.0), h: b })
 }
 
-/// Where the header's deck name and count go: left of the pager.
+/// Where the header's deck name and count go: between the Back arrow and the pager.
 fn title_rect(a: &App) -> Option<Rect> {
     let g = geom(a)?;
     let st = &a.ed.as_deref()?.anki;
     let right = if st.phase == Phase::Card && st.pages > 1 { g.head.x + g.head.w - 2 * g.head.h - mm(a, 14.0) - mm(a, 2.0) } else { g.head.x + g.head.w };
-    Some(Rect { x: g.head.x, y: g.head.y, w: (right - g.head.x).max(0), h: g.head.h })
+    let left = g.head.x + g.head.h + mm(a, 2.0);
+    Some(Rect { x: left, y: g.head.y, w: (right - left).max(0), h: g.head.h })
 }
 
 // ---- the notebook ----
 
 /// The session notebook's id: the one the cache names, or a new "Anki review" in the Library folder `Anki` when
 /// there is none (the owner deleted it). Its page's paper is made the white image paper every time (cheap).
-fn session_notebook() -> Result<String, String> {
+pub fn anki_session_notebook() -> Result<String, String> {
     let mut nb = NotebookInfo::default();
     let kept = anki_cache_get(NOTEBOOK_KEY).filter(|id| !id.is_empty() && store_load_info(id, &mut nb) == 0);
     if kept.is_none() {
@@ -334,6 +331,8 @@ fn session_notebook() -> Result<String, String> {
         }
         anki_cache_set(NOTEBOOK_KEY, nb.id.as_str());
     }
+    // (one page: the two-finger page turns once added pages to it; their ink was scratch)
+    while nb.npages() > 1 && store_delete_page(&mut nb, 1) == 0 {}
     let (mut w, mut h) = (0, 0);
     store_notebook_page_size(&nb, &mut w, &mut h);
     let white = vec![255u8; (w.max(1) as usize) * (h.max(1) as usize)];
@@ -416,7 +415,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
         return;
     }
     anki_close(a);
-    let id = match session_notebook() {
+    let id = match anki_session_notebook() {
         Ok(id) => id,
         Err(e) => {
             qlog!("%s", e.as_str());
@@ -425,7 +424,16 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
             return;
         }
     };
+    // (the notebook's place is not noted in the reading history, and the places of earlier sessions leave it)
+    ed(a).nav_quiet = true;
     editor_open_notebook(a, &id);
+    ed(a).nav_quiet = false;
+    {
+        let h = navh_mut(ed(a));
+        if h.forget_nb(&id) {
+            crate::navhistory::nav_history_save(h);
+        }
+    }
     let (opened, paper) = a.ed.as_deref().map_or((false, 0), |s| (s.open && s.nb.id.as_str() == id, s.open_page().map_or(0, |p| p.paper.0)));
     if !opened || paper == 0 {
         return;
@@ -443,10 +451,6 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
         GEN.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let cur = a.settings.current_tool;
-    let draw = a.settings.draw_tool;
-    let plain = |t: ToolKind| t != TOOL_ERASER && !HIGHLIGHTER_TIPS.contains(&t);
-    let pen = if plain(cur) { cur } else if plain(draw) { draw } else { TOOL_PENCIL };
     {
         let s = ed(a);
         s.anki = AnkiReview {
@@ -456,7 +460,6 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
             deck: deck_id,
             deck_name: deck_name.to_string(),
             keep,
-            pen,
             gen,
             busy: Some(Busy::Next),
             cmd_tx: Some(cmd_tx),
@@ -798,35 +801,6 @@ fn ask_next(a: &mut App) {
 
 // ---- the controls ----
 
-fn plain_tool(t: ToolKind) -> bool {
-    t != TOOL_ERASER && !HIGHLIGHTER_TIPS.contains(&t)
-}
-
-/// The editor's own tool selection (the picker's: a pen picked is in use and the tool button's pen; the eraser
-/// remembers the pen it goes back to).
-fn select_tool(a: &mut App, t: ToolKind) {
-    sel_off(a);
-    let cur = a.settings.current_tool;
-    if plain_tool(cur) {
-        ed(a).anki.pen = cur;
-    }
-    let st = &mut a.settings;
-    if t == TOOL_ERASER {
-        if st.current_tool != TOOL_ERASER {
-            st.before_eraser = st.current_tool.0;
-        }
-        st.current_tool = t;
-    } else {
-        st.current_tool = t;
-        if !settings_pinned(st, t) {
-            st.draw_tool = t;
-        }
-    }
-    settings_save(st);
-    repaint_panel(a, RefreshMode::Ui);
-    redraw_band(a);
-}
-
 fn grade(a: &mut App, rating: u8) {
     let st = &mut ed(a).anki;
     let Some(card) = st.card.as_ref() else { return };
@@ -876,14 +850,46 @@ fn page_to(a: &mut App, delta: i32) {
     redraw_band(a);
 }
 
+/// Whether a review is on (the reading history leaves its notebook out).
+pub(super) fn anki_on(s: &EditorState) -> bool {
+    s.anki.on
+}
+
+/// Back to decks: the Library, then its Anki deck list again (where the review began). The header's Back arrow, the
+/// Back to decks button and the Back actions (`anki_shortcut`) all end here.
+fn anki_leave(a: &mut App) {
+    panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
+    if a.scr == ScreenId::Library {
+        crate::library::library_open_anki_decks(a); // fork: Anki
+    }
+}
+
+/// What a shortcut action (a key, a controller, a touch gesture) does in review, called by the editor once no sheet,
+/// selection or menu is in front of the page. Go back and Back leave like Back to decks, the tray's own Back first.
+/// Go forward and the page turns and new pages are taken and do nothing: the session notebook keeps its one page and
+/// the reading history never moves. False for every other action (and when no review is on, or something is in front).
+pub(super) fn anki_shortcut(a: &mut App, action: i32) -> bool {
+    let Some(s) = a.ed.as_deref().filter(|s| s.anki.on) else { return false };
+    if sheet_open(s) || s.sel.state != SelState::Off || s.lm.state != LmState::Off || front_menu(s) != 0 {
+        return false;
+    }
+    match action {
+        SHORTCUT_GO_BACK | SHORTCUT_BACK => {
+            if s.anki.tray.open {
+                tray_close(a);
+            } else {
+                anki_leave(a);
+            }
+            true
+        }
+        SHORTCUT_GO_FORWARD | SHORTCUT_NEXT_PAGE | SHORTCUT_PREV_PAGE | SHORTCUT_NEW_PAGE | SHORTCUT_NEW_PAGES => true,
+        _ => false,
+    }
+}
+
 fn tap(a: &mut App, id: i32) {
     match id {
-        B_PEN => {
-            let t = ed_ref(a).anki.pen;
-            select_tool(a, if plain_tool(t) { t } else { TOOL_PENCIL });
-        }
-        B_HL => select_tool(a, settings_tool_pen(&a.settings, TOOL_HIGHLIGHTER)),
-        B_ERASER => select_tool(a, TOOL_ERASER),
+        B_BACK | B_DECKS => anki_leave(a),
         B_CLEAR => {
             if clear_strokes(a) {
                 repaint(a, true);
@@ -912,13 +918,6 @@ fn tap(a: &mut App, id: i32) {
         B_EASY => grade(a, 4),
         B_PREV => page_to(a, -1),
         B_NEXT => page_to(a, 1),
-        B_DECKS => {
-            // (the Library, then its Anki deck list again: where the review began)
-            panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
-            if a.scr == ScreenId::Library {
-                crate::library::library_open_anki_decks(a); // fork: Anki
-            }
-        }
         i if i >= TRAY_BASE => tray_tap(a, i - TRAY_BASE),
         _ => {}
     }
@@ -1142,7 +1141,6 @@ fn draw_parts(a: &mut App, r: Rect) {
     }
     let ctrls = controls(a);
     let (title, pager) = (title_rect(a), pager_text_rect(a));
-    let cur = a.settings.current_tool;
     let tray = tray_label(ed_ref(a).anki.tray_n);
     let st = &ed_ref(a).anki;
     let line = {
@@ -1182,9 +1180,6 @@ fn draw_parts(a: &mut App, r: Rect) {
             ButtonStyle::Selected
         } else {
             match id {
-                B_PEN if plain_tool(cur) => ButtonStyle::Selected,
-                B_HL if HIGHLIGHTER_TIPS.contains(&cur) => ButtonStyle::Selected,
-                B_ERASER if cur == TOOL_ERASER => ButtonStyle::Selected,
                 B_KEEP if keep => ButtonStyle::Selected,
                 B_UNDO if !can_undo => ButtonStyle::Disabled,
                 B_SHOW | B_DECKS | B_GOOD => ButtonStyle::Primary,
@@ -1193,6 +1188,7 @@ fn draw_parts(a: &mut App, r: Rect) {
             }
         };
         match id {
+            B_BACK => ui_button(c, br, IconKind::Back, "", ButtonStyle::Plain),
             B_PREV => ui_button(c, br, IconKind::Prev, "", ButtonStyle::Plain),
             B_NEXT => ui_button(c, br, IconKind::Next, "", ButtonStyle::Plain),
             B_TRAY => ui_button(c, br, IconKind::None, &tray, style),
@@ -1272,9 +1268,6 @@ pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
         return a.ed.as_deref()?.anki.tray.point(ctl);
     }
     let id = match name {
-        "pen" => B_PEN,
-        "hl" => B_HL,
-        "eraser" => B_ERASER,
         "clear" => B_CLEAR,
         "keep" => B_KEEP,
         "undo" => B_UNDO,
@@ -1286,7 +1279,8 @@ pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
         "easy" => B_EASY,
         "prev" => B_PREV,
         "next" => B_NEXT,
-        "back" => B_DECKS,
+        "back" => B_BACK,
+        "decks" => B_DECKS,
         _ => return None,
     };
     controls(a).into_iter().find(|(i, _)| *i == id).map(|(_, r)| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))

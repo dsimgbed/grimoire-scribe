@@ -8,7 +8,7 @@
 # env: GRIMOIRE_ANKI_BIN=tests/fixtures/anki/fake-anki-sync.sh FAKE_ANKI_DIR=build/scen/zz_anki_review/anki-fake GRIMOIRE_ANKI_MEDIA_DIR=tests/fixtures/anki/media TZ=UTC
 # Anki review (fork: Anki, editor/anki.rs): a deck tapped on the deck list opens the "Anki review" notebook in the
 # editor. The card is the page's paper (top 40%, painted, never stored in the notebook), the pen writes below it,
-# and a control band at the bottom has the tool strip (Pen, Highlighter, Eraser, Clear, Keep ink, Undo, Tray) and
+# and a control band at the bottom has the tool strip (Clear, Keep ink, Undo grade, Tray) and
 # Show answer, then Again, Hard, Good, Easy. The fake helper's serve replies are anki_review_fixture/fake/serve-next-N.json,
 # one per request line, in this order: next (the Pashto card), answer, next (the picture card), undo, next (the Pashto
 # card again), answer, next, answer, next (the long card), answer, next (none). `editor.anki.*` keys: side (front, back,
@@ -47,19 +47,20 @@ wait 400
 expect editor.strokes is 1
 expect editor.anki.ink_in_band is 0
 shot cut
-# Undo takes the grade back and shows card 1's front again, the ink gone
+# Undo grade takes the grade back and shows card 1's front again, the ink gone
 tap panel anki.undo
 waitfor editor.anki.card is 1
 expect editor.strokes is 0
 expect editor.anki.side is front
 expect editor.anki.answers is 3
 waitfor editor.anki.paper is front
-# the tool strip: the editor's own Highlighter, Eraser and Pen
-tap panel anki.hl
+# the band holds no pen, highlighter or eraser button any more (the editor's left panel picks the tool)
+expect editor.at.anki.pen is
+expect editor.at.anki.hl is
+expect editor.at.anki.eraser is
+tool highlighter
 expect editor.tool is highlighter
-tap panel anki.eraser
-expect editor.tool is eraser
-tap panel anki.pen
+tool inkpen
 expect editor.tool is inkpen
 tap panel anki.show
 waitfor editor.anki.paper is back

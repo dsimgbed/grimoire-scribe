@@ -337,3 +337,29 @@ fn disk_save_load_and_size_limit() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn forget_nb_drops_one_notebooks_places() {
+    let mut h = NavHistory::default();
+    h.jump(p("A", 1));
+    h.jump(p("R", 1));
+    h.jump(p("B", 1));
+    h.jump(p("R", 2));
+    h.jump(p("C", 1));
+    h.move_to(3); // on R2
+    assert!(h.forget_nb("R"));
+    assert_eq!(h.len(), 3);
+    assert_eq!(h.place(0), Some(&p("A", 1)));
+    assert_eq!(h.place(1), Some(&p("B", 1)));
+    assert_eq!(h.place(2), Some(&p("C", 1)));
+    // the cursor sits on the nearest kept place before where it was
+    assert_eq!(h.cursor(), 1);
+    // nothing of it left: nothing to do
+    assert!(!h.forget_nb("R"));
+    // only that notebook's places: a history of it alone empties
+    let mut r = NavHistory::default();
+    r.jump(p("R", 1));
+    assert!(r.forget_nb("R"));
+    assert!(r.is_empty());
+    assert_eq!(r.cursor(), 0);
+}

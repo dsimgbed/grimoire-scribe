@@ -38,7 +38,7 @@ wait 500
 expect editor.anki.tray is 0
 # card 2: a pen stroke and a highlighter stroke, Good: kept
 pen line 300 1380 1400 1420 12 0.6 0.6
-tap panel anki.hl
+tool highlighter
 expect editor.tool is highlighter
 pen line 250 330 1200 340 14 0.6 0.6
 wait 300

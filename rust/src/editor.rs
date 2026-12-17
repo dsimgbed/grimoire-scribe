@@ -36,7 +36,7 @@ mod select;
 use select::*;
 mod ask; // fork: Ask
 mod anki; // fork: Anki
-pub use anki::anki_review_start; // fork: Anki
+pub use anki::{anki_review_start, anki_session_notebook}; // fork: Anki
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -7256,6 +7256,7 @@ fn navh_mut(s: &mut EditorState) -> &mut crate::navhistory::NavHistory {
 }
 
 fn here_place(s: &EditorState) -> Option<crate::navhistory::Place> {
+    if anki::anki_on(s) { return None; } // fork: Anki (the review notebook is never a place to come back to)
     let pid = s.open_pid();
     if pid == 0 || s.nb.id.as_str().is_empty() {
         return None;
@@ -7561,8 +7562,8 @@ fn closed_record(a: &mut App) {
 fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
-    anki::anki_close(a); // fork: Anki
     nav_note_here(a);
+    anki::anki_close(a); // fork: Anki (after the place is noted: a review's own is never noted)
     files_drop(a); // (the picture pick goes with its notebook)
     let s = ed(a);
     pb_reset(s);
@@ -14798,6 +14799,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
         }
         find_drop(s);
     }
+    if anki::anki_shortcut(a, action) { return true; } // fork: Anki
     let Some(s) = a.ed.as_deref_mut() else { return false };
     if action == SHORTCUT_BACK {
         return editor_back(a);
