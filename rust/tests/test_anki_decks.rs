@@ -49,6 +49,10 @@ fn cache_label_and_unknown_keys() {
 fn test_anki_decks() {
     run!(cache_label_and_unknown_keys);
     run!(reopen_while_a_job_runs);
+    run!(sync_line_shows_counts);
+    run!(up_to_date_when_nothing_moved);
+    run!(failed_sync_clears_counts);
+    run!(background_sync_after_a_review_keeps_counts);
     done();
 }
 
@@ -86,6 +90,153 @@ fn reopen_while_a_job_runs() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     check!(anki_decks_probe(&d, "screen").as_deref() == Some("decks"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+// ---- what the last sync moved ----
+
+/// A scratch store and a fake helper whose Status is recent enough that opening does not sync (unless asked).
+fn counts_setup(name: &str) -> (PathBuf, PathBuf) {
+    let root = PathBuf::from(tl_tmp()).join(format!("anki-decks-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    check!(grimoire::store::store_init(root.to_str().unwrap()) == 0);
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/anki");
+    let dir = root.join("fake");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["status.json", "decks.json", "sync.json"] {
+        std::fs::copy(fixtures.join(f), dir.join(f)).unwrap();
+    }
+    std::env::set_var("FAKE_ANKI_DIR", &dir);
+    let fake = fixtures.join("fake-anki-sync.sh");
+    anki_set_test_config(Some(AnkiConfig { bin: fake.to_string_lossy().into_owned(), ..AnkiConfig::default() }));
+    anki_bg_reset();
+    (root, dir)
+}
+
+/// Opens the modal and ticks until the deck list is there and no sync runs (or 15 s).
+fn open_and_settle(d: &mut AnkiDecks) {
+    anki_decks_open(d);
+    let t0 = std::time::Instant::now();
+    loop {
+        anki_decks_tick(d);
+        let jobs = anki_decks_probe(d, "jobs").unwrap_or_default();
+        let settled = anki_decks_probe(d, "screen").as_deref() == Some("decks")
+            && anki_decks_probe(d, "status").as_deref() != Some("Syncing\u{2026}")
+            && !jobs.is_empty()
+            && !grimoire::anki_sync::anki_bg_busy();
+        if settled || t0.elapsed().as_secs() >= 15 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // (the Decks job a sync queues)
+    for _ in 0..50 {
+        anki_decks_tick(d);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn old_status() -> String {
+    r#"{"ok":true,"logged_in":true,"has_collection":true,"last_sync":1765900000,"due":37,"unsynced":4}"#.to_string()
+}
+
+/// The sync's numbers show under "Last sync: …" as changes (removals counted in their direction, never as
+/// cards), and stay there when the modal is opened again, from the cache, without another sync.
+fn sync_line_shows_counts() {
+    let (_root, dir) = counts_setup("counts");
+    let mut d = AnkiDecks::default();
+    open_and_settle(&mut d);
+    check!(anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    // The cache keeps them.
+    let ini = std::fs::read_to_string(_root.join("anki/anki.ini")).unwrap();
+    check!(ini.lines().any(|l| l == "last_sent=6"));
+    check!(ini.lines().any(|l| l == "last_received=5"));
+    check!(ini.lines().any(|l| l == "last_media_up=0"));
+    check!(ini.lines().any(|l| l == "last_media_down=2"));
+    anki_decks_close(&mut d);
+
+    // Opened again with a fresh Status: no sync runs, and the line is still there at once.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(dir.join("status.json"), old_status().replace("1765900000", &now.to_string())).unwrap();
+    std::fs::remove_file(dir.join("sync.json")).unwrap();
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    open_and_settle(&mut d);
+    check!(!anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    // Singular forms.
+    anki_decks_close(&mut d);
+    anki_cache_set("last_sent", "1");
+    anki_cache_set("last_received", "0");
+    anki_cache_set("last_media_up", "1");
+    anki_cache_set("last_media_down", "0");
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("1 change sent \u{b7} 0 changes received \u{b7} 1 media file"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+fn up_to_date_when_nothing_moved() {
+    let (_root, dir) = counts_setup("quiet");
+    std::fs::write(dir.join("sync.json"), r#"{"ok":true,"result":"synced","server_message":"","media":"done","sent":0,"received":0,"removed_there":0,"removed_here":0,"media_up":0,"media_down":0}"#).unwrap();
+    let mut d = AnkiDecks::default();
+    open_and_settle(&mut d);
+    check!(anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("Up to date"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+/// A sync that fails, and one from an older helper (no numbers), leave no stale numbers behind.
+fn failed_sync_clears_counts() {
+    let (root, dir) = counts_setup("failed");
+    let mut d = AnkiDecks::default();
+    open_and_settle(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
+    anki_decks_close(&mut d);
+
+    std::fs::write(dir.join("sync.json"), r#"{"ok":false,"error":"network","message":"offline"}"#).unwrap();
+    std::fs::write(dir.join("sync.exit"), "2").unwrap();
+    open_and_settle(&mut d);
+    check!(anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    check!(anki_decks_probe(&d, "status").unwrap().starts_with("Not synced"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some(""));
+    let ini = std::fs::read_to_string(root.join("anki/anki.ini")).unwrap();
+    check!(!ini.contains("last_sent"));
+    check!(!ini.contains("last_media_down"));
+    anki_decks_close(&mut d);
+    // And it stays gone when opened again.
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some(""));
+    anki_decks_close(&mut d);
+
+    // An older helper: a good sync with no numbers shows none (not "Up to date").
+    std::fs::remove_file(dir.join("sync.exit")).unwrap();
+    std::fs::write(dir.join("sync.json"), r#"{"ok":true,"result":"synced","server_message":"","media":"done"}"#).unwrap();
+    open_and_settle(&mut d);
+    check!(anki_decks_probe(&d, "jobs").unwrap().contains("sync"));
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some(""));
+    check!(!std::fs::read_to_string(root.join("anki/anki.ini")).unwrap().contains("last_sent"));
+    anki_decks_close(&mut d);
+    anki_set_test_config(None);
+}
+
+/// The sync that ends a review session runs without the modal: its numbers land in the cache, and the modal
+/// that opens next (its Status job collecting the answer first) shows them.
+fn background_sync_after_a_review_keeps_counts() {
+    let (_root, _dir) = counts_setup("bg");
+    check!(anki_bg_start(AnkiBgJob::Sync));
+    let t0 = std::time::Instant::now();
+    while anki_bg_busy() && t0.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // (finished, never collected)
+    let mut d = AnkiDecks::default();
+    anki_decks_open(&mut d);
+    check!(anki_decks_probe(&d, "summary").as_deref() == Some("6 changes sent \u{b7} 5 changes received \u{b7} 2 media files"));
     anki_decks_close(&mut d);
     anki_set_test_config(None);
 }

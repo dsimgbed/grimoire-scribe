@@ -110,9 +110,9 @@ fn status_and_sync_parse() {
     let st = anki_status().expect("status");
     check!(st == AnkiStatus { logged_in: true, has_collection: true, last_sync: 1_765_900_000, due: 37, unsynced: 4 });
 
-    check!(anki_sync() == Ok(SyncResult::Synced { media_ok: true, server_message: String::new() }));
+    check!(matches!(anki_sync(), Ok(SyncResult::Synced { media_ok: true, ref server_message, .. }) if server_message.is_empty()));
     put(&dir, "sync.json", r#"{"ok":true,"result":"synced","server_message":"Hello from AnkiWeb","media":"failed","new_endpoint":"https://x/"}"#);
-    check!(anki_sync() == Ok(SyncResult::Synced { media_ok: false, server_message: "Hello from AnkiWeb".to_string() }));
+    check!(anki_sync() == Ok(SyncResult::Synced { media_ok: false, server_message: "Hello from AnkiWeb".to_string(), counts: None }));
 
     // A full sync is only reported, never done: the choice is the owner's.
     put(&dir, "sync.json", &std::fs::read_to_string(dir.join("sync-full-required.json")).unwrap());
@@ -133,6 +133,44 @@ fn status_and_sync_parse() {
     // Unknown fields are ignored; a failed media pass after a download is not an error.
     put(&dir, "full-download.json", r#"{"ok":true,"media":"failed","extra":[1,2,{"a":null}]}"#);
     check!(anki_full_download().is_ok());
+}
+
+/// The helper's counts (Task 12) come through as numbers, in a sync and in the two full syncs.
+fn sync_counts_parsed() {
+    let dir = setup("counts");
+    check!(
+        anki_sync()
+            == Ok(SyncResult::Synced {
+                media_ok: true,
+                server_message: String::new(),
+                counts: Some(SyncCounts { sent: 5, received: 3, removed_there: 1, removed_here: 2, media_up: 0, media_down: 2 })
+            })
+    );
+    // A quiet sync is zeros, which is not the same as no numbers.
+    put(&dir, "sync.json", r#"{"ok":true,"result":"synced","server_message":"","media":"done","sent":0,"received":0,"removed_there":0,"removed_here":0,"media_up":0,"media_down":0}"#);
+    check!(matches!(anki_sync(), Ok(SyncResult::Synced { counts: Some(c), .. }) if c == SyncCounts::default()));
+    check!(anki_full_download() == Ok(Some(FullCounts { cards: 120, media_up: 0, media_down: 4 })));
+    check!(anki_full_upload_confirmed() == Ok(Some(FullCounts { cards: 118, media_up: 3, media_down: 0 })));
+    // Through the background worker too.
+    anki_bg_reset();
+    check!(anki_bg_start(AnkiBgJob::FullDownload));
+    check!(wait_bg() == Some(AnkiBgDone::Full(Ok(Some(FullCounts { cards: 120, media_up: 0, media_down: 4 })))));
+    check!(anki_bg_start(AnkiBgJob::Sync));
+    check!(matches!(wait_bg(), Some(AnkiBgDone::Sync(Ok(SyncResult::Synced { counts: Some(_), .. })))));
+}
+
+/// An older helper sends no numbers: unknown, never zeros.
+fn old_helper_has_no_counts() {
+    let dir = setup("old-helper");
+    put(&dir, "sync.json", r#"{"ok":true,"result":"synced","server_message":"","media":"done"}"#);
+    check!(anki_sync() == Ok(SyncResult::Synced { media_ok: true, server_message: String::new(), counts: None }));
+    put(&dir, "full-download.json", r#"{"ok":true,"media":"done"}"#);
+    put(&dir, "full-upload.json", r#"{"ok":true,"media":"done"}"#);
+    check!(anki_full_download() == Ok(None));
+    check!(anki_full_upload_confirmed() == Ok(None));
+    // Only one of the two main numbers: still unknown.
+    put(&dir, "sync.json", r#"{"ok":true,"result":"synced","sent":2}"#);
+    check!(matches!(anki_sync(), Ok(SyncResult::Synced { counts: None, .. })));
 }
 
 fn error_kinds_map() {
@@ -381,9 +419,9 @@ fn bg_single_flight() {
     check!(anki_bg_start(AnkiBgJob::Decks));
     check!(matches!(wait_bg(), Some(AnkiBgDone::Decks(Ok((d, 37)))) if d.len() == 3));
     check!(anki_bg_start(AnkiBgJob::FullDownload));
-    check!(matches!(wait_bg(), Some(AnkiBgDone::Done(Ok(())))));
+    check!(matches!(wait_bg(), Some(AnkiBgDone::Full(Ok(_)))));
     check!(anki_bg_start(AnkiBgJob::FullUpload));
-    check!(matches!(wait_bg(), Some(AnkiBgDone::Done(Ok(())))));
+    check!(matches!(wait_bg(), Some(AnkiBgDone::Full(Ok(_)))));
     check!(anki_bg_start(AnkiBgJob::Login { email: "me@example.com".to_string(), password: "pw-bg".to_string() }));
     check!(matches!(wait_bg(), Some(AnkiBgDone::Done(Ok(())))));
     check!(anki_bg_start(AnkiBgJob::Logout));
@@ -449,6 +487,8 @@ fn test_anki_sync() {
     run!(decks_parse);
     run!(config_dirs_become_args);
     run!(status_and_sync_parse);
+    run!(sync_counts_parsed);
+    run!(old_helper_has_no_counts);
     run!(error_kinds_map);
     run!(password_never_on_argv);
     run!(stderr_is_scrubbed);

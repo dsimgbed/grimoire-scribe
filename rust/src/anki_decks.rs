@@ -14,7 +14,8 @@
 //! on. A deck tapped is `AdResult::StartReview`, which library.rs hands to the editor's Anki review mode.
 //!
 //! The launcher's label ("Anki", "Anki · 7") reads a tiny cache, `<store_root>/anki/anki.ini` (`due=`,
-//! `last_sync=`, any other key kept as found), rewritten whenever a Status, Decks or Sync result arrives, so the
+//! `last_sync=`, the last sync's `last_sent=`, `last_received=`, `last_media_up=`, `last_media_down=`, any other key
+//! kept as found), rewritten whenever a Status, Decks or Sync result arrives, so the
 //! Home screen never runs the helper. Nothing here shows unless the helper is installed (`anki_available`).
 //!
 //! The password: typed on the Library's masked keyboard, held in this struct's `password` only until the Sign in
@@ -136,6 +137,8 @@ pub struct AnkiDecks {
     /// What AnkiWeb said about a full sync: whether the Kindle may upload, how many of its reviews are not there.
     upload_ok: bool,
     unsynced: u32,
+    /// What the last good sync moved (from the cache until this visit syncs); None when unknown.
+    counts: Option<SyncSummary>,
     /// A line under the title: why the last step failed.
     note: String,
     /// The helper jobs waiting for the worker, and the one this modal has running.
@@ -181,6 +184,58 @@ pub fn anki_cache_update(due: Option<u32>, last_sync: Option<i64>) {
     cache_set(&set);
 }
 
+/// What the last sync moved, as the deck list tells it. Removals count in their direction (a card deleted on
+/// AnkiWeb is a change received), and a change is a card, note, review entry, deck, preset, tag or note type, so
+/// the numbers are never worded as cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub sent: u32,
+    pub received: u32,
+    pub media_up: u32,
+    pub media_down: u32,
+}
+
+impl SyncSummary {
+    pub fn from_counts(c: &SyncCounts) -> SyncSummary {
+        SyncSummary { sent: c.sent.saturating_add(c.removed_there), received: c.received.saturating_add(c.removed_here), media_up: c.media_up, media_down: c.media_down }
+    }
+
+    /// "5 changes sent · 3 changes received · 2 media files", or "Up to date" when nothing moved.
+    pub fn text(&self) -> String {
+        let media = self.media_up.saturating_add(self.media_down);
+        if self.sent == 0 && self.received == 0 && media == 0 {
+            // TRANSLATORS: the Anki deck list's line under the sync line (about 900 px at 34 px): the last sync found nothing to send or receive.
+            return tr("Up to date").to_string();
+        }
+        // TRANSLATORS: part of the Anki deck list's sync summary (about 450 px at 34 px): %d changes (cards, notes, reviews, decks) went to AnkiWeb. Not "cards": one answered card is about three changes.
+        let sent = cformat!(ng_("%d change sent", "%d changes sent", i64::from(self.sent)), self.sent as i32);
+        // TRANSLATORS: part of the Anki deck list's sync summary (about 450 px at 34 px): %d changes (cards, notes, reviews, decks) came from AnkiWeb.
+        let received = cformat!(ng_("%d change received", "%d changes received", i64::from(self.received)), self.received as i32);
+        let mut out = format!("{sent} \u{b7} {received}");
+        if media > 0 {
+            // TRANSLATORS: part of the Anki deck list's sync summary (about 300 px at 34 px): %d pictures and sounds moved, up or down, in the last sync.
+            out.push_str(&format!(" \u{b7} {}", cformat!(ng_("%d media file", "%d media files", i64::from(media)), media.min(i32::MAX as u32) as i32)));
+        }
+        out
+    }
+}
+
+/// The cache's numbers of the last sync; None when the last sync gave none (or failed).
+pub fn anki_cache_counts() -> Option<SyncSummary> {
+    let text = std::fs::read_to_string(cache_file()).ok()?;
+    let get = |k: &str| cache_parse(&text, k).map(|v| v.clamp(0, i64::from(u32::MAX)) as u32);
+    Some(SyncSummary { sent: get("last_sent")?, received: get("last_received")?, media_up: get("last_media_up").unwrap_or(0), media_down: get("last_media_down").unwrap_or(0) })
+}
+
+/// Remembers the last sync's numbers, or forgets them (None: unknown, or the sync failed).
+pub fn anki_cache_set_counts(c: Option<SyncSummary>) {
+    const KEYS: [&str; 4] = ["last_sent", "last_received", "last_media_up", "last_media_down"];
+    match c {
+        Some(c) => cache_edit(&[("last_sent", c.sent.to_string()), ("last_received", c.received.to_string()), ("last_media_up", c.media_up.to_string()), ("last_media_down", c.media_down.to_string())], &[]),
+        None => cache_edit(&[], &KEYS),
+    }
+}
+
 /// The text after `key=` in the cache (the review's `notebook=`), None when there is no such line.
 pub fn anki_cache_get(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(cache_file()).ok()?;
@@ -193,12 +248,17 @@ pub fn anki_cache_set(key: &str, value: &str) {
 }
 
 fn cache_set(set: &[(&str, String)]) {
+    cache_edit(set, &[]);
+}
+
+/// Sets the `set` lines and drops the `remove` keys' lines, keeping every other line.
+fn cache_edit(set: &[(&str, String)], remove: &[&str]) {
     let path = cache_file();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut out = String::new();
     for line in old.lines() {
         let key = line.split_once('=').map_or("", |(k, _)| k.trim());
-        if set.iter().any(|(k, _)| *k == key) {
+        if set.iter().any(|(k, _)| *k == key) || remove.contains(&key) {
             continue;
         }
         out.push_str(line);
@@ -244,8 +304,11 @@ pub fn anki_kb_title(secret: bool) -> &'static str {
 pub fn anki_decks_open(d: &mut AnkiDecks) {
     anki_decks_close(d);
     // (an answer an earlier visit left uncollected is no answer to this one)
-    while anki_bg_poll().is_some() {}
-    *d = AnkiDecks { open: true, ..AnkiDecks::default() };
+    // (its numbers still go to the cache: the sync that ended a review lands here)
+    while let Some(done) = anki_bg_poll() {
+        orphan_done(done);
+    }
+    *d = AnkiDecks { open: true, counts: anki_cache_counts(), ..AnkiDecks::default() };
     d.queue.push_back(Step::Status);
     pump(d);
 }
@@ -328,12 +391,22 @@ fn pump(d: &mut AnkiDecks) -> bool {
     changed
 }
 
-/// What a finished job that no screen is waiting for still tells the launcher's cache.
+/// What a finished job that no screen is waiting for still tells the cache (the launcher's due count, the last
+/// sync's time and numbers). UI thread only (the store root is per thread); the sync that ends a review
+/// session (editor/anki.rs) is collected here by the next visit's open or pump.
 fn orphan_done(done: AnkiBgDone) {
     match done {
         AnkiBgDone::Status(Ok(st)) => anki_cache_update(Some(st.due), Some(st.last_sync)),
         AnkiBgDone::Decks(Ok((_, due))) => anki_cache_update(Some(due), None),
-        AnkiBgDone::Sync(Ok(SyncResult::Synced { .. })) => anki_cache_update(None, Some(now())),
+        AnkiBgDone::Sync(Ok(SyncResult::Synced { counts, .. })) => {
+            anki_cache_update(None, Some(now()));
+            anki_cache_set_counts(counts.as_ref().map(SyncSummary::from_counts));
+        }
+        AnkiBgDone::Sync(Err(_)) => anki_cache_set_counts(None),
+        AnkiBgDone::Full(Ok(_)) => {
+            anki_cache_update(None, Some(now()));
+            anki_cache_set_counts(None);
+        }
         _ => {}
     }
 }
@@ -377,12 +450,15 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
             }
         }
         (Step::Decks, AnkiBgDone::Decks(Err(e))) => fail(d, &e, if d.decks.is_empty() { AdScreen::Checking } else { AdScreen::Decks }),
-        (Step::Sync, AnkiBgDone::Sync(Ok(SyncResult::Synced { .. }))) => {
+        (Step::Sync, AnkiBgDone::Sync(Ok(SyncResult::Synced { counts, .. }))) => {
             d.syncing = false;
             d.sync_failed = false;
             d.note.clear();
             d.last_sync = now();
             anki_cache_update(None, Some(d.last_sync));
+            // (an older helper sends none: nothing is shown rather than zeros)
+            d.counts = counts.as_ref().map(SyncSummary::from_counts);
+            anki_cache_set_counts(d.counts);
             d.queue.push_back(Step::Decks);
         }
         (Step::Sync, AnkiBgDone::Sync(Ok(SyncResult::FullRequired { upload_ok, unsynced, .. }))) => {
@@ -394,6 +470,8 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
         (Step::Sync, AnkiBgDone::Sync(Err(e))) => {
             d.syncing = false;
             d.sync_failed = true;
+            d.counts = None;
+            anki_cache_set_counts(None);
             d.note = e.message();
             if matches!(e, AnkiError::Auth | AnkiError::NoLogin) {
                 d.screen = AdScreen::SignIn;
@@ -405,19 +483,22 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
             d.queue.push_back(Step::Decks);
         }
         (Step::Login, AnkiBgDone::Done(Err(e))) => fail(d, &e, AdScreen::SignIn),
-        (Step::FullDownload | Step::FullUpload, AnkiBgDone::Done(Ok(()))) => {
+        (Step::FullDownload | Step::FullUpload, AnkiBgDone::Full(Ok(_))) => {
             d.sync_failed = false;
             d.note.clear();
             d.last_sync = now();
             anki_cache_update(None, Some(d.last_sync));
+            // (a full sync replaces one side: the last incremental sync's numbers no longer describe anything)
+            d.counts = None;
+            anki_cache_set_counts(None);
             d.queue.push_back(Step::Decks);
         }
-        (Step::FullDownload, AnkiBgDone::Done(Err(e))) => {
+        (Step::FullDownload, AnkiBgDone::Full(Err(e))) => {
             // (first download: Try again asks Status again, which finds no collection and downloads again)
             let back = if d.decks.is_empty() { AdScreen::Checking } else { AdScreen::FullSync };
             fail(d, &e, back);
         }
-        (Step::FullUpload, AnkiBgDone::Done(Err(e))) => fail(d, &e, AdScreen::FullSync),
+        (Step::FullUpload, AnkiBgDone::Full(Err(e))) => fail(d, &e, AdScreen::FullSync),
         _ => {
             // (an answer of another kind than the job asked for: nothing to show)
             d.note = AnkiError::Bad(String::new()).message();
@@ -451,6 +532,15 @@ fn mm(dpi: f32, v: f32) -> i32 {
 fn when(t: i64) -> String {
     let tm = crate::util::local_tm(t);
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// The line under the sync line: what the last sync sent and received. Empty while syncing, after a failed sync
+/// and when the helper gave no numbers.
+pub fn anki_decks_summary_line(d: &AnkiDecks) -> String {
+    match d.counts {
+        Some(c) if !d.syncing && !d.sync_failed => c.text(),
+        _ => String::new(),
+    }
 }
 
 /// The header's line about the sync: what the last one did.
@@ -618,6 +708,12 @@ fn draw_decks(d: &mut AnkiDecks, c: &mut Canvas, (w, h, dpi): (i32, i32, f32), c
     ui_button(c, sync, IconKind::Update, tr("Sync now"), if d.syncing { ButtonStyle::Disabled } else { ButtonStyle::Plain });
     hits_add(&mut d.hits, sync, AD_SYNC, 0);
     let mut y = sync.y + sync.h + gap;
+    let summary = anki_decks_summary_line(d);
+    if !summary.is_empty() {
+        let sl = Rect::new(m, y, w - 2 * m, (small_px() * 1.5) as i32);
+        ui_text(c, FontFace::Regular, small_px(), small_px() * 0.6, sl, &summary, 1, false, 0);
+        y += sl.h;
+    }
     if d.sync_failed && !d.note.is_empty() {
         let nl = Rect::new(m, y, w - 2 * m, (small_px() * 2.4) as i32);
         ui_text(c, FontFace::Regular, small_px(), small_px() * 0.6, nl, &d.note, 2, false, 0);
@@ -852,7 +948,7 @@ pub fn anki_decks_point(d: &AnkiDecks, name: &str) -> Option<(i32, i32)> {
 }
 
 /// `library.anki.KEY` and `anki.KEY`: `screen` (checking, signin, downloading, decks, fullsync, confirm), `status`
-/// (the header's sync line), `note`, `jobs` (the helper jobs started since opening, joined by `,`), `decks` (how
+/// (the header's sync line), `summary` (the line under it: what the last sync sent and received), `note`, `jobs` (the helper jobs started since opening, joined by `,`), `decks` (how
 /// many), `rows` (their names, `|`), `email`, `password` (only how many characters it has), `unsynced`, `upload`.
 /// None while closed.
 pub fn anki_decks_probe(d: &AnkiDecks, key: &str) -> Option<String> {
@@ -862,6 +958,7 @@ pub fn anki_decks_probe(d: &AnkiDecks, key: &str) -> Option<String> {
     match key {
         "screen" => Some(d.screen.name().to_string()),
         "status" => Some(anki_decks_status_line(d)),
+        "summary" => Some(anki_decks_summary_line(d)),
         "note" => Some(d.note.clone()),
         "jobs" => Some(d.jobs.join(",")),
         "decks" => Some(d.decks.len().to_string()),

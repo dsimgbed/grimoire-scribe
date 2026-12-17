@@ -678,9 +678,34 @@ pub struct AnkiStatus {
     pub unsynced: u32,
 }
 
+/// What a sync moved. A change is a card, note, review entry, deck, preset, tag or note type, so one answered
+/// card is about three: word it as changes, never cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncCounts {
+    /// Changes sent to AnkiWeb.
+    pub sent: u32,
+    /// Changes received from AnkiWeb.
+    pub received: u32,
+    /// Cards, notes and decks deleted here, and the deletion sent.
+    pub removed_there: u32,
+    /// Cards, notes and decks deleted on AnkiWeb, and applied here.
+    pub removed_here: u32,
+    pub media_up: u32,
+    pub media_down: u32,
+}
+
+/// What a full download or upload moved: the cards of the collection and the media files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FullCounts {
+    pub cards: u32,
+    pub media_up: u32,
+    pub media_down: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncResult {
-    Synced { media_ok: bool, server_message: String },
+    /// `counts` is None when the helper sent no numbers (an older one): unknown, not zero.
+    Synced { media_ok: bool, server_message: String, counts: Option<SyncCounts> },
     /// AnkiWeb wants a full sync: nothing was done, the owner chooses which way.
     FullRequired { upload_ok: bool, download_ok: bool, unsynced: u32 },
 }
@@ -753,6 +778,18 @@ pub fn anki_sync() -> Result<SyncResult, AnkiError> {
         Some("synced") => Ok(SyncResult::Synced {
             media_ok: d.str(0, "media").as_deref() != Some("failed"),
             server_message: scrub_anki(&d.str(0, "server_message").unwrap_or_default()),
+            // (`sent` and `received` both there, or the helper is an older one and the numbers are unknown)
+            counts: match (d.u32(0, "sent"), d.u32(0, "received")) {
+                (Some(sent), Some(received)) => Some(SyncCounts {
+                    sent,
+                    received,
+                    removed_there: d.u32(0, "removed_there").unwrap_or(0),
+                    removed_here: d.u32(0, "removed_here").unwrap_or(0),
+                    media_up: d.u32(0, "media_up").unwrap_or(0),
+                    media_down: d.u32(0, "media_down").unwrap_or(0),
+                }),
+                _ => None,
+            },
         }),
         Some("full_required") => Ok(SyncResult::FullRequired {
             upload_ok: d.bool(0, "upload_ok").unwrap_or(false),
@@ -764,15 +801,19 @@ pub fn anki_sync() -> Result<SyncResult, AnkiError> {
 }
 
 /// Replaces this Kindle's cards with AnkiWeb's (the helper makes a backup first), then the media.
-/// A media pass that failed is not an error here.
-pub fn anki_full_download() -> Result<(), AnkiError> {
-    oneshot(&["full-download"], |c| c.full_timeout_ms).map(|_| ())
+/// A media pass that failed is not an error here. The counts are None from an older helper.
+pub fn anki_full_download() -> Result<Option<FullCounts>, AnkiError> {
+    oneshot(&["full-download"], |c| c.full_timeout_ms).map(|d| parse_full_counts(&d))
+}
+
+fn parse_full_counts(d: &Doc) -> Option<FullCounts> {
+    Some(FullCounts { cards: d.u32(0, "cards")?, media_up: d.u32(0, "media_up").unwrap_or(0), media_down: d.u32(0, "media_down").unwrap_or(0) })
 }
 
 /// Replaces AnkiWeb's cards with this Kindle's. Only for a caller that has the owner's two
 /// confirmations: the flag the helper requires is added here.
-pub fn anki_full_upload_confirmed() -> Result<(), AnkiError> {
-    oneshot(&["full-upload", "--confirm-replace-ankiweb"], |c| c.full_timeout_ms).map(|_| ())
+pub fn anki_full_upload_confirmed() -> Result<Option<FullCounts>, AnkiError> {
+    oneshot(&["full-upload", "--confirm-replace-ankiweb"], |c| c.full_timeout_ms).map(|d| parse_full_counts(&d))
 }
 
 pub fn anki_logout() -> Result<(), AnkiError> {
@@ -1048,7 +1089,9 @@ pub enum AnkiBgDone {
     Status(Result<AnkiStatus, AnkiError>),
     Decks(Result<(Vec<DeckRow>, u32), AnkiError>),
     Sync(Result<SyncResult, AnkiError>),
-    /// A full download, a full upload, a login or a logout.
+    /// A full download or a full upload (None: an older helper sent no counts).
+    Full(Result<Option<FullCounts>, AnkiError>),
+    /// A login or a logout.
     Done(Result<(), AnkiError>),
 }
 
@@ -1073,8 +1116,8 @@ fn run_job(job: AnkiBgJob) -> AnkiBgDone {
         AnkiBgJob::Status => AnkiBgDone::Status(anki_status()),
         AnkiBgJob::Decks => AnkiBgDone::Decks(anki_decks()),
         AnkiBgJob::Sync => AnkiBgDone::Sync(anki_sync()),
-        AnkiBgJob::FullDownload => AnkiBgDone::Done(anki_full_download()),
-        AnkiBgJob::FullUpload => AnkiBgDone::Done(anki_full_upload_confirmed()),
+        AnkiBgJob::FullDownload => AnkiBgDone::Full(anki_full_download()),
+        AnkiBgJob::FullUpload => AnkiBgDone::Full(anki_full_upload_confirmed()),
         AnkiBgJob::Logout => AnkiBgDone::Done(anki_logout()),
         AnkiBgJob::Login { email, password } => AnkiBgDone::Done(anki_login(email, password)),
     }
