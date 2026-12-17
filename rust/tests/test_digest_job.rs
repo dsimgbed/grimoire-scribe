@@ -1003,7 +1003,7 @@ fn accepting_curl(f: &Fx, file: &Path) -> String {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nif [ \"$(wc -l < '{log}')\" -eq 1 ]; then sed -i 's/^split_status = proposed/split_status = accepted/' '{file}'; fi\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$(wc -l < '{log}')\" -eq 1 ]; then sed -i.bak 's/^split_status = proposed/split_status = accepted/' '{file}' && rm -f '{file}.bak'; fi\nexec '{real}' \"$@\"\n",
             log = f.log.display(),
             file = file.display(),
             real = fake_curl()

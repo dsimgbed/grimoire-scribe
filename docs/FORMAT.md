@@ -66,6 +66,8 @@ root/photos/                            photos the owner copies in, each to be a
 root/fonts/                             font files the owner copies in, for Classic's text (2.1.0-beta.2; Your own fonts)
 root/stickers/<Name>.qpg                selections Save sticker saved, placed again from the Stickers sheet (2.4, issue #403; Stickers)
 root/.default-stickers                  the record that the stickers that come with Grimoire were written into stickers/ (2.4, issue #470; Stickers)
+root/snips/<Name>.png                   pictures of part of a page the Snip tool saved, a PNG with its source in a text chunk (fork: Snip; Snips)
+root/snip-pinned.txt                    the snip pinned as a card over the page: its file and its side, read back at the next start (fork: Snip; Snips)
 root/pixel-draft.txt                    the pixel editor's piece, kept between its openings and across restarts (2.4; Pixel art draft)
 root/notes/                             text notes, plain .md files Files' New text note makes (2.4; Text notes)
 root/.font-inuse                        the crash guard of a font of the owner's own (2.1.0-beta.2; Your own fonts)
@@ -1914,6 +1916,45 @@ reads what it can and refuses the rest whole, never placing less than was saved)
   `CLIP` of another format, or a page version above 2: the sticker does not read ("Couldn't read sticker.", its tile
   crossed out).
 - The page's paper is never placed (a sticker's is Blank); a paper kind 2.4 does not know changes nothing.
+
+### Snips: `root/snips/` and `root/snip-pinned.txt` (fork)
+
+Pictures the Snip tool saves (docs/DESIGN.md Snip): a box dragged over the open page, kept to be seen in the editor's
+Snips tray, pinned as a card over the page, or opened on a PC as an ordinary picture. One file a snip,
+`<Name>.png`, written once, atomically (`.tmp`, fsync, rename), the folder made at the first save. A snip's name is
+its file's name without `.png` ("Snip N", N the lowest free from 1, cleaned and kept to FAT's rules as a sticker's
+name is); the tray's Rename and Files' Rename are the same act and never rewrite the file, Delete moves it to
+Grimoire's trash (Files' Trash restores it). The library is the folder's plain files (a link is not followed) whose
+names end in `.png` in any case and which Files' zones do not refuse, newest first by modification time then by name,
+at most 500: a 501st capture is refused ("Snips full (500). Delete some first."). A file over 8 MiB (8,388,608 bytes)
+does not read.
+
+- The picture: an 8-bit grayscale PNG of the box as the page shows it (paper, book or PDF text, highlights and ink,
+  flattened), at the view's own scale: the panel, the status bar, link outlines and the dashes are not in it.
+- The source: one `tEXt` chunk, keyword `grimoire-snip`, right after `IHDR`; its text is `key=value` lines,
+  `v=1` first:
+
+  ```
+  v=1
+  created=2026-12-14T11:13:35
+  nb=20261214-111335-d1ac
+  page=3
+  nbname=Notebook%20Dec%2014
+  pageno=1
+  rect=300,760,850,360
+  zoom=1
+  ```
+
+  `created` is local time; `nb` the notebook's id and `page` the page's id (stable across moves); `nbname` the
+  notebook's name when saved, percent-encoded (`%`, control bytes and every non-ASCII byte as `%XX`) so the chunk stays
+  Latin-1; `pageno` its 1-based number then; `rect` the box in page pixels (x, y, w, h); `zoom` the view's zoom. A
+  reader needs `v` 1 (0 or above 1: no source), a non-empty `nb` and a `page`, takes the other keys as they come
+  and passes over unknown ones. A PNG without the chunk, or with a bad one, still lists and shows as a picture;
+  its Pin works, its Go to source is greyed. Names of notebooks and snips are never written to `grimoire.log`.
+- `snip-pinned.txt` (the root, at most 1,024 bytes, written atomically): `file=<Name>.png` then `pos=top` or
+  `pos=bottom`, the card's side (`bottom=1` is read as well). Gone or unreadable, there is no card. A file naming a snip
+  that is no longer a plain file in `snips/` (renamed, trashed or removed by hand) is dropped at the next start, or the
+  next time the card is drawn: the pin file is removed, with no message.
 
 ### Pixel art draft: `root/pixel-draft.txt` (2.4)
 

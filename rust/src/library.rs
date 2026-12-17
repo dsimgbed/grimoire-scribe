@@ -16305,13 +16305,14 @@ mod tests {
     fn the_buttons_groups_rows() {
         assert_eq!(N_GROUPS, 9); // (Selection and Pens, 2.4: the newer features' controls)
         assert_eq!(group_row_count(GROUP_EDITING), 12); // (Select, 2.0.0-beta.2; Symmetry, 2.4)
-        // The selection's bar (2.4): Rotate left / right, the flips, Apply pen, Save sticker.
-        assert_eq!((GROUP_SELECTION, group_row_count(GROUP_SELECTION)), (7, 5)); // (after System: the groups before keep their places)
+        // The selection's bar (2.4): Rotate left / right, the flips, Apply pen, Save sticker, plus the fork's Snip.
+        assert_eq!((GROUP_SELECTION, group_row_count(GROUP_SELECTION)), (7, 6)); // fork: Snip
         assert_eq!(ACTION_GROUPS[GROUP_SELECTION].probe, "selection");
         let turn = learn_row_at(GROUP_SELECTION, 0).unwrap();
         assert_eq!((turn.label, turn.act), (Some("Rotate left / right"), [SHORTCUT_ROTATE_LEFT, SHORTCUT_ROTATE_RIGHT]));
         assert_eq!(learn_row_at(GROUP_SELECTION, 4).unwrap().act, [SHORTCUT_SAVE_STICKER, 0]);
-        assert_eq!((binding_row_count(BUTTONS, GROUP_SELECTION), binding_row_count(GESTURES, GROUP_SELECTION)), (5, 5));
+        assert_eq!(learn_row_at(GROUP_SELECTION, 5).unwrap().act, [SHORTCUT_SNIP, 0]); // fork: Snip
+        assert_eq!((binding_row_count(BUTTONS, GROUP_SELECTION), binding_row_count(GESTURES, GROUP_SELECTION)), (6, 6)); // fork: Snip
         // the nine pens, Previous / next tool and in the picker, Smaller / larger size (2.2: the size keys)
         assert_eq!(group_row_count(GROUP_TOOLS), TOOL_PENS as usize + 3);
         assert_eq!(group_row_count(GROUP_TOOLS), GROUP_ROWS_MAX);
@@ -16343,11 +16344,12 @@ mod tests {
         assert_eq!(ACTION_GROUPS[GROUP_INDEX].probe, "index");
         assert_eq!(learn_row_at(GROUP_INDEX, 4).unwrap().act, [crate::actions::SHORTCUT_GO_FORWARD, 0]);
         assert_eq!(learn_row_at(GROUP_INDEX, 7).unwrap().act, [SHORTCUT_LINK_AREAS, 0]);
-        // (Menus: Pixel art's row, issue #406, then Stickers', 2.4)
-        assert_eq!(group_row_count(GROUP_MENUS), 11);
+        // (Menus: Pixel art's row, issue #406, Stickers', 2.4, then the fork's Snips)
+        assert_eq!(group_row_count(GROUP_MENUS), 12); // fork: Snip
         assert_eq!(learn_row_at(GROUP_MENUS, 9).unwrap().act, [SHORTCUT_PIXEL, 0]);
         assert_eq!(learn_row_at(GROUP_MENUS, 10).unwrap().act, [SHORTCUT_STICKERS, 0]);
-        assert!(learn_row_at(GROUP_MENUS, 11).is_none());
+        assert_eq!(learn_row_at(GROUP_MENUS, 11).unwrap().act, [SHORTCUT_SNIPS, 0]); // fork: Snip
+        assert!(learn_row_at(GROUP_MENUS, 12).is_none()); // fork: Snip
         assert_eq!(group_row_count(GROUP_SCREEN), 10);
         assert_eq!(group_row_count(GROUP_SYSTEM), 6);
         assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 4);
