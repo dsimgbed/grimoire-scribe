@@ -380,6 +380,15 @@ impl Engine {
             events.push(AudioEvent::Closed);
             return events;
         }
+        // Fallen behind real time (this thread was kept from pumping for longer than the lead: a decode, a slow
+        // write, a busy system): the sink has run dry. Writing all that was missed at once would leave it holding
+        // the stall's length instead of the lead, and every later stop or switch would be heard that late. So the
+        // missed silence is dropped, by moving the stream's start forward (not `written`: the warm-up is counted
+        // in written frames and still plays; and a clip that was playing goes on from where it was).
+        let due = frames_of_ms(now.saturating_sub(self.t0));
+        if self.written < due {
+            self.t0 += (due - self.written) * 1000 / u64::from(RATE);
+        }
         let target = frames_of_ms(now.saturating_sub(self.t0) + LEAD_MS);
         let mut chunk = vec![0u8; CHUNK_FRAMES * CHANNELS * 2];
         while self.written < target {

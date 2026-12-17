@@ -250,6 +250,36 @@ fn play_replaces_mid_clip() {
 }
 
 #[test]
+fn a_stall_is_not_written_back_as_a_burst() {
+    let (mut e, sh) = engine();
+    e.arm(0);
+    e.pump(4000);
+    let before = sh.lock().unwrap().data.len();
+    e.pump(10_000); // the thread did not pump for 6 s
+    let added = (sh.lock().unwrap().data.len() - before) / CHUNK_BYTES;
+    assert!((chunks_for_ms(LEAD_MS) - 1..=chunks_for_ms(LEAD_MS) + 1).contains(&added), "{added} chunks written after a stall");
+    // and the stream goes on in step with the clock from there
+    let before = sh.lock().unwrap().data.len();
+    e.pump(10_040);
+    assert!(sh.lock().unwrap().data.len() - before <= 2 * CHUNK_BYTES);
+}
+
+#[test]
+fn a_clip_playing_through_a_stall_resumes_where_it_was() {
+    let (mut e, sh) = engine();
+    e.play(vec![tone(1000, 2000)], 7, 0);
+    e.pump(3500);
+    e.pump(20_000); // a stall of 16 s in the middle of the clip
+    let events = e.pump(23_000);
+    assert!(events.contains(&AudioEvent::Finished(7)), "{events:?}");
+    let s = stream(&sh);
+    assert_eq!(s.iter().filter(|&&v| v == 1000).count(), (2000 * RATE as u64 / 1000) as usize, "no clip frame skipped");
+    let first = s.iter().position(|&v| v == 1000).unwrap();
+    let last = s.iter().rposition(|&v| v == 1000).unwrap();
+    assert_eq!(last - first + 1, (2000 * RATE as u64 / 1000) as usize, "and the clip is in one piece");
+}
+
+#[test]
 fn stop_gives_silence_next_chunk() {
     let (mut e, sh) = engine();
     e.play(vec![tone(1000, 2000)], 7, 0);
