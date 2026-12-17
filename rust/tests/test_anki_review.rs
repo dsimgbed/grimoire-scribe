@@ -2,7 +2,7 @@
 // owner's copy grew to (two-finger page turns once added pages to it). The rest of review mode (Back, the band, the
 // reading history) is the zz_anki_back and zz_anki_review scenarios.
 mod testlib;
-use grimoire::anki_audio::{sounds_for, Note, ReviewAudio, Toast};
+use grimoire::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
 use grimoire::anki_decks::anki_cache_get;
 use grimoire::anki_sync::CardView;
 use grimoire::editor::anki_session_notebook;
@@ -59,15 +59,18 @@ fn names(v: &[&str]) -> Vec<String> {
 }
 
 fn sounds_follow_the_deck() {
+    // what plays by itself: each side's own sounds (Anki's Show answer plays only the answer's)
     let c = card(&["q.mp3"], &["a.mp3"], true);
     check!(sounds_for(&c, false) == names(&["q.mp3"]));
-    check!(sounds_for(&c, true) == names(&["q.mp3", "a.mp3"]));
-    let c = card(&["q.mp3"], &["a.mp3"], false);
     check!(sounds_for(&c, true) == names(&["a.mp3"]));
-    // the question's sounds come back with an answer that has none of its own
-    check!(sounds_for(&card(&["q.mp3"], &[], true), true) == names(&["q.mp3"]));
-    check!(sounds_for(&card(&["q.mp3"], &[], false), true).is_empty());
+    check!(sounds_for(&card(&["q.mp3"], &[], true), true).is_empty());
     check!(sounds_for(&card(&[], &["a.mp3"], true), false).is_empty());
+    // what Play replays: on the answer, the question's first when the deck replays it (`replay_q`)
+    check!(replay_sounds(&c, false) == names(&["q.mp3"]));
+    check!(replay_sounds(&c, true) == names(&["q.mp3", "a.mp3"]));
+    check!(replay_sounds(&card(&["q.mp3"], &["a.mp3"], false), true) == names(&["a.mp3"]));
+    check!(replay_sounds(&card(&["q.mp3"], &[], true), true) == names(&["q.mp3"]));
+    check!(replay_sounds(&card(&["q.mp3"], &[], false), true).is_empty());
 }
 
 fn audio_fixture(name: &str) -> PathBuf {

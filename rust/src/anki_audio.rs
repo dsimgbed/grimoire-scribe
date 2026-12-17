@@ -23,9 +23,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Sound tags are unique for the process, so that a late event of an earlier review is never taken for this one's.
 static TAG: AtomicU64 = AtomicU64::new(1);
 
-/// The sounds of one side of a card, in the order they play: the front's own, or the answer's, which Anki prefixes with
-/// the question's when the deck replays it (`replay_q`).
+/// The sounds a side plays by itself (autoplay): each side's own. Like Anki, the answer's are only its own, even when
+/// it shows the front (`{{FrontSide}}`; the helper leaves the front's out of `sounds_a`).
 pub fn sounds_for(c: &CardView, back: bool) -> Vec<String> {
+    if back { c.sounds_a.clone() } else { c.sounds_q.clone() }
+}
+
+/// The sounds Play replays: the front's own, or the answer's, which Anki prefixes with the question's when the deck
+/// replays it (`replay_q`, "Skip question when replaying answer" off).
+pub fn replay_sounds(c: &CardView, back: bool) -> Vec<String> {
     if !back {
         return c.sounds_q.clone();
     }

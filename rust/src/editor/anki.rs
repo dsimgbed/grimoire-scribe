@@ -27,7 +27,7 @@
 //! one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
 
 use super::*;
-use crate::anki_audio::{sounds_for, Note, ReviewAudio, Toast};
+use crate::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
 use crate::anki_card::{card_render, paper_set, CardPicture};
 use crate::anki_decks::{anki_cache_get, anki_cache_set};
 use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TraySheet, TsResult};
@@ -274,12 +274,12 @@ fn card_page_rect(s: &EditorState) -> Rect {
     Rect { x: 0, y: 0, w: s.pgw, h: s.pgh * CARD_PERCENT / 100 }
 }
 
-/// The sounds of the side on show: the front's, or the answer's (with the question's, as the deck says). Empty on a
-/// message card.
+/// The sounds Play replays on the side on show: the front's, or the answer's (with the question's, as the deck says).
+/// Empty on a message card.
 fn side_sounds(st: &AnkiReview) -> Vec<String> {
     match (st.phase, st.side, st.card.as_ref()) {
-        (Phase::Card, Some(Side::Front), Some(c)) => sounds_for(c, false),
-        (Phase::Card, Some(Side::Back), Some(c)) => sounds_for(c, true),
+        (Phase::Card, Some(Side::Front), Some(c)) => replay_sounds(c, false),
+        (Phase::Card, Some(Side::Back), Some(c)) => replay_sounds(c, true),
         _ => Vec::new(),
     }
 }
@@ -953,6 +953,9 @@ fn show_answer(a: &mut App) {
     st.page = 0;
     st.pages = 1;
     st.want = Some((Side::Back, 0));
+    // (like Anki, the answer silences what still plays, a front sound, then plays its own sounds if any)
+    audio_stop(a);
+    let st = &mut ed(a).anki;
     let note = match st.card.as_ref().filter(|c| c.autoplay) {
         Some(c) => st.audio.play(sounds_for(c, true), false),
         None => Note::default(),
