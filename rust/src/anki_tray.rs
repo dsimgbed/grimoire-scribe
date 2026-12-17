@@ -422,12 +422,30 @@ fn save_pages(nb: &mut NotebookInfo, items: &[TrayItem], dir: &Path) -> Result<(
         if store_save_page(nb, at, &page) != 0 {
             return Err("anki tray: cannot write the page".to_string());
         }
+        if at == 0 {
+            save_cover(nb, &page, pw, ph);
+        }
         at += 1;
     }
     if at == 0 {
         return Err("anki tray: no card picture could be read".to_string());
     }
     Ok(())
+}
+
+/// The Library's card of the notebook (thumb.pgm) from its first page, picture and ink. The editor makes the card when it
+/// closes a notebook; a notebook nobody has opened would show its blank paper (a notebook's paper here is blank, the
+/// pictures are its pages'). The card's source is left unnoted, so the editor draws it again at its first close. A card
+/// that cannot be made is no error: the notebook is whole without it.
+fn save_cover(nb: &NotebookInfo, page: &Page, pw: i32, ph: i32) {
+    let mut full = Canvas::default();
+    let mut thumb = Canvas::default();
+    if canvas_init(&mut full, pw, ph) != 0 || canvas_init(&mut thumb, pw / 3, ph / 3) != 0 {
+        return;
+    }
+    page_render(&mut full, page, Rect { x: 0, y: 0, w: pw, h: ph }, store_dpi());
+    canvas_downsample_keep_lines(&mut thumb, &full, 0.35);
+    let _ = store_save_thumb(nb.id.as_str(), &thumb);
 }
 
 // ---- the sheet ----

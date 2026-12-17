@@ -204,6 +204,57 @@ fn save_notebook_makes_pages() {
     check!(tray_save_notebook("2026-12-16").is_err());
 }
 
+/// The darkest gray in the box (x0..x1, y0..y1) of a canvas.
+fn darkest(c: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32) -> u8 {
+    let mut m = 255u8;
+    for y in y0.max(0)..y1.min(c.h) {
+        for x in x0.max(0)..x1.min(c.w) {
+            m = m.min(c.px[y as usize * c.stride as usize + x as usize]);
+        }
+    }
+    m
+}
+
+/// The saved notebook opens as the editor opens a page (load, then render over its picture paper): the card is the paper,
+/// the strokes are drawn over it, and the page is not read-only.
+fn saved_notebook_shows_ink() {
+    fresh_root("ink");
+    tray_add(10, "Deck", "first", &card_px(), W, CH, &[pen(), highlight()]).unwrap();
+    let id = tray_save_notebook("2026-12-16").unwrap();
+    let mut nb = NotebookInfo::default();
+    check!(store_load_info(&id, &mut nb) == 0);
+    let (mut w, mut h) = (0, 0);
+    store_notebook_page_size(&nb, &mut w, &mut h);
+    let mut p: Option<Box<Page>> = None;
+    check!(store_load_page(&nb, 0, w, h, &mut p) == 0);
+    let p = p.unwrap();
+    check!(!p.readonly && p.strokes.len() == 2);
+    let mut c = Canvas::default();
+    check!(canvas_init(&mut c, w, h) == 0);
+    page_render(&mut c, &p, Rect { x: 0, y: 0, w, h }, DPI);
+    // the card's dark block shows (the picture paper), and so does the pen line, on white paper below the card
+    check!(darkest(&c, 60, 45, 140, 75) < 60);
+    check!(darkest(&c, 190, 510, 210, 530) < 100);
+    check!(darkest(&c, 190, 700, 210, 720) == 255);
+    // the highlighter is drawn over the card area
+    check!(darkest(&c, 150, 95, 250, 110) < 230);
+}
+
+/// A saved notebook has a cover (the Library's card, thumb.pgm) from its first page, picture and ink, without being
+/// opened and closed in the editor first.
+fn saved_notebook_has_cover() {
+    fresh_root("cover");
+    tray_add(10, "Deck", "first", &card_px(), W, CH, &[pen(), highlight()]).unwrap();
+    tray_add(11, "Deck", "second", &card_px(), W, CH, &[highlight()]).unwrap();
+    let id = tray_save_notebook("2026-12-16").unwrap();
+    let mut t = Canvas::default();
+    check!(store_load_thumb(&id, &mut t) == 0);
+    check!(t.w == W / 3 && t.h == H / 3);
+    // (the card's dark block, and the pen line under it: both of page 1)
+    check!(darkest(&t, 20, 14, 46, 25) < 120);
+    check!(darkest(&t, 60, 165, 70, 180) < 160);
+}
+
 fn clear_removes_files() {
     fresh_root("clear");
     let dir = tray_dir();
@@ -252,6 +303,8 @@ fn test_anki_tray() {
     run!(tray_round_trip);
     run!(damaged_ini_is_skipped);
     run!(save_notebook_makes_pages);
+    run!(saved_notebook_shows_ink);
+    run!(saved_notebook_has_cover);
     run!(clear_removes_files);
     run!(forget_takes_newest);
     done();

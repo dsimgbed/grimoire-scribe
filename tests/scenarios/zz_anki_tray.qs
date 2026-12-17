@@ -114,5 +114,11 @@ expect screen is library
 expect library.sheet is anki
 waitfor library.anki.screen is decks
 shot decks
+# the saved notebook has a cover of its first page (card and ink) though nobody opened it
+tap library anki.close
+wait 800
+tap library folder.Anki
+wait 800
+shot covers
 wait 1500
 quit
