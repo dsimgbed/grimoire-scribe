@@ -189,6 +189,8 @@ fn sample_info() -> SendInfo {
         notebook: "N".into(),
         folder: "F".into(),
         page_count: 3,
+        page_ids: vec![],
+        page_kinds: vec![],
         sent_at: "2025-11-30T08:30:00Z".into(),
         destination: "css-essay".into(),
         ocr: true,
@@ -221,6 +223,40 @@ fn info_json_shape() {
         check!(json_string(s.as_bytes(), &toks[g(k) as usize], &mut out, 256) && out == v.as_bytes());
     }
     check!(json_string(s.as_bytes(), &toks[g("sent_at") as usize], &mut out, 256) && out == b"2025-11-30T08:30:00Z");
+}
+
+fn info_json_has_page_ids_and_kinds() {
+    let mut i = sample_info();
+    i.page_ids = vec![12, 13];
+    i.page_kinds = vec!["ink".into(), "answer".into()];
+    let s = send_info_json(&i);
+    check!(s.contains("\"schema\": 1,"));
+    check!(s.contains("\"page_ids\": [12, 13],"));
+    check!(s.contains("\"page_kinds\": [\"ink\", \"answer\"],"));
+    let mut toks = [JsonTok::default(); 64];
+    check!(parse(s.as_bytes(), &mut toks));
+    // no pages: empty arrays, still valid JSON
+    let s = send_info_json(&sample_info());
+    check!(s.contains("\"page_ids\": [],") && s.contains("\"page_kinds\": [],"));
+    check!(parse(s.as_bytes(), &mut toks));
+}
+
+fn page_kind_feedback_before_ink() {
+    use grimoire::coach_feedback::marks_save;
+    let dir = std::path::PathBuf::from(tl_tmp()).join("send-page-kind");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nb = sheet_nb("Essay/X");
+    nb.page_ids = vec![1, 2];
+    // a plain paper is ink
+    check!(page_kind(&nb, 0, &dir) == "ink");
+    // an image paper that feedback gave a picture to is feedback
+    nb.paper = grimoire::prelude::paper_image(0, 77);
+    check!(page_kind(&nb, 1, &dir) == "ink");
+    let mut a = grimoire::ai_answers::NotebookAnswers::default();
+    a.pictures.insert(77);
+    check!(marks_save(&dir, nb.id.as_str(), "20261215T101500", &a) == 0);
+    check!(page_kind(&nb, 1, &dir) == "feedback");
+    check!(page_kind(&nb, 0, &dir) == "feedback");
 }
 
 fn info_json_escapes() {
@@ -890,6 +926,8 @@ fn test_send() {
     run!(utc_iso_known_values);
     run!(local_date_shape);
     run!(info_json_shape);
+    run!(info_json_has_page_ids_and_kinds);
+    run!(page_kind_feedback_before_ink);
     run!(info_json_escapes);
     run!(base64_matches_known_vectors);
     run!(gh_upload_happy_path);

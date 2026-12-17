@@ -2353,6 +2353,73 @@ before returns to the Graph when the notebook was opened from it. The Links bar'
 "Forward to …" chips read from the same history. Upstream's `back` and `notebook_back` lists are
 still maintained for merge ease, but Go back no longer reads them.
 
+### Snip (fork, phase C)
+
+Design: docs/superpowers/specs/2026-12-13-snip-tool-phase-c-design.md. A snip is a box dragged over the open page,
+saved as a picture, kept in a tray, optionally pinned as a card over the page while writing, with a way back to where
+it came from.
+
+- **Snip mode** (action `snip`, 201): a hold on Select in the tool picker, or on the panel's tool button while it
+  shows Select, arms it (a hold on the button while it shows Snip goes back to Select). A pen or finger drag draws
+  the dashed box (held to the page on screen, below the status strip); the lift shows a Save / Pin / Cancel bar. A
+  drag under 3 mm either way is a tap and does nothing. Back, a turn, another sheet or a page change drop the mode.
+  The mode never writes a notebook or page file and makes no undo step.
+- **Capture** draws the page alone (the page canvas at 1:1, else `blit_view` into a scratch canvas), never a crop of
+  `a.screen`, so the panel, status bar, link outlines, badges and the dashes stay out. The PNG is encoded and written
+  in `editor_tick` with no contact down (`SnipMode::Saving`), never in a pointer handler; "Saving snip…" shows only
+  over 1,000,000 px. The file is `root/snips/Snip N.png` (docs/FORMAT.md Snips); a name is its file's, as a
+  sticker's is, so the tray's Rename and Files' Rename are one act. At most 500 snips.
+- **The Snips tray** (action `snips`, 202, and the tool picker's Snips button, hit `P_PICK_SNIPS` 201) is
+  `stickersheet.rs`'s structure over `snips/`: tiles newest first, Edit (Rename, Delete to the trash), and a viewer
+  with Pin, Go to source and Close.
+- **The pinned card** (`snipcard.rs`): one snip at a time, a full-width band docked to the top or the bottom of the
+  page area, at most 40% of its height, with a header (name, Source, Top / Bottom, close). The band takes no ink: a
+  pen stroke that starts in it makes none, one that runs into it ends at its last sample outside it, and a finger
+  pan or pinch begun on the page still works (one clip rect for live ink, `LiveStyle.clip`). The pin is
+  `root/snip-pinned.txt`, read back at the next start; a pinned file gone, renamed or trashed drops the pin silently.
+- **Go to source** (the viewer's and the card's Source) opens the snip's notebook and page the way a followed link
+  does, so Back returns (the reading history), and the page opens fitted like any page. A source gone says so and
+  moves nothing. The card stays; when it would cover the snipped area (the top of a page, the card on top) it moves
+  to the other side. `editor.snip.source_rect` reads where the area is on screen.
+- **Place** (phase B; the viewer's fourth button, hit `SN_HIT_VIEW_PLACE` 13, `SnResult::Place`;
+  `editor/snip/place.rs`): `SnipMode::Placing` puts the snip over the open page at the size it had on its source page
+  (its capture zoom undone, held to the page), in the middle of the page area the screen shows (clear of the card),
+  with a Smaller / Larger / Place / Cancel bar under it (`B_SMALLER` 4, `B_LARGER` 5, `B_PLACE` 6). A contact on the
+  page (not the bar or the panel) moves it: its outline follows with fast refreshes and its pixels are left out until
+  the lift, then drawn again with one refresh. Smaller and Larger step by 1.25 about its middle, from a 3 mm side to
+  the page. Place draws the page's paper alone at the page's size, the snip over it (`canvas_blit_fit`), keeps that
+  as a picture of the notebook of the template role (as Ask's answer pages, so Ask and Digest's book text and Zotero
+  ink's page map never count it) and puts the page onto it with `apply_paper` (Undo and Redo as for a photo; a
+  read-only page is refused as always); the strokes stay strokes, over it. `snip-papers.txt` (docs/FORMAT.md Snips)
+  lists the pictures, and `store_new_page_paper` (a `// fork: Snip` hook in `store.rs`, beside Ask's) gives a page
+  added after a placed page the notebook's paper. A Zotero PDF's pages and pages on a document's picture are refused
+  (their paper is the document's page: the Zotero highlights and sync are keyed by it); a placed page takes another
+  snip, over the first. A contact moves the snip only past the tap slop; the panel, the pinned card and the widgets
+  stay drawn over it (and their buttons work: a contact on a widget is the widget's in every Snip mode); after a pinch or scroll the bar goes under the snip again. A page whose picture is
+  gone (no job making it) says so instead of "not ready". Cancel, Back, another page or notebook, a sheet or a turn
+  leaves the page as it was. A picture under a colour template is kept gray. Probes: `editor.snip.mode` `placing`,
+  `editor.snip.place`, `editor.snip.paper`.
+- **Pick-up** (a first slice of phase A): in Snip mode, a tap (a contact that never moves past the tap slop) on the last snip
+  placed on the open page picks it up again (a straight line drawn onto it makes no box and picks nothing up): placing begins with it where it is, and Place puts it onto the paper it was first
+  placed onto, so it moves rather than copies (Undo puts it back). The placed list's record of the picture says
+  which paper, where and which file; only the last snip placed on a page can be picked up (earlier ones are in the
+  paper under it), and the old picture stays on screen under the outline until Place. A snip file gone since says
+  so.
+- **Hooks in upstream files**, each line marked `// fork: Snip`: `editor.rs` (`mod snip`, `EditorState.snip`,
+  `Owner::Snip` = 30, the tool button state `TB_SNIP` = -200 and the picker's Snips button `P_PICK_SNIPS` = 201, the
+  pointer, back, shortcut, tick, compose, probe and point entry points, the card's relayout on open and turn, its no-ink
+  checks in the draw and erase paths and its live-ink clip), `actions.rs` (`SHORTCUT_SNIP`, `SHORTCUT_SNIPS`),
+  `shortcuts.rs` (`SHORTCUT_LAST`), `app.rs` (the `snips.*` probes), `fsview.rs` (`snips` one of Grimoire's own
+  writable folders, so Files renames and trashes snips), `library.rs` (the Buttons and Gestures sheets' row counts, in
+  its tests), `store.rs` (phase B: `store_new_page_paper` asks `snip_is_placed_paper`) and `lib.rs` (the three
+  modules). The work is in `snip.rs`
+  (storage), `snipsheet.rs`, `snipcard.rs` and `editor/snip.rs` (a child of `editor`, like `editor/ask.rs`, so it
+  reaches the view state). English only for now (`tr()` / `c_()` with notes; other languages fall back).
+- Tested by `tests/test_snip.rs` and the lib tests of the three modules, and headless by
+  `tests/scenarios/zz_snip_1_capture.qs` (capture, not written to the page, picture equal to a fresh capture),
+  `zz_snip_2_tray_pin.qs` (tray, viewer, pin, no ink under the card, Source in a notebook and across notebooks, the
+  card moving aside) and `zz_snip_3_restart.qs` (the pin outlives the app).
+
 ### Clock corner after RC1 feedback
 
 The status strip is retired: `status_reserved` always returns zero and the corner overlays the

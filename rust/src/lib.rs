@@ -101,6 +101,9 @@ pub mod lasso; // lasso select, copy, cut, paste, move (the pure part)
 pub mod lasso_live; // the lasso's live selection preview (the pure part)
 pub mod clipboard; // root/clipboard.qpg
 pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, issue #403)
+pub mod snip; // fork: Snip
+pub mod snipsheet; // fork: Snip
+pub mod snipcard; // fork: Snip
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;
@@ -139,6 +142,7 @@ pub mod send_github; // "Send to…": GitHub upload through /usr/bin/curl (Git D
 pub mod send_job; // "Send to…": the background send job (export, upload, remember, result toast)
 pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, transcribe, prompt)
 pub mod github_fetch; // Two-way GitHub: fetch PDFs from a destination's fetch folder into import/ // fork: Two-way GitHub
+pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks that come back onto a notebook) // fork: Coach
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
@@ -269,6 +273,7 @@ pub mod prelude {
     pub use crate::lasso_live::*;
     pub use crate::clipboard::*;
     pub use crate::stickers::*;
+    pub use crate::snip::*; // fork: Snip
     pub use crate::linkoutline::*;
     pub use crate::light::*;
     pub use crate::linkbar::*;
