@@ -34,6 +34,7 @@ root/notebooks/<id>/p<id>.qpg.damaged-<time>   a page that could not be read, ke
 root/notebooks/<id>/bg/<pic>.png        a picture the notebook's image papers use (1.1; Image papers)
 root/notebooks/<id>/bg/index.ini        which content each picture holds (Image papers)
 root/notebooks/<id>/bg/pages.ini        the image paper of each page that has one (Image papers)
+root/notebooks/<id>/snip-papers.txt     the pictures a placed snip made, so those pages take another (fork: Snip; Snips)
 root/notebooks/<id>/source.ini          the book a notebook annotates, page by page (1.1; Annotated pages)
 root/notebooks/<id>/nav.ini             its named sections (1.2.0; Named sections)
 root/notebooks/<id>/links.ini           links drawn on its pages (2.0; Links)
@@ -1955,6 +1956,20 @@ does not read.
   `pos=bottom`, the card's side (`bottom=1` is read as well). Gone or unreadable, there is no card. A file naming a snip
   that is no longer a plain file in `snips/` (renamed, trashed or removed by hand) is dropped at the next start, or the
   next time the card is drawn: the pin file is removed, with no message.
+- **A placed snip** (phase B, the viewer's Place) is no file of its own: the page's paper alone (lines, a template, an
+  earlier placed snip; never the ink) with the snip's pixels over it is kept as one of the notebook's pictures,
+  `bg/<id>.png` (gray, the page's size, written atomically), under a key of its own kind in `bg/index.ini` (a photo's
+  key of the pixels' content hash mixed with a constant, so it never meets a photo's), and the page goes onto it as an
+  image paper of the template role (`0x50` and the id, as Ask's answer pages: nothing that counts a document's pages
+  counts it), one paper change in the page's history. Nothing else of the page changes; an older Grimoire draws such
+  a page as it draws any template page. `notebooks/<id>/snip-papers.txt` (a line a picture, written atomically, the
+  lines already there kept) lists the ids of the pictures placing made, one a line: `<id, 6 hex> <paper it went onto,
+  8 hex> <x>,<y>,<w>,<h> <scale> <snip file>` (the rest of the line after the id is the record pick-up reads; a line
+  of the id alone is read as a picture with no record): a page added
+  after a page on one of them gets the notebook's paper, not the snip (as after an answer page). A page on a
+  document's picture (a PDF's or a Zotero PDF's page, a photo) takes no snip. Gone, the list is empty: a page added
+  after a placed page then gets its picture, as after a template page; a list that is there but does not read is
+  never written over. A copy of the notebook (Files, the Library's Copy) may leave it out, with the same result.
 
 ### Pixel art draft: `root/pixel-draft.txt` (2.4)
 

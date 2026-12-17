@@ -2381,13 +2381,38 @@ it came from.
   does, so Back returns (the reading history), and the page opens fitted like any page. A source gone says so and
   moves nothing. The card stays; when it would cover the snipped area (the top of a page, the card on top) it moves
   to the other side. `editor.snip.source_rect` reads where the area is on screen.
+- **Place** (phase B; the viewer's fourth button, hit `SN_HIT_VIEW_PLACE` 13, `SnResult::Place`;
+  `editor/snip/place.rs`): `SnipMode::Placing` puts the snip over the open page at the size it had on its source page
+  (its capture zoom undone, held to the page), in the middle of the page area the screen shows (clear of the card),
+  with a Smaller / Larger / Place / Cancel bar under it (`B_SMALLER` 4, `B_LARGER` 5, `B_PLACE` 6). A contact on the
+  page (not the bar or the panel) moves it: its outline follows with fast refreshes and its pixels are left out until
+  the lift, then drawn again with one refresh. Smaller and Larger step by 1.25 about its middle, from a 3 mm side to
+  the page. Place draws the page's paper alone at the page's size, the snip over it (`canvas_blit_fit`), keeps that
+  as a picture of the notebook of the template role (as Ask's answer pages, so Ask and Digest's book text and Zotero
+  ink's page map never count it) and puts the page onto it with `apply_paper` (Undo and Redo as for a photo; a
+  read-only page is refused as always); the strokes stay strokes, over it. `snip-papers.txt` (docs/FORMAT.md Snips)
+  lists the pictures, and `store_new_page_paper` (a `// fork: Snip` hook in `store.rs`, beside Ask's) gives a page
+  added after a placed page the notebook's paper. A Zotero PDF's pages and pages on a document's picture are refused
+  (their paper is the document's page: the Zotero highlights and sync are keyed by it); a placed page takes another
+  snip, over the first. A contact moves the snip only past the tap slop; the panel, the pinned card and the widgets
+  stay drawn over it (and their buttons work: a contact on a widget is the widget's in every Snip mode); after a pinch or scroll the bar goes under the snip again. A page whose picture is
+  gone (no job making it) says so instead of "not ready". Cancel, Back, another page or notebook, a sheet or a turn
+  leaves the page as it was. A picture under a colour template is kept gray. Probes: `editor.snip.mode` `placing`,
+  `editor.snip.place`, `editor.snip.paper`.
+- **Pick-up** (a first slice of phase A): in Snip mode, a tap (a contact that never moves past the tap slop) on the last snip
+  placed on the open page picks it up again (a straight line drawn onto it makes no box and picks nothing up): placing begins with it where it is, and Place puts it onto the paper it was first
+  placed onto, so it moves rather than copies (Undo puts it back). The placed list's record of the picture says
+  which paper, where and which file; only the last snip placed on a page can be picked up (earlier ones are in the
+  paper under it), and the old picture stays on screen under the outline until Place. A snip file gone since says
+  so.
 - **Hooks in upstream files**, each line marked `// fork: Snip`: `editor.rs` (`mod snip`, `EditorState.snip`,
   `Owner::Snip` = 30, the tool button state `TB_SNIP` = -200 and the picker's Snips button `P_PICK_SNIPS` = 201, the
   pointer, back, shortcut, tick, compose, probe and point entry points, the card's relayout on open and turn, its no-ink
   checks in the draw and erase paths and its live-ink clip), `actions.rs` (`SHORTCUT_SNIP`, `SHORTCUT_SNIPS`),
   `shortcuts.rs` (`SHORTCUT_LAST`), `app.rs` (the `snips.*` probes), `fsview.rs` (`snips` one of Grimoire's own
   writable folders, so Files renames and trashes snips), `library.rs` (the Buttons and Gestures sheets' row counts, in
-  its tests) and `lib.rs` (the three modules). The work is in `snip.rs`
+  its tests), `store.rs` (phase B: `store_new_page_paper` asks `snip_is_placed_paper`) and `lib.rs` (the three
+  modules). The work is in `snip.rs`
   (storage), `snipsheet.rs`, `snipcard.rs` and `editor/snip.rs` (a child of `editor`, like `editor/ask.rs`, so it
   reaches the view state). English only for now (`tr()` / `c_()` with notes; other languages fall back).
 - Tested by `tests/test_snip.rs` and the lib tests of the three modules, and headless by
