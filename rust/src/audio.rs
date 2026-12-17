@@ -251,8 +251,8 @@ pub trait PcmSink {
 /// What the engine reports, in the order it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioEvent {
-    /// `play` was taken: the sound with this tag is queued and will be heard (after the warm-up, if the stream
-    /// was just opened).
+    /// `play` was taken: the sound with this tag is QUEUED, not yet heard (on a freshly opened stream it starts
+    /// only after the warm-up, WARMUP_MS later). Show "playing" from this, not "audible".
     Started(u64),
     /// The sound's last frame was written, or it was replaced or stopped.
     Finished(u64),
@@ -650,6 +650,7 @@ impl Drop for ChildSink {
 
 enum Cmd {
     Arm,
+    Disarm,
     Play { root: PathBuf, names: Vec<String>, tag: u64 },
     Stop,
     Headphones,
@@ -715,7 +716,7 @@ fn headphones_now() -> bool {
     !name.trim().is_empty()
 }
 
-fn run_thread(rx: mpsc::Receiver<Cmd>) {
+fn run_thread(rx: mpsc::Receiver<Cmd>, done: mpsc::Sender<()>) {
     let mut engine = Engine::new(Box::new(|| ChildSink::spawn(&sink_command()).map(|s| Box::new(s) as Box<dyn PcmSink>)));
     let clock = RealClock::new();
     loop {
@@ -735,6 +736,10 @@ fn run_thread(rx: mpsc::Receiver<Cmd>) {
             None => {}
             Some(Cmd::Quit) => break,
             Some(Cmd::Arm) => engine.arm(clock.now_ms()),
+            // The stream is closed here, on this thread (the wait for the player to leave is this thread's, not
+            // the UI's); anything sent meanwhile waits in the channel, so no second player starts before this
+            // one is reaped. The thread then waits for the next command.
+            Some(Cmd::Disarm) => engine.disarm(),
             Some(Cmd::Stop) => engine.stop(),
             Some(Cmd::Headphones) => *lock(&SHARED.headphones) = Some(headphones_now()),
             Some(Cmd::Play { root, names, tag }) => {
@@ -750,6 +755,9 @@ fn run_thread(rx: mpsc::Receiver<Cmd>) {
                     }
                 }
                 lock(&SHARED.events).extend(skipped);
+                // later: a long clip (up to MAX_SECONDS) is decoded here while the stream is not being topped up;
+                // past the 300 ms lead the sound would stutter. Anki's clips are about a second; notebook audio
+                // wants a decode thread of its own.
                 engine.play(clips, tag, clock.now_ms());
             }
         }
@@ -759,6 +767,7 @@ fn run_thread(rx: mpsc::Receiver<Cmd>) {
         }
     }
     engine.disarm();
+    let _ = done.send(());
 }
 
 /// The audio thread and its way in. One lives for as long as audio is in use; dropping it closes the stream,
@@ -766,13 +775,16 @@ fn run_thread(rx: mpsc::Receiver<Cmd>) {
 pub struct AudioPlayer {
     tx: Option<mpsc::Sender<Cmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// The thread says so here when it is about to end.
+    done: mpsc::Receiver<()>,
 }
 
 impl AudioPlayer {
     pub fn start() -> std::io::Result<AudioPlayer> {
         let (tx, rx) = mpsc::channel();
-        let handle = std::thread::Builder::new().name("audio".to_string()).spawn(move || run_thread(rx))?;
-        Ok(AudioPlayer { tx: Some(tx), handle: Some(handle) })
+        let (done_tx, done) = mpsc::channel();
+        let handle = std::thread::Builder::new().name("audio".to_string()).spawn(move || run_thread(rx, done_tx))?;
+        Ok(AudioPlayer { tx: Some(tx), handle: Some(handle), done })
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -797,24 +809,42 @@ impl AudioPlayer {
         self.send(Cmd::Headphones);
     }
 
-    /// Closes the stream, waits for the player to leave and for the thread to end.
-    pub fn shutdown(mut self) {
-        self.finish();
+    /// Closes the stream and reaps the player, on the audio thread; returns at once. The thread stays for the
+    /// next `arm` or `play`, which wait their turn behind it.
+    pub fn disarm(&self) {
+        self.send(Cmd::Disarm);
     }
 
-    fn finish(&mut self) {
+    /// Closes the stream, waits for the player to leave and for the thread to end, for at most `ms` (a thread
+    /// that is still closing then ends by itself, a moment later). True when it had ended.
+    pub fn shutdown(mut self, ms: u64) -> bool {
+        self.finish(Some(ms))
+    }
+
+    fn finish(&mut self, ms: Option<u64>) -> bool {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Cmd::Quit);
         }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        let Some(h) = self.handle.take() else { return true };
+        match ms {
+            None => {
+                let _ = h.join();
+                true
+            }
+            Some(ms) => {
+                let ended = self.done.recv_timeout(Duration::from_millis(ms)).is_ok();
+                if ended {
+                    let _ = h.join();
+                }
+                ended // (else the handle is dropped: the thread is detached and finishes by itself)
+            }
         }
     }
 }
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(None);
     }
 }
 
@@ -843,11 +873,20 @@ pub fn audio_arm() {
     with_player(|p| p.arm());
 }
 
-/// Closes the stream, waits for the player to leave and for the audio thread to end. Called when audio is done
-/// with (leaving review) and at app exit; it waits for the player, which takes a moment when one is open.
+/// Closes the stream and reaps the player, on the audio thread: returns at once, whatever the player takes to
+/// leave (up to CLOSE_WAIT_MS and a little more). An `audio_arm` or `audio_play` right after waits behind it on
+/// that thread, so a second player never runs beside the first. Called when audio is done with (leaving review).
 pub fn audio_disarm() {
+    if let Some(p) = lock(&PLAYER).as_ref() {
+        p.disarm();
+    }
+}
+
+/// `audio_disarm` and then the end of the audio thread, waiting for the player to be reaped for at most `ms`
+/// (the exit hook: Grimoire must not leave a player behind, nor wait on one for long). True when it was reaped.
+pub fn audio_shutdown(ms: u64) -> bool {
     let p = lock(&PLAYER).take();
-    drop(p);
+    p.is_none_or(|p| p.shutdown(ms))
 }
 
 /// Plays the files `names` of the folder `root` one after another as the sound `tag`, in place of what plays.

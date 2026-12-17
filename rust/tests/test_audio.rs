@@ -366,6 +366,7 @@ fn fake_sink(dir: &Path) -> PathBuf {
     std::env::set_var("GRIMOIRE_AUDIO_SINK", fixture("fake-sink.sh"));
     std::env::set_var("GRIMOIRE_AUDIO_OUT", &out);
     std::env::remove_var("GRIMOIRE_AUDIO_DIE_AFTER");
+    std::env::remove_var("GRIMOIRE_AUDIO_EXIT_DELAY");
     out
 }
 
@@ -396,6 +397,13 @@ fn alive(pid: i32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+fn wait_gone(pid: i32, secs: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while alive(pid) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn wait_events(want: impl Fn(&[AudioEvent]) -> bool, secs: u64) -> Vec<AudioEvent> {
     let mut all = Vec::new();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
@@ -420,7 +428,7 @@ fn fake_sink_receives_two_files_in_order() {
     let _ = audio_events();
     audio_play(&media, &["mono22050.mp3".into(), "stereo44100.mp3".into()], 5);
     wait_events(|e| e.contains(&AudioEvent::Finished(5)), 10);
-    audio_disarm();
+    assert!(audio_shutdown(10_000));
     let bytes = std::fs::read(&out).unwrap();
     let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
     let warm = (WARMUP_MS * RATE as u64 / 1000) as usize * CHANNELS;
@@ -439,7 +447,7 @@ fn a_skipped_file_is_reported_and_the_rest_plays() {
     let _ = audio_events();
     audio_play(&media, &["absent.mp3".into(), "../x.mp3".into(), "mono22050.mp3".into()], 6);
     let ev = wait_events(|e| e.contains(&AudioEvent::Finished(6)), 10);
-    audio_disarm();
+    assert!(audio_shutdown(10_000));
     assert!(ev.contains(&AudioEvent::Failed(6, AudioFail::Missing)));
     assert!(ev.contains(&AudioEvent::Failed(6, AudioFail::Refused)));
     assert!(ev.contains(&AudioEvent::Started(6)));
@@ -456,6 +464,7 @@ fn disarm_closes_and_reaps() {
     let pid = pid_of(&out);
     assert!(alive(pid));
     audio_disarm();
+    wait_gone(pid, 5);
     assert!(!alive(pid), "the player is reaped, not a zombie");
     // The stream the player got was silence, and it ended with the input closed.
     assert!(std::fs::read(&out).unwrap().iter().all(|&b| b == 0));
@@ -486,7 +495,7 @@ fn a_player_that_dies_is_one_output_failure() {
     let ev = wait_events(|e| e.iter().any(|x| matches!(x, AudioEvent::Failed(9, AudioFail::Output))), 10);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let more = audio_events();
-    audio_disarm();
+    assert!(audio_shutdown(10_000));
     std::env::remove_var("GRIMOIRE_AUDIO_DIE_AFTER");
     let n = ev.iter().chain(more.iter()).filter(|e| matches!(e, AudioEvent::Failed(_, AudioFail::Output))).count();
     assert_eq!(n, 1, "{ev:?} {more:?}");
@@ -514,7 +523,7 @@ fn headphones_come_from_the_environment_in_the_simulator() {
     }
     assert_eq!(audio_headphones(), Some(true));
     std::env::remove_var("GRIMOIRE_AUDIO_HEADPHONES");
-    audio_disarm();
+    assert!(audio_shutdown(10_000));
 }
 
 #[test]
@@ -525,4 +534,57 @@ fn available_only_with_a_player() {
     std::env::set_var("GRIMOIRE_AUDIO_SINK", fixture("fake-sink.sh"));
     assert!(audio_available());
     std::env::remove_var("GRIMOIRE_AUDIO_SINK");
+}
+
+#[test]
+fn disarm_returns_immediately() {
+    let _g = process_guard();
+    let dir = scratch("proc-slow");
+    let out = fake_sink(&dir);
+    std::env::set_var("GRIMOIRE_AUDIO_EXIT_DELAY", "2");
+    audio_arm();
+    let pid = pid_of(&out);
+    let t = std::time::Instant::now();
+    audio_disarm();
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_millis(50), "disarm took {took:?}");
+    assert!(alive(pid), "the slow player is still leaving");
+    wait_gone(pid, 8);
+    assert!(!alive(pid), "and then it is reaped, by the audio thread");
+    assert!(audio_shutdown(10_000));
+    std::env::remove_var("GRIMOIRE_AUDIO_EXIT_DELAY");
+}
+
+#[test]
+fn a_new_arm_waits_for_the_old_player_to_be_reaped() {
+    let _g = process_guard();
+    let dir = scratch("proc-rearm");
+    let out = fake_sink(&dir);
+    std::env::set_var("GRIMOIRE_AUDIO_EXIT_DELAY", "1");
+    audio_arm();
+    let old = pid_of(&out);
+    audio_disarm();
+    let _ = std::fs::remove_file(format!("{}.pid", out.display()));
+    audio_arm();
+    let new = pid_of(&out);
+    assert_ne!(old, new);
+    assert!(!alive(old), "the second player started only after the first was reaped");
+    assert!(audio_shutdown(10_000));
+    std::env::remove_var("GRIMOIRE_AUDIO_EXIT_DELAY");
+}
+
+#[test]
+fn shutdown_is_bounded() {
+    let _g = process_guard();
+    let dir = scratch("proc-bound");
+    let out = fake_sink(&dir);
+    std::env::set_var("GRIMOIRE_AUDIO_EXIT_DELAY", "1");
+    audio_arm();
+    let pid = pid_of(&out);
+    let t = std::time::Instant::now();
+    assert!(!audio_shutdown(100), "a player that takes a second is not reaped within 100 ms");
+    assert!(t.elapsed() < std::time::Duration::from_millis(500));
+    wait_gone(pid, 8);
+    assert!(!alive(pid), "it is reaped anyway, by the thread that was left");
+    std::env::remove_var("GRIMOIRE_AUDIO_EXIT_DELAY");
 }
