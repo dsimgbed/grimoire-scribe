@@ -134,6 +134,14 @@ flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"]
 # EPUB import (fork): a book's JPEG pictures are decoded in the worker (epublayout.rs) by the zune-jpeg hayro-syntax
 # already brings, at that very version: no new crate.
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+# Anki audio (fork, audio.rs): the mp3 decoder. nanomp3 is a safe pure-Rust port of minimp3 (no C, so it follows the
+# app to armv7; `#![forbid(unsafe_code)]`), MIT OR Apache-2.0, published 2026-09-30 (over two weeks), pinned
+# exactly. Chosen over puremp3 0.1.0 (MIT OR CC0-1.0, last published 2019, unmaintained; it panics on bad input and
+# has no length or tag handling). With default features off and only `std` it adds nanomp3 and nanomp3-core alone
+# (the default `wide` SIMD feature would bring wide, bytemuck and safe_arch, and `layer12` is for mp1/mp2, which
+# the owner's media never is), both MIT OR Apache-2.0; no crate appears in a second version, so deny.toml needs no
+# new skip.
+nanomp3 = { version = "=0.2.0", default-features = false, features = ["std"] }
 
 [build-dependencies]
 cc = "1"

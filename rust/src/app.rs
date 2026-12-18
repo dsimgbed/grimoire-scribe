@@ -933,6 +933,7 @@ pub fn app_shutdown(a: &mut App) {
     }
     (ops(a.scr).leave)(a);
     settings_save(&a.settings);
+    crate::audio::audio_shutdown(3000); // the sound player: its stream closed, its child reaped (waits up to 3 s) // fork: audio
     // The viewers stop before anything else is freed, and before bg_detach_rest: a detached export
     // must not hold a viewer's socket, and the headless runner waits for every child at exit.
     live_view_stop(a, false);

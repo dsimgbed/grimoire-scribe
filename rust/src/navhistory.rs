@@ -104,6 +104,19 @@ impl NavHistory {
         self.cursor = self.places.len().saturating_sub(1);
     }
 
+    /// Takes every place of notebook `nb` out of the history (the cursor stays on the place it was at, or the
+    /// nearest one before it). True when any was removed.
+    pub fn forget_nb(&mut self, nb: &str) -> bool {
+        let before = self.places.len();
+        if !self.places.iter().any(|p| p.nb == nb) {
+            return false;
+        }
+        let kept_before_cursor = self.places.iter().take(self.cursor + 1).filter(|p| p.nb != nb).count();
+        self.places.retain(|p| p.nb != nb);
+        self.cursor = kept_before_cursor.saturating_sub(1).min(self.places.len().saturating_sub(1));
+        self.places.len() != before
+    }
+
     /// The index Back/Forward would go to from `here`: walks from the cursor in `dir`, removing
     /// places for which `exists` is false (keeping the cursor pointing at the same current place),
     /// skipping places with `same_spot(here)`. Returns `None` when nothing acceptable remains.

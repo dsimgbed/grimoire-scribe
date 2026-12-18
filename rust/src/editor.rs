@@ -37,6 +37,8 @@ use select::*;
 mod ask; // fork: Ask
 mod snip; // fork: Snip
 mod feedback; // fork: Coach
+mod anki; // fork: Anki
+pub use anki::{anki_review_start, anki_session_notebook}; // fork: Anki
 use std::collections::HashSet;
 
 const LASSO_MAX: usize = 4096;
@@ -178,14 +180,16 @@ pub(crate) enum Owner {
     Ask = 29, // fork: Ask
     /// a contact that began on the Snips sheet, Snip mode, or the pinned snip card
     Snip = 30, // fork: Snip
+    /// a contact that began on Anki review's header or control band (editor/anki.rs)
+    Anki = 31, // fork: Anki
 }
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 31] = [ // fork: Zotero, Ask, Snip
+    const K: [&str; 32] = [ // fork: Zotero, Ask, Snip, Anki
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", // fork: Zotero, Ask, Snip
+        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", "anki", // fork: Zotero, Ask, Snip, Anki
     ];
     K[o as usize]
 }
@@ -680,6 +684,7 @@ pub struct EditorState {
     /// the Ask sheet (Gemini), over the page while it is open
     asheet: crate::ai_sheet::AskSheet, // fork: Ask
     snip: snip::SnipState, // fork: Snip
+    anki: anki::AnkiReview, // fork: Anki
     /// this notebook's Zotero citation badges (zoterolinks.ini)
     zl: ZoteroLinksState,
     /// Zotero PDF metadata (`zotero_source.json`) when the open notebook is a Zotero-bound PDF
@@ -3496,6 +3501,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
         return None;
     }
     // The picture pick over the page (#146): files.* as the Library's; the sheet's From a file... tile and Back
+    if let Some(n) = name.strip_prefix("anki.") { return anki::anki_point(&*a, n); } // fork: Anki
     if let Some(n)=name.strip_prefix("files.") {return s.files.open.then(||s.files.point(n)).flatten();}
     if let Some(n)=name.strip_prefix("templates.") {return (s.ts.open && !s.files.open).then(||tplsheet_point(&s.ts,n)).flatten();}
     // The Stickers sheet (issue #403): stickers.tile.N, stickers.prev, stickers.next, stickers.cancel, stickers.edit,
@@ -6215,6 +6221,7 @@ fn compose(a: &mut App, r: Rect) {
     draw_area_wait(a, r);
     draw_card_border(a, r);
     snip::card_draw(a, r); // fork: Snip
+    anki::anki_draw(a, r); // fork: Anki
     draw_widgets(a, r);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
         // Only the part of the panel inside r: the page was blitted there alone, and the rest of the panel (and
@@ -7266,6 +7273,7 @@ fn navh_mut(s: &mut EditorState) -> &mut crate::navhistory::NavHistory {
 }
 
 fn here_place(s: &EditorState) -> Option<crate::navhistory::Place> {
+    if anki::anki_on(s) { return None; } // fork: Anki (the review notebook is never a place to come back to)
     let pid = s.open_pid();
     if pid == 0 || s.nb.id.as_str().is_empty() {
         return None;
@@ -7572,6 +7580,7 @@ fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
     nav_note_here(a);
+    anki::anki_close(a); // fork: Anki (after the place is noted: a review's own is never noted)
     files_drop(a); // (the picture pick goes with its notebook)
     let s = ed(a);
     pb_reset(s);
@@ -9280,6 +9289,7 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
         },
     );
     out.clip = snip::card_live_clip(a, out.clip); // fork: Snip
+    out.clip = anki::live_clip(a, out.clip); // fork: Anki
     out.exclude = s.panel;
 }
 
@@ -14822,6 +14832,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
         }
         find_drop(s);
     }
+    if anki::anki_shortcut(a, action) { return true; } // fork: Anki
     let Some(s) = a.ed.as_deref_mut() else { return false };
     if action == SHORTCUT_BACK {
         return editor_back(a);
@@ -15856,6 +15867,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
     let mx = (ev.x + ev.x2) * 0.5;
     let my = (ev.y + ev.y2) * 0.5;
     let d = (ev.x2 - ev.x).hypot(ev.y2 - ev.y);
+    let band = anki::band_rect(a); // fork: Anki
     let s = ed(a);
     if ev.type_ == InType::PinchBegin {
         if s.owner == Owner::Link {
@@ -15912,7 +15924,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
         // legacy one's, with the zoom setting). Regrab sends value 1 (zoom) or 2 (pan).
         let classified = ev.value != 0;
         // (The bar does not pan or zoom the page behind it.)
-        if s.owner != Owner::None || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
+        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
             return;
         }
         let regrab = s.pinching;
@@ -16897,7 +16909,8 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             return; // fork: Ask
         }
         if snip::snip_down(a, ev, pen) { return; } // fork: Snip
-        let s = ed(a); // fork: Snip
+        if anki::anki_down(a, ev, pen) { return; } // fork: Anki
+        let s = ed(a); // fork: Anki
         // The Zotero sheet takes every contact while it is up, like Find: a contact outside it closes it
         // (a finger at the lift, a pen at its down).
         if s.zsheet.open {
@@ -17236,6 +17249,7 @@ fn owner_cancel(a: &mut App) {
         Owner::Lasso => lasso_cancel(a),
         Owner::Select => sel_cancel(a),
         Owner::Snip => snip::snip_cancel(a), // fork: Snip
+        Owner::Anki => anki::anki_cancel(a), // fork: Anki
         Owner::Map if !ed_ref(a).map.open => {}
         _ => {
             if !pen {
@@ -17257,6 +17271,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::Draw => {
             if ph == 1 {
                 if snip::card_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
+                if anki::band_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Anki
                 draw_sample(a, ev);
             } else {
                 draw_end(a);
@@ -17264,6 +17279,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         }
         Owner::Erase => {
             if snip::card_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
+            if anki::band_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Anki
             erase_segment(a, ev.x, ev.y, ev.pressure);
             if ph == 2 {
                 erase_end(a);
@@ -17374,6 +17390,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         }
         Owner::Ask => ask::ask_move(a, ph, ev), // fork: Ask
         Owner::Snip => snip::snip_pointer(a, ph, ev), // fork: Snip
+        Owner::Anki => anki::anki_pointer(a, ph, ev), // fork: Anki
         Owner::Zotero => {
             let mut d = RECT_EMPTY;
             let r = with_modal(a, |s| &mut s.zsheet, |z, a| zotero_sheet_pointer(z, a, ph, ev, &mut d));
@@ -17994,6 +18011,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
         app_invalidate(a, d, RefreshMode::Ui);
     }
     snip::snip_tick(a, now); // fork: Snip
+    anki::anki_tick(a, now); // fork: Anki
     // (and its Rename's keyboard: a held delete's repeats, its grayscale refresh once typing pauses)
     let s = ed(a);
     if s.open && s.stk.open && s.stk.kb.open {
@@ -18275,6 +18293,7 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// The headless runner's "editor.*" keys, asked without the prefix (app_probe's contract);
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
+    if let Some(v) = anki::anki_probe(a, key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Anki
     if let Some(k) = key.strip_prefix("ask.") { // fork: Ask
         return ask::ask_probe(a, k, out, cap); // fork: Ask
     }
@@ -24623,6 +24642,8 @@ mod tests {
         assert_eq!(owner_name(Owner::QuickSize),"quick-size");
         assert_eq!(Owner::Snip as i32, 30); // fork: Snip
         assert_eq!(owner_name(Owner::Snip), "snip"); // fork: Snip
+        assert_eq!(Owner::Anki as i32, 31); // fork: Anki
+        assert_eq!(owner_name(Owner::Anki), "anki"); // fork: Anki
     }
 
     #[test]

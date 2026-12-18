@@ -307,11 +307,17 @@ impl Pager<'_> {
 
 /// Lays the book out at w x h pixels (dpi from the height: 2480 px is the Scribe's 300 dpi).
 pub fn layout(book: &Book, w: i32, h: i32) -> Laid {
-    literata(|| layout_in(book, w.max(200), h.max(200)))
+    let (w, h) = (w.max(200), h.max(200));
+    literata(|| layout_in(book, w, h, (h as f32 / 2480.0 * 300.0).max(72.0)))
 }
 
-fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
-    let dpi = (h as f32 / 2480.0 * 300.0).max(72.0);
+/// Lays the book out at w x h pixels with text sized for `dpi`, whatever the height: an area shorter than a page
+/// (an Anki card's) keeps the text a page has. // fork: Anki
+pub fn layout_at_dpi(book: &Book, w: i32, h: i32, dpi: f32) -> Laid {
+    literata(|| layout_in(book, w.max(200), h.max(200), dpi.max(72.0)))
+}
+
+fn layout_in(book: &Book, w: i32, h: i32, dpi: f32) -> Laid {
     let margin = mm(12.0, dpi);
     let g = Geom { left: margin, right: w - margin, top: mm(11.0, dpi), bottom: h - mm(14.0, dpi), body: mm(3.3, dpi) as f32 };
     let mut pg = Pager { g: &g, pages: Vec::new(), text: Vec::new(), links: Vec::new(), y: g.top, full: false };
@@ -546,6 +552,11 @@ fn layout_in(book: &Book, w: i32, h: i32) -> Laid {
 
 /// Page `n` (from 1) as w x h gray pixels; None past the last page or without the memory.
 pub fn render_page(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    render_page_with(laid, n, images, true)
+}
+
+/// `render_page`, with or without the page number in the footer (an Anki card's area has none). // fork: Anki
+pub fn render_page_with(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>, footer: bool) -> Option<Vec<u8>> {
     let ops = laid.pages.get(n.checked_sub(1)?)?;
     let mut c = Canvas::default();
     if canvas_init(&mut c, laid.w, laid.h) != 0 {
@@ -569,11 +580,13 @@ pub fn render_page(laid: &Laid, n: usize, images: &HashMap<String, Vec<u8>>) -> 
                 }
             }
         }
-        let dpi = (laid.h as f32 / 2480.0 * 300.0).max(72.0);
-        let fpx = mm(2.6, dpi) as f32;
-        let label = format!("{n}");
-        let fw = font_measure(FontFace::Regular, fpx, &label);
-        font_draw(&mut c, FontFace::Regular, fpx, (laid.w - fw) / 2, laid.h - mm(7.0, dpi), &label, 80);
+        if footer {
+            let dpi = (laid.h as f32 / 2480.0 * 300.0).max(72.0);
+            let fpx = mm(2.6, dpi) as f32;
+            let label = format!("{n}");
+            let fw = font_measure(FontFace::Regular, fpx, &label);
+            font_draw(&mut c, FontFace::Regular, fpx, (laid.w - fw) / 2, laid.h - mm(7.0, dpi), &label, 80);
+        }
     });
     Some(c.px)
 }

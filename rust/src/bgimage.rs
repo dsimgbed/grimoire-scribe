@@ -39,6 +39,7 @@ const BG_UI_DECODE_BUDGET: usize = 96 << 20;
 pub fn bgimage_render(c: &mut Canvas, nb: &str, k: PaperKind, region: Rect) {
     bgimage_render_picture(c, nb, k, region);
     crate::zotero_ink::overlay_paint(c, nb, k, region);
+    crate::anki_card::paper_paint(c, nb, k, region); // fork: Anki
 }
 fn bgimage_render_picture(c: &mut Canvas, nb: &str, k: PaperKind, region: Rect) {
     let r = rect_intersect(region, c.clip);

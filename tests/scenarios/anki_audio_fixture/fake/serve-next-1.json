@@ -1,0 +1,1 @@
+{"ok": true, "card": {"id": 1700000000101, "counts": [12, 3, 20], "q": "<div class=\"card\">ماشوم</div>", "a": "<div class=\"card\">ماشوم</div><hr id=answer>boy", "css": "", "sounds_q": ["word1.mp3"], "sounds_a": ["word2.mp3"], "buttons": ["<1m", "<6m", "1d", "4d"], "autoplay": true, "replay_q": true}}
