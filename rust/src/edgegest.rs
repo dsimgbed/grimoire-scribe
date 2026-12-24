@@ -262,3 +262,278 @@ pub fn edgemap_set(m: &mut EdgeMap, s: EdgeSlot, action: i32) {
 pub fn edgemap_any(m: &EdgeMap) -> bool {
     m.act.iter().any(|&a| a != 0)
 }
+
+// ---- The recognizer: one finger's contact, followed from the down to the lift. Pure: no App, no I/O,
+// no clock (the caller's times come in as arguments, compared with wrapping_sub: the PORTING timing
+// rule, as touchgest.rs). Sizes are mm, turned to integer px once at the down (mm_to_px at the
+// screen's dpi). Design: docs/superpowers/specs/2026-12-24-corner-edge-gestures-design.md, sections
+// "Zones" and "Recognition".
+
+/// A corner square is this many mm on a side.
+pub const EDGE_CORNER_MM: f32 = 12.0;
+/// An edge strip is this many mm deep.
+pub const EDGE_STRIP_MM: f32 = 8.0;
+/// A swipe may stray this far (mm) from its edge (the strip plus drift; for the top edge, from the
+/// bottom of the status strip).
+pub const EDGE_DRIFT_MM: f32 = 14.0;
+/// A swipe is at least this long (mm) along its edge.
+pub const EDGE_SWIPE_MM: f32 = 25.0;
+/// A tap or hold moves less than this (mm).
+pub const EDGE_STILL_MM: f32 = 3.0;
+/// A tap lifts within this many ms.
+pub const EDGE_TAP_MS: u32 = 350;
+/// A hold fires at this many ms (before upstream's 600 ms hold can).
+pub const EDGE_HOLD_MS: u32 = 450;
+/// A swipe's travel along its edge is at least this times its net travel across it.
+pub const EDGE_ALONG_RATIO: f32 = 2.0;
+
+/// The screen as held (logical px): its size, its dpi and the height of the status strip.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeGeom {
+    pub w: i32,
+    pub h: i32,
+    pub dpi: f32,
+    /// The status strip's height: the top corner squares and the side strips start below it.
+    pub top: i32,
+}
+
+/// A recognized gesture: the slot, and where the contact started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeHit {
+    pub slot: EdgeSlot,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeVerdict {
+    /// Not following (not ours, or nothing left to become).
+    Idle,
+    /// Following the contact; it may still become a gesture.
+    Follow,
+    /// It is a gesture: run its action.
+    Fire(EdgeHit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// An edge a contact may still swipe along: the slots of its two directions (the lesser coordinate
+/// first: up, left) that have an action, and how far from the edge it may stray.
+#[derive(Clone, Copy, Debug)]
+struct Lane {
+    edge: Edge,
+    less: Option<EdgeSlot>,
+    more: Option<EdgeSlot>,
+    band: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EdgeTracker {
+    on: bool,
+    /// A hold fired: the rest of the contact is ours and does nothing.
+    swallow: bool,
+    t0: u32,
+    x0: f32,
+    y0: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    still_px: f32,
+    swipe_px: f32,
+    /// The corner's tap and hold slots (None when unassigned), and whether the finger is still.
+    tap: Option<EdgeSlot>,
+    hold: Option<EdgeSlot>,
+    still: bool,
+    /// At most two edges (a corner square belongs to both of its edges' strips).
+    lanes: [Option<Lane>; 2],
+}
+
+fn px(g: &EdgeGeom, mm: f32) -> f32 {
+    mm_to_px(mm, g.dpi).round()
+}
+
+fn assigned(m: &EdgeMap, s: EdgeSlot) -> Option<EdgeSlot> {
+    (edgemap_action(m, s) != 0).then_some(s)
+}
+
+/// How far a point is from an edge.
+fn off_edge(e: Edge, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    match e {
+        Edge::Left => x,
+        Edge::Right => w - x,
+        Edge::Top => y,
+        Edge::Bottom => h - y,
+    }
+}
+
+pub fn edge_reset(t: &mut EdgeTracker) {
+    *t = EdgeTracker::default();
+}
+
+/// Whether a contact is being followed (a swallowed one too).
+pub fn edge_following(t: &EdgeTracker) -> bool {
+    t.on
+}
+
+fn edge_start(t: &mut EdgeTracker, g: &EdgeGeom, x: f32, y: f32, t_ms: u32) {
+    *t = EdgeTracker {
+        on: true,
+        t0: t_ms,
+        x0: x,
+        y0: y,
+        x,
+        y,
+        w: g.w as f32,
+        h: g.h as f32,
+        still_px: px(g, EDGE_STILL_MM),
+        swipe_px: px(g, EDGE_SWIPE_MM),
+        still: true,
+        ..EdgeTracker::default()
+    };
+}
+
+fn edge_settle(t: &mut EdgeTracker) -> EdgeVerdict {
+    if t.tap.is_none() && t.hold.is_none() && t.lanes.iter().all(|l| l.is_none()) {
+        edge_reset(t);
+        EdgeVerdict::Idle
+    } else {
+        EdgeVerdict::Follow
+    }
+}
+
+/// A page contact goes down. Follows when it lands in a corner square or an edge strip with a slot it
+/// could still become (the top edge is only ever started by `edge_begin_top`).
+pub fn edge_begin(t: &mut EdgeTracker, m: &EdgeMap, g: &EdgeGeom, x: f32, y: f32, t_ms: u32) -> EdgeVerdict {
+    edge_reset(t);
+    let (w, h, top) = (g.w as f32, g.h as f32, g.top as f32);
+    if x < 0.0 || x >= w || y < top || y >= h {
+        return EdgeVerdict::Idle;
+    }
+    edge_start(t, g, x, y, t_ms);
+    let (c, s, d) = (px(g, EDGE_CORNER_MM), px(g, EDGE_STRIP_MM), px(g, EDGE_DRIFT_MM));
+    let left = x < c;
+    let right = x >= w - c;
+    let upper = y < top + c;
+    let lower = y >= h - c;
+    let corner = match (left, right, upper, lower) {
+        (true, _, true, _) => Some((EdgeSlot::TapTL, EdgeSlot::HoldTL)),
+        (_, true, true, _) => Some((EdgeSlot::TapTR, EdgeSlot::HoldTR)),
+        (true, _, _, true) => Some((EdgeSlot::TapBL, EdgeSlot::HoldBL)),
+        (_, true, _, true) => Some((EdgeSlot::TapBR, EdgeSlot::HoldBR)),
+        _ => None,
+    };
+    if let Some((tap, hold)) = corner {
+        t.tap = assigned(m, tap);
+        t.hold = assigned(m, hold);
+    }
+    let in_corner = corner.is_some();
+    let mut lanes = [None; 4];
+    if x < s || (in_corner && left) {
+        lanes[0] = Some(Lane { edge: Edge::Left, less: assigned(m, EdgeSlot::LeftUp), more: assigned(m, EdgeSlot::LeftDown), band: d });
+    }
+    if x >= w - s || (in_corner && right) {
+        lanes[1] = Some(Lane { edge: Edge::Right, less: assigned(m, EdgeSlot::RightUp), more: assigned(m, EdgeSlot::RightDown), band: d });
+    }
+    if y >= h - s || (in_corner && lower) {
+        lanes[2] = Some(Lane { edge: Edge::Bottom, less: assigned(m, EdgeSlot::BottomLeft), more: assigned(m, EdgeSlot::BottomRight), band: d });
+    }
+    // two at most: a corner square is on two edges, a strip on one (a strip is shallower than a square)
+    let mut n = 0;
+    for l in lanes.into_iter().flatten().filter(|l| l.less.is_some() || l.more.is_some()) {
+        if n < t.lanes.len() {
+            t.lanes[n] = Some(l);
+            n += 1;
+        }
+    }
+    edge_settle(t)
+}
+
+/// A contact goes down on the status strip (`y < g.top`): follows for the top-edge swipes only.
+pub fn edge_begin_top(t: &mut EdgeTracker, m: &EdgeMap, g: &EdgeGeom, x: f32, y: f32, t_ms: u32) -> EdgeVerdict {
+    edge_reset(t);
+    if x < 0.0 || x >= g.w as f32 || y < 0.0 || y >= g.top as f32 {
+        return EdgeVerdict::Idle;
+    }
+    edge_start(t, g, x, y, t_ms);
+    let (less, more) = (assigned(m, EdgeSlot::TopLeft), assigned(m, EdgeSlot::TopRight));
+    if less.is_some() || more.is_some() {
+        // the drift is measured from the bottom of the strip, which the swipe may leave
+        t.lanes[0] = Some(Lane { edge: Edge::Top, less, more, band: g.top as f32 + px(g, EDGE_DRIFT_MM) });
+    }
+    edge_settle(t)
+}
+
+/// The finger moved: `Idle` (and reset) once nothing it could become is left.
+pub fn edge_move(t: &mut EdgeTracker, x: f32, y: f32, _t_ms: u32) -> EdgeVerdict {
+    if !t.on {
+        return EdgeVerdict::Idle;
+    }
+    t.x = x;
+    t.y = y;
+    if t.swallow {
+        return EdgeVerdict::Follow;
+    }
+    let (dx, dy) = (x - t.x0, y - t.y0);
+    if t.still && dx * dx + dy * dy >= t.still_px * t.still_px {
+        t.still = false;
+        t.tap = None;
+        t.hold = None;
+    }
+    let (w, h) = (t.w, t.h);
+    for l in t.lanes.iter_mut() {
+        if l.is_some_and(|l| off_edge(l.edge, x, y, w, h) > l.band) {
+            *l = None;
+        }
+    }
+    edge_settle(t)
+}
+
+/// The finger lifted: `Fire` for a tap or a swipe, else `Idle`; the tracker is reset either way.
+pub fn edge_up(t: &mut EdgeTracker, x: f32, y: f32, t_ms: u32) -> EdgeVerdict {
+    let done = std::mem::take(t);
+    if !done.on || done.swallow {
+        return EdgeVerdict::Idle;
+    }
+    let (dx, dy) = (x - done.x0, y - done.y0);
+    if done.still && dx * dx + dy * dy < done.still_px * done.still_px {
+        if let Some(slot) = done.tap.filter(|_| t_ms.wrapping_sub(done.t0) <= EDGE_TAP_MS) {
+            return EdgeVerdict::Fire(EdgeHit { slot, x: done.x0, y: done.y0 });
+        }
+    }
+    for l in done.lanes.iter().flatten() {
+        if off_edge(l.edge, x, y, done.w, done.h) > l.band {
+            continue;
+        }
+        let (along, across) = match l.edge {
+            Edge::Left | Edge::Right => (dy, dx),
+            Edge::Top | Edge::Bottom => (dx, dy),
+        };
+        if along.abs() < done.swipe_px || along.abs() < EDGE_ALONG_RATIO * across.abs() {
+            continue;
+        }
+        if let Some(slot) = if along < 0.0 { l.less } else { l.more } {
+            return EdgeVerdict::Fire(EdgeHit { slot, x: done.x0, y: done.y0 });
+        }
+    }
+    EdgeVerdict::Idle
+}
+
+/// Time passes with the finger down: a still corner hold fires at 450 ms, once, and the rest of the
+/// contact is then swallowed.
+pub fn edge_tick(t: &mut EdgeTracker, t_ms: u32) -> EdgeVerdict {
+    if !t.on || t.swallow {
+        return if t.on { EdgeVerdict::Follow } else { EdgeVerdict::Idle };
+    }
+    if let Some(slot) = t.hold.filter(|_| t.still && t_ms.wrapping_sub(t.t0) >= EDGE_HOLD_MS) {
+        t.swallow = true;
+        return EdgeVerdict::Fire(EdgeHit { slot, x: t.x0, y: t.y0 });
+    }
+    EdgeVerdict::Follow
+}
