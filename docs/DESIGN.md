@@ -5203,7 +5203,7 @@ there, and its neighbours may have moved. Whole new files (`edgegest.rs`, `edgeg
 - `actions.rs`: `SHORTCUT_EDGE_GESTURES` (204) and its comment; `K_SYSTEM`'s length and row; `K_ACTIONS` (length and the
   `edge-gestures` name); `ACTIONS` (length and the entry); the `PL_ALL` places row; the places assertion in its test.
 - `tests/scenarios/z_services_4_actions.qs`: the Gestures and Buttons System list's end moved down one row (two
-  commented blocks).
+  commented blocks); `v_gestures_shape_clear_reset.qs`: Reset gestures' tap point, one row lower (a comment line).
 - `docs/FORMAT.md` (no marker, markdown): the `edge-gestures.ini` line of the root's file list.
 Probes: `edge.*` (`edge_probe`) and `edgesheet.*` (`es_probe`, with the `tap library edgesheet.NAME` targets of
 `es_point`); scenarios `zz_edge_*`.
