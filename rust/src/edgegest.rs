@@ -555,9 +555,14 @@ pub struct EdgeState {
     top: bool,
 }
 
+/// `<root>/edge-gestures.ini`.
+pub fn edge_file_path() -> String {
+    cformat!("%s/%s", &store_root(), EDGE_FILE)
+}
+
 /// `<root>/edge-gestures.ini` again (at the start, and where Settings reloads the gesture files).
 pub fn app_edge_load(a: &mut App) {
-    let path = cformat!("%s/%s", &store_root(), EDGE_FILE);
+    let path = edge_file_path();
     let n = edgemap_load(&mut a.edge.map, &path);
     edge_reset(&mut a.edge.tr);
     if n > 0 {
@@ -643,7 +648,7 @@ pub fn edge_top_event(a: &mut App, ev: &InEvent) -> bool {
             }
             let g = edge_geom(a);
             if ev.y < g.top as f32 && !a.quick.open && !crate::quick::quick_tracking(a)
-                && a.settings.gestures && !a.asleep && edgemap_any(&a.edge.map)
+                && a.settings.gestures && !a.asleep && edgemap_any(&a.edge.map) && !crate::edgegest_sheet::es_is_open(a)
                 && crate::editor::edge::edge_top_free(a, ev)
                 && !crate::editor::editor_control_at(a, ev.x, ev.y)
             {

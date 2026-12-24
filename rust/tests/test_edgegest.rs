@@ -399,8 +399,16 @@ fn time_wraps() {
     check!(fired(edge_up(&mut t, 30.0, 2450.0, t0.wrapping_add(200))) == Some(EdgeSlot::TapBL));
 }
 
+fn action_registered() {
+    check!(action_by_name("edge-gestures") == 204);
+    check!(action_places(204) == PL_ALL);
+    check!(action_sources(204) & SRC_TOUCH != 0);
+    check!(action_label(204) == "Corner & edge gestures");
+}
+
 #[test]
 fn test_edgegest() {
+    run!(action_registered);
     run!(parse_assigns_by_action_name);
     run!(empty_and_nothing_unassign);
     run!(comments_and_garbage_refused);

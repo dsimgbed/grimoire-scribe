@@ -14605,6 +14605,7 @@ pub fn editor_shortcut_at(a: &mut App, action: i32, x: f32, y: f32, src: ActionS
 }
 
 fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) -> bool {
+    if action == SHORTCUT_EDGE_GESTURES { crate::edgegest_sheet::es_open(a); return true; } // fork: Edge gestures
     if crate::library::library_settings_active(a) {
         if action == SHORTCUT_BACK {
             return crate::library::library_back(a);

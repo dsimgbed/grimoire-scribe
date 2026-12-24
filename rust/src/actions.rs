@@ -106,6 +106,8 @@ pub const SHORTCUT_GO_FORWARD: i32 = 200;
 /// (fork: Snip) 201 and 202, after Go forward's 200, clear of upstream's ids.
 pub const SHORTCUT_SNIP: i32 = 201; // fork: Snip
 pub const SHORTCUT_SNIPS: i32 = 202; // fork: Snip
+/// (fork: Edge gestures) 204: 203 is the Snip drawer's, on another branch.
+pub const SHORTCUT_EDGE_GESTURES: i32 = 204; // fork: Edge gestures
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -438,8 +440,9 @@ static K_SCREEN: [LearnRow; 10] = [
     lr(None, [SHORTCUT_SLEEP, 0], IconKind::Exit),
 ];
 
-static K_SYSTEM: [LearnRow; 6] = [
+static K_SYSTEM: [LearnRow; 7] = [ // fork: Edge gestures
     lr(None, [SHORTCUT_GESTURES, 0], IconKind::Grid),
+    lr(None, [SHORTCUT_EDGE_GESTURES, 0], IconKind::Grid), // fork: Edge gestures
     lr(None, [SHORTCUT_SHORTCUTS, 0], IconKind::Grid),
     lr(None, [SHORTCUT_BLUETOOTH_CONTROLLER, 0], IconKind::Gamepad),
     lr(None, [SHORTCUT_LANGUAGE, 0], IconKind::Language),
@@ -537,7 +540,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 101] = [ // fork: Snip
+pub static K_ACTIONS: [(&str, i32); 102] = [ // fork: Snip, Edge gestures
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -636,6 +639,7 @@ pub static K_ACTIONS: [(&str, i32); 101] = [ // fork: Snip
     ("new-note", SHORTCUT_NEW_NOTE),
     ("snip", SHORTCUT_SNIP), // fork: Snip
     ("snips", SHORTCUT_SNIPS), // fork: Snip
+    ("edge-gestures", SHORTCUT_EDGE_GESTURES), // fork: Edge gestures
 ];
 
 /// The tools offered, by their action names: TOOL_PICKER's and the Shader's, the Highlighter's tip (2.4, #400:
@@ -655,7 +659,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER + 1] = [
     ("tool:shader", SHORTCUT_TOOL_BASE + 12),
 ];
 
-static ACTIONS: [ActionInfo; 112] = [ // fork: Snip
+static ACTIONS: [ActionInfo; 113] = [ // fork: Snip, Edge gestures
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -1246,6 +1250,13 @@ static ACTIONS: [ActionInfo; 112] = [ // fork: Snip
         ActionKind::Toggle,
         SRC_GESTURES,
     ),
+    ai(
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, System list, about 1100 px at 44 px in bold; also the
+        // title of its screen, about 900 px at 64 px) opens the screen that sets what a tap or a hold in a corner of a
+        // page, and a swipe along an edge of it, do. The "&" is an ampersand.
+        SHORTCUT_EDGE_GESTURES, "edge-gestures", n_("Corner & edge gestures"), None, IconKind::Grid,
+        GROUP_SYSTEM, 0, ActionKind::Menu, SRC_ALL,
+    ), // fork: Edge gestures
     nm(
         SHORTCUT_LANGUAGE,
         "language",
@@ -1655,6 +1666,7 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_NEW_NOTE, PL_LIBRARY),
     (SHORTCUT_SNIP, PL_PAGE), // fork: Snip
     (SHORTCUT_SNIPS, PL_PAGE), // fork: Snip
+    (SHORTCUT_EDGE_GESTURES, PL_ALL), // fork: Edge gestures
 ];
 
 /// The places an action acts in (PL_* bits): K_PLACES's, else a notebook page alone.
@@ -1801,6 +1813,7 @@ mod tests {
         }
         assert_eq!(action_places(SHORTCUT_SNIP), PL_PAGE); // fork: Snip
         assert_eq!(action_places(SHORTCUT_SNIPS), PL_PAGE); // fork: Snip
+        assert_eq!(action_places(SHORTCUT_EDGE_GESTURES), PL_ALL); // fork: Edge gestures
     }
 
     /// The actions offered: all of them on the Kindle (every service, a front light); the light's (Light and Warmth)

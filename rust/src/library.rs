@@ -293,6 +293,7 @@ const H_INK_BACK: i32 = 322;
 const H_SET_GRAY: i32 = 418;
 const H_GRAY_PICK: i32 = 419;
 const H_GRAY_BACK: i32 = 420;
+const H_EDGE_GESTURES: i32 = 421; // fork: Edge gestures
 /// New notebook's Landscape: the notebook's pages wider than tall (issue #357)
 const H_NEW_LANDSCAPE: i32 = 323;
 /// Settings' Link to Napture row (2.4): keeps the server up for a paired computer (link.rs).
@@ -6513,6 +6514,7 @@ fn bind_menu_rows(a: &App, kind: BindKind) -> Vec<MenuRow> {
             ButtonStyle::Plain,
         ));
     }
+    if kind.modal == GESTURES.modal { rows.push(menu_row(IconKind::Grid, action_label(SHORTCUT_EDGE_GESTURES), H_EDGE_GESTURES, 0, ButtonStyle::Plain)); } // fork: Edge gestures
     let reset_text = if kind.modal == BUTTONS.modal {
         tr("Reset buttons")
     } else {
@@ -9892,6 +9894,7 @@ fn act(a: &mut App, h: &Hit) {
             redraw(a, RefreshMode::Ui);
         }
         H_GESTURES_RESET => { (GESTURES.reset)(a); }
+        H_EDGE_GESTURES => crate::edgegest_sheet::es_open(a), // fork: Edge gestures
         H_GESTURES_RESET_CONFIRM => { reset_gesture_map(a); }
         H_GESTURES_RESET_CANCEL => {
             lib(a).gestures_reset_confirm = false;
@@ -11325,6 +11328,7 @@ pub fn library_shortcut(a: &mut App, action: i32) -> bool {
     if a.scr != ScreenId::Library || a.lib.is_none() {
         return false;
     }
+    if action == SHORTCUT_EDGE_GESTURES { crate::edgegest_sheet::es_open(a); return true; } // fork: Edge gestures
     lib(a).home_pending = false; // (a key's or a button's action on the main menu: it is in use)
     lib(a).files.hold_previews(false);
     if action == SHORTCUT_SAVE {
@@ -13216,7 +13220,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_SET_SLEEP => "sleep-clock", H_SET_CLOCK => "status-bar",
                 H_KOREADER => "ko", H_SHORTCUTS => "shortcuts", H_PAIR_MENU => "pair-menu", H_GESTURES => "gestures",
                 H_SHORTCUT_DEVICE => "shortcuts.device", H_SHORTCUT_OWN => "shortcuts.own", H_SHORTCUT_RELOAD => "shortcuts.reload",
-                H_UPDATES => "updates", H_CANCEL => "done", H_GESTURES_MASTER => "gestures.master",
+                H_UPDATES => "updates", H_CANCEL => "done", H_GESTURES_MASTER => "gestures.master", H_EDGE_GESTURES => "gestures.edge", // fork: Edge gestures
                 H_UPD_CHANNEL => "updates.channel", H_UPD_NOW => "updates.now",
                 H_UPD_PKG => "updates.pkg.",
                 H_UPD_PKG_PAGE => if hit.arg < 0 { "updates.pkg.prev" } else { "updates.pkg.next" },
@@ -16396,10 +16400,10 @@ mod tests {
         assert_eq!(learn_row_at(GROUP_MENUS, 11).unwrap().act, [SHORTCUT_SNIPS, 0]); // fork: Snip
         assert!(learn_row_at(GROUP_MENUS, 12).is_none()); // fork: Snip
         assert_eq!(group_row_count(GROUP_SCREEN), 10);
-        assert_eq!(group_row_count(GROUP_SYSTEM), 6);
-        assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 4);
+        assert_eq!(group_row_count(GROUP_SYSTEM), 7); // (fork: Edge gestures)
+        assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 5);
         assert_eq!(binding_row_count(GESTURES, GROUP_EDITING), 12); // Hold eraser is pen-only here; Select and Symmetry are there.
-        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 2).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
         assert_eq!(learn_row_at(GROUP_TOOLS, 0).unwrap().act, [SHORTCUT_TOOL_BASE + TOOL_ORDER[0].0, 0]);
         assert_eq!(learn_row_at(GROUP_TOOLS, TOOL_PENS as usize).unwrap().act, [SHORTCUT_PREV_TOOL, SHORTCUT_NEXT_TOOL]);
         for g in 0..N_GROUPS {
@@ -16995,14 +16999,14 @@ mod tests {
             assert!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_WARMTH_UP).is_some());
             test_light_cached(-1, -1);
         }
-        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (6, 4));
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (7, 5)); // (fork: Edge gestures)
         test_services(Some(Services::without("sleep,pairing,updates")));
         // Screen: no Sleep screen, no Sleep now. System: Gestures, Shortcuts and Language for gestures;
         // Gestures and Language for buttons.
         assert_eq!(binding_row_count(GESTURES, GROUP_SCREEN), 8 - light_rows);
         assert_eq!(binding_row_count(BUTTONS, GROUP_SCREEN), 8 - light_rows);
-        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (3, 2));
-        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (4, 3));
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 2).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
         for kind in [BUTTONS, GESTURES] {
             for g in 0..N_GROUPS {
                 let n = binding_row_count(kind, g);
@@ -17914,6 +17918,7 @@ pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
     if let Some(n) = name.strip_prefix("linkui.") {
         return crate::linkui::control_point(a, n);
     }
+    if let Some(n) = name.strip_prefix("edgesheet.") { return crate::edgegest_sheet::es_point(a, n); } // fork: Edge gestures
     if a.app_view.open {
         if let Some(p) = crate::apphost::apphost_control_point(a, name) { return Some(p); }
     }

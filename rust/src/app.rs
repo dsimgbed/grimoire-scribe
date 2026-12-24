@@ -61,6 +61,7 @@ pub struct App {
     /// what each touch gesture does: the built-ins and gestures.ini (app_gestures_load)
     pub gestures: GestureMap,
     pub edge: crate::edgegest::EdgeState, // fork: Edge gestures
+    pub edge_sheet: crate::edgegest_sheet::EdgeSheet, // fork: Edge gestures
     pub pb_config: PbConfig,
     /// A bound pen drag defers non-Fast presents and toasts until the nib lifts.
     pub pen_action_down: bool,
@@ -948,6 +949,7 @@ pub fn app_shutdown(a: &mut App) {
     canvas_free(&mut a.koreader_wallpaper);
     crate::quick::quick_free(a);
     crate::linkui::linkui_free(a);
+    crate::edgegest_sheet::es_free(a); // fork: Edge gestures
     canvas_free(&mut a.toast_under);
     canvas_free(&mut a.chip_under);
     canvas_free(&mut a.screen);
@@ -1197,6 +1199,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
             note_input(a);
             return;
         }
+        if crate::edgegest_sheet::es_key(a, ev) { note_input(a); return; } // fork: Edge gestures
         // While a PDF fill's pages go into their notebook (2.2, a few ticks), a key or a controller button does
         // nothing, as pen and touch do nothing then (below): no shortcut, sheet or dialog comes between the commit's
         // steps. (A key's release still ends Erase while held.)
@@ -1435,6 +1438,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         live_block(false);
         return;
     }
+    if crate::edgegest_sheet::es_event(a, ev) { live_block(false); return; } // fork: Edge gestures
     // A pump inside UI work must not preview the old page or tool before that work finishes.
     let mut before = LiveStyle::default();
     if live_on() && a.scr == ScreenId::Editor {
@@ -1784,7 +1788,7 @@ fn notice_live(a: &App) {
 pub fn app_overlay_rect(a: &App) -> Rect {
     let toast = if a.toast_visible { a.toast_rect } else { RECT_EMPTY };
     let quick = if a.quick.open { a.quick.rect } else { RECT_EMPTY };
-    rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a))
+    rect_union(rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a)), crate::edgegest_sheet::es_rect(a)) // fork: Edge gestures
 }
 
 /// Same, with the refresh to use (waking uses a no-flash refresh: faster to get back to work).
@@ -2062,6 +2066,7 @@ fn app_sleep(a: &mut App) {
     a.wake_fallback_at = 0;
     live_set_state(LIVE_ASLEEP); // (the sleep screen is never streamed: it is never pushed)
     crate::linkui::linkui_sleep(a); // (the pairing card closes; a question comes up again after the wake)
+    crate::edgegest_sheet::es_sleep(a); // fork: Edge gestures
     crate::link::link_on_sleep(); // (every session, question and transfer of the link ends; the keys stay)
     crate::httpd::httpd_link_live_end(); // (a paired computer watches no sleeping Kindle; Share's Live view is its own)
     app_watch_server(a);
@@ -3438,6 +3443,8 @@ fn app_flush_in(a: &mut App) {
     if link_covered && m.strength() < RefreshMode::Ui.strength() {
         m = RefreshMode::Ui;
     }
+    let edge_covered = { let mut d = a.dirty; let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures
+    if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The chip over what it covers, put back after the present, as the toast is.
     let chip = a.chip_at;
     let mut chipped = !rect_is_empty(chip) && rect_overlaps(a.dirty, chip);
@@ -3496,6 +3503,7 @@ fn app_flush_in(a: &mut App) {
             }, chip.x, chip.y,
         );
     }
+    if edge_covered { crate::edgegest_sheet::es_uncover(a); } // fork: Edge gestures
     if link_covered {
         crate::linkui::linkui_uncover(a);
     }
@@ -3797,6 +3805,7 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if let Some(k) = key.strip_prefix("linkui.") {
         return crate::linkui::linkui_probe(a, k, out, cap);
     }
+    if let Some(k) = key.strip_prefix("edgesheet.") { return crate::edgegest_sheet::es_probe(a, k, out, cap); } // fork: Edge gestures
     if let Some(k) = key.strip_prefix("annotate.") {
         return annotate_app_probe(a, k, out, cap);
     }

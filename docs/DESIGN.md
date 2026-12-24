@@ -5162,6 +5162,44 @@ refreshes covered while it was down cleaned once after the lift. While an app is
 open the keys are its own, before the shortcuts; only `back` and `home` act, and leave it (`app.rs`,
 `APP_LEAVE_ACTIONS`). On the Kindle keys are read only while Settings > Shortcuts is on.
 
+## Corner & edge gestures (fork: Edge gestures, design in docs/superpowers/specs/2026-12-24-corner-edge-gestures-design.md)
+
+Sixteen one-finger gestures on an open page, each bound to any action a touch can do on a page, or to nothing: a tap and
+a hold (450 ms, still) in each corner, and a swipe along each edge each way. They are the fork's own system beside
+upstream's Gestures (`touchgest.rs`, `gestures.ini`), in `edgegest.rs` (the ini codec, the pure recognizer, the page and
+status-bar glue) and `editor/edge.rs` (the page-is-free test), kept in `<root>/edge-gestures.ini` (FORMAT.md; unknown
+lines carried, an unreadable file means no gestures and no writes until Reset).
+
+**Zones and gating.** A corner is a 12 mm square, an edge strip 8 mm deep between the corners; a swipe may start in a
+strip or in either of its corner squares, goes 25 mm along the edge, strays at most 14 mm from it and goes twice as far
+along it as across. The top corners and side strips start under the status strip; the top-edge swipes happen on the
+strip itself, where a sideways move did nothing before. Only a touch that would become "a finger on the page" is
+considered (the panel, widgets, a selection, any sheet, menu or keyboard keep theirs), only with upstream's Gestures
+switch on, the page idle, and the pen not near (the palm rules). A gesture with no action is not recognized at all, so
+with nothing assigned the feature is inert. When one fires, the page's own handling of that contact is cancelled and
+the action runs as a two-finger gesture's does (`editor_shortcut_at`, `ActionSrc::Touch`), with a 1.2 s toast naming it
+when it changed something and raised no toast of its own.
+
+**Hooks in upstream files** (each one line marked `fork: Edge gestures`): the page's finger down, its moves and lift, and
+the editor tick (`editor.rs`); the status strip's contact (`app.rs` calls `edge_top_event` before quick settings); the
+load (`app.rs`); and, for the screen below, `app.rs`'s key, event, dirty rect, sleep, cover, uncover, probe and free
+sites (those of `linkui.rs`), the two shortcut dispatchers (`editor_shortcut_in`, `library_shortcut`) and one row on the
+Gestures sheet. Probes: `edge.*` (`edge_probe`) and `edgesheet.*` (`es_probe`, with the `tap library edgesheet.NAME` targets of `es_point`); scenarios `zz_edge_*`.
+
+**The screen** (`edgegest_sheet.rs`, action `edge-gestures`, id 204, System group, offered everywhere; also a row on the
+Gestures sheet) is an app-level overlay in the pattern of `linkui.rs`, so it opens over the Library, Settings and a page
+alike: its contacts and keys come first while it is up, `app_flush` overlays it for the present and puts the screen's
+pixels back after. Its list view is a card with a small picture of the page (a spot for each slot: a dot for a tap, a
+ringed dot for a hold, an arrow for a swipe, filled when the slot has an action), the sixteen rows (the slot, what it
+does now), Reset and Done; the rows are one column when each keeps an 8 mm target, else two (taps and holds, then
+swipes), and the picture is the left column. A row or a spot opens the picker: Nothing and the nine groups, then a
+group's actions that pass `action_sources & SRC_TOUCH`, `action_places & PL_PAGE` and `action_offered` (each member of a
+pair its own row), paged by arrows when it is long, never scrolled. A pick is saved by copy: the map is cloned, the slot
+set, the clone written atomically, and only then is it the live map (a refused write toasts and keeps the old map).
+Reset asks first when a slot is set, and is also the way out of an unreadable file. Esc or Back steps back (picker,
+list, close). Refreshes are Ui (GL16) of the card, over the old and new card when the view changes; never Full, no
+animation. Contacts that came down before the new view reached the panel (`app_asked_seen`) answer nothing.
+
 ## Ask sheet query list (fork: Ask, design in docs/superpowers/specs/2026-12-11-ask-sheet-query-list-and-auto-digest-switch-design.md)
 
 A tap on the Ask sheet's Query row opens a card listing every query (built-in presets, then the reader's own), the

@@ -105,6 +105,7 @@ pub mod snip; // fork: Snip
 pub mod snipsheet; // fork: Snip
 pub mod snipcard; // fork: Snip
 pub mod edgegest; // fork: Edge gestures
+pub mod edgegest_sheet; // fork: Edge gestures
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;
