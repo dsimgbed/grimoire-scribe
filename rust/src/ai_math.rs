@@ -1224,3 +1224,88 @@ pub fn math_split_top(src: &str) -> Vec<String> {
     out.push(src[last..].to_string());
     out
 }
+
+// ---- finding math in text ----
+
+/// A piece of an answer's text: words, or an inline formula's LaTeX (without its `$`s).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Span {
+    Text(String),
+    Inline(String),
+}
+
+fn push_text(out: &mut Vec<Span>, t: &str) {
+    if t.is_empty() {
+        return;
+    }
+    if let Some(Span::Text(last)) = out.last_mut() {
+        last.push_str(t);
+    } else {
+        out.push(Span::Text(t.to_string()));
+    }
+}
+
+/// Where the `$` opening at `open` (a byte index) closes, by the Pandoc rule: the opening `$` has a non-space after
+/// it, the closing one a non-space before it and no digit after it, and neither is escaped. None: it is a dollar.
+fn dollar_close(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let first = s[open + 1..].chars().next()?;
+    if first.is_whitespace() || first == '$' {
+        return None;
+    }
+    let mut j = open + 1;
+    while let Some(k) = s[j..].find('$') {
+        let at = j + k;
+        let before = s[..at].chars().next_back();
+        let after = s[at + 1..].chars().next();
+        let escaped = at > 0 && b[at - 1] == b'\\';
+        if !escaped && at > open + 1 && !before.is_some_and(char::is_whitespace) && !after.is_some_and(|c| c.is_ascii_digit()) {
+            return Some(at);
+        }
+        j = at + 1;
+    }
+    None
+}
+
+/// An answer's text cut into words and inline formulas: `$…$` (by the Pandoc rule, so "$5 and $10" stay words) and
+/// `\(…\)`. `\$` is a dollar sign. A `$` or `\(` that does not close is text.
+pub fn math_spans(s: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut start = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("\\$") {
+            push_text(&mut out, &s[start..i]);
+            push_text(&mut out, "$");
+            i += 2;
+            start = i;
+        } else if rest.starts_with("\\(") {
+            match rest[2..].find("\\)") {
+                Some(k) if !rest[2..2 + k].trim().is_empty() => {
+                    push_text(&mut out, &s[start..i]);
+                    out.push(Span::Inline(rest[2..2 + k].to_string()));
+                    i += 2 + k + 2;
+                    start = i;
+                }
+                _ => i += 2,
+            }
+        } else if rest.starts_with("$$") {
+            i += 2;
+        } else if rest.starts_with('$') {
+            match dollar_close(s, i) {
+                Some(close) => {
+                    push_text(&mut out, &s[start..i]);
+                    out.push(Span::Inline(s[i + 1..close].to_string()));
+                    i = close + 1;
+                    start = i;
+                }
+                None => i += 1,
+            }
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    push_text(&mut out, &s[start..]);
+    out
+}

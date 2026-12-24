@@ -32,6 +32,8 @@ pub enum Block {
     Sources(Vec<(u32, String, String)>),
     /// the search queries the model ran
     Searched(Vec<String>),
+    /// a display formula (`$$…$$`, `\[…\]`): its LaTeX, without the delimiters. fork: Ask
+    Math(String),
 }
 
 // ---- text Grimoire cannot draw ----
@@ -204,6 +206,56 @@ pub fn strip_undrawable(s: &str) -> String {
 /// `---` rules, and paragraphs (their lines joined; an indented line continues the bullet above it).
 /// Inline `**bold**` stays in the text.
 pub fn parse_light_markdown(md: &str) -> Vec<Block> {
+    // (display math first, so a formula's lines are never read as list items or paragraphs) // fork: Ask
+    let mut out: Vec<Block> = Vec::new();
+    for (math, piece) in display_math_split(md) {
+        if math {
+            out.push(Block::Math(piece));
+        } else {
+            out.extend(parse_markdown_lines(&piece));
+        }
+    }
+    out
+}
+
+/// `md` cut into Markdown and display formulas (`$$…$$`, `\[…\]`, the LaTeX between them trimmed, possibly over
+/// several lines): (true, formula) or (false, Markdown). A delimiter that does not close, or holds nothing, stays
+/// in the text. fork: Ask
+fn display_math_split(md: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let (mut i, mut start) = (0usize, 0usize);
+    while i < md.len() {
+        let rest = &md[i..];
+        let close = if rest.starts_with("$$") {
+            Some(("$$", 2))
+        } else if rest.starts_with("\\[") && !md[..i].ends_with('\\') {
+            Some(("\\]", 2))
+        } else {
+            None
+        };
+        if let Some((end, open_len)) = close {
+            if let Some(k) = rest[open_len..].find(end) {
+                let inner = rest[open_len..open_len + k].trim();
+                if !inner.is_empty() {
+                    out.push((false, md[start..i].to_string()));
+                    out.push((true, inner.to_string()));
+                    i += open_len + k + end.len();
+                    start = i;
+                    continue;
+                }
+            }
+            i += open_len;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    out.push((false, md[start..].to_string()));
+    out.retain(|(m, t)| *m || !t.trim().is_empty());
+    out
+}
+
+/// The line-by-line part of `parse_light_markdown`, for Markdown with no display math in it.
+fn parse_markdown_lines(md: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     // the last block an unindented text line may extend: a paragraph. Indented lines extend a list item.
     let mut open_para = false;
@@ -473,6 +525,7 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
                 items.push(it);
             }
             Block::Para(s) => items.push(text(Fam::Body, body, None, 0, s, 0, gap)),
+            Block::Math(s) => items.push(text(Fam::Body, body, None, 0, s, 0, gap)), // fork: Ask (laid out as math in Task 5)
             Block::Bullet(s) => items.push(text(Fam::Body, body, Some("\u{2022}".into()), list_indent, s, 0, gap / 2)),
             Block::Numbered(n, s) => items.push(text(Fam::Body, body, Some(format!("{n}.")), list_indent, s, 0, gap / 2)),
             Block::Rule => items.push(Item {

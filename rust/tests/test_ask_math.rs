@@ -236,3 +236,18 @@ fn aligned_rel_keeps_its_space() {
     let line = math_layout(r"Q = x", PX, true);
     assert!(rows.width >= line.width - 2, "{} {}", rows.width, line.width);
 }
+
+// ---- finding math in text (Task 4) ----
+
+#[test]
+fn dollar_rule() {
+    use Span::*;
+    assert_eq!(math_spans("costs $5 and $10 now"), vec![Text("costs $5 and $10 now".into())]);
+    assert_eq!(math_spans("as $C = m c$ (mass)"), vec![Text("as ".into()), Inline("C = m c".into()), Text(" (mass)".into())]);
+    assert_eq!(math_spans(r"price \$5, $x$"), vec![Text("price $5, ".into()), Inline("x".into())]);
+    assert_eq!(math_spans("$ x$"), vec![Text("$ x$".into())]);
+    assert_eq!(math_spans("US$"), vec![Text("US$".into())]);
+    assert_eq!(math_spans(r"\(a^2\) and b"), vec![Inline("a^2".into()), Text(" and b".into())]);
+    assert_eq!(math_spans("plain"), vec![Text("plain".into())]);
+    assert_eq!(math_spans("between $3$4 and"), vec![Text("between $3$4 and".into())]);
+}

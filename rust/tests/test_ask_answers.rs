@@ -34,6 +34,26 @@ fn md_blocks() {
     check!(parse_light_markdown("  \n\n").is_empty());
 }
 
+/// Display math (`$$…$$`, `\[…\]`, alone or over several lines) is lifted out before the lines are classified, so
+/// a formula line that starts with `+` is no bullet. fork: Ask
+fn display_math_blocks() {
+    let b = parse_light_markdown("Energy:\n$$\nQ = mc\\Delta T\n+ W\n$$\nDone.");
+    check!(b == vec![Block::Para("Energy:".into()), Block::Math("Q = mc\\Delta T\n+ W".into()), Block::Para("Done.".into())]);
+    let b = parse_light_markdown("- item\n  \\[a=b\\]");
+    check!(b == vec![Block::Bullet("item".into()), Block::Math("a=b".into())]);
+    let b = parse_light_markdown("So $$E = mc^2$$ holds.");
+    check!(b == vec![Block::Para("So".into()), Block::Math("E = mc^2".into()), Block::Para("holds.".into())]);
+    // an unclosed $$ is text
+    let b = parse_light_markdown("Cost $$5 only");
+    check!(b == vec![Block::Para("Cost $$5 only".into())]);
+}
+
+/// Inline math stays in its paragraph's text for the typesetter to find. fork: Ask
+fn inline_math_survives_parse() {
+    let b = parse_light_markdown("**Water equivalent ($W$):** text");
+    check!(b == vec![Block::Para("**Water equivalent ($W$):** text".into())]);
+}
+
 /// Arabic script is kept (ai_script.rs draws it); stray combining marks never reach the page (R21): live strings from
 /// the first Pashto tutor run, now with the script left in.
 fn strip_undrawable_cases() {
@@ -807,6 +827,8 @@ fn layout_pitch(text: &str) -> i32 {
 #[test]
 fn test_ask_answers() {
     run!(md_blocks);
+    run!(display_math_blocks);
+    run!(inline_math_survives_parse);
     run!(strip_undrawable_cases);
     run!(key_letters_have_glyphs);
     run!(typeset_one_page);
