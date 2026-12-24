@@ -636,9 +636,12 @@ pub fn edge_fire(a: &mut App, hit: EdgeHit) {
         return;
     }
     let (changes, settings, toast_before, screen_before) = (a.changes, a.settings, a.toast_until, a.scr);
+    let pages_before = crate::editor::edge::edge_pages_open(a);
+    // (as fs_fire: no toast over a view that took the whole screen: another screen, sleep, the Pages view)
     if crate::editor::editor_shortcut_at(a, action, hit.x, hit.y, ActionSrc::Touch)
         && (a.changes != changes || a.settings != settings)
-        && a.scr == screen_before && !a.asleep && a.toast_until == toast_before
+        && a.scr == screen_before && !a.asleep && (pages_before || !crate::editor::edge::edge_pages_open(a))
+        && a.toast_until == toast_before
     {
         app_toast(a, action_label(action), 1200);
     }

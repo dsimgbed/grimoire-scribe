@@ -52,18 +52,28 @@ wait 400
 expect editor.page is 2
 expect edge.last is left-down
 expect edge.fired is 2
-# a flick that starts in the right strip fires no edge slot (no slot is bound there); the page does
-# what it did before (in the simulator a flick that starts that near the edge turns nothing)
-fpath 1770 1200 900 1200 250
+# a flick along the bottom strip in the direction nothing is bound to (leftwards: bottom-left is unassigned,
+# bottom-right is first-page) turns the page as it did, and fires no slot
+fpath 1400 2440 500 2440 250
+wait 400
+expect editor.page is 3
+expect edge.fired is 2
+expect edge.last is left-down
+fpath 500 1200 1400 1180 250
 wait 400
 expect editor.page is 2
 expect edge.fired is 2
+# (the page turns' toasts go first)
+wait 1300
+expect toast is
 # a hold in the top-right corner fires at 450 ms, once; the lift adds nothing
 touch down 1830 130
 wait 500
 expect edge.last is hold-top-right
 expect edge.fired is 3
 expect editor.modal is pages
+# the Pages view took the whole screen: no toast over it
+expect toast is
 touch up 1830 130
 wait 150
 expect edge.fired is 3

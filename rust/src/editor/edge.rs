@@ -19,3 +19,8 @@ pub(crate) fn edge_page_free(a: &App) -> bool {
     }
     !s.lb.open
 }
+
+/// The Pages view is open (an action that opened it took the whole screen: no toast over it).
+pub(crate) fn edge_pages_open(a: &App) -> bool {
+    a.ed.as_deref().is_some_and(|s| s.pv.open)
+}
