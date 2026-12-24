@@ -270,6 +270,10 @@ pub struct SnipDrawer {
     pub checked_at: u32,
     /// The geometry of the last layout.
     pub geom: DrawerGeom,
+    /// Tiles drawn since the last refresh (their previews made one a tick), refreshed together.
+    pub fresh: Rect,
+    /// Tick time (ms) of the last refresh of fresh tiles.
+    pub shown_at: u32,
     btn_edge: Rect,
     btn_prev: Rect,
     btn_next: Rect,

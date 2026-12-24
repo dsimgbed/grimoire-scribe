@@ -111,6 +111,7 @@ const P_PICK_SELECT: i32 = 66;
 /// the Ask button under the toolbar's others (ask.rs; fork: ids from 200 so upstream's new ones never collide)
 const P_ASK: i32 = 200; // fork: Ask
 const P_PICK_SNIPS: i32 = 201; // fork: Snip
+const P_SNIP_DRAWER: i32 = 202; // fork: Snip
 // Saved pens (2.4, #397, savedpens.rs): a pinned one on the panel (arg: its number), one in the picker (its number),
 // the picker's Save pen, and the held one's Rename, Delete and Done.
 const P_SAVED: i32 = 67;
@@ -3023,14 +3024,14 @@ fn npins(st: &Settings) -> i32 {
 }
 
 fn fit_panel_to(st: &Settings, screen_h: i32) {
-    let f = panel_fit(screen_h, npins(st) + ask::ask_button_extra()); // fork: Ask
+    let f = panel_fit_with(screen_h, npins(st), ask::ask_button_extra() + snip::drawer_button_extra()); // fork: Ask, Snip
     G_FIT.with(|g| g.set(f));
 }
 
 fn panel_rect_at(a: &App, x: i32, y: i32) -> Rect {
     let s = ed_ref(a);
     let w = if s.collapsed { box_() } else { pw() };
-    let h = if s.collapsed { box_() } else { panel_height(g_fit(), npins(&a.settings) + ask::ask_button_extra()) }; // fork: Ask
+    let h = if s.collapsed { box_() } else { panel_height_with(g_fit(), npins(&a.settings), ask::ask_button_extra() + snip::drawer_button_extra()) }; // fork: Ask, Snip
     // Anywhere on the screen, up to its very edges (fit_panel_to still sizes it with room to spare).
     let x = clampi(x, 0, a.w - w);
     let y = clampi(y, 0, a.h - h);
@@ -3425,6 +3426,7 @@ fn draw_panel(a: &mut App) {
         y += btn_h() + gap();
     }
     ask::ask_panel_button(c, s, x, &mut y, w); // fork: Ask
+    snip::drawer_panel_button(c, s, x, &mut y, w); // fork: Snip
 }
 
 /// The expanded panel's button at (x, y): the one there, or for a finger landing between buttons (a
@@ -3475,6 +3477,7 @@ fn panel_name(h: &Hit) -> String {
         P_SETTINGS => "settings".into(),
         P_LIBRARY => "library".into(),
         P_ASK => "ask".into(), // fork: Ask
+        P_SNIP_DRAWER => "snips-drawer".into(), // fork: Snip
         _ => String::new(),
     }
 }
@@ -6221,6 +6224,7 @@ fn compose(a: &mut App, r: Rect) {
     draw_area_wait(a, r);
     draw_card_border(a, r);
     snip::card_draw(a, r); // fork: Snip
+    snip::drawer_draw(a, r); // fork: Snip
     anki::anki_draw(a, r); // fork: Anki
     draw_widgets(a, r);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
@@ -14342,6 +14346,7 @@ fn panel_act(a: &mut App, h: Hit) {
         P_SHAPES => open_shape_menu(a),
         P_WIDGETS => open_widgets(a),
         P_ASK => ask::open_ask(a), // fork: Ask
+        P_SNIP_DRAWER => snip::drawer_toggle(a), // fork: Snip
         P_PAGES => pages_show(a),
         // The dedicated toolbar button creates a link; the upward swipe opens the Links bar.
         P_LINKS => {
@@ -15069,6 +15074,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
     } else if action == SHORTCUT_GO_FORWARD {
         return nav_go(a, crate::navhistory::Dir::Forward);
     } else if action == SHORTCUT_SNIP { snip::snip_mode_enter(a); // fork: Snip
+    } else if action == SHORTCUT_SNIPS_DRAWER { snip::drawer_toggle(a); // fork: Snip
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -15230,6 +15236,7 @@ fn editor_back(a: &mut App) -> bool {
         close_front(a, true);
         return true;
     }
+    if snip::drawer_back(a) { return true; } // fork: Snip
     panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
     true
 }
@@ -24392,7 +24399,7 @@ mod tests {
             // Inside the screen, fitted with room for its margins (though it may go up to the edges).
             let m = ui_px(PANEL_MARGIN as f32);
             assert!(p.x >= 0 && p.x + p.w <= w && p.y >= 0 && p.y + p.h <= h && p.h + 2 * m <= h);
-            assert_eq!(p.h, panel_height(g_fit(), pins as i32));
+            assert_eq!(p.h, panel_height_with(g_fit(), pins as i32, snip::drawer_button_extra())); // fork: Snip
             // The buttons from the top: grip, collapse, the tool button, the pins, the eraser, (undo,
             // redo, clear and previous greyed out), the page chip, next, links, widgets, paper, settings and
             // the library, whose gap under it ends the panel but for its last 6 px.
@@ -24400,6 +24407,7 @@ mod tests {
             let mut want = vec![P_GRIP, P_COLLAPSE, P_TOOLPICK];
             want.extend(std::iter::repeat_n(P_TOOL, pins));
             want.extend([P_TOOL, P_SHAPES, P_PENSET, P_PAGES, P_NEXT, P_LINKS, P_WIDGETS, P_PAPER, P_SETTINGS, P_LIBRARY]);
+            want.push(P_SNIP_DRAWER); // fork: Snip
             assert_eq!(ids, want);
             // (the lowest button: the library, or in two columns the taller column's last, clear with pins)
             let low = s.panel_cells.iter().map(|r| r.y + r.h).max().unwrap();
@@ -24410,7 +24418,7 @@ mod tests {
                 assert_eq!((h, p.w, btn_h()), (1404, ui_px(242.0), ui_px(100.0)));
                 let at = |id: i32| s.hits.h.iter().find(|h| h.id == id).unwrap().r;
                 let (tool, next) = (at(P_TOOLPICK), at(P_NEXT));
-                let prev = s.panel_cells[s.panel_cells.len() - 8];
+                let prev = s.panel_cells[s.panel_cells.len() - 8 - snip::drawer_button_extra() as usize]; // fork: Snip
                 assert_eq!((prev.x, prev.y), (p.x + panel_w(), tool.y));
                 assert_eq!((tool.x, next.x, at(P_LIBRARY).x), (p.x + ui_px(14.0), prev.x, prev.x));
                 assert!(s.panel_cells.iter().all(|r| r.x >= p.x && r.x + r.w <= p.x + p.w));

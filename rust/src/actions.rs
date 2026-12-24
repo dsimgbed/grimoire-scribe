@@ -106,6 +106,8 @@ pub const SHORTCUT_GO_FORWARD: i32 = 200;
 /// (fork: Snip) 201 and 202, after Go forward's 200, clear of upstream's ids.
 pub const SHORTCUT_SNIP: i32 = 201; // fork: Snip
 pub const SHORTCUT_SNIPS: i32 = 202; // fork: Snip
+/// (fork: Snip) the Snips drawer beside the page, shown or hidden (unbound by default).
+pub const SHORTCUT_SNIPS_DRAWER: i32 = 203; // fork: Snip
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -537,7 +539,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 101] = [ // fork: Snip
+pub static K_ACTIONS: [(&str, i32); 102] = [ // fork: Snip
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -636,6 +638,7 @@ pub static K_ACTIONS: [(&str, i32); 101] = [ // fork: Snip
     ("new-note", SHORTCUT_NEW_NOTE),
     ("snip", SHORTCUT_SNIP), // fork: Snip
     ("snips", SHORTCUT_SNIPS), // fork: Snip
+    ("snips-drawer", SHORTCUT_SNIPS_DRAWER), // fork: Snip
 ];
 
 /// The tools offered, by their action names: TOOL_PICKER's and the Shader's, the Highlighter's tip (2.4, #400:
@@ -655,7 +658,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER + 1] = [
     ("tool:shader", SHORTCUT_TOOL_BASE + 12),
 ];
 
-static ACTIONS: [ActionInfo; 112] = [ // fork: Snip
+static ACTIONS: [ActionInfo; 113] = [ // fork: Snip
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -1443,6 +1446,12 @@ static ACTIONS: [ActionInfo; 112] = [ // fork: Snip
         GROUP_MENUS, 0, ActionKind::Menu, SRC_ALL,
     ), // fork: Snip
     ai(
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold) on a page: shows the Snips
+        // drawer beside the page (the snips to look at while writing); pressed again it hides it.
+        SHORTCUT_SNIPS_DRAWER, "snips-drawer", nc_("panel", "Snips drawer"), Some("panel"), IconKind::Image,
+        GROUP_MENUS, 0, ActionKind::Toggle, SRC_ALL,
+    ), // fork: Snip
+    ai(
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the selection bar's
         // word) with ink selected: the keyboard that names a sticker made of it, as the bar's Save sticker opens it.
         SHORTCUT_SAVE_STICKER, "save-sticker", nc_("select", "Save sticker"), Some("select"), IconKind::Image,
@@ -1655,6 +1664,7 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_NEW_NOTE, PL_LIBRARY),
     (SHORTCUT_SNIP, PL_PAGE), // fork: Snip
     (SHORTCUT_SNIPS, PL_PAGE), // fork: Snip
+    (SHORTCUT_SNIPS_DRAWER, PL_PAGE), // fork: Snip
 ];
 
 /// The places an action acts in (PL_* bits): K_PLACES's, else a notebook page alone.
