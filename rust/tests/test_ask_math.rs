@@ -106,3 +106,133 @@ fn plain_text() {
     assert!(!broken.contains(['\\', '{', '}']), "{broken}");
     assert!(broken.contains('a') && broken.contains('b'), "{broken}");
 }
+
+// ---- layout and drawing (Task 3) ----
+
+use grimoire::canvas::*;
+
+const PX: f32 = 43.0;
+
+fn setup() {
+    grimoire::font::font_init();
+}
+
+/// The ink of `src` drawn at (20, 150) on a 400x300 canvas: (top row, bottom row) of the ink at or right of `from_x`.
+fn ink_rows(src: &str, from_x: i32) -> (i32, i32) {
+    let b = math_layout(src, PX, false);
+    let mut c = Canvas::default();
+    assert_eq!(canvas_init(&mut c, 400, 300), 0);
+    math_draw(&mut c, &b, 20, 150, 0);
+    let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+    for y in 0..300 {
+        for x in from_x..400 {
+            if c.px[(y * c.stride + x) as usize] < 128 {
+                top = top.min(y);
+                bottom = bottom.max(y);
+            }
+        }
+    }
+    (top, bottom)
+}
+
+#[test]
+fn frac_is_taller_than_text() {
+    setup();
+    let f = math_layout(r"\frac{a}{b}", PX, true);
+    let a = math_layout("a", PX, true);
+    assert!(f.ascent > a.ascent, "{} {}", f.ascent, a.ascent);
+    assert!(f.depth > 0);
+}
+
+#[test]
+fn inline_frac_smaller() {
+    setup();
+    let d = math_layout(r"\frac{a}{b}", PX, true);
+    let t = math_layout(r"\frac{a}{b}", PX, false);
+    assert!(t.ascent + t.depth < d.ascent + d.depth, "{} {}", t.ascent + t.depth, d.ascent + d.depth);
+}
+
+#[test]
+fn sub_lowers_sup_raises() {
+    setup();
+    let x = math_layout("x", PX, false);
+    assert!(math_layout("x_i", PX, false).width > x.width);
+    let from = 20 + x.width;
+    let (_, sub_bottom) = ink_rows("x_i", from);
+    assert!(sub_bottom > 150 + 3, "sub bottom {sub_bottom}");
+    let (_, sup_bottom) = ink_rows("x^i", from);
+    assert!(sup_bottom < 150 - 5, "sup bottom {sup_bottom}");
+}
+
+#[test]
+fn bigop_display_limits_stack() {
+    setup();
+    let d = math_layout(r"\sum_{i=1}^{n}", PX, true);
+    let t = math_layout(r"\sum_{i=1}^{n}", PX, false);
+    assert!(d.width < t.width + (PX as i32), "{} {}", d.width, t.width);
+    assert!(d.ascent > t.ascent && d.depth > t.depth);
+    let i = math_layout(r"\int_0^1", PX, true);
+    assert!(i.ascent + i.depth > math_layout(r"\int_0^1", PX, false).ascent);
+}
+
+#[test]
+fn delims_grow() {
+    setup();
+    let f = math_layout(r"\frac{a}{b}", PX, true);
+    let d = math_layout(r"\left(\frac{a}{b}\right)", PX, true);
+    assert!(d.ascent + d.depth >= (f.ascent + f.depth) * 9 / 10, "{} {}", d.ascent + d.depth, f.ascent + f.depth);
+    let (top, bottom) = ink_rows(r"\left(\frac{a}{b}\right)", 0);
+    let (ftop, fbottom) = ink_rows(r"\frac{a}{b}", 0);
+    assert!(bottom - top >= (fbottom - ftop) * 9 / 10);
+}
+
+#[test]
+fn fallback_on_err() {
+    setup();
+    assert!(math_layout(r"\frac{a}{b", PX, false).width > 0);
+}
+
+#[test]
+fn split_top() {
+    let p: Vec<String> = math_split_top(r"a = b + c \approx d").iter().map(|s| s.trim().to_string()).collect();
+    assert_eq!(p, vec!["a".to_string(), "= b + c".to_string(), r"\approx d".to_string()]);
+    let q: Vec<String> = math_split_top(r"\frac{a=b}{c} + d - e").iter().map(|s| s.trim().to_string()).collect();
+    assert_eq!(q, vec![r"\frac{a=b}{c}".to_string(), "+ d".to_string(), "- e".to_string()]);
+}
+
+/// Writes the Thermodynamics formulas as PNGs into $GRIMOIRE_TEST_TMP (or /tmp) to look at.
+#[test]
+#[ignore]
+fn dump_samples() {
+    setup();
+    let dir = std::env::var("GRIMOIRE_TEST_TMP").unwrap_or_else(|_| "/tmp".into());
+    let samples = [
+        r"C = m \cdot c",
+        r"W = \frac{m \cdot c}{c_{\text{water}}}",
+        r"c_{\text{water}} = 1\text{ cal}/(\text{g}\cdot^\circ\text{C})",
+        r"c_p \approx 4.18\text{ kJ/(kg}\cdot\text{K)}",
+        r"\Delta S = \int_{1}^{2} \frac{\delta Q}{T} \geq 0",
+        r"\left(\frac{\partial U}{\partial T}\right)_V = C_v",
+        r"\eta = 1 - \frac{T_C}{T_H}, \quad \sqrt{x^2+y^2}, \sum_{i=1}^{n} x_i",
+        r"\begin{aligned} Q &= \Delta U + W \\ &= m c_v \Delta T + p \Delta V \end{aligned}",
+    ];
+    for (k, s) in samples.iter().enumerate() {
+        for display in [false, true] {
+            let b = math_layout(s, PX, display);
+            let (w, h) = (b.width + 40, b.ascent + b.depth + 40);
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, w, h), 0);
+            math_draw(&mut c, &b, 20, 20 + b.ascent, 0);
+            let png = grimoire::ai_answers::encode_png_gray(&c.px, w, h);
+            std::fs::write(format!("{dir}/math-{k}-{}.png", if display { "d" } else { "i" }), png).unwrap();
+        }
+    }
+}
+
+#[test]
+fn aligned_rel_keeps_its_space() {
+    setup();
+    let rows = math_layout(r"\begin{aligned} Q &= x \end{aligned}", PX, true);
+    let line = math_layout(r"Q = x", PX, true);
+    assert!(rows.width >= line.width - 2, "{} {}", rows.width, line.width);
+}
