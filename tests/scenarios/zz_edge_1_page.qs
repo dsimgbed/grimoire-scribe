@@ -91,7 +91,7 @@ expect edge.fired is 3
 expect editor.page is 2
 pen leave
 wait 1100
-# the Links bar up: a corner tap is the bar's (it closes the bar), not the slot's
+# the Links bar up: a corner tap is not the slot's (the bar stays up, and the page does not turn)
 action links
 wait 200
 expect editor.bar is open
@@ -101,6 +101,7 @@ touch up 1830 2450
 wait 300
 expect edge.fired is 3
 expect editor.page is 2
+expect editor.bar is open
 action links
 wait 200
 expect editor.bar is 0
@@ -123,4 +124,32 @@ wait 200
 expect editor.page is 1
 expect edge.fired is 4
 expect edge.last is tap-bottom-left
+# a sleep in the middle of a corner hold: the hold is not carried over to the wake (nothing fires, no Pages view)
+touch down 1830 130
+wait 100
+sleep
+touch up
+wake
+wait 800
+expect edge.fired is 4
+expect editor.modal is none
+expect edge.following is 0
+# "edge wins": a rightward flick along the bottom strip is bottom-right's (first-page), not the page's own
+# previous-page turn (from page 3 the two differ: page 1 against page 2)
+touch down 1830 2450
+wait 60
+touch up 1830 2450
+wait 200
+touch down 1830 2450
+wait 60
+touch up 1830 2450
+wait 200
+expect editor.page is 3
+expect edge.fired is 6
+wait 1300
+fpath 500 2440 1400 2440 250
+wait 400
+expect editor.page is 1
+expect edge.last is bottom-right
+expect edge.fired is 7
 shot zz_edge_1_after

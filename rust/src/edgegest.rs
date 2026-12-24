@@ -572,6 +572,12 @@ pub fn app_edge_load(a: &mut App) {
     }
 }
 
+/// Drops the contact being followed (sleep: the finger may be lifted while the app is not looking).
+pub fn edge_forget(a: &mut App) {
+    edge_reset(&mut a.edge.tr);
+    a.edge.top = false;
+}
+
 /// The screen as held, for the recognizer.
 pub fn edge_geom(a: &App) -> EdgeGeom {
     EdgeGeom { w: a.w, h: a.h, dpi: a.dpi, top: crate::globalui::gui_status_h() }
@@ -610,6 +616,10 @@ pub fn edge_page_pointer(a: &mut App, ph: i32, ev: &InEvent) -> Option<EdgeHit> 
     if !edge_following(&a.edge.tr) {
         return None;
     }
+    if !crate::editor::edge::edge_page_owns(a) {
+        edge_reset(&mut a.edge.tr);
+        return None;
+    }
     if ph == 2 && touch_cancelled(ev) {
         edge_reset(&mut a.edge.tr);
         return None;
@@ -624,7 +634,11 @@ pub fn edge_page_pointer(a: &mut App, ph: i32, ev: &InEvent) -> Option<EdgeHit> 
 
 /// Time passes with a finger down: a still corner hold fires at 450 ms.
 pub fn edge_page_tick(a: &mut App, now: u32) -> Option<EdgeHit> {
-    if !edge_following(&a.edge.tr) {
+    if !edge_following(&a.edge.tr) || a.edge.top {
+        return None; // (a status-strip contact is `edge_top_event`'s: the page's owner never holds it)
+    }
+    if !crate::editor::edge::edge_page_owns(a) {
+        edge_reset(&mut a.edge.tr); // (the page let go of the contact without a lift: sleep, another screen, ...)
         return None;
     }
     match edge_tick(&mut a.edge.tr, now) {

@@ -474,6 +474,7 @@ fn back(a: &mut App) {
 
 /// The Kindle goes to sleep: the screen goes with no refresh (the wake redraws everything).
 pub fn es_sleep(a: &mut App) {
+    crate::edgegest::edge_forget(a); // (a contact followed before sleep is not carried over to the wake)
     es_silent(a);
 }
 

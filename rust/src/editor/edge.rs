@@ -6,9 +6,18 @@
 use super::*;
 
 /// The open page has nothing over it (no sheet, menu, keyboard, card, lasso naming, Links bar or Pages
-/// view), and its contact was not spoiled by the pen or a palm (`link_spoiled`, set at the finger-down).
+/// view), and its contact was not spoiled by the pen or a palm (`link_spoiled`, set at the finger-down,
+/// and the pen not near now, as upstream's own hold check has it).
 pub(crate) fn edge_page_free(a: &App) -> bool {
-    a.ed.as_deref().is_some_and(|s| !s.link_spoiled) && edge_nothing_over(a)
+    a.ed.as_deref().is_some_and(|s| !s.link_spoiled && !s.pen_near) && edge_nothing_over(a)
+}
+
+/// The page's link owner still holds a finger's contact that the page follows (not one that began inside a
+/// selection, `link_quiet`, whose down never started the tracker). Upstream drops the owner on paths that
+/// never reach `owner_pointer` (sleep, leaving the screen, an aborted view), so the tracker is only trusted
+/// while this is true.
+pub(crate) fn edge_page_owns(a: &App) -> bool {
+    a.ed.as_deref().is_some_and(|s| s.owner == Owner::Link && !s.link_quiet)
 }
 
 /// The same for a contact on the status strip, which the page's finger-down never sees (`link_spoiled`
