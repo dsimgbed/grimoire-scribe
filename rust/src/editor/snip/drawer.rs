@@ -253,7 +253,17 @@ fn drawer_takes(a: &App, ev: &InEvent) -> bool {
     if !s.snip.drawer.shown() || sheet_open(s) || s.sp_kb.open || (s.lm.state == LmState::Naming && s.lm.kb.open) {
         return false;
     }
-    rect_contains(s.snip.drawer.rect, ev.x.floor() as i32, ev.y.floor() as i32) && !controls_above(a, ev)
+    let (x, y) = (ev.x.floor() as i32, ev.y.floor() as i32);
+    // Snip mode's bar, and a snip being placed, are drawn above the drawer: their contacts stay theirs.
+    let mode = s.snip.mode;
+    if matches!(mode, SnipMode::Boxed | SnipMode::Placing)
+        && (hits_find(&s.snip.hits, ev.x, ev.y).is_some()
+            || rect_contains(s.snip.bar, x, y)
+            || (mode == SnipMode::Placing && rect_contains(s.snip.box_, x, y)))
+    {
+        return false;
+    }
+    rect_contains(s.snip.drawer.rect, x, y) && !controls_above(a, ev)
 }
 
 /// A contact coming down: one on the drawer is its own (a tap on a button acts at the lift; anywhere else on it does
@@ -536,15 +546,16 @@ pub(in crate::editor) fn drawer_tick(a: &mut App, now: u32) {
     if drawer_hold_tick(a, now) {
         return;
     }
+    // (nothing below while a contact is down: no disk under a stroke, no list moved under a press)
+    if ed_ref(a).owner != Owner::None {
+        return;
+    }
     if now.wrapping_sub(ed_ref(a).snip.drawer.checked_at) >= CARD_CHECK_MS {
         ed(a).snip.drawer.checked_at = now;
         if drawer_relist(a) {
             drawer_redraw(a, RECT_EMPTY);
             return;
         }
-    }
-    if ed_ref(a).owner != Owner::None {
-        return;
     }
     // A snip shown large whose picture is not made yet (a restart, a turn): made now; gone, the list again.
     if ed_ref(a).snip.drawer.viewing() && ed_ref(a).snip.drawer.view_pic.is_none() {
@@ -1314,6 +1325,73 @@ mod tests {
             let s = ed_ref(&a);
             let h = s.hits.h.iter().find(|h| h.id == P_SNIP_DRAWER).expect("the drawer button");
             assert!(rect_contains(s.panel, h.r.x, h.r.y + h.r.h - 1), "button {:?} past the panel {:?}", h.r, s.panel);
+        });
+    }
+
+    fn make_previews(a: &mut App) {
+        for i in 0..40 {
+            if probe(a, "drawer_ready") == "1" {
+                return;
+            }
+            drawer_tick(a, 10_000 + i * 400);
+        }
+        panic!("previews not made");
+    }
+
+    #[test]
+    fn tile_pictures_fit_again_after_an_edge_change() {
+        with_temp_root("drawer-refit", |_| {
+            let mut a = card_test_app();
+            write_test_snip(1200, 800);
+            open_at(&mut a, DrawerEdge::Side);
+            make_previews(&mut a);
+            tap_point(&mut a, "drawer.edge");
+            assert_eq!(dr(&a).saved.edge, DrawerEdge::Top);
+            make_previews(&mut a);
+            let d = dr(&a);
+            for &(k, r) in &d.pages[d.saved.page as usize] {
+                if let Some(TilePic::Ready(c)) = d.pics.get(k) {
+                    assert!(c.w <= r.w && c.h <= r.h, "picture {}x{} in a {}x{} tile", c.w, c.h, r.w, r.h);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn snip_modes_bar_over_the_drawer_keeps_its_taps() {
+        with_temp_root("drawer-snipbar", |_| {
+            let mut a = card_test_app();
+            write_test_snip(400, 300);
+            open_at(&mut a, DrawerEdge::Side);
+            let dx = dr(&a).rect.x as f32;
+            snip_mode_enter(&mut a);
+            editor_event(&mut a, &InEvent { type_: InType::PenDown, x: 60.0, y: 600.0, t_ms: 100, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::PenMove, x: dx - 20.0, y: 700.0, t_ms: 120, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::PenUp, x: dx - 20.0, y: 800.0, t_ms: 140, ..Default::default() });
+            assert_eq!(probe(&mut a, "mode"), "boxed");
+            let (cx, cy) = point(&a, "cancel");
+            assert!(rect_contains(dr(&a).rect, cx as i32, cy as i32), "the test wants Cancel over the drawer: {cx},{cy}");
+            tap(&mut a, (cx, cy));
+            assert_eq!(probe(&mut a, "mode"), "off");
+            assert!(dr(&a).shown());
+        });
+    }
+
+    #[test]
+    fn a_relist_waits_for_the_lift() {
+        with_temp_root("drawer-relist-press", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 2);
+            let first = dr(&a).list[0].file.clone();
+            let (x, y) = point(&a, "drawer.tile.0");
+            let t = dr(&a).checked_at.wrapping_add(CARD_CHECK_MS + 1);
+            // (down just before the tick, so it is a tap, not a hold)
+            editor_event(&mut a, &InEvent { type_: InType::TouchDown, x, y, t_ms: t - 20, ..Default::default() });
+            write_test_snip(500, 300); // (a new snip comes first in the list)
+            drawer_tick(&mut a, t);
+            assert_eq!(dr(&a).list.len(), 2, "no listing while a contact is down");
+            editor_event(&mut a, &InEvent { type_: InType::TouchUp, x, y, t_ms: t + 20, ..Default::default() });
+            assert_eq!(probe(&mut a, "drawer_view"), first);
         });
     }
 }

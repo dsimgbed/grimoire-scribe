@@ -356,6 +356,13 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
     let label_h = ui_px(LABEL_H);
     d.pages = drawer_pack(edge, d.body, &d.sizes, label_h, ui_px(TILE_GAP));
     d.saved.page = d.saved.page.clamp(0, d.pages.len() as i32 - 1);
+    // A picture made for other tiles (another edge, a turn, the panel or a card moved) is made again for these.
+    for &(k, r) in d.pages.iter().flatten() {
+        let stale = matches!(d.pics.get(k), Some(TilePic::Ready(c)) if !pic_fits(c, r, d.sizes.get(k).copied().unwrap_or((1, 1))));
+        if stale {
+            d.pics[k] = TilePic::Waiting;
+        }
+    }
     if rect_is_empty(d.rect) {
         return;
     }
@@ -450,6 +457,18 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
     d.title = Rect { x: left, y: i.y, w: (right + gap - left).max(0), h: hh };
 }
 
+/// Whether `c` is what `drawer_fit` makes of a snip of `size` for tile `r`: inside it, and as large as it can be
+/// (the snip's own size when that fits, else one side the tile's, give or take the rounding).
+fn pic_fits(c: &Canvas, r: Rect, size: (i32, i32)) -> bool {
+    if c.w > r.w || c.h > r.h {
+        return false;
+    }
+    if size.0 <= r.w && size.1 <= r.h {
+        return true;
+    }
+    (r.w - c.w).abs() <= 1 || (r.h - c.h).abs() <= 1
+}
+
 fn hit_if(hits: &mut HitList, r: Rect, id: i32) {
     if !rect_is_empty(r) {
         hits_add(hits, r, id, 0);
@@ -472,7 +491,8 @@ pub fn drawer_paint(d: &SnipDrawer, dst: &mut Canvas, clip: Rect) {
         return;
     }
     let prev = dst.clip;
-    let eff = rect_intersect(prev, clip);
+    // (nothing of the drawer's is ever painted past its rect, onto the page)
+    let eff = rect_intersect(rect_intersect(prev, clip), d.rect);
     if rect_is_empty(eff) {
         return;
     }
