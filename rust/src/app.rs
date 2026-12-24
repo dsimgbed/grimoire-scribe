@@ -1424,6 +1424,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
     }
     // The system quick settings panel is over every screen: its pull and its contacts come before
     // the screen's own, and it is drawn again by app_flush.
+    if crate::edgegest::edge_top_event(a, ev) { live_block(false); return; } // fork: Edge gestures
     if crate::quick::quick_event(a, ev) {
         live_block(false);
         return;

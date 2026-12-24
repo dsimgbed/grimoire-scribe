@@ -551,6 +551,8 @@ pub struct EdgeState {
     pub tr: EdgeTracker,
     pub last: Option<EdgeSlot>,
     pub fired: u32,
+    /// The tracker's contact started on the status strip (`edge_top_event`), not on the page.
+    top: bool,
 }
 
 /// `<root>/edge-gestures.ini` again (at the start, and where Settings reloads the gesture files).
@@ -624,6 +626,72 @@ pub fn edge_page_tick(a: &mut App, now: u32) -> Option<EdgeHit> {
         EdgeVerdict::Fire(h) if edge_page_ok(a) => Some(h),
         _ => None,
     }
+}
+
+/// The status strip's contacts, before quick settings sees them (app.rs, `app_event_screens`): the top-edge
+/// swipes. Quick settings owns the strip (a tap hides or shows the bar, a pull down opens the panel), so the
+/// contact is only observed here: the down is never consumed, and neither is a move while quick settings is
+/// still tracking it (the move on which it gives up for a sideways swipe is its own). The moves after that
+/// and the lift are ours once the tracker is following; a tap or a pull down is not a swipe, and stays quick
+/// settings'. True when the event is consumed.
+pub fn edge_top_event(a: &mut App, ev: &InEvent) -> bool {
+    match ev.type_ {
+        InType::TouchDown => {
+            if a.edge.top {
+                edge_reset(&mut a.edge.tr);
+                a.edge.top = false;
+            }
+            let g = edge_geom(a);
+            if ev.y < g.top as f32 && !a.quick.open && !crate::quick::quick_tracking(a)
+                && a.settings.gestures && !a.asleep && edgemap_any(&a.edge.map)
+                && crate::editor::edge::edge_top_free(a, ev)
+                && !crate::editor::editor_control_at(a, ev.x, ev.y)
+            {
+                let e = &mut a.edge;
+                let v = edge_begin_top(&mut e.tr, &e.map, &g, ev.x, ev.y, edge_time(ev));
+                e.top = v == EdgeVerdict::Follow;
+            }
+            false
+        }
+        InType::TouchMove if a.edge.top => {
+            if a.quick.open {
+                edge_reset(&mut a.edge.tr);
+                a.edge.top = false;
+                return false;
+            }
+            let v = edge_move(&mut a.edge.tr, ev.x, ev.y, edge_time(ev));
+            a.edge.top = v != EdgeVerdict::Idle;
+            a.edge.top && !crate::quick::quick_tracking(a)
+        }
+        InType::TouchUp if a.edge.top => {
+            a.edge.top = false;
+            if a.quick.open || touch_cancelled(ev) {
+                edge_reset(&mut a.edge.tr);
+                return false;
+            }
+            let v = edge_up(&mut a.edge.tr, ev.x, ev.y, edge_time(ev));
+            match v {
+                EdgeVerdict::Fire(h) if !crate::quick::quick_tracking(a) && edge_top_ok(a, ev) => {
+                    edge_fire(a, h);
+                    true
+                }
+                _ => false,
+            }
+        }
+        // a pinch or the pen: the contact is no longer a lone finger's swipe (a second finger's down
+        // resets it above)
+        InType::PinchBegin | InType::PinchMove | InType::PinchEnd
+        | InType::PenDown | InType::PenMove | InType::PenHover | InType::PenLeave if a.edge.top => {
+            edge_reset(&mut a.edge.tr);
+            a.edge.top = false;
+            false
+        }
+        _ => false,
+    }
+}
+
+fn edge_top_ok(a: &App, ev: &InEvent) -> bool {
+    a.settings.gestures && !a.asleep && crate::editor::edge::edge_top_free(a, ev)
 }
 
 /// Runs the slot's action as a touch gesture would, at the contact's start. The action's name shows

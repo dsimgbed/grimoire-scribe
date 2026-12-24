@@ -8,8 +8,20 @@ use super::*;
 /// The open page has nothing over it (no sheet, menu, keyboard, card, lasso naming, Links bar or Pages
 /// view), and its contact was not spoiled by the pen or a palm (`link_spoiled`, set at the finger-down).
 pub(crate) fn edge_page_free(a: &App) -> bool {
+    a.ed.as_deref().is_some_and(|s| !s.link_spoiled) && edge_nothing_over(a)
+}
+
+/// The same for a contact on the status strip, which the page's finger-down never sees (`link_spoiled`
+/// is set there): the pen near, gone under half a second, or a palm-broad contact spoils it likewise.
+pub(crate) fn edge_top_free(a: &App, ev: &InEvent) -> bool {
     let Some(s) = a.ed.as_deref() else { return false };
-    if !s.open || a.scr != ScreenId::Editor || s.link_spoiled {
+    let pen_recent = s.pen_left != 0 && ev.t_ms.wrapping_sub(s.pen_left) < FHOLD_PEN_MS;
+    !(s.pen_near || pen_recent || ev.value & TOUCH_F_BROAD != 0) && edge_nothing_over(a)
+}
+
+fn edge_nothing_over(a: &App) -> bool {
+    let Some(s) = a.ed.as_deref() else { return false };
+    if !s.open || a.scr != ScreenId::Editor {
         return false;
     }
     if s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.snip.sheet.open || s.find.open || s.zsheet.open || s.asheet.open || s.lt.open || s.card.open || s.qs.open
