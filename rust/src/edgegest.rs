@@ -537,3 +537,121 @@ pub fn edge_tick(t: &mut EdgeTracker, t_ms: u32) -> EdgeVerdict {
     }
     EdgeVerdict::Follow
 }
+
+// ---- On the page: the App's side. The editor's hooks (editor.rs, each a line marked `fork: Edge
+// gestures`) call these; the recognizer above does the deciding. A contact is observed in parallel with
+// the page's own handling and claimed only when it is recognized (`Fire`): the hook then cancels the
+// page's handling of that contact and runs the action. Design: the spec's "Fitting into the existing
+// finger path" and "What firing looks like".
+
+/// The map, the contact being followed, and what last fired (probes `edge.*`).
+#[derive(Default)]
+pub struct EdgeState {
+    pub map: EdgeMap,
+    pub tr: EdgeTracker,
+    pub last: Option<EdgeSlot>,
+    pub fired: u32,
+}
+
+/// `<root>/edge-gestures.ini` again (at the start, and where Settings reloads the gesture files).
+pub fn app_edge_load(a: &mut App) {
+    let path = cformat!("%s/%s", &store_root(), EDGE_FILE);
+    let n = edgemap_load(&mut a.edge.map, &path);
+    edge_reset(&mut a.edge.tr);
+    if n > 0 {
+        qlog!("edge gestures: %d line(s) of edge-gestures.ini not used", n);
+    } else if n < 0 {
+        qlog!("edge gestures: edge-gestures.ini could not be read; no corner or edge gestures");
+    }
+}
+
+/// The screen as held, for the recognizer.
+pub fn edge_geom(a: &App) -> EdgeGeom {
+    EdgeGeom { w: a.w, h: a.h, dpi: a.dpi, top: crate::globalui::gui_status_h() }
+}
+
+/// A contact on the page may be followed: gestures on, an action bound somewhere, the page awake and
+/// open with nothing over it, and the contact not spoiled by the pen or a palm.
+pub fn edge_page_ok(a: &App) -> bool {
+    a.settings.gestures && a.scr == ScreenId::Editor && !a.asleep && edgemap_any(&a.edge.map)
+        && crate::editor::edge::edge_page_free(a)
+}
+
+fn edge_time(ev: &InEvent) -> u32 {
+    if ev.k_ms != 0 { ev.k_ms } else { ev.t_ms }
+}
+
+/// A finger came down on the page (the page's own tap, hold and shape handling go on regardless).
+pub fn edge_page_down(a: &mut App, ev: &InEvent) {
+    if !edge_page_ok(a) {
+        edge_reset(&mut a.edge.tr);
+        return;
+    }
+    let g = edge_geom(a);
+    let (x, y, t) = (ev.x, ev.y, edge_time(ev));
+    let e = &mut a.edge;
+    if (y as i32) < g.top {
+        edge_begin_top(&mut e.tr, &e.map, &g, x, y, t);
+    } else {
+        edge_begin(&mut e.tr, &e.map, &g, x, y, t);
+    }
+}
+
+/// The rest of a contact the page's link owner holds (ph 1 a move, 2 the lift or the cancel). Some
+/// once, with the tracker already reset, when it is a gesture; the cancel only resets.
+pub fn edge_page_pointer(a: &mut App, ph: i32, ev: &InEvent) -> Option<EdgeHit> {
+    if !edge_following(&a.edge.tr) {
+        return None;
+    }
+    if ph == 2 && touch_cancelled(ev) {
+        edge_reset(&mut a.edge.tr);
+        return None;
+    }
+    let t = edge_time(ev);
+    let v = if ph == 1 { edge_move(&mut a.edge.tr, ev.x, ev.y, t) } else { edge_up(&mut a.edge.tr, ev.x, ev.y, t) };
+    match v {
+        EdgeVerdict::Fire(h) if edge_page_ok(a) => Some(h),
+        _ => None,
+    }
+}
+
+/// Time passes with a finger down: a still corner hold fires at 450 ms.
+pub fn edge_page_tick(a: &mut App, now: u32) -> Option<EdgeHit> {
+    if !edge_following(&a.edge.tr) {
+        return None;
+    }
+    match edge_tick(&mut a.edge.tr, now) {
+        EdgeVerdict::Fire(h) if edge_page_ok(a) => Some(h),
+        _ => None,
+    }
+}
+
+/// Runs the slot's action as a touch gesture would, at the contact's start. The action's name shows
+/// only when it did something and raised no toast of its own (as a finger shape's does).
+pub fn edge_fire(a: &mut App, hit: EdgeHit) {
+    a.edge.last = Some(hit.slot);
+    a.edge.fired = a.edge.fired.wrapping_add(1);
+    let action = edgemap_action(&a.edge.map, hit.slot);
+    if action == 0 {
+        return;
+    }
+    let (changes, settings, toast_before, screen_before) = (a.changes, a.settings, a.toast_until, a.scr);
+    if crate::editor::editor_shortcut_at(a, action, hit.x, hit.y, ActionSrc::Touch)
+        && (a.changes != changes || a.settings != settings)
+        && a.scr == screen_before && !a.asleep && a.toast_until == toast_before
+    {
+        app_toast(a, action_label(action), 1200);
+    }
+}
+
+/// `edge.last` (the slot's key or empty), `edge.fired` (how many), `edge.following` and `edge.writable`.
+pub fn edge_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
+    match key {
+        "edge.last" => csnprintf!(out, cap, "%s", a.edge.last.map_or("", edge_slot_key)),
+        "edge.fired" => csnprintf!(out, cap, "%d", a.edge.fired as i32),
+        "edge.following" => csnprintf!(out, cap, "%d", edge_following(&a.edge.tr) as i32),
+        "edge.writable" => csnprintf!(out, cap, "%d", a.edge.map.writable as i32),
+        _ => return -1,
+    };
+    0
+}

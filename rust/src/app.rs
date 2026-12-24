@@ -60,6 +60,7 @@ pub struct App {
     pub live_holds: Vec<crate::live_keys::LiveKey>,
     /// what each touch gesture does: the built-ins and gestures.ini (app_gestures_load)
     pub gestures: GestureMap,
+    pub edge: crate::edgegest::EdgeState, // fork: Edge gestures
     pub pb_config: PbConfig,
     /// A bound pen drag defers non-Fast presents and toasts until the nib lifts.
     pub pen_action_down: bool,
@@ -784,6 +785,7 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     }
     app_shortcuts_load(a);
     app_gestures_load(a);
+    crate::edgegest::app_edge_load(a); // fork: Edge gestures
     // The owner's touch trace (docs/KINDLE.md): an empty <root>/touch-trace asks for
     // <root>/touch-trace.txt, written while Grimoire has the panel (only the Kindle writes one).
     a.shape_log = std::path::Path::new(&cformat!("%s/shape-log", &store_root())).is_file();
@@ -3790,6 +3792,7 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if key == "quick" || key.starts_with("quick.") {
         return crate::quick::quick_probe(a, key, out, cap);
     }
+    if key.starts_with("edge.") { return crate::edgegest::edge_probe(a, key, out, cap); } // fork: Edge gestures
     if let Some(k) = key.strip_prefix("linkui.") {
         return crate::linkui::linkui_probe(a, k, out, cap);
     }

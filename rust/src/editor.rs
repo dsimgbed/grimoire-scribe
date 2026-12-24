@@ -38,6 +38,7 @@ mod ask; // fork: Ask
 mod snip; // fork: Snip
 mod feedback; // fork: Coach
 mod anki; // fork: Anki
+pub(crate) mod edge; // fork: Edge gestures
 pub use anki::{anki_review_start, anki_session_notebook}; // fork: Anki
 use std::collections::HashSet;
 
@@ -17210,6 +17211,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             s.link_spoiled = s.pen_near || pen_recent || ev.value & TOUCH_F_BROAD != 0;
             if !quiet {
                 fs_begin_event(a, ev, false);
+                crate::edgegest::edge_page_down(a, ev); // fork: Edge gestures
             }
         }
         return;
@@ -17265,6 +17267,7 @@ fn owner_cancel(a: &mut App) {
 /// The rest of a contact (ph 1 a move, 2 its lift or the off-screen cancel) goes to what its down began: the
 /// owner, from the input (pen) that owns it.
 fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
+    if ed_ref(a).owner == Owner::Link { if let Some(h) = crate::edgegest::edge_page_pointer(a, ph, ev) { owner_cancel(a); crate::edgegest::edge_fire(a, h); return; } } // fork: Edge gestures
     let s = ed(a);
     match s.owner {
         Owner::PenDrag => {}
@@ -17895,6 +17898,7 @@ fn migrate_step(a: &mut App) {
 
 pub fn editor_tick(a: &mut App, now: u32) {
     if crate::library::library_settings_active(a) {crate::library::library_tick(a,now);touch_context(a);return;}
+    if let Some(h) = crate::edgegest::edge_page_tick(a, now) { if ed_ref(a).owner == Owner::Link { owner_cancel(a); } crate::edgegest::edge_fire(a, h); } // fork: Edge gestures
     // The notebook's status bar keeps the clock too: one top-bar refresh when the minute changes, as
     // the Library's does (library_tick). Without it the bar keeps the minute it was last drawn with.
     // The refresh waits for the pen, over the page, the Pages view and the Graph alike (status_busy:

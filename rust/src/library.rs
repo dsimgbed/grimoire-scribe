@@ -4321,6 +4321,7 @@ fn use_recording(a: &mut App) {
 fn reload_shortcuts(a: &mut App) {
     app_shortcuts_load(a);
     app_gestures_load(a);
+    crate::edgegest::app_edge_load(a); // fork: Edge gestures
 }
 
 /// A controller's press while Settings > Shortcuts > Buttons learns one: true when it took it.
