@@ -256,3 +256,30 @@ fn dollar_rule() {
     assert_eq!(math_spans("plain"), vec![Text("plain".into())]);
     assert_eq!(math_spans("between $3$4 and"), vec![Text("between $3$4 and".into())]);
 }
+
+// ---- final review fixes ----
+
+/// A dollar amount before a real formula stays a dollar, and the formula stays a formula: math ends at the next `$`.
+#[test]
+fn price_then_formula() {
+    use Span::*;
+    assert_eq!(math_spans("costs $5 and $x$ holds"), vec![Text("costs $5 and ".into()), Inline("x".into()), Text(" holds".into())]);
+    assert_eq!(math_spans(r"$5,000 and $\eta=0.3$"), vec![Text("$5,000 and ".into()), Inline(r"\eta=0.3".into())]);
+    assert_eq!(math_spans("$5/hour vs $x$"), vec![Text("$5/hour vs ".into()), Inline("x".into())]);
+    // a `$` inside braces does not end the formula
+    assert_eq!(math_spans(r"so $\text{a $b} c$ ok"), vec![Text("so ".into()), Inline(r"\text{a $b} c".into()), Text(" ok".into())]);
+}
+
+/// Nesting without braces is held to the same limit: an error (the text stands), never a stack overflow.
+#[test]
+fn deep_nesting_without_braces_is_err() {
+    // (a space after the last command: `\hatx` would be one command name)
+    let hats = format!("{} x", "\\hat".repeat(10_000));
+    assert!(parse_math(&hats).is_err());
+    assert!(parse_math(&format!("{} x", "\\sqrt".repeat(10_000))).is_err());
+    assert!(parse_math(&format!("x^{} y", "\\hat".repeat(10_000))).is_err());
+    setup();
+    let b = math_layout(&hats, PX, false);
+    assert!(b.width > 0, "{:?} {:?}", math_plain(&hats), b);
+    assert!(!math_plain(&hats).is_empty());
+}

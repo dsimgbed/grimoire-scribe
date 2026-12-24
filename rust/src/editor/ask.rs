@@ -5,7 +5,7 @@
 //! Never touches `Page.strokes`: a badge is painted onto the screen over the page, as a Zotero card is.
 
 use super::*;
-use crate::ai_answers::{answers_boundary, answers_load, answers_save, badge_rects, generated_pages, NotebookAnswers};
+use crate::ai_answers::{answers_boundary, answers_load, badge_rects, generated_pages, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retire_digest_pages, ai_retry_queued, AskRequest};
 use crate::digest_job::{digest_accept_split, digest_added_message, digest_apply_pending, digest_discard_split, digest_leave, digest_open_check, digest_queue, digest_take_landed, DigestKind, DigestRequest};
 use crate::ai_prompts::{prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
@@ -103,10 +103,7 @@ pub(super) fn ask_store_boundary(a: &mut App) {
         return;
     }
     let id = s.nb.id.as_str().to_string();
-    let env = ai_env();
-    let mut st = answers_load(&env.ai_dir, &id);
-    st.section_start = Some(b);
-    if answers_save(&env.ai_dir, &id, &st) == 0 {
+    if crate::ai_answers::answers_set_section(&ai_env().ai_dir, &id, &s.nb.page_ids, b) == 0 {
         answers_reload(&id);
     }
 }

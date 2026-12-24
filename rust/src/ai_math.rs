@@ -218,6 +218,17 @@ impl Parser {
 
     /// One argument: a `{…}` group's nodes, or the one node after it.
     fn arg(&mut self) -> Result<Vec<MathNode>, ()> {
+        // (an argument with no braces nests without a list: counted here too, so `\hat\hat…` hits the limit)
+        self.depth += 1;
+        if self.depth > DEPTH_MAX {
+            return Err(());
+        }
+        let r = self.arg_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn arg_inner(&mut self) -> Result<Vec<MathNode>, ()> {
         self.skip_ws();
         match self.peek() {
             None => Err(()),
@@ -1245,60 +1256,68 @@ fn push_text(out: &mut Vec<Span>, t: &str) {
     }
 }
 
-/// Where the `$` opening at `open` (a byte index) closes, by the Pandoc rule: the opening `$` has a non-space after
-/// it, the closing one a non-space before it and no digit after it, and neither is escaped. None: it is a dollar.
+/// Where the `$` opening at `open` (a byte index) closes: math ends at the next unescaped `$` outside braces, which
+/// closes it only by the Pandoc rule (the opening `$` has a non-space after it, the closing one a non-space before it
+/// and no digit after it). None: the opening `$` is a dollar sign ("$5 and $x$": the `$5` is money, `$x$` math).
 fn dollar_close(s: &str, open: usize) -> Option<usize> {
-    let b = s.as_bytes();
     let first = s[open + 1..].chars().next()?;
     if first.is_whitespace() || first == '$' {
         return None;
     }
-    let mut j = open + 1;
-    while let Some(k) = s[j..].find('$') {
-        let at = j + k;
-        let before = s[..at].chars().next_back();
-        let after = s[at + 1..].chars().next();
-        let escaped = at > 0 && b[at - 1] == b'\\';
-        if !escaped && at > open + 1 && !before.is_some_and(char::is_whitespace) && !after.is_some_and(|c| c.is_ascii_digit()) {
-            return Some(at);
+    let b = s.as_bytes();
+    let (mut depth, mut j) = (0i32, open + 1);
+    while j < b.len() {
+        match b[j] {
+            // (an escaped character, `\$` among them; never a `$` that closes)
+            b'\\' => {
+                j += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'$' if depth <= 0 => {
+                let before = s[..j].chars().next_back();
+                let after = s[j + 1..].chars().next();
+                let ok = j > open + 1 && !before.is_some_and(char::is_whitespace) && !after.is_some_and(|c| c.is_ascii_digit());
+                return ok.then_some(j);
+            }
+            _ => {}
         }
-        j = at + 1;
+        j += 1;
     }
     None
 }
 
-/// An answer's text cut into words and inline formulas: `$…$` (by the Pandoc rule, so "$5 and $10" stay words) and
-/// `\(…\)`. `\$` is a dollar sign. A `$` or `\(` that does not close is text.
-pub fn math_spans(s: &str) -> Vec<Span> {
+/// The inline formulas of `s` as byte ranges: (start, LaTeX start, LaTeX end, end), the delimiters between start and
+/// end. `$…$` by `dollar_close`, `\(…\)` with something in it; with `display`, `$$…$$` too. `\$` is skipped (a dollar).
+pub fn math_ranges(s: &str, display: bool) -> Vec<(usize, usize, usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
-    let mut start = 0;
     while i < s.len() {
         let rest = &s[i..];
         if rest.starts_with("\\$") {
-            push_text(&mut out, &s[start..i]);
-            push_text(&mut out, "$");
             i += 2;
-            start = i;
         } else if let Some(after) = rest.strip_prefix("\\(") {
             match after.find("\\)") {
                 Some(k) if !after[..k].trim().is_empty() => {
-                    push_text(&mut out, &s[start..i]);
-                    out.push(Span::Inline(after[..k].to_string()));
+                    out.push((i, i + 2, i + 2 + k, i + 2 + k + 2));
                     i += 2 + k + 2;
-                    start = i;
                 }
                 _ => i += 2,
             }
-        } else if rest.starts_with("$$") {
-            i += 2;
+        } else if let Some(after) = rest.strip_prefix("$$") {
+            match after.find("$$").filter(|_| display) {
+                Some(k) if !after[..k].trim().is_empty() => {
+                    out.push((i, i + 2, i + 2 + k, i + 2 + k + 2));
+                    i += 2 + k + 2;
+                }
+                _ => i += 2,
+            }
         } else if rest.starts_with('$') {
             match dollar_close(s, i) {
                 Some(close) => {
-                    push_text(&mut out, &s[start..i]);
-                    out.push(Span::Inline(s[i + 1..close].to_string()));
+                    out.push((i, i + 1, close, close + 1));
                     i = close + 1;
-                    start = i;
                 }
                 None => i += 1,
             }
@@ -1306,6 +1325,18 @@ pub fn math_spans(s: &str) -> Vec<Span> {
             i += rest.chars().next().map_or(1, char::len_utf8);
         }
     }
-    push_text(&mut out, &s[start..]);
+    out
+}
+
+/// An answer's text cut into words and inline formulas (`math_ranges`); in the words `\$` is a dollar sign.
+pub fn math_spans(s: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (a, b, c, d) in math_ranges(s, false) {
+        push_text(&mut out, &s[at..a].replace("\\$", "$"));
+        out.push(Span::Inline(s[b..c].to_string()));
+        at = d;
+    }
+    push_text(&mut out, &s[at..].replace("\\$", "$"));
     out
 }

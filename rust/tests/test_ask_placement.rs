@@ -265,6 +265,25 @@ fn existing_pages_never_move() {
     check!(kept_order(&nb, &before));
 }
 
+/// Storing the boundary (the editor's turn before the answers) keeps an old state's guessed continuation pages:
+/// written down, as applying a result does, never dropped.
+fn storing_boundary_keeps_legacy_continuations() {
+    let dir = tl_tmp();
+    let ai = std::path::Path::new(&dir);
+    // [1, 2, A, A2]: A2 goes on with A (same answered page, no item of its own), in a file from before continuations
+    let mut a = state_with_answers(&[3, 4]);
+    a.items.push(MarkItem { n: 1, page_id: 1, box_k: [1, 2, 3, 4], answer_page_id: 3, quote: String::new() });
+    check!(answers_save(ai, "20261224-000000-0003", &a) == 0);
+    let path = ai.join("answers/20261224-000000-0003.ini");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.split("\n[continuations]").next().unwrap()).unwrap();
+    check!(answers_load(ai, "20261224-000000-0003").legacy_continuations);
+    check!(answers_set_section(ai, "20261224-000000-0003", &[1, 2, 3, 4], 3) == 0);
+    let st = answers_load(ai, "20261224-000000-0003");
+    check!(st.section_start == Some(3));
+    check!(!st.legacy_continuations && st.continuations.contains(&4));
+}
+
 #[test]
 fn test_ask_placement() {
     run!(boundary_roundtrip);
@@ -281,5 +300,6 @@ fn test_ask_placement() {
     run!(thermo_boundary_from_trailing_run);
     run!(digest_still_anchored);
     run!(existing_pages_never_move);
+    run!(storing_boundary_keeps_legacy_continuations);
     done();
 }

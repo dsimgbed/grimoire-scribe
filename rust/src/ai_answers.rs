@@ -11,7 +11,7 @@
 //! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, section 7, and
 //! docs/superpowers/specs/2026-12-01-ask-pashto-script-design.md.
 
-use crate::ai_math::{math_draw, math_layout, math_plain, math_spans, math_split_top, MathBox, Span};
+use crate::ai_math::{math_draw, math_layout, math_plain, math_ranges, math_spans, math_split_top, MathBox, Span};
 use crate::ai_script::{draw_run, is_arabic_script, line_metrics, shape_rtl, ShapedRun};
 use crate::canvas::*;
 use crate::cformat;
@@ -164,6 +164,37 @@ fn tidy_line(line: &str) -> String {
     out
 }
 
+/// `tidy_line` on the words of `line` only: its formulas (`$…$`, `$$…$$`, `\(…\)`) stand as written, LaTeX's empty
+/// groups (`{}^{14}C`, `&{}=`) with them, and the space on each side of a formula stays. fork: Ask
+fn tidy_outside_math(line: &str) -> String {
+    let ranges = math_ranges(line, true);
+    if ranges.is_empty() {
+        return tidy_line(line);
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    let words = |out: &mut String, t: &str| {
+        let lead = t.starts_with(char::is_whitespace) && !out.is_empty();
+        let tidy = tidy_line(t);
+        if lead && !tidy.is_empty() && !tidy.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}']) {
+            out.push(' ');
+        }
+        out.push_str(&tidy);
+        tidy.is_empty()
+    };
+    for (a, _, _, d) in ranges {
+        let gap = &line[at..a];
+        let empty = words(&mut out, gap);
+        if (empty && gap.chars().any(char::is_whitespace) || !empty && gap.ends_with(char::is_whitespace)) && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(&line[a..d]);
+        at = d;
+    }
+    words(&mut out, &line[at..]);
+    out
+}
+
 /// Text as the answer pages can draw it. Arabic script is kept: ai_script.rs shapes and draws it. What the
 /// Latin faces cannot draw is the combining marks, which the typesetter does not attach to a letter, so:
 /// composes the ones it can (macron, dot below, acute, diaeresis, `x` + caron), swaps the ṛ and ẍ the fonts
@@ -196,7 +227,7 @@ pub fn strip_undrawable(s: &str) -> String {
                 return kept;
             }
             let indent = kept.len() - kept.trim_start().len();
-            format!("{}{}", &kept[..indent], tidy_line(&kept[indent..]))
+            format!("{}{}", &kept[..indent], tidy_outside_math(&kept[indent..]))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -230,7 +261,7 @@ fn display_math_split(md: &str) -> Vec<(bool, String)> {
         let rest = &md[i..];
         let close = if rest.starts_with("$$") {
             Some(("$$", 2))
-        } else if rest.starts_with("\\[") && !md[..i].ends_with('\\') {
+        } else if rest.starts_with("\\[") && md[..i].rsplit('\n').next().is_some_and(|l| l.trim().is_empty()) {
             Some(("\\]", 2))
         } else {
             None
@@ -1398,6 +1429,19 @@ pub fn answers_boundary(a: &NotebookAnswers, page_ids: &[u32], generated: &HashS
     }
     let notes = page_ids.iter().rposition(|p| !generated.contains(p))?;
     page_ids.get(notes + 1).copied()
+}
+
+/// Stores `boundary` as the answer section's start in `nb_id`'s state (`page_ids`: the notebook's pages now). fork: Ask
+/// An old state's guessed continuation pages are written down with it (as `ai_apply_pending` does), so saving never
+/// drops them. 0 on success, -1 on a failed write.
+pub fn answers_set_section(ai_dir: &Path, nb_id: &str, page_ids: &[u32], boundary: u32) -> i32 {
+    let mut st = answers_load(ai_dir, nb_id);
+    if st.legacy_continuations {
+        st.continuations = guess_continuations(&st, page_ids);
+        st.legacy_continuations = false;
+    }
+    st.section_start = Some(boundary);
+    answers_save(ai_dir, nb_id, &st)
 }
 
 /// Length and modified time (ns since the epoch, 0 when the system gives none) of a plain file, by a stat.

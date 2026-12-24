@@ -48,6 +48,20 @@ fn display_math_blocks() {
     check!(b == vec![Block::Para("Cost $$5 only".into())]);
 }
 
+/// `\[…\]` is display math only at the start of a line: Markdown's escaped brackets in a sentence stay text. fork: Ask
+fn escaped_brackets_mid_line_are_text() {
+    let b = parse_light_markdown("See source \\[1\\] here.");
+    check!(b == vec![Block::Para("See source \\[1\\] here.".into())]);
+    let b = parse_light_markdown("Text\n\\[x = 1\\]\nmore");
+    check!(b == vec![Block::Para("Text".into()), Block::Math("x = 1".into()), Block::Para("more".into())]);
+}
+
+/// Removing a mark the fonts cannot draw never tidies LaTeX's empty groups away. fork: Ask
+fn strip_undrawable_keeps_latex() {
+    let s = strip_undrawable("q\u{30a} so ${}^{14}C$ and $a &{}= b$ ( )");
+    check!(s.contains("${}^{14}C$") && s.contains("$a &{}= b$"));
+}
+
 /// Inline math stays in its paragraph's text for the typesetter to find. fork: Ask
 fn inline_math_survives_parse() {
     let b = parse_light_markdown("**Water equivalent ($W$):** text");
@@ -909,6 +923,8 @@ fn test_ask_answers() {
     run!(md_blocks);
     run!(display_math_blocks);
     run!(inline_math_survives_parse);
+    run!(escaped_brackets_mid_line_are_text);
+    run!(strip_undrawable_keeps_latex);
     run!(inline_math_is_one_unit);
     run!(thermo_answer_fits);
     run!(tall_inline_grows_line);
