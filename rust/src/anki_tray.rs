@@ -289,7 +289,7 @@ fn item_deck(path: &Path) -> Option<String> {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file.take(16384));
+    let mut reader = BufReader::with_capacity(512, file.take(2048));
     let mut line = String::new();
     for _ in 0..8 {
         line.clear();

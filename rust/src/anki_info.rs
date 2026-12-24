@@ -1,10 +1,10 @@
-//! Anki review (fork): a note's info fields assembled into one HTML document for the Info sheet.
+//! Anki review (fork): a note's info fields assembled into one HTML document and the paged [`InfoSheet`].
 //!
 //! `CardView.info` carries the note's non-card reference fields (name, HTML) — for example a long
 //! "Background Info" or "Grammar" field. This module turns them into a single HTML document
-//! ([`info_html`]) with Wikipedia-style footnote marks stripped ([`strip_footnote_marks`]) and picks
-//! the sheet's title ([`info_title`]), ready for [`crate::anki_card::card_layout`] and
-//! [`crate::anki_card::card_page`].
+//! ([`info_html`]) with Wikipedia-style footnote marks stripped ([`strip_footnote_marks`]), picks
+//! the sheet's title ([`info_title`]), and displays the resulting pages in [`InfoSheet`] via
+//! [`crate::anki_card::card_layout`] and [`crate::anki_card::card_page`].
 
 use crate::anki_card::{card_layout, card_page};
 use crate::picwork::PicPool;
@@ -192,7 +192,8 @@ struct PageReady {
     pic: Canvas,
 }
 
-fn worker(html: String, media_dir: PathBuf, w: i32, h: i32, rx: Receiver<usize>, tx: Sender<PageReady>) {
+fn worker(fields: Vec<(String, String)>, media_dir: PathBuf, w: i32, h: i32, rx: Receiver<usize>, tx: Sender<PageReady>) {
+    let html = info_html(&fields);
     let mut pool = PicPool::new();
     let laid = card_layout(&html, &media_dir, w, h, &mut pool);
     let first = card_page(&laid, 0);
@@ -247,24 +248,25 @@ pub struct InfoSheet {
 
 impl InfoSheet {
     /// Opens the sheet over `area` and lays out `fields` on its worker thread.
-    pub fn open(&mut self, area: Rect, dpi: f32, fields: &[(String, String)], media_dir: PathBuf) {
+    pub fn open(&mut self, area: Rect, dpi: f32, fields: Vec<(String, String)>, media_dir: PathBuf) {
         self.close();
         self.open = true;
         self.dpi = dpi;
-        self.title = info_title(fields);
+        self.title = info_title(&fields);
         self.pages = 1;
         self.layout(area);
-        let html = info_html(fields);
         let (w, h) = (self.body.w.max(200), self.body.h.max(200));
         let (rtx, rrx) = channel::<usize>();
         let (stx, srx) = channel::<PageReady>();
         let ok = std::thread::Builder::new()
             .name("anki-info-load".into())
-            .spawn(move || worker(html, media_dir, w, h, rrx, stx))
+            .spawn(move || worker(fields, media_dir, w, h, rrx, stx))
             .is_ok();
         if ok {
             self.req_tx = Some(rtx);
             self.res_rx = Some(srx);
+        } else {
+            self.close();
         }
     }
 
@@ -355,8 +357,7 @@ impl InfoSheet {
         if let Some(tx) = &self.req_tx {
             let _ = tx.send(next);
         }
-        self.layout(self.area);
-        IsResult::Changed
+        IsResult::None
     }
 
     /// Collects rendered pages from the worker thread.
@@ -364,17 +365,17 @@ impl InfoSheet {
         if !self.open {
             return IsResult::None;
         }
-        let mut changed = false;
+        let mut stored = false;
         while let Some(res) = self.res_rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.pages = res.pages.max(1);
             self.page = self.page.min(self.pages - 1);
             self.laid_ready = true;
             if res.page == self.page || self.current.is_none() {
                 self.current = Some((res.page, res.pic));
+                stored = true;
             }
-            changed = true;
         }
-        if changed {
+        if stored {
             self.layout(self.area);
             IsResult::Changed
         } else {
@@ -409,13 +410,14 @@ impl InfoSheet {
             }
         } else {
             // TRANSLATORS: shown in the Anki card info sheet while its pages are being laid out (about 600 px at 44 px).
+            let loading = tr("Loading...");
             ui_text(
                 c,
                 FontFace::Regular,
                 ui_text_size(),
                 ui_text_size() * 0.7,
                 Rect { y: self.body.y + ui_px(40.0), h: ui_px(120.0), ..self.body },
-                tr("Loading..."),
+                loading,
                 1,
                 true,
                 0,
@@ -425,7 +427,8 @@ impl InfoSheet {
             if *id == I_BACK {
                 let style = if pressed == Some(*rr) { ButtonStyle::Selected } else { ButtonStyle::Primary };
                 // TRANSLATORS: a button of the Anki card info sheet (about 280 px at 44 px): closes the sheet and returns to the card.
-                ui_button(c, *rr, IconKind::None, tr("Back"), style);
+                let back = tr("Back");
+                ui_button(c, *rr, IconKind::None, back, style);
             }
         }
         if self.pages > 1 {

@@ -23,8 +23,8 @@
 //! the card. Grading, Undo, Back and the end of the session stop what plays; leaving and the end close the stream.
 //! The button's look is the only thing audio redraws.
 //!
-//! Refresh: FAST only for live ink and the pressed button (the editor does the ink), UI for the band and the paper,
-//! one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
+//! Refresh: FAST only for live ink and the pressed button (the editor does the ink), UI for the band, the paper, and
+//! the tray and Info sheets, one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
 
 use super::*;
 use crate::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
@@ -109,7 +109,7 @@ enum Cmd {
 }
 
 enum Evt {
-    Card(Result<Option<CardView>, AnkiError>),
+    Card(Result<Option<Box<CardView>>, AnkiError>),
     Answered(Result<(), AnkiError>),
     Undone(Result<i64, AnkiError>),
 }
@@ -489,7 +489,7 @@ fn session_thread(deck: i64, rx: Receiver<Cmd>, tx: Sender<Evt>) {
         }
         let s = sess.get_or_insert_with(|| start_waiting(deck));
         let evt = match (s, cmd) {
-            (Ok(s), Cmd::Next) => Evt::Card(s.next()),
+            (Ok(s), Cmd::Next) => Evt::Card(s.next().map(|o| o.map(Box::new))),
             (Ok(s), Cmd::Answer { id, rating, ms }) => Evt::Answered(s.answer(id, rating, ms)),
             (Ok(s), Cmd::Undo) => Evt::Undone(s.undo()),
             (Err(e), Cmd::Next) => Evt::Card(Err(e.clone())),
@@ -895,7 +895,7 @@ fn on_event(a: &mut App, evt: Evt) {
     match evt {
         Evt::Card(Ok(Some(c))) => {
             ed(a).anki.busy = None;
-            show_card(a, c);
+            show_card(a, *c);
         }
         Evt::Card(Ok(None)) => {
             ed(a).anki.busy = None;
@@ -1077,9 +1077,10 @@ fn anki_leave(a: &mut App) {
 }
 
 /// What a shortcut action (a key, a controller, a touch gesture) does in review, called by the editor once no sheet,
-/// selection or menu is in front of the page. Go back and Back leave like Back to decks, the tray's own Back first.
-/// Go forward and the page turns and new pages are taken and do nothing: the session notebook keeps its one page and
-/// the reading history never moves. False for every other action (and when no review is on, or something is in front).
+/// selection or menu is in front of the page. Go back and Back close the Info or tray sheet first, otherwise leave like
+/// Back to decks. Page turns turn the Info sheet's pages when it is open, and otherwise (with Go forward and new pages)
+/// are taken and do nothing: the session notebook keeps its one page and the reading history never moves. False for
+/// every other action (and when no review is on, or something is in front).
 pub(super) fn anki_shortcut(a: &mut App, action: i32) -> bool {
     let Some(s) = a.ed.as_deref().filter(|s| s.anki.on) else { return false };
     if sheet_open(s) || s.sel.state != SelState::Off || s.lm.state != LmState::Off || front_menu(s) != 0 {
@@ -1114,6 +1115,22 @@ pub(super) fn anki_shortcut(a: &mut App, action: i32) -> bool {
 }
 
 fn tap(a: &mut App, id: i32) {
+    let (info_open_now, tray_open_now) = {
+        let st = &ed_ref(a).anki;
+        (st.info.open, st.tray.open)
+    };
+    if info_open_now {
+        if let Some(sub) = id.checked_sub(INFO_BASE).filter(|&i| i >= 0) {
+            info_tap(a, sub);
+        }
+        return;
+    }
+    if tray_open_now {
+        if let Some(sub) = id.checked_sub(TRAY_BASE).filter(|&i| i >= 0) {
+            tray_tap(a, sub);
+        }
+        return;
+    }
     match id {
         B_BACK | B_DECKS => anki_leave(a),
         B_CLEAR => {
@@ -1150,8 +1167,6 @@ fn tap(a: &mut App, id: i32) {
         B_EASY => grade(a, 4),
         B_PREV => page_to(a, -1),
         B_NEXT => page_to(a, 1),
-        i if i >= INFO_BASE => info_tap(a, i - INFO_BASE),
-        i if i >= TRAY_BASE => tray_tap(a, i - TRAY_BASE),
         _ => {}
     }
 }
@@ -1264,7 +1279,7 @@ fn info_open(a: &mut App) {
         None => return,
     };
     let (area, dpi) = (tray_area(a), a.dpi);
-    ed(a).anki.info.open(area, dpi, &fields, anki_media_dir());
+    ed(a).anki.info.open(area, dpi, fields, anki_media_dir());
     info_redraw(a);
 }
 

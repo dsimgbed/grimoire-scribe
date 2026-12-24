@@ -360,6 +360,34 @@ fn clear_takes_only_the_decks_items() {
     check!(tray_count(&TrayScope::deck("Islamiat::MCQs")) == 1);
 }
 
+fn scoped_clear_with_known_takes_orphans_only() {
+    fresh_root("scope_clear_orphans");
+    let dir = tray_dir();
+    let p1 = tray_add_in(&dir, 1, "Pashto::Words", "p1", &card_px(), W, CH, &[highlight()]).unwrap();
+    let p2 = tray_add_in(&dir, 2, "Pashto::Words", "p2", &card_px(), W, CH, &[highlight()]).unwrap();
+    let i1 = tray_add_in(&dir, 3, "Islamiat::MCQs", "i1", &card_px(), W, CH, &[highlight()]).unwrap();
+    let g1 = tray_add_in(&dir, 4, "Gone", "g1", &card_px(), W, CH, &[highlight()]).unwrap();
+
+    let scope = TrayScope {
+        deck: "Pashto".to_string(),
+        all: false,
+        known: vec![
+            "Pashto".to_string(),
+            "Pashto::Words".to_string(),
+            "Islamiat".to_string(),
+            "Islamiat::MCQs".to_string(),
+        ],
+    };
+    check!(tray_count(&scope) == 3);
+    check!(tray_clear(&scope) == 3);
+    check!(!dir.join(format!("{p1}.ini")).exists() && !dir.join(format!("{p1}.png")).exists());
+    check!(!dir.join(format!("{p2}.ini")).exists() && !dir.join(format!("{p2}.png")).exists());
+    check!(!dir.join(format!("{g1}.ini")).exists() && !dir.join(format!("{g1}.png")).exists());
+    check!(dir.join(format!("{i1}.ini")).is_file() && dir.join(format!("{i1}.png")).is_file());
+    check!(tray_count(&scope) == 0);
+    check!(tray_count(&TrayScope::deck("Islamiat::MCQs")) == 1);
+}
+
 fn save_notebook_takes_only_the_decks_items() {
     fresh_root("scope_save");
     let dir = tray_dir();
@@ -396,6 +424,7 @@ fn test_anki_tray() {
     run!(scope_holds_orphans_and_filtered);
     run!(tray_lists_and_counts_by_deck);
     run!(clear_takes_only_the_decks_items);
+    run!(scoped_clear_with_known_takes_orphans_only);
     run!(save_notebook_takes_only_the_decks_items);
     run!(notebook_name_has_deck);
     done();

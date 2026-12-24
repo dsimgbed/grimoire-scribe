@@ -3,7 +3,7 @@
 // headings and escaping, sheet title, card_render == card_layout + card_page, multi-page ~20 KB info
 // document with missing image placeholder, and Pashto (Arabic-script) rendering.
 use grimoire::anki_card::{card_layout, card_page, card_render};
-use grimoire::anki_info::{info_html, info_title, strip_footnote_marks};
+use grimoire::anki_info::{info_html, info_title, strip_footnote_marks, InfoSheet, IsResult};
 use grimoire::epublayout::{Laid, Op};
 use grimoire::picwork::PicPool;
 use std::path::Path;
@@ -163,4 +163,49 @@ fn pashto_info_draws() {
     assert_eq!((c.w, c.h), (1200, 1500));
     let top_band = &c.gray[..(400 * c.w as usize).min(c.gray.len())];
     assert!(darkest(top_band) < 60, "Pashto text draws dark pixels in top text band");
+}
+
+#[test]
+fn info_sheet_turn_redraws_only_on_poll() {
+    let para = "<p>The quick brown fox jumps over the lazy dog and explains grammar in detail.</p>";
+    let fields = vec![("Background Info".to_string(), para.repeat(40))];
+    let mut sheet = InfoSheet::default();
+    let area = grimoire::prelude::Rect { x: 0, y: 0, w: 900, h: 700 };
+    sheet.open(area, 300.0, fields, media().to_path_buf());
+
+    let t0 = std::time::Instant::now();
+    let mut got_initial = false;
+    while t0.elapsed().as_secs() < 10 {
+        if sheet.poll() == IsResult::Changed {
+            got_initial = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(got_initial, "initial page did not arrive");
+    let pages: usize = sheet.probe("pages").unwrap().parse().unwrap();
+    assert!(pages >= 2, "expected >= 2 pages, got {pages}");
+    assert_eq!(sheet.probe("page").as_deref(), Some("1"));
+    assert_eq!(sheet.probe("ready").as_deref(), Some("1"));
+
+    // Turning updates the requested page immediately without a full-sheet redraw.
+    assert_eq!(sheet.turn(1), IsResult::None, "turn should not trigger a full-sheet redraw");
+    assert_eq!(sheet.probe("page").as_deref(), Some("2"));
+    assert_eq!(sheet.probe("ready").as_deref(), Some("0"));
+
+    // One full-sheet redraw happens when poll stores the rendered page.
+    let t1 = std::time::Instant::now();
+    let mut got_next = false;
+    while t1.elapsed().as_secs() < 10 {
+        if sheet.poll() == IsResult::Changed {
+            got_next = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(got_next, "page 2 did not arrive");
+    assert_eq!(sheet.probe("page").as_deref(), Some("2"));
+    assert_eq!(sheet.probe("ready").as_deref(), Some("1"));
+    assert_eq!(sheet.poll(), IsResult::None);
+    sheet.close();
 }

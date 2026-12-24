@@ -7,10 +7,11 @@
 # copy: tests/scenarios/anki_tray_decks_fixture/fake anki-fake
 # env: GRIMOIRE_ANKI_BIN=tests/fixtures/anki/fake-anki-sync.sh FAKE_ANKI_DIR=build/scen/zz_anki_tray_decks/anki-fake GRIMOIRE_ANKI_MEDIA_DIR=tests/fixtures/anki/media TZ=UTC
 # Per-deck Mistakes tray scoping in Anki review (fork: Anki, anki_decks.rs, anki_tray.rs, editor/anki.rs):
-# Decks are Default (1), Pashto (2), Pashto::Words (3); served card 1 has "deck": "Pashto::Words".
+# Decks are Default (1), Pashto (2), Pashto::Words (3), Cram (4, filtered); served card 1 has "deck": "Pashto::Words".
 # 1. Open Pashto::Words, highlight card 1, Good -> waitfor editor.anki.tray is 1.
 # 2. Back to decks, open Default -> expect editor.anki.tray is 0; open the tray -> expect editor.anki.tray.items is 0.
 # 3. Back to decks, open Pashto -> expect editor.anki.tray is 1 (subdeck item shows in the parent).
+# 4. Back to decks, open Cram (filtered) -> expect editor.anki.tray is 1 (filtered deck shows every deck's items).
 wait 300
 tap library app.anki
 waitfor library.anki.screen is decks
@@ -46,6 +47,18 @@ tap panel anki.back
 waitfor screen is library
 waitfor library.anki.screen is decks
 tap library anki.deck.2
+waitfor editor.mode is anki
+waitfor editor.anki.paper is front
+expect editor.anki.tray is 1
+tap panel anki.tray
+waitfor editor.anki.tray.loaded is 1
+expect editor.anki.tray.items is 1
+tap panel anki.tray.close
+# 4. Back to decks, open Cram (filtered) -> tray count is 1 and tray sheet has 1 item (filtered shows every deck's items)
+tap panel anki.back
+waitfor screen is library
+waitfor library.anki.screen is decks
+tap library anki.deck.4
 waitfor editor.mode is anki
 waitfor editor.anki.paper is front
 expect editor.anki.tray is 1
