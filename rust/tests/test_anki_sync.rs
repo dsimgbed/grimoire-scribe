@@ -369,6 +369,98 @@ fn card_without_autoplay_keys_defaults_true() {
     s.quit();
 }
 
+fn card_reads_info_and_deck() {
+    let dir = setup("info_deck");
+    put(
+        &dir,
+        "serve-next-1.json",
+        r#"{"ok":true,"card":{"id":3,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"info":[{"name":"Background Info","html":"<p>x</p>"}],"deck":"Pashto::Words"}}"#,
+    );
+    put(
+        &dir,
+        "serve-next-2.json",
+        r#"{"ok":true,"card":{"id":4,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"info":[42,"str",null,{"name":"NoHtml"},{"html":"<p>no name</p>"},{"name":1,"html":"x"},{"name":"Note","html":"<p>ok</p>"}],"deck":""}}"#,
+    );
+    put(
+        &dir,
+        "serve-next-3.json",
+        r#"{"ok":true,"card":{"id":5,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"info":"not-an-array"}}"#,
+    );
+    let mut s = AnkiSession::start(1_700_000_000_002).expect("start");
+    let c = s.next().expect("next 1").expect("a card");
+    check!(c.info == vec![("Background Info".to_string(), "<p>x</p>".to_string())]);
+    check!(c.deck == Some("Pashto::Words".to_string()));
+    let c = s.next().expect("next 2").expect("a card");
+    check!(c.info == vec![("Note".to_string(), "<p>ok</p>".to_string())]);
+    check!(c.deck.is_none());
+    let c = s.next().expect("next 3").expect("a card");
+    check!(c.info.is_empty());
+    check!(c.deck.is_none());
+    s.quit();
+}
+
+fn card_without_new_keys_has_no_info() {
+    let _dir = setup("info_old");
+    let mut s = AnkiSession::start(1_700_000_000_002).expect("start");
+    let c = s.next().expect("next").expect("a card");
+    check!(c.info.is_empty());
+    check!(c.deck.is_none());
+    s.quit();
+}
+
+fn card_info_is_capped() {
+    use grimoire::anki_card::CARD_HTML_MAX;
+    let dir = setup("info_cap");
+    let entries: Vec<String> = (0..20).map(|i| format!(r#"{{"name":"f{i}","html":"<p>{i}</p>"}}"#)).collect();
+    let card1 = format!(
+        r#"{{"ok":true,"card":{{"id":3,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"info":[{}]}}}}"#,
+        entries.join(",")
+    );
+    put(&dir, "serve-next-1.json", &card1);
+
+    // 300 KiB HTML with a 3-byte UTF-8 char straddling CARD_HTML_MAX.
+    let mut big = "a".repeat(CARD_HTML_MAX - 1);
+    big.push('\u{20AC}'); // bytes at CARD_HTML_MAX-1 .. CARD_HTML_MAX+2
+    big.push_str(&"b".repeat(300 * 1024 - CARD_HTML_MAX));
+    let card2 = format!(
+        r#"{{"ok":true,"card":{{"id":4,"counts":[1,2,3],"q":"","a":"","sounds_q":[],"sounds_a":[],"buttons":["a","b","c","d"],"info":[{{"name":"Big","html":"{big}"}}]}}}}"#
+    );
+    put(&dir, "serve-next-2.json", &card2);
+
+    let mut s = AnkiSession::start(1_700_000_000_002).expect("start");
+    let c = s.next().expect("next 1").expect("a card");
+    check!(INFO_FIELDS_MAX == 16);
+    check!(c.info.len() == INFO_FIELDS_MAX);
+    check!(c.info[0] == ("f0".to_string(), "<p>0</p>".to_string()));
+    check!(c.info[15] == ("f15".to_string(), "<p>15</p>".to_string()));
+
+    let c = s.next().expect("next 2").expect("a card");
+    check!(c.info.len() == 1);
+    let html = &c.info[0].1;
+    check!(html.len() <= CARD_HTML_MAX);
+    check!(html.len() == CARD_HTML_MAX - 1);
+    check!(std::str::from_utf8(html.as_bytes()).is_ok());
+    check!(html.chars().all(|ch| ch == 'a'));
+    s.quit();
+}
+
+fn decks_read_filtered() {
+    let dir = setup("decks_filtered");
+    let (decks, _) = anki_decks().expect("fixture decks");
+    check!(decks.iter().all(|d| !d.filtered));
+
+    put(
+        &dir,
+        "decks.json",
+        r#"{"ok":true,"decks":[{"id":1,"name":"Custom","level":0,"new":0,"learn":0,"review":5,"filtered":true},{"id":2,"name":"Regular","level":0,"new":1,"learn":0,"review":0,"filtered":false},{"id":3,"name":"OldHelper","level":0,"new":0,"learn":0,"review":0}],"due_total":6}"#,
+    );
+    let (decks, _) = anki_decks().expect("scripted decks");
+    check!(decks.len() == 3);
+    check!(decks[0].filtered);
+    check!(!decks[1].filtered);
+    check!(!decks[2].filtered);
+}
+
 fn session_errors_and_drop() {
     // A helper that refuses the session (no deck, no collection, or the lock held) answers like a
     // one-shot and exits: the first request reports it.
@@ -542,6 +634,10 @@ fn test_anki_sync() {
     run!(session_next_answer_undo);
     run!(card_parses_autoplay);
     run!(card_without_autoplay_keys_defaults_true);
+    run!(card_reads_info_and_deck);
+    run!(card_without_new_keys_has_no_info);
+    run!(card_info_is_capped);
+    run!(decks_read_filtered);
     run!(session_errors_and_drop);
     run!(dead_helper_does_not_raise_sigpipe);
     run!(bg_single_flight);
