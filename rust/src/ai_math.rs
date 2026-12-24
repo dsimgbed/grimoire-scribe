@@ -522,6 +522,7 @@ enum Cmd {
 
 /// Parses a formula (the LaTeX between `$`s, without them). Err for one this cannot read (an unclosed brace, a
 /// stray `}` or `\right`, nesting past `DEPTH_MAX`): the caller then shows `math_plain`'s text.
+#[allow(clippy::result_unit_err)] // (one way to fail: the caller shows the text instead)
 pub fn parse_math(src: &str) -> Result<Vec<MathNode>, ()> {
     let mut p = Parser { s: src.chars().collect(), i: 0, depth: 0 };
     let (v, _) = p.list(&[])?;
@@ -635,9 +636,8 @@ fn plain_fallback(src: &str) -> String {
                     i += 1;
                 }
                 let name: String = s[start..i].iter().collect();
-                match symbol(&name).or_else(|| big_op(&name)) {
-                    Some(MathNode::Ord(c) | MathNode::Bin(c) | MathNode::Rel(c) | MathNode::Open(c) | MathNode::Close(c) | MathNode::BigOp { sym: c, .. }) => out.push(c),
-                    _ => {}
+                if let Some(MathNode::Ord(c) | MathNode::Bin(c) | MathNode::Rel(c) | MathNode::Open(c) | MathNode::Close(c) | MathNode::BigOp { sym: c, .. }) = symbol(&name).or_else(|| big_op(&name)) {
+                    out.push(c);
                 }
             }
             c => {
@@ -1280,11 +1280,11 @@ pub fn math_spans(s: &str) -> Vec<Span> {
             push_text(&mut out, "$");
             i += 2;
             start = i;
-        } else if rest.starts_with("\\(") {
-            match rest[2..].find("\\)") {
-                Some(k) if !rest[2..2 + k].trim().is_empty() => {
+        } else if let Some(after) = rest.strip_prefix("\\(") {
+            match after.find("\\)") {
+                Some(k) if !after[..k].trim().is_empty() => {
                     push_text(&mut out, &s[start..i]);
-                    out.push(Span::Inline(rest[2..2 + k].to_string()));
+                    out.push(Span::Inline(after[..k].to_string()));
                     i += 2 + k + 2;
                     start = i;
                 }

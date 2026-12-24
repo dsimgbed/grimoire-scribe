@@ -5,7 +5,7 @@
 //! Never touches `Page.strokes`: a badge is painted onto the screen over the page, as a Zotero card is.
 
 use super::*;
-use crate::ai_answers::{answers_load, badge_rects, NotebookAnswers};
+use crate::ai_answers::{answers_boundary, answers_load, answers_save, badge_rects, generated_pages, NotebookAnswers};
 use crate::ai_job::{ai_added_message, ai_apply_pending, ai_available, ai_env, ai_queue, ai_retire_digest_pages, ai_retry_queued, AskRequest};
 use crate::digest_job::{digest_accept_split, digest_added_message, digest_apply_pending, digest_discard_split, digest_leave, digest_open_check, digest_queue, digest_take_landed, DigestKind, DigestRequest};
 use crate::ai_prompts::{prompt_box_paint, prompts_add, prompts_load, prompts_on_page, prompts_save};
@@ -54,9 +54,61 @@ thread_local! {
     static ANSWERS: RefCell<Option<(String, NotebookAnswers)>> = const { RefCell::new(None) };
 }
 
+// The open notebook's Coach feedback pages, read with the answers: generated pages, like the answers (the answer
+// section's boundary, `ask_next_adds`). fork: Ask
+thread_local! {
+    static FEEDBACK: RefCell<std::collections::HashSet<u32>> = RefCell::new(std::collections::HashSet::new());
+}
+
 fn answers_reload(nb_id: &str) {
     let st = answers_load(&ai_env().ai_dir, nb_id);
+    let dir = crate::coach_feedback::feedback_store_dir();
+    let fb = crate::coach_feedback::marks_all(&dir, nb_id).into_iter().flat_map(|a| a.answer_pages.into_keys()).collect();
+    FEEDBACK.with(|c| *c.borrow_mut() = fb);
     ANSWERS.with(|c| *c.borrow_mut() = Some((nb_id.to_string(), st)));
+}
+
+/// The answer section's first page in the open notebook (`answers_boundary`), from the cached state, and whether
+/// the open page is a generated one.
+fn section_now(s: &EditorState) -> Option<(Option<u32>, bool, Option<u32>)> {
+    let open = s.open_pid();
+    FEEDBACK.with(|fb| {
+        with_answers(s.nb.id.as_str(), |st| {
+            let g = generated_pages(st, &fb.borrow());
+            (answers_boundary(st, &s.nb.page_ids, &g), g.contains(&open), st.section_start)
+        })
+    })
+}
+
+// ---- the answers at the end ----
+
+/// Whether the next-page turn on the open page adds a page there (fork: Ask): the open page is the last page of
+/// notes, the answer section starting right after it. Then it acts as a last page: the panel's arrow is a +, and a
+/// swipe adds a page before the answers.
+pub(super) fn ask_next_adds(s: &EditorState) -> bool {
+    if s.index < 0 {
+        return false;
+    }
+    let Some(&next) = s.nb.page_ids.get(s.index as usize + 1) else { return false };
+    matches!(section_now(s), Some((Some(b), false, _)) if b == next)
+}
+
+/// Stores the answer section's boundary as it stands now, when the state does not hold it yet, so pages added
+/// before it (or among the answers later) do not move it. A small file write, as the prompt boxes make on the UI
+/// thread. fork: Ask
+pub(super) fn ask_store_boundary(a: &mut App) {
+    let s = ed_ref(a);
+    let Some((Some(b), _, stored)) = section_now(s) else { return };
+    if stored == Some(b) {
+        return;
+    }
+    let id = s.nb.id.as_str().to_string();
+    let env = ai_env();
+    let mut st = answers_load(&env.ai_dir, &id);
+    st.section_start = Some(b);
+    if answers_save(&env.ai_dir, &id, &st) == 0 {
+        answers_reload(&id);
+    }
 }
 
 fn with_answers<R>(nb_id: &str, f: impl FnOnce(&NotebookAnswers) -> R) -> Option<R> {
@@ -619,6 +671,8 @@ pub(super) fn ask_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32
             with_answers(s.nb.id.as_str(), |st| st.digest_pages.iter().filter(|(_, t)| tag == "pages" || t.as_str() == tag).count()).map(|n| n.to_string())
         }
         "page.name" => Some(crate::nav::nav_name(&s.nav, s.open_pid()).to_string()),
+        // whether the next-page turn adds a page before the answers here (1 or 0) // fork: Ask
+        "next_adds" => Some((if ask_next_adds(s) { "1" } else { "0" }).to_string()),
         _ => None,
     });
     if let Some(v) = own {
