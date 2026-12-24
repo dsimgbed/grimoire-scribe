@@ -24,6 +24,9 @@ pub static FONT_LITERATA_BOLD: &[u8] = include_bytes!("../../assets/Literata-Bol
 // Ask's answer pages (ai_script.rs): Noto Naskh Arabic Regular v2.021, the static unhinted TTF of the notofonts/arabic
 // release (https://github.com/notofonts/arabic/releases, tag v2.021, unhinted/ttf; SIL OFL 1.1, assets/NotoNaskhArabic-OFL-1.1.txt). Drawn only through ai_script.rs; not a font the Font sheet offers.
 pub static FONT_NOTO_NASKH_ARABIC: &[u8] = include_bytes!("../../assets/NotoNaskhArabic-Regular.ttf");
+// fork: Ask — answer-page formulas (ai_mathfont.rs): STIX Two Math 2.13, from Google Fonts' repository (ofl/stixtwomath at
+// 823468bd), subset by tools/fonts_classic.py (SIL OFL 1.1, assets/STIXTwoMath-OFL-1.1.txt). Not a font the Font sheet offers.
+pub static FONT_STIX_TWO_MATH: &[u8] = include_bytes!("../../assets/STIXTwoMath-Regular.ttf");
 
 /// The licenses of the fonts the share pages use, the texts the release ships in app/licenses, one
 /// after another: httpd.rs serves them as /font/licenses.txt beside the fonts (Rust only).
