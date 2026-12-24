@@ -484,6 +484,7 @@ pub(super) fn ask_on_open(a: &mut App) {
     }
     let env = ai_env();
     answers_reload(ed_ref(a).nb.id.as_str());
+    marks_repaint(a);
     ai_retry_queued(&env);
     crate::digest_job::digest_retry_queued(&env); // fork: Digest
     // (the automatic recap is decided from the position the last close left, which this open then replaces)
@@ -670,6 +671,19 @@ pub(super) fn ask_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32
         "page.name" => Some(crate::nav::nav_name(&s.nav, s.open_pid()).to_string()),
         // whether the next-page turn adds a page before the answers here (1 or 0) // fork: Ask
         "next_adds" => Some((if ask_next_adds(s) { "1" } else { "0" }).to_string()),
+        // badge N of the open page: `badge.N` is where it is drawn and tapped ("x y w h" on the screen, empty when the
+        // page has none), `badge.N.drawn` whether the screen shows ink there (1 or 0)
+        k if k.starts_with("badge.") => {
+            let rest = &k["badge.".len()..];
+            let (num, drawn) = rest.strip_suffix(".drawn").map_or((rest, false), |n| (n, true));
+            let r = num.parse().ok().and_then(|n| badge_screen_n(a, n));
+            Some(match (r, drawn) {
+                (Some(r), false) => format!("{} {} {} {}", r.x, r.y, r.w, r.h),
+                (Some(r), true) => (if screen_has_ink(&a.screen, r) { "1" } else { "0" }).to_string(),
+                (None, false) => String::new(),
+                (None, true) => "0".to_string(),
+            })
+        }
         _ => None,
     });
     if let Some(v) = own {
@@ -694,6 +708,62 @@ const BACK_MM: f32 = 20.0;
 /// The answer page badge `n` leads to, when the notebook still has it.
 fn badge_page(st: &NotebookAnswers, nb: &NotebookInfo, n: u32) -> Option<u32> {
     st.items.iter().find(|it| it.n == n).map(|it| it.answer_page_id).filter(|id| nb.page_ids.contains(id))
+}
+
+/// Where the badge at page rect `pr` is drawn and tapped on the screen: just under the status bar when it would
+/// start in it (a typed prompt's badge is at the page's top right corner), since the bar takes the taps there. fork: Ask
+fn badge_screen(a: &App, pr: Rect) -> Rect {
+    let mut sr = page_to_screen(a, pr);
+    let bar = crate::status::status_zone(a);
+    if bar.h > 0 && sr.y < bar.y + bar.h {
+        sr.y = bar.y + bar.h;
+    }
+    sr
+}
+
+/// Whether any pixel of `r` on `c` is darker than mid grey (the badge probe's).
+fn screen_has_ink(c: &Canvas, r: Rect) -> bool {
+    let r = rect_intersect(r, Rect { x: 0, y: 0, w: c.w, h: c.h });
+    (r.y..r.y + r.h).any(|y| c.px[(y * c.stride + r.x) as usize..][..r.w.max(0) as usize].iter().any(|&p| p < 128))
+}
+
+/// Badge `n` of the open page on the screen, as drawn and tapped; None when the page has no such badge.
+fn badge_screen_n(a: &App, n: u32) -> Option<Rect> {
+    let s = a.ed.as_deref()?;
+    let pid = s.open_pid();
+    let pr = with_answers(s.nb.id.as_str(), |st| badge_rects(st, pid, s.pgw, s.pgh, a.dpi).into_iter().find(|(m, _)| *m == n).map(|(_, r)| r))??;
+    Some(badge_screen(a, pr))
+}
+
+/// The open page's badges and prompt boxes painted again: a notebook's first paint (app_switch) comes before
+/// `ask_on_open` reads its answers, so they would not show until the page was painted again. fork: Ask
+fn marks_repaint(a: &mut App) {
+    let s = ed_ref(a);
+    let pid = s.open_pid();
+    if !s.open || pid == 0 {
+        return;
+    }
+    let (pw, ph, dpi) = (s.pgw, s.pgh, a.dpi);
+    let (badges, boxes) = with_answers(s.nb.id.as_str(), |st| {
+        let badges: Vec<Rect> = badge_rects(st, pid, pw, ph, dpi).into_iter().map(|(_, r)| r).collect();
+        let boxes: Vec<Rect> = prompts_on_page(&st.prompts, pid)
+            .into_iter()
+            .map(|b| {
+                let k = b.box_k;
+                let (x0, y0, x1, y1) = (k[0] as i32 * pw / 1000, k[1] as i32 * ph / 1000, k[2] as i32 * pw / 1000, k[3] as i32 * ph / 1000);
+                page_rect_to_screen(s, Rect { x: x0, y: y0, w: (x1 - x0).max(1), h: (y1 - y0).max(1) })
+            })
+            .collect();
+        (badges, boxes)
+    })
+    .unwrap_or_default();
+    let mut dirty: Vec<Rect> = badges.into_iter().map(|pr| badge_screen(a, pr)).collect();
+    dirty.extend(boxes);
+    for r in dirty {
+        let r = rect_inflate(r, 4);
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
 }
 
 /// The open page's prompt boxes (and the one being dragged), then the answered marks' numbered badges on it,
@@ -738,7 +808,7 @@ pub(super) fn ai_badges_paint(a: &mut App, r: Rect) {
         }
     }
     for (n, pr) in rects {
-        let sr = page_to_screen(a, pr);
+        let sr = badge_screen(a, pr);
         if !rect_overlaps(a.screen.clip, sr) {
             continue;
         }
@@ -788,7 +858,7 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
     let hit = mm_to_px(BADGE_HIT_MM, dpi).round() as i32;
     let badge_to = with_answers(&id, |st| {
         badge_rects(st, pid, pw, ph, dpi).into_iter().rev().find_map(|(n, pr)| {
-            let sr = page_to_screen(a, pr);
+            let sr = badge_screen(a, pr);
             let grow = ((hit - sr.w.min(sr.h)) / 2).max(0);
             let sr = rect_inflate(sr, grow);
             let on = rect_contains(sr, x as i32, y as i32);
