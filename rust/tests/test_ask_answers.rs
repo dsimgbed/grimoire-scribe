@@ -54,6 +54,86 @@ fn inline_math_survives_parse() {
     check!(b == vec![Block::Para("**Water equivalent ($W$):** text".into())]);
 }
 
+// ---- math on the page (fork: Ask) ----
+
+fn para(s: &str) -> Block {
+    Block::Para(s.to_string())
+}
+
+fn terms(n: usize, var: &str) -> String {
+    (1..=n).map(|k| format!("{var}_{{{k}}}")).collect::<Vec<_>>().join("+")
+}
+
+/// An inline formula is one unit on the line, its text the formula as words.
+fn inline_math_is_one_unit() {
+    let lines = layout_text(&[para("so $C = m \\cdot c$ (mass).")], W, DPI);
+    check!(lines == vec!["so C = m · c (mass).".to_string()]);
+}
+
+/// The owner's Thermodynamics answers (Markdown as Gemini wrote it) typeset inside the margins.
+fn thermo_answer_fits() {
+    let answers = [
+        "- **Thermal capacity (Heat capacity):** The amount of heat needed to raise the temperature of the entire object by 1°C (or 1 K), calculated as $C = m \\cdot c$ (mass × specific heat).\n- **Water equivalent ($W$):** The mass of water that absorbs or releases the exact same amount of heat as the object for the same change in temperature: $W = \\frac{m \\cdot c}{c_{\\text{water}}}$.\n- **What the MCQ means:** In the **CGS system**, the specific heat of water is defined as $c_{\\text{water}} = 1\\text{ cal}/(\\text{g}\\cdot^\\circ\\text{C})$, making $W = m \\cdot c$ numerically identical to the thermal capacity (though in SI units, $c_{\\text{water}} \\approx 4186\\text{ J}/(\\text{kg}\\cdot\\text{K})$).",
+        "1. Phase/State: For example, water has $c_p \\approx 4.18\\text{ kJ/(kg}\\cdot\\text{K)}$ as a liquid, $\\approx 2.09\\text{ kJ/(kg}\\cdot\\text{K)}$ as ice.\n2. Temperature: causing $C_p$ and $C_v$ to increase with temperature.",
+        "Entropy:\n$$\\Delta S = \\int_{1}^{2} \\frac{\\delta Q}{T} \\geq 0$$\nand\n$$\\begin{aligned} Q &= \\Delta U + W \\\\ &= m c_v \\Delta T + p \\Delta V \\end{aligned}$$",
+    ];
+    for md in answers {
+        let blocks = parse_light_markdown(md);
+        for p in typeset_pages(&blocks, W, H, DPI) {
+            check!(margins_white(&p));
+        }
+        for l in layout_text(&blocks, W, DPI) {
+            check!(!l.contains('$') && !l.contains("\\frac") && !l.contains("\\text"));
+        }
+    }
+}
+
+/// A line with a fraction in it is taller than a line of words.
+fn tall_inline_grows_line() {
+    let tall = layout_pitches(&[para("a $\\frac{a}{b}$ b")], W, DPI);
+    let flat = layout_pitches(&[para("a b")], W, DPI);
+    check!(tall[0] > flat[0]);
+}
+
+/// An inline formula wider than the line breaks before its top-level `=`.
+fn long_inline_breaks_at_rel() {
+    let f = format!("${} = {}$", terms(25, "x"), terms(25, "y"));
+    let lines = layout_text(&[para(&format!("then {f} holds"))], W, DPI);
+    check!(lines.len() >= 2);
+    check!(lines.iter().skip(1).any(|l| l.starts_with('=')));
+}
+
+/// A display formula wider than the column is cut at its relations, each piece on a line, and shrunk if a piece is
+/// still too wide; nothing reaches the margins.
+fn display_too_wide_splits_then_shrinks() {
+    let long = Block::Math(terms(300, "x"));
+    for p in typeset_pages(&[long], W, H, DPI) {
+        check!(margins_white(&p));
+    }
+    let three = Block::Math(format!("{} = {} = {}", terms(18, "a"), terms(18, "b"), terms(18, "c")));
+    let n = layout_text(&[three.clone()], W, DPI).len();
+    check!((2..=3).contains(&n));
+    for p in typeset_pages(&[three], W, H, DPI) {
+        check!(margins_white(&p));
+    }
+}
+
+/// Math in a heading and inside bold is drawn as math.
+fn math_in_bold_and_heading() {
+    let lines = layout_text(&[Block::Heading("Find $\\Delta S$".into()), para("**Water ($W$):** x")], W, DPI);
+    check!(lines.iter().any(|l| l.contains("Find ΔS")));
+    check!(lines.iter().any(|l| l.contains("Water (W): x")));
+    check!(lines.iter().all(|l| !l.contains('$')));
+}
+
+/// In a right-to-left paragraph a formula keeps its left-to-right order.
+fn rtl_paragraph_math_ltr() {
+    let md = format!("{SENTENCE} $a = b$ {SENTENCE}");
+    let lines = layout_text(&[para(&md)], W, DPI);
+    check!(lines.iter().any(|l| l.contains("a = b")));
+    let _ = typeset_pages(&[para(&md)], W, H, DPI);
+}
+
 /// Arabic script is kept (ai_script.rs draws it); stray combining marks never reach the page (R21): live strings from
 /// the first Pashto tutor run, now with the script left in.
 fn strip_undrawable_cases() {
@@ -829,6 +909,13 @@ fn test_ask_answers() {
     run!(md_blocks);
     run!(display_math_blocks);
     run!(inline_math_survives_parse);
+    run!(inline_math_is_one_unit);
+    run!(thermo_answer_fits);
+    run!(tall_inline_grows_line);
+    run!(long_inline_breaks_at_rel);
+    run!(display_too_wide_splits_then_shrinks);
+    run!(math_in_bold_and_heading);
+    run!(rtl_paragraph_math_ltr);
     run!(strip_undrawable_cases);
     run!(key_letters_have_glyphs);
     run!(typeset_one_page);

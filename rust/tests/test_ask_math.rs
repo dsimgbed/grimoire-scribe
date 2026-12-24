@@ -216,6 +216,11 @@ fn dump_samples() {
         r"\eta = 1 - \frac{T_C}{T_H}, \quad \sqrt{x^2+y^2}, \sum_{i=1}^{n} x_i",
         r"\begin{aligned} Q &= \Delta U + W \\ &= m c_v \Delta T + p \Delta V \end{aligned}",
     ];
+    // a whole answer page, as the Ask job typesets one
+    let md = "## 5. What is thermal capacity? What is 'water equivalent'?\n\n- **Thermal capacity (Heat capacity):** The amount of heat needed to raise the temperature of the entire object by 1\u{b0}C (or 1 K), calculated as $C = m \\cdot c$ (mass \u{d7} specific heat).\n- **Water equivalent ($W$):** The mass of water that absorbs or releases the exact same amount of heat: $W = \\frac{m \\cdot c}{c_{\\text{water}}}$.\n- **What the MCQ means:** In the **CGS system**, $c_{\\text{water}} = 1\\text{ cal}/(\\text{g}\\cdot^\\circ\\text{C})$, making $W = m \\cdot c$ numerically identical (in SI units $c_{\\text{water}} \\approx 4186\\text{ J}/(\\text{kg}\\cdot\\text{K})$).\n\nThe second law for a cycle:\n\n$$\\Delta S = \\int_{1}^{2} \\frac{\\delta Q}{T} \\geq 0, \\qquad \\eta = 1 - \\frac{T_C}{T_H}$$\n\n$$\\begin{aligned} Q &= \\Delta U + W \\\\ &= m c_v \\Delta T + p \\Delta V \\end{aligned}$$\n\nAnd $\\left(\\frac{\\partial U}{\\partial T}\\right)_V = C_v$ inline, with $\\sqrt{x^2+y^2}$.";
+    let blocks = grimoire::ai_answers::parse_light_markdown(md);
+    let pages = grimoire::ai_answers::typeset_pages(&blocks, 1860, 2480, 300.0);
+    std::fs::write(format!("{dir}/answer-page.png"), grimoire::ai_answers::encode_png_gray(&pages[0], 1860, 2480)).unwrap();
     for (k, s) in samples.iter().enumerate() {
         for display in [false, true] {
             let b = math_layout(s, PX, display);
