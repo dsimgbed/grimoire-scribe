@@ -5180,11 +5180,33 @@ with nothing assigned the feature is inert. When one fires, the page's own handl
 the action runs as a two-finger gesture's does (`editor_shortcut_at`, `ActionSrc::Touch`), with a 1.2 s toast naming it
 when it changed something and raised no toast of its own.
 
-**Hooks in upstream files** (each one line marked `fork: Edge gestures`): the page's finger down, its moves and lift, and
-the editor tick (`editor.rs`); the status strip's contact (`app.rs` calls `edge_top_event` before quick settings); the
-load (`app.rs`); and, for the screen below, `app.rs`'s key, event, dirty rect, sleep, cover, uncover, probe and free
-sites (those of `linkui.rs`), the two shortcut dispatchers (`editor_shortcut_in`, `library_shortcut`) and one row on the
-Gestures sheet. Probes: `edge.*` (`edge_probe`) and `edgesheet.*` (`es_probe`, with the `tap library edgesheet.NAME` targets of `es_point`); scenarios `zz_edge_*`.
+**Hooks in upstream files.** Every Rust line below carries `// fork: Edge gestures` (`# fork: Edge gestures` in a `.qs`),
+so they can be found with `grep -rn "fork: Edge gestures" rust tests`. After an upstream merge each must still be
+there, and its neighbours may have moved. Whole new files (`edgegest.rs`, `edgegest_sheet.rs`, `editor/edge.rs`,
+`rust/tests/test_edgegest.rs`, `tests/scenarios/zz_edge_*.qs`, `tests/fixtures/edge-gestures*`) need nothing.
+- `lib.rs`: `pub mod edgegest;`, `pub mod edgegest_sheet;` and the `pub use crate::edgegest::*;` in the prelude.
+- `editor.rs`: `pub(crate) mod edge;` (near the top); the Edge-gestures case of `editor_shortcut_in`
+  (`SHORTCUT_EDGE_GESTURES` opens the screen); the finger's down on the page (`edge_page_down`, in the not-quiet branch
+  of the pointer-down); `owner_pointer`'s first line (`edge_page_pointer`: the page's moves and lift); `editor_tick`'s
+  line after the Library/Settings early return (`edge_page_tick`).
+- `app.rs`: the two fields on `App` (`edge`, `edge_sheet`); the load in app start; `es_free` in the free path;
+  `es_key` before the key shortcuts; `edge_top_event` before quick settings and `es_event` after Link to Napture's sheets,
+  both in `app_event_screens`; `app_overlay_rect` (one added `let toast = ...es_rect` line above the unchanged `rect_union` line);
+  `es_sleep` in `app_sleep`; the cover and uncover in `app_flush` (the comment line, `edge_covered`, the `Ui` mode line,
+  and `es_uncover`; the union with `self_dirty` also lets `quick_cover` repaint over a hiding toast, which is
+  intended); the `edge.` and `edgesheet.` probe prefixes.
+- `quick.rs`: the `quick_tracking` accessor (one line; the edge code asks whether quick settings has a contact).
+- `library.rs`: `H_EDGE_GESTURES` (421); `app_edge_load` where Settings reloads the gesture files; the one row pushed on
+  the Gestures sheet; its tap handler arm; the `gestures.edge` probe name arm; `library_shortcut`'s Edge-gestures case;
+  the `edgesheet.` prefix in the tap-target resolver; and the test counts of the System group (7 rows, 5 on Buttons,
+  and the (7, 5) and (4, 3) pairs).
+- `actions.rs`: `SHORTCUT_EDGE_GESTURES` (204) and its comment; `K_SYSTEM`'s length and row; `K_ACTIONS` (length and the
+  `edge-gestures` name); `ACTIONS` (length and the entry); the `PL_ALL` places row; the places assertion in its test.
+- `tests/scenarios/z_services_4_actions.qs`: the Gestures and Buttons System list's end moved down one row (two
+  commented blocks).
+- `docs/FORMAT.md` (no marker, markdown): the `edge-gestures.ini` line of the root's file list.
+Probes: `edge.*` (`edge_probe`) and `edgesheet.*` (`es_probe`, with the `tap library edgesheet.NAME` targets of
+`es_point`); scenarios `zz_edge_*`.
 
 **The screen** (`edgegest_sheet.rs`, action `edge-gestures`, id 204, System group, offered everywhere; also a row on the
 Gestures sheet) is an app-level overlay in the pattern of `linkui.rs`, so it opens over the Library, Settings and a page
