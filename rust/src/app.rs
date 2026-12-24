@@ -1788,7 +1788,8 @@ fn notice_live(a: &App) {
 pub fn app_overlay_rect(a: &App) -> Rect {
     let toast = if a.toast_visible { a.toast_rect } else { RECT_EMPTY };
     let quick = if a.quick.open { a.quick.rect } else { RECT_EMPTY };
-    rect_union(rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a)), crate::edgegest_sheet::es_rect(a)) // fork: Edge gestures
+    let toast = rect_union(toast, crate::edgegest_sheet::es_rect(a)); // fork: Edge gestures (the settings card is an overlay too)
+    rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a))
 }
 
 /// Same, with the refresh to use (waking uses a no-flash refresh: faster to get back to work).
@@ -3400,7 +3401,7 @@ fn app_flush_in(a: &mut App) {
     toast_follow(a); // (a screen that moves its floor redraws, so there is something to flush)
     let mut m = a.dirty_mode;
     // (the Corner & edge gestures card goes under the quick panel and the link's sheets, as their contacts come first) // fork: Edge gestures
-    let edge_covered = { let mut d = rect_union(a.dirty, with(|s| s.self_dirty)); let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures (a toast going away repaints only self_dirty: the card is redrawn over it)
+    let edge_covered = { let mut d = rect_union(a.dirty, with(|s| s.self_dirty)); let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures (a toast going away repaints only self_dirty: the card is redrawn over it. The union with self_dirty also lets quick_cover, below, repaint the panel over a hiding toast: intended, keep it when merging upstream)
     if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The quick panel is overlaid for this present, like the toast: its pixels are put back after.
     let quick_covered = {

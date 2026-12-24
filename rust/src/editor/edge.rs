@@ -28,6 +28,8 @@ pub(crate) fn edge_top_free(a: &App, ev: &InEvent) -> bool {
     !(s.pen_near || pen_recent || ev.value & TOUCH_F_BROAD != 0) && edge_nothing_over(a)
 }
 
+/// Keep in step with `fs_can_arm` (finger shapes): the flag list below is copied from its "nothing over the page"
+/// part, so a new sheet, menu or keyboard added there must be added here too.
 fn edge_nothing_over(a: &App) -> bool {
     let Some(s) = a.ed.as_deref() else { return false };
     if !s.open || a.scr != ScreenId::Editor {

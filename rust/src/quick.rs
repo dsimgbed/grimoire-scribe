@@ -51,7 +51,6 @@ struct QuickLayout {
 }
 
 pub fn quick_tracking(a: &App) -> bool { a.quick.tracking } // fork: Edge gestures
-
 /// The top strip a pull starts in: the bar where it is drawn, and the same system strip when the
 /// bar is hidden (quick settings must stay reachable then).
 fn top_strip() -> i32 {
