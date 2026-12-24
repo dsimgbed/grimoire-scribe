@@ -198,6 +198,8 @@ pub(in crate::editor) fn drawer_draw(a: &mut App, r: Rect) {
     if g != ed_ref(a).snip.drawer.geom {
         let old = ed_ref(a).snip.drawer.rect;
         drawer_layout(&mut ed(a).snip.drawer, &g);
+        // (a snip shown large is fitted again on the next tick, to the new body)
+        ed(a).snip.drawer.view_pic = None;
         let now = ed_ref(a).snip.drawer.rect;
         if old != now {
             for x in [old, now] {
@@ -274,9 +276,13 @@ pub(in crate::editor) fn drawer_pointer(a: &mut App, ph: i32, ev: &InEvent) {
 }
 
 /// What a tap on the drawer's `id` (`arg`: a tile's index) does.
-fn drawer_act(a: &mut App, id: i32, _arg: i32) {
+fn drawer_act(a: &mut App, id: i32, arg: i32) {
     match id {
         DH_CLOSE => drawer_hide(a),
+        DH_TILE => drawer_view_open(a, arg.max(0) as usize),
+        DH_BACK => drawer_view_close(a),
+        DH_PIN => drawer_view_pin(a),
+        DH_SOURCE => drawer_view_source(a),
         DH_EDGE => drawer_next_edge(a),
         DH_PREV | DH_NEXT => {
             let d = &mut ed(a).snip.drawer;
@@ -290,6 +296,91 @@ fn drawer_act(a: &mut App, id: i32, _arg: i32) {
             compose(a, r);
             app_invalidate(a, r, RefreshMode::Ui);
         }
+    }
+}
+
+/// Fits the snip shown large into the drawer's body (reads its file). A snip that does not read goes back to the
+/// list (with a toast when `toast`, the owner's tap). Returns whether it is shown.
+fn drawer_view_fit(a: &mut App, toast: bool) -> bool {
+    let (file, b) = {
+        let d = &ed_ref(a).snip.drawer;
+        (d.saved.view.clone(), d.body)
+    };
+    if file.is_empty() {
+        return false;
+    }
+    let (pic, meta) = drawer_fit(&file, b.w, b.h);
+    let d = &mut ed(a).snip.drawer;
+    if let TilePic::Ready(c) = pic {
+        d.view_pic = Some(c);
+        d.view_meta = meta;
+        return true;
+    }
+    d.saved.view.clear();
+    d.view_pic = None;
+    d.view_meta = None;
+    if toast {
+        app_toast(a, &snip_err_text(SnipErr::NotRead), 3000);
+    }
+    false
+}
+
+/// Shows snip `k` large, filling the drawer.
+fn drawer_view_open(a: &mut App, k: usize) {
+    let Some(file) = ed_ref(a).snip.drawer.list.get(k).map(|e| e.file.clone()) else { return };
+    ed(a).snip.drawer.saved.view = file;
+    // (laid out as the large view first: its body is what the snip is fitted to)
+    let g = drawer_geom(a);
+    drawer_layout(&mut ed(a).snip.drawer, &g);
+    drawer_view_fit(a, true);
+    drawer_save(a);
+    drawer_redraw(a, RECT_EMPTY);
+}
+
+/// Back to the list, on the drawer page that holds the snip that was shown large.
+fn drawer_view_close(a: &mut App) {
+    let k = {
+        let d = &ed_ref(a).snip.drawer;
+        d.list.iter().position(|e| e.file == d.saved.view)
+    };
+    {
+        let d = &mut ed(a).snip.drawer;
+        d.saved.view.clear();
+        d.view_pic = None;
+        d.view_meta = None;
+    }
+    let g = drawer_geom(a);
+    drawer_layout(&mut ed(a).snip.drawer, &g);
+    if let Some(p) = k.and_then(|k| ed_ref(a).snip.drawer.page_of(k)) {
+        ed(a).snip.drawer.saved.page = p;
+    }
+    drawer_save(a);
+    drawer_redraw(a, RECT_EMPTY);
+}
+
+/// Pins the snip shown large as the pinned card; the drawer stays, laid out clear of the card.
+fn drawer_view_pin(a: &mut App) {
+    let (file, old) = {
+        let d = &ed_ref(a).snip.drawer;
+        (d.saved.view.clone(), d.rect)
+    };
+    card_pin(a, &file);
+    let g = drawer_geom(a);
+    drawer_layout(&mut ed(a).snip.drawer, &g);
+    drawer_view_fit(a, false);
+    drawer_redraw(a, old);
+}
+
+/// Opens the page the snip shown large came from.
+fn drawer_view_source(a: &mut App) {
+    let r = ed_ref(a).snip.drawer.rect;
+    compose(a, r);
+    app_invalidate(a, r, RefreshMode::Ui);
+    match ed_ref(a).snip.drawer.view_meta.clone() {
+        Some(m) => {
+            snip_go_source(a, &m);
+        }
+        None => snip_source_gone(a),
     }
 }
 
@@ -313,12 +404,17 @@ fn drawer_next_edge(a: &mut App) {
     drawer_redraw(a, old);
 }
 
-/// Back with nothing above the page: hides the drawer. False while it is hidden.
+/// Back with nothing above the page: from a snip shown large back to the list, else hides the drawer. False while
+/// it is hidden.
 pub(in crate::editor) fn drawer_back(a: &mut App) -> bool {
     if a.ed.is_none() || !ed_ref(a).snip.drawer.shown() {
         return false;
     }
-    drawer_hide(a);
+    if ed_ref(a).snip.drawer.viewing() {
+        drawer_view_close(a);
+    } else {
+        drawer_hide(a);
+    }
     true
 }
 
@@ -339,6 +435,13 @@ pub(in crate::editor) fn drawer_tick(a: &mut App, now: u32) {
         }
     }
     if ed_ref(a).owner != Owner::None {
+        return;
+    }
+    // A snip shown large whose picture is not made yet (a restart, a turn): made now; gone, the list again.
+    if ed_ref(a).snip.drawer.viewing() && ed_ref(a).snip.drawer.view_pic.is_none() {
+        drawer_view_fit(a, false);
+        drawer_save(a);
+        drawer_redraw(a, RECT_EMPTY);
         return;
     }
     let next = {
@@ -801,6 +904,123 @@ mod tests {
             drawer_hide(&mut a);
             open_at(&mut a, DrawerEdge::Side);
             assert_eq!(dr(&a).rect.y, band.y + band.h);
+        });
+    }
+
+    fn tap_point(a: &mut App, name: &str) {
+        let p = point(a, name);
+        tap(a, p);
+    }
+
+    #[test]
+    fn a_tap_opens_the_snip_large() {
+        with_temp_root("drawer-view", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 2);
+            let file = dr(&a).list[0].file.clone();
+            clear_dirty(&mut a);
+            tap_point(&mut a, "drawer.tile.0");
+            assert_eq!(probe(&mut a, "drawer_view"), file);
+            let pic = dr(&a).view_pic.as_ref().expect("the snip, large");
+            assert!(pic.w <= dr(&a).body.w && pic.h <= dr(&a).body.h);
+            assert!(ui_refresh_covers(&a, dr(&a).rect));
+            assert!(snip_point(ed_ref(&a), "drawer.back").is_some());
+            assert!(snip_point(ed_ref(&a), "drawer.tile.0").is_none());
+        });
+    }
+
+    #[test]
+    fn back_arrow_returns_to_its_page() {
+        with_temp_root("drawer-view-back", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 12);
+            tap_point(&mut a, "drawer.next");
+            let k = dr(&a).pages[1][0].0;
+            let page = probe(&mut a, "drawer_page");
+            tap_point(&mut a, &format!("drawer.tile.{k}"));
+            assert!(!probe(&mut a, "drawer_view").is_empty());
+            tap_point(&mut a, "drawer.back");
+            assert_eq!(probe(&mut a, "drawer_view"), "");
+            assert_eq!(probe(&mut a, "drawer_page"), page);
+        });
+    }
+
+    #[test]
+    fn pin_from_the_drawer_pins_the_card() {
+        with_temp_root("drawer-view-pin", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 1);
+            let file = dr(&a).list[0].file.clone();
+            tap_point(&mut a, "drawer.tile.0");
+            tap_point(&mut a, "drawer.pin");
+            assert_eq!(probe(&mut a, "pinned"), file);
+            assert!(dr(&a).shown());
+            let band = ed_ref(&a).snip.card.band;
+            assert!(!rect_overlaps(band, dr(&a).rect), "the drawer sits clear of the card");
+        });
+    }
+
+    #[test]
+    fn source_from_the_drawer_opens_the_page() {
+        with_temp_root("drawer-view-source", |_| {
+            let (mut a, nb_a, _nb_b) = source_app();
+            let mut c = Canvas::default();
+            assert_eq!(canvas_init(&mut c, 200, 120), 0);
+            canvas_fill(&mut c, Rect { x: 0, y: 0, w: 200, h: 120 }, 90);
+            snip_write(&c, &source_meta(&nb_a, nb_a.page_ids[0], Rect { x: 50, y: 900, w: 200, h: 120 })).expect("write");
+            ed(&mut a).snip.drawer.loaded = true;
+            drawer_show(&mut a);
+            tap_point(&mut a, "drawer.tile.0");
+            tap_point(&mut a, "drawer.source");
+            assert_eq!(ed_ref(&a).nb.id.as_str(), nb_a.id.as_str());
+            assert!(dr(&a).shown());
+        });
+    }
+
+    #[test]
+    fn back_from_the_view_goes_to_the_list_not_hidden() {
+        with_temp_root("drawer-view-esc", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 1);
+            tap_point(&mut a, "drawer.tile.0");
+            assert!(drawer_back(&mut a));
+            assert!(dr(&a).shown());
+            assert_eq!(probe(&mut a, "drawer_view"), "");
+        });
+    }
+
+    #[test]
+    fn a_viewed_snip_deleted_falls_back_to_the_list() {
+        with_temp_root("drawer-view-gone", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 2);
+            let file = dr(&a).list[0].file.clone();
+            tap_point(&mut a, "drawer.tile.0");
+            snip_trash(&file).expect("trash");
+            let t = dr(&a).checked_at.wrapping_add(CARD_CHECK_MS + 1);
+            drawer_tick(&mut a, t);
+            assert_eq!(probe(&mut a, "drawer_view"), "");
+            assert_eq!(dr(&a).list.len(), 1);
+            assert!(dr(&a).shown());
+        });
+    }
+
+    #[test]
+    fn the_view_survives_hide_and_show() {
+        with_temp_root("drawer-view-keep", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 1);
+            let file = dr(&a).list[0].file.clone();
+            tap_point(&mut a, "drawer.tile.0");
+            drawer_hide(&mut a);
+            drawer_show(&mut a);
+            assert_eq!(probe(&mut a, "drawer_view"), file);
+            // a new editor state finds the view again and makes its picture on a tick
+            ed(&mut a).snip.drawer = SnipDrawer::default();
+            card_relayout(&mut a);
+            assert_eq!(probe(&mut a, "drawer_view"), file);
+            drawer_tick(&mut a, 5);
+            assert!(dr(&a).view_pic.is_some());
         });
     }
 }
