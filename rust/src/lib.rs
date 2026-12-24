@@ -104,6 +104,7 @@ pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, 
 pub mod snip; // fork: Snip
 pub mod snipsheet; // fork: Snip
 pub mod snipcard; // fork: Snip
+pub mod snipdrawer; // fork: Snip
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;
