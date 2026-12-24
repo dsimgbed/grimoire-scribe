@@ -1368,12 +1368,36 @@ pub struct NotebookAnswers {
     /// every place that skips an answer page as the reader's own (Ask's context, new marks, chapter planning)
     /// skips these too. Their pictures are also in `pictures`. // fork: Digest
     pub digest_pages: HashMap<u32, String>,
+    /// The first page of the answer section at the end of the notebook, once one was stored (`section_start=` in
+    /// the file): where new answers stack up after, and the page before it is the last notes page. A stored page
+    /// that is gone or no answer page is ignored (`answers_boundary` works it out again). // fork: Ask
+    pub section_start: Option<u32>,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false, digest_pages: HashMap::new() }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false, digest_pages: HashMap::new(), section_start: None }
     }
+}
+
+/// The pages Ask and its neighbours made, which are no notes: the answer pages, the digest's pages and the Coach
+/// feedback pages (`feedback`, from the feedback store). fork: Ask
+pub fn generated_pages(a: &NotebookAnswers, feedback: &HashSet<u32>) -> HashSet<u32> {
+    a.answer_pages.keys().chain(a.digest_pages.keys()).chain(feedback.iter()).copied().collect()
+}
+
+/// Where the answer section starts in `page_ids`: the stored `section_start` while that page is there, is a
+/// generated page and has a page before it; else the first page of the run of generated pages the notebook ends
+/// with, when a page comes before that run; else None (no section: the last page is a notes page, or every page
+/// is generated). fork: Ask
+pub fn answers_boundary(a: &NotebookAnswers, page_ids: &[u32], generated: &HashSet<u32>) -> Option<u32> {
+    if let Some(id) = a.section_start {
+        if page_ids.iter().position(|&p| p == id).is_some_and(|i| i > 0) && generated.contains(&id) {
+            return Some(id);
+        }
+    }
+    let notes = page_ids.iter().rposition(|p| !generated.contains(p))?;
+    page_ids.get(notes + 1).copied()
 }
 
 /// Length and modified time (ns since the epoch, 0 when the system gives none) of a plain file, by a stat.
@@ -1608,6 +1632,7 @@ pub fn answers_load_file(path: &Path) -> NotebookAnswers {
         let (k, v) = (k.trim(), v.trim());
         match section {
             "" if k == "next_n" => next_n = v.parse().unwrap_or(1),
+            "" if k == "section_start" => a.section_start = v.parse().ok(), // fork: Ask
             "fingerprints" => {
                 if let (Ok(id), Ok(fp)) = (k.parse::<u32>(), u64::from_str_radix(v, 16)) {
                     a.fingerprints.insert(id, fp);
@@ -1677,7 +1702,11 @@ pub fn answers_save_file(path: &Path, a: &NotebookAnswers) -> i32 {
             return -1;
         }
     }
-    let mut out = format!("next_n={}\n\n[fingerprints]\n", a.next_n);
+    let mut out = format!("next_n={}\n", a.next_n);
+    if let Some(id) = a.section_start {
+        out.push_str(&format!("section_start={id}\n")); // fork: Ask
+    }
+    out.push_str("\n[fingerprints]\n");
     let mut fps: Vec<(&u32, &u64)> = a.fingerprints.iter().collect();
     fps.sort();
     for (id, fp) in fps {
