@@ -30,7 +30,7 @@ use super::*;
 use crate::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
 use crate::anki_card::{card_render, paper_set, CardPicture};
 use crate::anki_decks::{anki_cache_get, anki_cache_set};
-use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TraySheet, TsResult};
+use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TrayScope, TraySheet, TsResult};
 use crate::anki_sync::*;
 use crate::picwork::PicPool;
 use crate::sandbox::mono_ms;
@@ -542,7 +542,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
     {
         // (the cards the tray holds from earlier sessions; the writer's finished jobs are counted from here)
         let st = &mut ed(a).anki;
-        st.tray_n = tray_count();
+        st.tray_n = tray_count(&TrayScope::everything());
         st.tray_jobs = tray_jobs_done();
     }
     let all = Rect { x: 0, y: 0, w: a.w, h: a.h };
@@ -1094,7 +1094,7 @@ fn tray_open(a: &mut App) {
         return;
     }
     let (area, dpi) = (tray_area(a), a.dpi);
-    ed(a).anki.tray.open(area, dpi);
+    ed(a).anki.tray.open(area, dpi, TrayScope::everything());
     tray_redraw(a);
 }
 
@@ -1109,7 +1109,7 @@ fn tray_close(a: &mut App) {
 
 /// The tray's count read again (the sheet cleared it, or the writer finished a card): true when it changed.
 fn tray_recount(a: &mut App) -> bool {
-    let n = tray_count();
+    let n = tray_count(&TrayScope::everything());
     let st = &mut ed(a).anki;
     let changed = st.tray_n != n;
     st.tray_n = n;

@@ -100,6 +100,42 @@ fn draw_front_rtl(c: &mut Canvas, text: &str, px: f32, r: Rect) {
 
 // ---- files ----
 
+/// Which deck's items a tray operation acts on: either every item (`all`), or `deck` and its `deck::*` subdecks
+/// (plus orphaned items whose deck is not in `known`, when `known` is non-empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayScope {
+    pub deck: String,
+    pub all: bool,
+    pub known: Vec<String>,
+}
+
+impl TrayScope {
+    pub fn everything() -> Self {
+        Self { deck: String::new(), all: true, known: Vec::new() }
+    }
+
+    pub fn deck(name: &str) -> Self {
+        Self { deck: name.to_string(), all: false, known: Vec::new() }
+    }
+
+    pub fn holds(&self, item_deck: &str) -> bool {
+        if self.all {
+            return true;
+        }
+        if item_deck == self.deck
+            || (!self.deck.is_empty() && item_deck.strip_prefix(self.deck.as_str()).is_some_and(|r| r.starts_with("::")))
+        {
+            return true;
+        }
+        !self.known.is_empty() && !self.known.iter().any(|k| k == item_deck)
+    }
+}
+
+/// Formats a deck's full name (`A::B`) for display (`A · B`).
+pub fn deck_display(name: &str) -> String {
+    name.replace("::", " · ")
+}
+
 /// `<store_root>/anki/tray/`.
 pub fn tray_dir() -> PathBuf {
     Path::new(&store_root()).join("anki").join("tray")
@@ -245,28 +281,67 @@ fn ini_paths(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Every item that reads, the oldest answer first. A damaged one is skipped, not an error.
-pub fn tray_list() -> Vec<TrayItem> {
-    tray_list_in(&tray_dir())
+/// Reads just the `deck=` field of an `.ini` file without reading or decoding its strokes.
+fn item_deck(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > INI_MAX {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(16384));
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if let Some(hex) = line.strip_prefix("deck=") {
+            return crate::ai_answers::hex_decode(hex.trim());
+        }
+    }
+    None
 }
 
-pub fn tray_list_in(dir: &Path) -> Vec<TrayItem> {
-    ini_paths(dir).iter().filter_map(|p| item_read(p)).collect()
+/// Every item in `scope` that reads, the oldest answer first. A damaged one is skipped, not an error.
+pub fn tray_list(scope: &TrayScope) -> Vec<TrayItem> {
+    tray_list_in(&tray_dir(), scope)
 }
 
-/// How many cards the tray holds (the files with a picture, without reading them).
-pub fn tray_count() -> usize {
-    ini_paths(&tray_dir()).len()
+pub fn tray_list_in(dir: &Path, scope: &TrayScope) -> Vec<TrayItem> {
+    ini_paths(dir).iter().filter_map(|p| item_read(p)).filter(|it| scope.holds(&it.deck)).collect()
 }
 
-/// Takes every item out (and any stray file of the tray's): how many cards it held.
-pub fn tray_clear() -> usize {
+/// How many cards in `scope` the tray holds (the files with a picture, without decoding their strokes).
+pub fn tray_count(scope: &TrayScope) -> usize {
+    let paths = ini_paths(&tray_dir());
+    if scope.all {
+        return paths.len();
+    }
+    paths.iter().filter(|p| item_deck(p).is_some_and(|d| scope.holds(&d))).count()
+}
+
+/// Takes every item in `scope` out (and any stray file of the tray's when clearing everything): how many cards it held.
+pub fn tray_clear(scope: &TrayScope) -> usize {
     let dir = tray_dir();
-    let n = ini_paths(&dir).len();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            if e.path().is_file() {
-                let _ = std::fs::remove_file(e.path());
+    let paths = ini_paths(&dir);
+    if scope.all {
+        let n = paths.len();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        return n;
+    }
+    let mut n = 0;
+    for ini in paths {
+        if item_deck(&ini).is_some_and(|d| scope.holds(&d)) {
+            let _ = std::fs::remove_file(ini.with_extension("png"));
+            if std::fs::remove_file(&ini).is_ok() {
+                n += 1;
             }
         }
     }
@@ -342,9 +417,14 @@ pub fn tray_forget_async(card: i64) -> bool {
 // ---- Save as notebook ----
 
 /// The name of the notebook Save as notebook makes (`date` is YYYY-MM-DD).
-pub fn tray_notebook_name(date: &str) -> String {
-    // TRANSLATORS: the name of the notebook the Anki Mistakes tray is saved as (a Library card, about 800 px at 40 px); %s is the date (YYYY-MM-DD).
-    tr("Anki mistakes %s").replacen("%s", date, 1)
+pub fn tray_notebook_name(deck: &str, date: &str) -> String {
+    if deck.is_empty() {
+        // TRANSLATORS: the name of the notebook the Anki Mistakes tray is saved as (a Library card, about 800 px at 40 px); %s is the date (YYYY-MM-DD).
+        tr("Anki mistakes %s").replacen("%s", date, 1)
+    } else {
+        // TRANSLATORS: the name of the notebook the Anki Mistakes tray is saved as (a Library card, about 800 px at 40 px); first %s is the deck name, second %s is the date (YYYY-MM-DD).
+        cformat!(tr("Anki mistakes %s %s"), deck_display(deck).as_str(), date)
+    }
 }
 
 /// A gray picture the size of the notebook's page: the card at the top, white below.
@@ -372,14 +452,14 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
 /// page's picture paper (the template role, the picture the page paper of a quiz page is), the strokes as real strokes
 /// on it. The tray is left as it is. Pictures are decoded by the picture worker; call from a thread of its own.
 /// Returns the notebook's id; an item whose picture will not decode is left out, and no item at all is an error.
-pub fn tray_save_notebook(date: &str) -> Result<String, String> {
-    tray_save_notebook_in(&tray_dir(), &tray_notebook_name(date))
+pub fn tray_save_notebook(date: &str, scope: &TrayScope) -> Result<String, String> {
+    tray_save_notebook_in(&tray_dir(), &tray_notebook_name(&scope.deck, date), scope)
 }
 
 /// [`tray_save_notebook`] of the tray in `dir`, named `name`. The store must be set up on the calling thread (`store_init`
 /// and `store_set_device`: its state is per thread).
-pub fn tray_save_notebook_in(dir: &Path, name: &str) -> Result<String, String> {
-    let items = tray_list_in(dir);
+pub fn tray_save_notebook_in(dir: &Path, name: &str, scope: &TrayScope) -> Result<String, String> {
+    let items = tray_list_in(dir, scope);
     if items.is_empty() {
         return Err("anki tray: the tray is empty".to_string());
     }
@@ -489,7 +569,7 @@ pub enum TsResult {
 
 /// The loader thread's work, and what it sends back.
 enum Req {
-    Load { thumb_max: i32, dir: PathBuf },
+    Load { thumb_max: i32, dir: PathBuf, scope: TrayScope },
     Full { ix: usize, bw: i32, bh: i32, dpi: f32 },
 }
 
@@ -550,10 +630,10 @@ fn loader(rx: Receiver<Req>, tx: Sender<Res>) {
     loop {
         let req = if todo.is_empty() { rx.recv().ok() } else { rx.try_recv().ok() };
         match req {
-            Some(Req::Load { thumb_max: m, dir: d }) => {
+            Some(Req::Load { thumb_max: m, dir: d, scope }) => {
                 thumb_max = m.clamp(16, 1200);
                 dir = d;
-                items = tray_list_in(&dir);
+                items = tray_list_in(&dir, &scope);
                 let rows = items.iter().map(|it| Row { deck: it.deck.clone(), front: it.front.clone(), time: it.time }).collect();
                 if tx.send(Res::Items(rows)).is_err() {
                     return;
@@ -605,6 +685,7 @@ pub struct TraySheet {
     res_rx: Option<Receiver<Res>>,
     save_rx: Option<Receiver<Result<String, String>>>,
     save_name: String,
+    scope: TrayScope,
     dpi: f32,
 }
 
@@ -613,9 +694,14 @@ fn row_time(t: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
-fn title() -> &'static str {
-    // TRANSLATORS: the title of the Anki Mistakes tray sheet (a heading, about 900 px at 54 px): the cards highlighted before they were answered.
-    tr("Mistakes tray")
+fn title(deck: &str) -> String {
+    if deck.is_empty() {
+        // TRANSLATORS: the title of the Anki Mistakes tray sheet (a heading, about 900 px at 54 px): the cards highlighted before they were answered.
+        tr("Mistakes tray").to_string()
+    } else {
+        // TRANSLATORS: the title of the Anki Mistakes tray sheet for one deck (a heading, about 900 px at 54 px); %s is the deck name.
+        cformat!(tr("Mistakes tray · %s"), deck_display(deck).as_str())
+    }
 }
 
 fn btn(id: i32) -> &'static str {
@@ -638,7 +724,7 @@ fn btn(id: i32) -> &'static str {
 
 impl TraySheet {
     /// Opens the sheet over `area` (the screen where it may be) and starts reading the tray.
-    pub fn open(&mut self, area: Rect, dpi: f32) {
+    pub fn open(&mut self, area: Rect, dpi: f32, scope: TrayScope) {
         self.close();
         let (rtx, rrx) = channel::<Req>();
         let (stx, srx) = channel::<Res>();
@@ -646,9 +732,10 @@ impl TraySheet {
         self.open = true;
         self.dpi = dpi;
         self.area = area;
+        self.scope = scope.clone();
         self.view = TrayView::List;
         if ok {
-            let _ = rtx.send(Req::Load { thumb_max: ui_px(THUMB_PX), dir: tray_dir() });
+            let _ = rtx.send(Req::Load { thumb_max: ui_px(THUMB_PX), dir: tray_dir(), scope });
             self.req_tx = Some(rtx);
             self.res_rx = Some(srx);
         }
@@ -761,7 +848,7 @@ impl TraySheet {
         match id {
             T_CLOSE => return TsResult::Close,
             T_CLEAR if self.view == TrayView::List => {
-                let n = tray_count();
+                let n = tray_count(&self.scope);
                 if n == 0 {
                     return TsResult::None;
                 }
@@ -770,7 +857,7 @@ impl TraySheet {
             }
             T_CANCEL | T_BACK => self.view = TrayView::List,
             T_CONFIRM if self.view == TrayView::Confirm => {
-                tray_clear();
+                tray_clear(&self.scope);
                 self.rows.clear();
                 self.thumbs.clear();
                 self.full = None;
@@ -814,17 +901,17 @@ impl TraySheet {
             app_toast(a, tr("The tray is empty"), 3000);
             return;
         }
-        let name = tray_notebook_name(&crate::vocab_quiz::quiz_date(now_secs()));
+        let name = tray_notebook_name(&self.scope.deck, &crate::vocab_quiz::quiz_date(now_secs()));
         let (tx, rx) = channel::<Result<String, String>>();
         // (the store's state is per thread: the thread is handed the root and the device it makes pages for)
         let (root, dpi) = (store_root(), store_dpi());
         let (mut w, mut h) = (0, 0);
         store_page_size(&mut w, &mut h);
-        let (dir, n) = (tray_dir(), name.clone());
+        let (dir, n, scope) = (tray_dir(), name.clone(), self.scope.clone());
         let ok = std::thread::Builder::new().name("anki-tray-save".into()).spawn(move || {
             store_init(&root);
             store_set_device(dpi, w, h);
-            let _ = tx.send(tray_save_notebook_in(&dir, &n));
+            let _ = tx.send(tray_save_notebook_in(&dir, &n, &scope));
         });
         if ok.is_ok() {
             self.save_rx = Some(rx);
@@ -913,7 +1000,8 @@ impl TraySheet {
         }
         let clip = c.clip;
         canvas_set_clip(c, r);
-        let inner = ui_sheet(c, self.rect, title());
+        let heading = title(&self.scope.deck);
+        let inner = ui_sheet(c, self.rect, &heading);
         let small = ui_small_size();
         match self.view {
             TrayView::List => {
@@ -990,7 +1078,7 @@ impl TraySheet {
         let tx = tb.x + tb.w + pad * 2;
         let text = Rect { x: tx, y: rr.y + pad, w: (rr.x + rr.w - pad - tx).max(0), h: rr.h - 2 * pad };
         let line = small * 1.5;
-        let deck = row.deck.replace("::", " · ");
+        let deck = deck_display(&row.deck);
         let (top, mid, low) = (
             Rect { h: line as i32, ..text },
             Rect { y: text.y + line as i32 + pad / 2, h: text.h - 2 * line as i32 - pad, ..text },
