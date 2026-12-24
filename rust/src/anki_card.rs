@@ -200,15 +200,20 @@ pub fn card_layout(html: &str, media_dir: &Path, w: i32, h: i32, pool: &mut PicP
     CardLayout { laid, images: book.images }
 }
 
-/// Page `page` (from 0; the last one when it is past the end) of the HTML laid out at `w` x `h`, as gray pixels.
-/// The picture is the size the layout used (at least 200 x 200). Blocks: reads files and runs the picture
-/// worker, so it belongs on a background thread.
-pub fn card_render(html: &str, media_dir: &Path, w: i32, h: i32, page: usize, pool: &mut PicPool) -> CardPicture {
-    let l = card_layout(html, media_dir, w, h, pool);
+/// Page `page` (from 0; the last one when it is past the end) of an already laid-out card, as gray pixels.
+/// The picture is the size the layout used (at least 200 x 200).
+pub fn card_page(l: &CardLayout, page: usize) -> CardPicture {
     let pages = l.laid.pages.len().max(1);
     let n = page.min(pages - 1) + 1;
     let gray = render_page_with(&l.laid, n, &l.images, false).unwrap_or_else(|| vec![255; (l.laid.w.max(0) as usize).saturating_mul(l.laid.h.max(0) as usize).min(64 << 20)]);
     CardPicture { w: l.laid.w, h: l.laid.h, gray, pages }
+}
+
+/// Page `page` (from 0; the last one when it is past the end) of the HTML laid out at `w` x `h`, as gray pixels.
+/// The picture is the size the layout used (at least 200 x 200). Blocks: reads files and runs the picture
+/// worker, so it belongs on a background thread.
+pub fn card_render(html: &str, media_dir: &Path, w: i32, h: i32, page: usize, pool: &mut PicPool) -> CardPicture {
+    card_page(&card_layout(html, media_dir, w, h, pool), page)
 }
 
 // ---- the paper ----

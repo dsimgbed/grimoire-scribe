@@ -126,6 +126,7 @@ pub mod anki_decks; // Anki review: the Library modal (sign-in, deck list, full-
 pub mod anki_card; // Anki review: a card's HTML drawn as gray pixels, the paper-paint registry // fork: Anki
 pub mod anki_audio; // Anki review: what a session does with card sounds (the player is audio.rs) // fork: Anki
 pub mod anki_tray; // Anki review: the Mistakes tray (snapshots of highlighted cards, its sheet, Save as notebook) // fork: Anki
+pub mod anki_info; // Anki review: a note's info fields assembled into one HTML document for the Info sheet // fork: Anki
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
