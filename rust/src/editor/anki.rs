@@ -29,7 +29,7 @@
 use super::*;
 use crate::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
 use crate::anki_card::{card_render, paper_set, CardPicture};
-use crate::anki_decks::{anki_cache_get, anki_cache_set};
+use crate::anki_decks::{anki_cache_get, anki_cache_set, anki_known_decks};
 use crate::anki_info::{InfoSheet, IsResult};
 use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TrayScope, TraySheet, TsResult};
 use crate::anki_sync::*;
@@ -175,8 +175,10 @@ pub(crate) struct AnkiReview {
     press: Press,
     /// A contact that began on a control or the band is down.
     active: bool,
-    /// The Mistakes tray: its sheet, the cards it holds (read when the review starts and when its writer finishes a
-    /// job), the writer jobs counted so far, and the card whose snapshot the last answer made (an undo takes it back).
+    /// The Mistakes tray: its scope (this deck and its subdecks, or all cards for a filtered deck), its sheet, the
+    /// cards it holds (read when the review starts and when its writer finishes a job), the writer jobs counted so
+    /// far, and the card whose snapshot the last answer made (an undo takes it back).
+    scope: TrayScope,
     tray: TraySheet,
     info: InfoSheet,
     tray_n: usize,
@@ -560,6 +562,12 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
         GEN.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let known = anki_known_decks();
+    let scope = TrayScope {
+        deck: deck_name.to_string(),
+        all: known.as_ref().is_some_and(|rows| rows.iter().any(|r| r.id == deck_id && r.filtered)),
+        known: known.map(|rows| rows.into_iter().map(|r| r.name).collect()).unwrap_or_default(),
+    };
     {
         let s = ed(a);
         s.anki = AnkiReview {
@@ -571,6 +579,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
             keep,
             gen,
             busy: Some(Busy::Next),
+            scope,
             audio: ReviewAudio::new(), // fork: audio
             cmd_tx: Some(cmd_tx),
             evt_rx: Some(evt_rx),
@@ -589,7 +598,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
     {
         // (the cards the tray holds from earlier sessions; the writer's finished jobs are counted from here)
         let st = &mut ed(a).anki;
-        st.tray_n = tray_count(&TrayScope::everything());
+        st.tray_n = tray_count(&st.scope);
         st.tray_jobs = tray_jobs_done();
     }
     let all = Rect { x: 0, y: 0, w: a.w, h: a.h };
@@ -765,7 +774,7 @@ fn before_answer_clear(a: &mut App, card: &CardView, _rating: u8) {
     let shown = st.shown.or(st.want);
     let Some(pic) = shown.and_then(|(sd, pg)| st.cache.iter().find(|(c_sd, c_pg, _)| *c_sd == sd && *c_pg == pg)).map(|(_, _, p)| p) else { return };
     let front = plain_text(&card.q);
-    if tray_add_async(card.id, &st.deck_name, &front, &pic.gray, pic.w, pic.h, &strokes) {
+    if tray_add_async(card.id, card.deck.as_deref().unwrap_or(&st.deck_name), &front, &pic.gray, pic.w, pic.h, &strokes) {
         ed(a).anki.last_snap = Some(card.id);
     }
 }
@@ -1179,7 +1188,9 @@ fn tray_open(a: &mut App) {
         return;
     }
     let (area, dpi) = (tray_area(a), a.dpi);
-    ed(a).anki.tray.open(area, dpi, TrayScope::everything());
+    let st = &mut ed(a).anki;
+    let scope = st.scope.clone();
+    st.tray.open(area, dpi, scope);
     tray_redraw(a);
 }
 
@@ -1194,8 +1205,8 @@ fn tray_close(a: &mut App) {
 
 /// The tray's count read again (the sheet cleared it, or the writer finished a card): true when it changed.
 fn tray_recount(a: &mut App) -> bool {
-    let n = tray_count(&TrayScope::everything());
     let st = &mut ed(a).anki;
+    let n = tray_count(&st.scope);
     let changed = st.tray_n != n;
     st.tray_n = n;
     changed
