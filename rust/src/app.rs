@@ -3400,7 +3400,7 @@ fn app_flush_in(a: &mut App) {
     toast_follow(a); // (a screen that moves its floor redraws, so there is something to flush)
     let mut m = a.dirty_mode;
     // (the Corner & edge gestures card goes under the quick panel and the link's sheets, as their contacts come first) // fork: Edge gestures
-    let edge_covered = { let mut d = a.dirty; let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures
+    let edge_covered = { let mut d = rect_union(a.dirty, with(|s| s.self_dirty)); let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures (a toast going away repaints only self_dirty: the card is redrawn over it)
     if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The quick panel is overlaid for this present, like the toast: its pixels are put back after.
     let quick_covered = {

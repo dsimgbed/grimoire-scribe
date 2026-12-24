@@ -139,6 +139,10 @@ expect edgesheet.level is list
 expect edgesheet.row.3 has Last page
 storage ok
 wait 3300
+# the toast has gone: only its place was repainted, and the card is whole under it (Done and the last row, no page lines)
+expect toast is
+expect edgesheet.level is list
+shot zz_edge_4_after_toast
 # Reset asks first, and No leaves the map alone
 tap library edgesheet.reset
 wait 1100
