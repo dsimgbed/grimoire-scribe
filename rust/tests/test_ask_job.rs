@@ -1363,8 +1363,18 @@ fn other_queries_leave_the_boxes_alone() {
     check!(!prompts_load(&f.env.ai_dir, "spain").boxes[0].asked);
 }
 
+/// Every answer query asks for formulas in LaTeX; the vocab and quiz-grading runs, which answer in JSON for the
+/// cards, do not. fork: Ask
+fn system_has_math_rule() {
+    check!(answer_system("P", None, "explain-marks").ends_with(MATH_RULE));
+    check!(answer_system("P", None, "explain-marks") == format!("P\n\n{MATH_RULE}"));
+    check!(answer_system("P", Some("K"), grimoire::vocab_quiz::GRADE_QUIZ_ID) == "P\n\nK");
+    check!(answer_system("P", None, grimoire::vocab_ask::VOCAB_ID) == "P");
+}
+
 #[test]
 fn test_ask_job() {
+    run!(system_has_math_rule);
     run!(job_explain_done);
     run!(job_offline_keeps_request);
     run!(job_bad_json_inserts_nothing);

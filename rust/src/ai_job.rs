@@ -20,6 +20,24 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+/// What every answer query is told about formulas, so the answer pages can typeset them (ai_math.rs). fork: Ask
+pub const MATH_RULE: &str = "Write formulas in LaTeX: $…$ inline, $$…$$ on its own line; no other LaTeX.";
+
+/// The system instruction of a run: the query's prompt, the quiz's answer key when there is one, and `MATH_RULE`
+/// (not for the vocab and quiz-grading runs, whose JSON becomes cards, not pages). fork: Ask
+pub fn answer_system(prompt: &str, quiz_key: Option<&str>, preset_id: &str) -> String {
+    let mut out = prompt.to_string();
+    if let Some(k) = quiz_key {
+        out.push_str("\n\n");
+        out.push_str(k);
+    }
+    if preset_id != crate::vocab_ask::VOCAB_ID && preset_id != crate::vocab_quiz::GRADE_QUIZ_ID {
+        out.push_str("\n\n");
+        out.push_str(MATH_RULE);
+    }
+    out
+}
+
 pub struct AiEnv {
     pub ai_dir: PathBuf,
     pub curl: String,
@@ -914,10 +932,8 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     if quiz.is_some() && crate::vocab_deck::quiz_is_graded(&vdir, nb_id) {
         return Err(fail("quiz_graded", ""));
     }
-    let system = match &quiz {
-        Some(_) => format!("{}\n\n{}", preset.prompt, crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default()),
-        None => preset.prompt.clone(),
-    };
+    let quiz_key = quiz.as_ref().map(|_| crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default());
+    let system = answer_system(&preset.prompt, quiz_key.as_deref(), &preset.id); // fork: Ask — and formulas in LaTeX
     let mut greq = GeminiRequest {
         model: model.clone(),
         system,
