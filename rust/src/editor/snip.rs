@@ -819,6 +819,7 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
             }
             // TRANSLATORS: a toast (one line): a captured snip was saved to grimoire/snips.
             app_toast(a, tr("Snip saved"), 3000);
+            drawer::drawer_snips_changed(a);
             if pin_after {
                 card_pin(a, &file);
             }
@@ -1593,6 +1594,7 @@ pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) 
         if matches_pin {
             card_unpin(a);
         }
+        drawer::drawer_snips_changed(a);
     }
     match r {
         SnResult::Pin => {

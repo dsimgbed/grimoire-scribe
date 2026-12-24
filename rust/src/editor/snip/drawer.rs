@@ -12,13 +12,39 @@ use crate::snipdrawer::*;
 /// How long fresh tiles wait to be refreshed together (ms), as the Snips sheet's.
 const DRAWER_SHOW_MS: u32 = 300;
 
-/// The panel's extra button for the drawer, in buttons (`panel_height`'s `pins`): always 1.
-pub(in crate::editor) fn drawer_button_extra() -> i32 {
-    1
+thread_local! {
+    /// Whether the library has a snip (the panel's drawer button shows then): None until first looked at.
+    static SNIPS_ANY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Draws the Snips drawer button under the panel's other buttons (selected while the drawer is open).
+/// The panel's extra button for the drawer, in buttons (`panel_height`'s `pins`): 1 once there is a snip, so a
+/// panel without snips is the panel as it was.
+pub(in crate::editor) fn drawer_button_extra() -> i32 {
+    (SNIPS_ANY.with(|c| c.get()) == Some(true)) as i32
+}
+
+/// Looks at the snips library again: when having snips changed (the first saved, the last deleted), the panel is
+/// fitted again, with or without its drawer button, and placed and drawn again where it is once it has a place (a
+/// notebook's first open places it before this first look).
+pub(in crate::editor) fn drawer_snips_changed(a: &mut App) {
+    let any = !snips_list().is_empty();
+    // (not looked at yet and no snips are the same panel: only a button come or gone fits it again)
+    if SNIPS_ANY.with(|c| c.replace(Some(any))).unwrap_or(false) == any {
+        return;
+    }
+    if a.ed.is_some() && ed_ref(a).open && !rect_is_empty(ed_ref(a).panel) {
+        panel_changed(a);
+    } else {
+        fit_panel_to(&a.settings, a.h);
+    }
+}
+
+/// Draws the Snips drawer button under the panel's other buttons, once there is a snip (selected while the drawer
+/// is open).
 pub(in crate::editor) fn drawer_panel_button(c: &mut Canvas, s: &mut EditorState, x: i32, y: &mut i32, w: i32) {
+    if drawer_button_extra() == 0 {
+        return;
+    }
     let r = Rect { x, y: *y, w, h: btn_h() };
     if s.snip.drawer.saved.open {
         snip_icon_button(c, r);
@@ -90,12 +116,16 @@ fn drawer_relist(a: &mut App) -> bool {
         })
         .collect();
     d.held = held_file.and_then(|f| list.iter().position(|e| e.file == f));
+    let any = !list.is_empty();
     if !d.saved.view.is_empty() && !list.iter().any(|e| e.file == d.saved.view) {
         d.saved.view.clear();
         d.view_pic = None;
         d.view_meta = None;
     }
     d.list = list;
+    if SNIPS_ANY.with(|c| c.get()).unwrap_or(false) != any {
+        drawer_snips_changed(a);
+    }
     true
 }
 
@@ -106,6 +136,7 @@ pub(in crate::editor) fn drawer_relayout(a: &mut App) {
         return;
     }
     if !ed_ref(a).snip.drawer.loaded {
+        drawer_snips_changed(a);
         let saved = drawer_saved_load();
         let d = &mut ed(a).snip.drawer;
         d.loaded = true;
@@ -586,7 +617,8 @@ pub(in crate::editor) fn drawer_live_clip(a: &App, clip: Rect) -> Rect {
     }
 }
 
-/// Probes `editor.snip.drawer*` (None for other keys).
+/// Probes `editor.snip.drawer*` (None for other keys): drawer, drawer_edge, drawer_page, drawer_view, drawer_names
+/// (the snips' names in the owner's order, `|` between), drawer_held, drawer_ready, drawer_at.NAME.
 pub(in crate::editor) fn drawer_probe(a: &App, key: &str) -> Option<String> {
     let d = &ed_ref(a).snip.drawer;
     Some(match key {
@@ -597,12 +629,17 @@ pub(in crate::editor) fn drawer_probe(a: &App, key: &str) -> Option<String> {
         "drawer_edge" => d.saved.edge.name().to_string(),
         "drawer_page" => format!("{}/{}", d.saved.page + 1, d.pages.len().max(1)),
         "drawer_view" => d.saved.view.clone(),
+        "drawer_names" => d.list.iter().map(|e| snip_name_shown(&e.file)).collect::<Vec<_>>().join("|"),
         "drawer_held" => d.held.and_then(|k| d.list.get(k)).map_or(String::new(), |e| e.file.clone()),
         "drawer_ready" => {
             let waiting = d.pages.get(d.saved.page as usize).is_some_and(|p| p.iter().any(|t| matches!(d.pics.get(t.0), Some(TilePic::Waiting))));
             ((d.shown() && !waiting) as i32).to_string()
         }
-        _ => return None,
+        _ => {
+            // `drawer_at.NAME`: where `snip.drawer.NAME` is on screen ("x y"), for a script's held contact there.
+            let (x, y) = drawer_point(ed_ref(a), key.strip_prefix("drawer_at.")?)?;
+            format!("{} {}", x as i32, y as i32)
+        }
     })
 }
 
@@ -652,6 +689,7 @@ mod tests {
     }
 
     fn drawer_button(a: &mut App) -> Hit {
+        drawer_snips_changed(a);
         let full = Rect { x: 0, y: 0, w: a.w, h: a.h };
         compose(a, full);
         *ed_ref(a).hits.h.iter().find(|h| h.id == P_SNIP_DRAWER).expect("the panel's Snips drawer button")
@@ -1225,6 +1263,57 @@ mod tests {
             snips_open(&mut a);
             let tray: Vec<String> = ed_ref(&a).snip.sheet.list.iter().map(|e| e.file.clone()).collect();
             assert_eq!(tray, order);
+        });
+    }
+
+    #[test]
+    fn the_button_comes_with_the_first_snip() {
+        with_temp_root("drawer-first", |_| {
+            let mut a = card_test_app();
+            let full = Rect { x: 0, y: 0, w: a.w, h: a.h };
+            drawer_snips_changed(&mut a);
+            assert_eq!(drawer_button_extra(), 0);
+            compose(&mut a, full);
+            assert!(!ed_ref(&a).hits.h.iter().any(|h| h.id == P_SNIP_DRAWER), "no snips: the panel as it was");
+            let h0 = ed_ref(&a).panel.h;
+            write_test_snip(300, 200);
+            drawer_snips_changed(&mut a);
+            assert_eq!(drawer_button_extra(), 1);
+            compose(&mut a, full);
+            assert!(ed_ref(&a).hits.h.iter().any(|h| h.id == P_SNIP_DRAWER));
+            assert!(ed_ref(&a).panel.h > h0, "the panel grew by the button");
+        });
+    }
+
+    #[test]
+    fn the_drawer_button_fits_a_two_column_panel() {
+        with_temp_root("drawer-two-cols", |_| {
+            let mut a = card_test_app();
+            write_test_snip(300, 200);
+            drawer_snips_changed(&mut a);
+            a.settings.npins = 0;
+            (a.w, a.h) = (1872, 1404);
+            fit_panel_to(&a.settings, a.h);
+            assert_eq!(g_fit().cols, 2);
+            let p = panel_rect_at(&a, a.w - pw() - ui_px(28.0), ui_px(220.0));
+            ed(&mut a).panel = p;
+            draw_panel(&mut a);
+            let s = ed_ref(&a);
+            assert!(s.hits.h.iter().any(|h| h.id == P_SNIP_DRAWER));
+            let low = s.panel_cells.iter().map(|r| r.y + r.h).max().unwrap();
+            assert!(low + gap() <= p.y + p.h, "a button under the panel's end: {low} vs {}", p.y + p.h);
+        });
+    }
+
+    #[test]
+    fn the_first_open_with_snips_has_the_button_inside_the_panel() {
+        with_temp_root("drawer-first-open", |_| {
+            SNIPS_ANY.with(|c| c.set(None));
+            write_test_snip(300, 200);
+            let (a, _, _) = source_app();
+            let s = ed_ref(&a);
+            let h = s.hits.h.iter().find(|h| h.id == P_SNIP_DRAWER).expect("the drawer button");
+            assert!(rect_contains(s.panel, h.r.x, h.r.y + h.r.h - 1), "button {:?} past the panel {:?}", h.r, s.panel);
         });
     }
 }

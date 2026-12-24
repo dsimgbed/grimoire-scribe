@@ -24400,7 +24400,7 @@ mod tests {
             // Inside the screen, fitted with room for its margins (though it may go up to the edges).
             let m = ui_px(PANEL_MARGIN as f32);
             assert!(p.x >= 0 && p.x + p.w <= w && p.y >= 0 && p.y + p.h <= h && p.h + 2 * m <= h);
-            assert_eq!(p.h, panel_height_with(g_fit(), pins as i32, snip::drawer_button_extra())); // fork: Snip
+            assert_eq!(p.h, panel_height(g_fit(), pins as i32));
             // The buttons from the top: grip, collapse, the tool button, the pins, the eraser, (undo,
             // redo, clear and previous greyed out), the page chip, next, links, widgets, paper, settings and
             // the library, whose gap under it ends the panel but for its last 6 px.
@@ -24408,7 +24408,6 @@ mod tests {
             let mut want = vec![P_GRIP, P_COLLAPSE, P_TOOLPICK];
             want.extend(std::iter::repeat_n(P_TOOL, pins));
             want.extend([P_TOOL, P_SHAPES, P_PENSET, P_PAGES, P_NEXT, P_LINKS, P_WIDGETS, P_PAPER, P_SETTINGS, P_LIBRARY]);
-            want.push(P_SNIP_DRAWER); // fork: Snip
             assert_eq!(ids, want);
             // (the lowest button: the library, or in two columns the taller column's last, clear with pins)
             let low = s.panel_cells.iter().map(|r| r.y + r.h).max().unwrap();
@@ -24419,7 +24418,7 @@ mod tests {
                 assert_eq!((h, p.w, btn_h()), (1404, ui_px(242.0), ui_px(100.0)));
                 let at = |id: i32| s.hits.h.iter().find(|h| h.id == id).unwrap().r;
                 let (tool, next) = (at(P_TOOLPICK), at(P_NEXT));
-                let prev = s.panel_cells[s.panel_cells.len() - 8 - snip::drawer_button_extra() as usize]; // fork: Snip
+                let prev = s.panel_cells[s.panel_cells.len() - 8];
                 assert_eq!((prev.x, prev.y), (p.x + panel_w(), tool.y));
                 assert_eq!((tool.x, next.x, at(P_LIBRARY).x), (p.x + ui_px(14.0), prev.x, prev.x));
                 assert!(s.panel_cells.iter().all(|r| r.x >= p.x && r.x + r.w <= p.x + p.w));

@@ -13,11 +13,12 @@ pub const SNIP_DRAWER_FILE: &str = "snip-drawer.txt";
 /// The drawer's share of the page area: its width at the side, its height at the top or bottom.
 pub const DRAWER_FRAC: f32 = 0.34;
 /// The side drawer's width beside the panel, in mm (min, max).
-const SIDE_MM: (f32, f32) = (40.0, 80.0);
+const SIDE_MM: (f32, f32) = (45.0, 80.0);
 /// The top or bottom drawer's height, in mm (min, max).
 const ROW_MM: (f32, f32) = (35.0, 70.0);
-/// The side drawer with the panel's strip in it never takes more than this share of the page area's width.
-const SIDE_MAX_FRAC: f32 = 0.6;
+/// The side drawer with the panel's strip in it never takes more than this share of the page area's width (a
+/// two-column panel on a narrow screen still leaves the drawer its own width beside it).
+const SIDE_MAX_FRAC: f32 = 0.75;
 
 /// Hit ids of the drawer (`HitList`): header buttons, tiles (arg = index in `list`), the space after
 /// the last tile (a drop there moves the held snip to the end).
@@ -368,7 +369,13 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
     let (pad_x, gap) = (ui_px(16.0), ui_px(12.0));
     let mut right = i.x + i.w - pad_x;
     let mut left = i.x + pad_x;
+    let floor = i.x + pad_x;
+    let avail = right - floor;
+    // (a button that would not fit whole in the drawer is left out: its hit too)
     let mut take_right = |w: i32| {
+        if right - w < floor {
+            return RECT_EMPTY;
+        }
         let r = Rect { x: right - w, y: by, w, h: bh };
         right -= w + gap;
         r
@@ -380,10 +387,10 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
         d.btn_pin = take_right(need(c_("snip", "Pin")));
         d.btn_back = Rect { x: left, y: by, w: bh, h: bh };
         left += bh + gap;
-        hits_add(&mut d.hits, d.btn_back, DH_BACK, 0);
-        hits_add(&mut d.hits, d.btn_pin, DH_PIN, 0);
+        hit_if(&mut d.hits, d.btn_back, DH_BACK);
+        hit_if(&mut d.hits, d.btn_pin, DH_PIN);
         if d.view_meta.is_some() {
-            hits_add(&mut d.hits, d.btn_source, DH_SOURCE, 0);
+            hit_if(&mut d.hits, d.btn_source, DH_SOURCE);
         }
     } else {
         if d.held.is_some() {
@@ -391,22 +398,28 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
         } else {
             d.btn_close = take_right(bh);
         }
-        d.btn_next = take_right(bh);
+        // (in a narrow drawer the page number goes first, then the edge button: never Close or the page buttons)
         let lw = font_measure(FontFace::Bold, ui_small_size(), &format!("{}/{}", last_page + 1, last_page + 1)) + ui_px(16.0);
-        d.page_label = take_right(lw);
+        let edge_w = if d.held.is_none() { need(edge_label(edge)) + gap } else { 0 };
+        let first_w = if d.held.is_some() { need(c_("snip", "Cancel")) } else { bh };
+        let room = avail - (first_w + gap) - 2 * (bh + gap) - edge_w;
+        d.btn_next = take_right(bh);
+        if room >= lw {
+            d.page_label = take_right(lw);
+        }
         d.btn_prev = take_right(bh);
         if d.held.is_none() {
             d.btn_edge = take_right(need(edge_label(edge)));
-            hits_add(&mut d.hits, d.btn_edge, DH_EDGE, 0);
-            hits_add(&mut d.hits, d.btn_close, DH_CLOSE, 0);
+            hit_if(&mut d.hits, d.btn_edge, DH_EDGE);
+            hit_if(&mut d.hits, d.btn_close, DH_CLOSE);
         } else {
-            hits_add(&mut d.hits, d.btn_cancel, DH_CANCEL, 0);
+            hit_if(&mut d.hits, d.btn_cancel, DH_CANCEL);
         }
         if d.saved.page > 0 {
-            hits_add(&mut d.hits, d.btn_prev, DH_PREV, 0);
+            hit_if(&mut d.hits, d.btn_prev, DH_PREV);
         }
         if d.saved.page < last_page {
-            hits_add(&mut d.hits, d.btn_next, DH_NEXT, 0);
+            hit_if(&mut d.hits, d.btn_next, DH_NEXT);
         }
         // Tiles (a tile's hit takes its label and the body's width or height across), then the space after the last.
         let b = d.body;
@@ -435,6 +448,12 @@ pub fn drawer_layout(d: &mut SnipDrawer, g: &DrawerGeom) {
         }
     }
     d.title = Rect { x: left, y: i.y, w: (right + gap - left).max(0), h: hh };
+}
+
+fn hit_if(hits: &mut HitList, r: Rect, id: i32) {
+    if !rect_is_empty(r) {
+        hits_add(hits, r, id, 0);
+    }
 }
 
 fn button_style(d: &SnipDrawer, id: i32) -> ButtonStyle {
@@ -731,5 +750,29 @@ mod tests {
         assert!(d.hits.h.iter().any(|h| h.id == DH_CLOSE));
         assert!(d.hits.h.iter().any(|h| h.id == DH_PREV));
         assert!(d.hits.h.iter().all(|h| rect_contains(d.rect, h.r.x, h.r.y)));
+    }
+
+    #[test]
+    fn header_buttons_stay_inside_a_narrow_drawer() {
+        // a small screen with a two-column panel at its right edge
+        let g = DrawerGeom {
+            area: Rect { x: 0, y: 0, w: 1000, h: 1400 },
+            panel: Rect { x: 758, y: 100, w: 242, h: 1046 },
+            panel_left: false,
+            px_per_mm: 11.8,
+            header_h: 108,
+        };
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let mut d = SnipDrawer::default();
+        d.saved.open = true;
+        d.list = (0..3).map(|i| SnipEntry { file: format!("S{i}.png"), name: format!("S{i}"), mtime: (0, 0) }).collect();
+        d.sizes = vec![(800, 600); 3];
+        drawer_layout(&mut d, &g);
+        assert!(mm(&g, d.inner.w) >= 40.0, "beside the panel: {} mm", mm(&g, d.inner.w));
+        for h in &d.hits.h {
+            assert!(h.r.x >= d.inner.x && h.r.x + h.r.w <= d.inner.x + d.inner.w, "hit {} at {:?} outside {:?}", h.id, h.r, d.inner);
+        }
+        assert!(d.hits.h.iter().any(|h| h.id == DH_CLOSE));
     }
 }
