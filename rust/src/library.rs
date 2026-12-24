@@ -6514,7 +6514,7 @@ fn bind_menu_rows(a: &App, kind: BindKind) -> Vec<MenuRow> {
             ButtonStyle::Plain,
         ));
     }
-    if kind.modal == GESTURES.modal { rows.push(menu_row(IconKind::Grid, action_label(SHORTCUT_EDGE_GESTURES), H_EDGE_GESTURES, 0, ButtonStyle::Plain)); } // fork: Edge gestures
+    if kind.modal == GESTURES.modal { rows.push(menu_row(IconKind::Target, action_label(SHORTCUT_EDGE_GESTURES), H_EDGE_GESTURES, 0, ButtonStyle::Plain)); } // fork: Edge gestures
     let reset_text = if kind.modal == BUTTONS.modal {
         tr("Reset buttons")
     } else {

@@ -447,7 +447,7 @@ static K_SYSTEM: [LearnRow; 7] = [ // fork: Edge gestures
     lr(None, [SHORTCUT_LANGUAGE, 0], IconKind::Language),
     lr(None, [SHORTCUT_SLEEP_AFTER, 0], IconKind::Exit),
     lr(None, [SHORTCUT_UPDATE_CHANNEL, 0], IconKind::Update),
-    lr(None, [SHORTCUT_EDGE_GESTURES, 0], IconKind::Grid), // fork: Edge gestures
+    lr(None, [SHORTCUT_EDGE_GESTURES, 0], IconKind::Target), // fork: Edge gestures
 ];
 
 static K_GROUPS: [ActionGroup; N_GROUPS] = [
@@ -1254,7 +1254,7 @@ static ACTIONS: [ActionInfo; 113] = [ // fork: Snip, Edge gestures
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, System list, about 1100 px at 44 px in bold; also the
         // title of its screen, about 900 px at 64 px) opens the screen that sets what a tap or a hold in a corner of a
         // page, and a swipe along an edge of it, do. The "&" is an ampersand.
-        SHORTCUT_EDGE_GESTURES, "edge-gestures", n_("Corner & edge gestures"), None, IconKind::Grid,
+        SHORTCUT_EDGE_GESTURES, "edge-gestures", n_("Corner & edge gestures"), None, IconKind::Target,
         GROUP_SYSTEM, 0, ActionKind::Menu, SRC_ALL,
     ), // fork: Edge gestures
     nm(

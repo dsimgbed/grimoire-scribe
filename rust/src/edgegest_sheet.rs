@@ -261,7 +261,7 @@ fn draw_list(a: &mut App, hits: &mut HitList) {
         let r = lay.rows[i];
         ui_card(c, r, ButtonStyle::Plain);
         let pad = ui_row_pad();
-        let lw = (r.w - 2 * pad) * 11 / 20;
+        let lw = (r.w - 2 * pad) * 13 / 20; // (wide enough for the longest slot name, "Bottom edge, left to right", at the normal size)
         let aw = r.w - 2 * pad - lw - ui_px(16.0);
         ui_text(c, FontFace::Regular, ui_text_size(), ui_small_size(), Rect::new(r.x + pad, r.y, lw, r.h), slot_label(i), 2, false, 0);
         let (text, set) = acts[i];
