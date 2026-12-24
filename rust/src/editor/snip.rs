@@ -111,6 +111,8 @@ pub(crate) struct SnipState {
     drawer_pressed: Option<(Rect, i32, i32)>,
     /// Press tracker for a tap on the drawer.
     drawer_press: Press,
+    /// The contact on the drawer has picked a snip up (held): its lift does nothing more.
+    drawer_hold_fired: bool,
 }
 
 impl SnipState {

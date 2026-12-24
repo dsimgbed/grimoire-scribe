@@ -236,6 +236,7 @@ pub(in crate::editor) fn drawer_down(a: &mut App, ev: &InEvent) -> bool {
     s.owner = Owner::Snip;
     s.snip.drawer_active = true;
     s.snip.drawer_pressed = hit.map(|h| (h.r, h.id, h.arg));
+    s.snip.drawer_hold_fired = false;
     press_begin(&mut s.snip.drawer_press, ev.x, ev.y, ev.t_ms);
     if let Some(h) = hit.filter(|h| is_button(h.id)) {
         s.snip.drawer.pressed_id = h.id;
@@ -258,12 +259,17 @@ pub(in crate::editor) fn drawer_pointer(a: &mut App, ph: i32, ev: &InEvent) {
     let pressed = ed_ref(a).snip.drawer_pressed;
     let p = ed_ref(a).snip.drawer_press;
     let cancelled = touch_cancelled(ev);
+    let held_now = ed_ref(a).snip.drawer_hold_fired;
     {
         let s = ed(a);
         s.snip.drawer_active = false;
         s.snip.drawer_pressed = None;
+        s.snip.drawer_hold_fired = false;
         s.snip.drawer.pressed_id = 0;
         s.owner = Owner::None;
+    }
+    if held_now {
+        return;
     }
     let Some((r, id, arg)) = pressed else { return };
     let on = rect_contains(r, ev.x.floor() as i32, ev.y.floor() as i32);
@@ -277,6 +283,18 @@ pub(in crate::editor) fn drawer_pointer(a: &mut App, ph: i32, ev: &InEvent) {
 
 /// What a tap on the drawer's `id` (`arg`: a tile's index) does.
 fn drawer_act(a: &mut App, id: i32, arg: i32) {
+    if let Some(from) = ed_ref(a).snip.drawer.held {
+        match id {
+            DH_TILE if arg.max(0) as usize == from => return drawer_unhold(a),
+            DH_TILE => return drawer_drop(a, arg.max(0) as usize),
+            DH_END => {
+                let n = ed_ref(a).snip.drawer.list.len();
+                return drawer_drop(a, n);
+            }
+            DH_CANCEL => return drawer_unhold(a),
+            _ => {}
+        }
+    }
     match id {
         DH_CLOSE => drawer_hide(a),
         DH_TILE => drawer_view_open(a, arg.max(0) as usize),
@@ -384,6 +402,61 @@ fn drawer_view_source(a: &mut App) {
     }
 }
 
+/// A finger or the pen held `HOLD_MS` on a tile without moving: that snip is picked up to be moved (the header asks
+/// where it goes). Returns whether it picked one up.
+fn drawer_hold_tick(a: &mut App, now: u32) -> bool {
+    let k = {
+        let s = ed_ref(a);
+        match s.snip.drawer_pressed {
+            Some((_, DH_TILE, k))
+                if s.snip.drawer_active
+                    && !s.snip.drawer_hold_fired
+                    && !s.snip.drawer_press.moved
+                    && s.snip.drawer.held.is_none()
+                    && !s.snip.drawer.viewing()
+                    && now.wrapping_sub(s.snip.drawer_press.t0) >= HOLD_MS =>
+            {
+                k
+            }
+            _ => return false,
+        }
+    };
+    {
+        let s = ed(a);
+        s.snip.drawer_hold_fired = true;
+        s.snip.drawer.held = Some(k.max(0) as usize);
+    }
+    drawer_redraw(a, RECT_EMPTY);
+    true
+}
+
+/// Puts the held snip down: it takes the place of snip `to` (the others shift; `list.len()` is the end), the order
+/// is saved, and the drawer shows the page that holds it now.
+fn drawer_drop(a: &mut App, to: usize) {
+    let Some(from) = ed_ref(a).snip.drawer.held else { return };
+    let files: Vec<String> = ed_ref(a).snip.drawer.list.iter().map(|e| e.file.clone()).collect();
+    let Some(moved) = files.get(from).cloned() else { return };
+    ed(a).snip.drawer.held = None;
+    if to != from {
+        snip_order_save(&snip_order_moved(&files, from, to));
+        drawer_relist(a);
+    }
+    let g = drawer_geom(a);
+    drawer_layout(&mut ed(a).snip.drawer, &g);
+    let k = ed_ref(a).snip.drawer.list.iter().position(|e| e.file == moved);
+    if let Some(p) = k.and_then(|k| ed_ref(a).snip.drawer.page_of(k)) {
+        ed(a).snip.drawer.saved.page = p;
+    }
+    drawer_save(a);
+    drawer_redraw(a, RECT_EMPTY);
+}
+
+/// Puts the held snip back where it was.
+fn drawer_unhold(a: &mut App) {
+    ed(a).snip.drawer.held = None;
+    drawer_redraw(a, RECT_EMPTY);
+}
+
 /// Docks the drawer at the next edge (side, top, bottom), showing the page that holds the first snip it showed.
 fn drawer_next_edge(a: &mut App) {
     let old = ed_ref(a).snip.drawer.rect;
@@ -404,13 +477,15 @@ fn drawer_next_edge(a: &mut App) {
     drawer_redraw(a, old);
 }
 
-/// Back with nothing above the page: from a snip shown large back to the list, else hides the drawer. False while
-/// it is hidden.
+/// Back with nothing above the page: puts a held snip back, goes from a snip shown large back to the list, else
+/// hides the drawer. False while it is hidden.
 pub(in crate::editor) fn drawer_back(a: &mut App) -> bool {
     if a.ed.is_none() || !ed_ref(a).snip.drawer.shown() {
         return false;
     }
-    if ed_ref(a).snip.drawer.viewing() {
+    if ed_ref(a).snip.drawer.held.is_some() {
+        drawer_unhold(a);
+    } else if ed_ref(a).snip.drawer.viewing() {
         drawer_view_close(a);
     } else {
         drawer_hide(a);
@@ -426,6 +501,9 @@ pub(in crate::editor) fn drawer_tick(a: &mut App, now: u32) {
     }
     if !ed_ref(a).snip.drawer.loaded {
         drawer_relayout(a);
+    }
+    if drawer_hold_tick(a, now) {
+        return;
     }
     if now.wrapping_sub(ed_ref(a).snip.drawer.checked_at) >= CARD_CHECK_MS {
         ed(a).snip.drawer.checked_at = now;
@@ -1021,6 +1099,132 @@ mod tests {
             assert_eq!(probe(&mut a, "drawer_view"), file);
             drawer_tick(&mut a, 5);
             assert!(dr(&a).view_pic.is_some());
+        });
+    }
+
+    fn hold(a: &mut App, name: &str) {
+        let (x, y) = point(a, name);
+        editor_event(a, &InEvent { type_: InType::TouchDown, x, y, t_ms: 1000, ..Default::default() });
+        drawer_tick(a, 1000 + HOLD_MS + 10);
+        editor_event(a, &InEvent { type_: InType::TouchUp, x, y, t_ms: 1000 + HOLD_MS + 20, ..Default::default() });
+    }
+
+    fn files_of(a: &App) -> Vec<String> {
+        dr(a).list.iter().map(|e| e.file.clone()).collect()
+    }
+
+    #[test]
+    fn hold_picks_a_snip_up() {
+        with_temp_root("drawer-hold", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 3);
+            let f1 = dr(&a).list[1].file.clone();
+            clear_dirty(&mut a);
+            hold(&mut a, "drawer.tile.1");
+            assert_eq!(probe(&mut a, "drawer_held"), f1);
+            assert!(ui_refresh_covers(&a, dr(&a).rect));
+            assert!(snip_point(ed_ref(&a), "drawer.cancel").is_some());
+            assert!(snip_point(ed_ref(&a), "drawer.edge").is_none());
+        });
+    }
+
+    #[test]
+    fn the_hold_lift_does_not_open_it() {
+        with_temp_root("drawer-hold-lift", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 2);
+            hold(&mut a, "drawer.tile.0");
+            assert_eq!(probe(&mut a, "drawer_view"), "");
+            assert!(!probe(&mut a, "drawer_held").is_empty());
+        });
+    }
+
+    #[test]
+    fn a_tap_drops_it_in_that_place() {
+        with_temp_root("drawer-drop", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 4);
+            let f = files_of(&a);
+            hold(&mut a, "drawer.tile.2");
+            tap_point(&mut a, "drawer.tile.0");
+            let want = vec![f[2].clone(), f[0].clone(), f[1].clone(), f[3].clone()];
+            assert_eq!(files_of(&a), want);
+            assert_eq!(snip_order_load(), want);
+            assert_eq!(probe(&mut a, "drawer_held"), "");
+        });
+    }
+
+    #[test]
+    fn drop_across_pages() {
+        with_temp_root("drawer-drop-pages", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 12);
+            let n = dr(&a).pages.len();
+            assert!(n >= 3, "{n} pages");
+            for _ in 1..n {
+                tap_point(&mut a, "drawer.next");
+            }
+            let k = dr(&a).pages[n - 1][0].0;
+            let file = dr(&a).list[k].file.clone();
+            hold(&mut a, &format!("drawer.tile.{k}"));
+            for _ in 1..n {
+                tap_point(&mut a, "drawer.prev");
+            }
+            assert_eq!(probe(&mut a, "drawer_held"), file);
+            tap_point(&mut a, "drawer.tile.0");
+            assert_eq!(dr(&a).list[0].file, file);
+            assert_eq!(probe(&mut a, "drawer_page"), format!("1/{n}"));
+        });
+    }
+
+    #[test]
+    fn drop_at_the_end() {
+        with_temp_root("drawer-drop-end", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 3);
+            let f0 = dr(&a).list[0].file.clone();
+            hold(&mut a, "drawer.tile.0");
+            while snip_point(ed_ref(&a), "drawer.next").is_some() {
+                tap_point(&mut a, "drawer.next");
+            }
+            tap_point(&mut a, "drawer.end");
+            assert_eq!(dr(&a).list.last().unwrap().file, f0);
+            assert_eq!(snip_order_load().last(), Some(&f0));
+        });
+    }
+
+    #[test]
+    fn cancel_tap_on_itself_and_back_change_nothing() {
+        with_temp_root("drawer-drop-cancel", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 3);
+            let before = files_of(&a);
+            hold(&mut a, "drawer.tile.1");
+            tap_point(&mut a, "drawer.tile.1");
+            assert_eq!(probe(&mut a, "drawer_held"), "");
+            hold(&mut a, "drawer.tile.1");
+            tap_point(&mut a, "drawer.cancel");
+            assert_eq!(probe(&mut a, "drawer_held"), "");
+            hold(&mut a, "drawer.tile.1");
+            assert!(drawer_back(&mut a));
+            assert_eq!(probe(&mut a, "drawer_held"), "");
+            assert!(dr(&a).shown());
+            assert_eq!(files_of(&a), before);
+            assert!(snip_order_load().is_empty());
+        });
+    }
+
+    #[test]
+    fn the_tray_shows_the_new_order() {
+        with_temp_root("drawer-drop-tray", |_| {
+            let mut a = card_test_app();
+            open_with(&mut a, 3);
+            hold(&mut a, "drawer.tile.2");
+            tap_point(&mut a, "drawer.tile.0");
+            let order = files_of(&a);
+            snips_open(&mut a);
+            let tray: Vec<String> = ed_ref(&a).snip.sheet.list.iter().map(|e| e.file.clone()).collect();
+            assert_eq!(tray, order);
         });
     }
 }
