@@ -10,7 +10,9 @@ use super::*;
 
 mod place; // phase B: a snip placed onto the open page's paper
 mod drawer; // the Snips drawer beside the page
-pub(super) use drawer::{drawer_back, drawer_button_extra, drawer_draw, drawer_panel_button, drawer_toggle};
+pub(super) use drawer::{
+    drawer_back, drawer_button_extra, drawer_cuts, drawer_cuts_pinch, drawer_draw, drawer_live_clip, drawer_panel_button, drawer_toggle,
+};
 pub(super) use place::snip_place_begin;
 
 /// Minimum box width and height in millimetres; a smaller drag is treated as a tap and ignored.
@@ -1443,8 +1445,25 @@ pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
         bands = card_flip_layout(a);
         snip_bring_into_view(a, m.rect);
     }
+    // The drawer over the area: it hides for this jump (as it was, so its button shows it again), with no refresh of
+    // its own: the page's open, or the view's move, refreshes the screen.
+    let drawer_covers = {
+        let s = ed_ref(a);
+        s.snip.drawer.shown() && rect_overlaps(snip_rect_on_screen(s, m.rect), s.snip.drawer.rect)
+    };
+    let mut drawer_old = RECT_EMPTY;
+    if drawer_covers {
+        drawer_old = drawer::drawer_hide_for_source(a);
+    }
     if (ed_ref(a).ox, ed_ref(a).oy) != view0 {
         snip_compose_all(a);
+    } else if !rect_is_empty(drawer_old) {
+        compose(a, drawer_old);
+        app_invalidate(a, drawer_old, RefreshMode::Ui);
+        for r in bands.iter().flat_map(|&(o, n)| [o, n]).filter(|r| !rect_is_empty(*r)) {
+            compose(a, r);
+            app_invalidate(a, r, RefreshMode::Ui);
+        }
     } else if let Some((old, new_band)) = bands {
         for r in [old, new_band].into_iter().filter(|r| !rect_is_empty(*r)) {
             compose(a, r);
@@ -2820,7 +2839,7 @@ mod tests {
     }
 
     // Go to source: two real notebooks under the test root (A has two pages), the editor open on A.
-    fn source_app() -> (App, NotebookInfo, NotebookInfo) {
+    pub(super) fn source_app() -> (App, NotebookInfo, NotebookInfo) {
         source_app_in(0)
     }
 
@@ -2853,7 +2872,7 @@ mod tests {
         (a, nb_a, nb_b)
     }
 
-    fn source_meta(nb: &NotebookInfo, page: u32, rect: Rect) -> SnipMeta {
+    pub(super) fn source_meta(nb: &NotebookInfo, page: u32, rect: Rect) -> SnipMeta {
         SnipMeta {
             v: 1,
             created: "2026-12-14T10:00:00".into(),

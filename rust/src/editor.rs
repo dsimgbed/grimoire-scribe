@@ -9293,6 +9293,7 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
         },
     );
     out.clip = snip::card_live_clip(a, out.clip); // fork: Snip
+    out.clip = snip::drawer_live_clip(a, out.clip); // fork: Snip
     out.clip = anki::live_clip(a, out.clip); // fork: Anki
     out.exclude = s.panel;
 }
@@ -15931,7 +15932,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
         // legacy one's, with the zoom setting). Regrab sends value 1 (zoom) or 2 (pan).
         let classified = ev.value != 0;
         // (The bar does not pan or zoom the page behind it.)
-        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
+        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || snip::drawer_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
             return;
         }
         let regrab = s.pinching;
@@ -17277,7 +17278,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::PenDrag => {}
         Owner::Draw => {
             if ph == 1 {
-                if snip::card_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
+                if snip::card_cuts(a, ev) || snip::drawer_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
                 if anki::band_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Anki
                 draw_sample(a, ev);
             } else {
@@ -17285,7 +17286,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             }
         }
         Owner::Erase => {
-            if snip::card_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
+            if snip::card_cuts(a, ev) || snip::drawer_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
             if anki::band_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Anki
             erase_segment(a, ev.x, ev.y, ev.pressure);
             if ph == 2 {

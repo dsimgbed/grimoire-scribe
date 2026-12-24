@@ -163,6 +163,22 @@ pub(in crate::editor) fn drawer_hide(a: &mut App) {
     repaint_panel(a, RefreshMode::Ui);
 }
 
+/// Hides the drawer for a Go to source whose area it would cover, without composing what it covered (the caller
+/// refreshes once). Returns the rect it covered.
+pub(in crate::editor) fn drawer_hide_for_source(a: &mut App) -> Rect {
+    let old = ed_ref(a).snip.drawer.rect;
+    {
+        let s = ed(a);
+        s.snip.drawer.saved.open = false;
+        s.snip.drawer.held = None;
+    }
+    drawer_save(a);
+    let g = drawer_geom(a);
+    drawer_layout(&mut ed(a).snip.drawer, &g);
+    repaint_panel(a, RefreshMode::Ui);
+    old
+}
+
 /// The panel button and the `snips-drawer` action.
 pub(in crate::editor) fn drawer_toggle(a: &mut App) {
     if ed_ref(a).snip.drawer.saved.open {
@@ -352,6 +368,43 @@ pub(in crate::editor) fn drawer_tick(a: &mut App, now: u32) {
     }
 }
 
+/// Whether `ev` falls on the open drawer (ends a draw or erase stroke there, as if the pen lifted).
+pub(in crate::editor) fn drawer_cuts(a: &App, ev: &InEvent) -> bool {
+    let Some(s) = a.ed.as_deref() else { return false };
+    s.snip.drawer.shown() && rect_contains(s.snip.drawer.rect, ev.x.floor() as i32, ev.y.floor() as i32)
+}
+
+/// Whether a new two-finger pinch or pan starts with a finger on the open drawer (it is ignored then).
+pub(in crate::editor) fn drawer_cuts_pinch(s: &EditorState, ev: &InEvent) -> bool {
+    let r = s.snip.drawer.rect;
+    !s.pinching
+        && s.snip.drawer.shown()
+        && (rect_contains(r, ev.x.floor() as i32, ev.y.floor() as i32) || rect_contains(r, ev.x2.floor() as i32, ev.y2.floor() as i32))
+}
+
+/// `clip` less the open drawer on its edge, keeping live fast ink off it. The drawer runs to the screen edge (and a
+/// card is a full-width band), so what is left stays one rect.
+pub(in crate::editor) fn drawer_live_clip(a: &App, clip: Rect) -> Rect {
+    let Some(s) = a.ed.as_deref() else { return clip };
+    let d = &s.snip.drawer;
+    let r = d.rect;
+    if !d.shown() || !rect_overlaps(clip, r) {
+        return clip;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);
+    match d.saved.edge {
+        DrawerEdge::Side if d.geom.panel_left => x0 = x0.max(r.x + r.w),
+        DrawerEdge::Side => x1 = x1.min(r.x),
+        DrawerEdge::Top => y0 = y0.max(r.y + r.h),
+        DrawerEdge::Bottom => y1 = y1.min(r.y),
+    }
+    if x1 <= x0 || y1 <= y0 {
+        RECT_EMPTY
+    } else {
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
 /// Probes `editor.snip.drawer*` (None for other keys).
 pub(in crate::editor) fn drawer_probe(a: &App, key: &str) -> Option<String> {
     let d = &ed_ref(a).snip.drawer;
@@ -401,7 +454,7 @@ pub(in crate::editor) fn drawer_point(s: &EditorState, name: &str) -> Option<(f3
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{card_test_app, ui_refresh_covers, with_temp_root, write_test_snip};
+    use super::super::tests::{card_test_app, source_app, source_meta, ui_refresh_covers, with_temp_root, write_test_snip};
     use super::*;
 
     fn dr(a: &App) -> &SnipDrawer {
@@ -586,6 +639,168 @@ mod tests {
             assert!(dr(&a).shown());
             assert!(editor_shortcut(&mut a, SHORTCUT_SNIPS_DRAWER));
             assert!(!dr(&a).shown());
+        });
+    }
+
+    fn open_at(a: &mut App, edge: DrawerEdge) {
+        ed(a).snip.drawer.loaded = true;
+        ed(a).snip.drawer.saved.edge = edge;
+        drawer_show(a);
+        assert!(dr(a).shown());
+    }
+
+    fn pen_stroke(a: &mut App, pts: &[(f32, f32)]) {
+        let n = pts.len();
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let type_ = if i == 0 { InType::PenDown } else if i + 1 == n { InType::PenUp } else { InType::PenMove };
+            let pressure = if i + 1 == n { 0.0 } else { 0.5 };
+            editor_event(a, &InEvent { type_, x, y, pressure, t_ms: 100 + 20 * i as u32, ..Default::default() });
+        }
+    }
+
+    #[test]
+    fn a_stroke_into_the_drawer_ends_at_its_edge() {
+        for edge in [DrawerEdge::Side, DrawerEdge::Top, DrawerEdge::Bottom] {
+            with_temp_root("drawer-cut", |_| {
+                let mut a = card_test_app();
+                write_test_snip(400, 300);
+                open_at(&mut a, edge);
+                let r = dr(&a).rect;
+                let pts: Vec<(f32, f32)> = match edge {
+                    DrawerEdge::Side => vec![(r.x as f32 - 200.0, 900.0), (r.x as f32 - 50.0, 900.0), (r.x as f32 + 60.0, 900.0), (r.x as f32 + 120.0, 900.0)],
+                    DrawerEdge::Top => {
+                        let b = (r.y + r.h) as f32;
+                        vec![(300.0, b + 200.0), (300.0, b + 50.0), (300.0, b - 60.0), (300.0, b - 120.0)]
+                    }
+                    DrawerEdge::Bottom => {
+                        let t = r.y as f32;
+                        vec![(300.0, t - 200.0), (300.0, t - 50.0), (300.0, t + 60.0), (300.0, t + 120.0)]
+                    }
+                };
+                pen_stroke(&mut a, &pts);
+                let s = ed_ref(&a);
+                assert_eq!(s.owner, Owner::None, "{edge:?}");
+                let page = s.open_page().expect("open page");
+                assert_eq!(page.strokes.len(), 1, "{edge:?}");
+                for p in &page.strokes[0].pts {
+                    assert!(!rect_contains(r, p.x.floor() as i32, p.y.floor() as i32), "{edge:?}: a point under the drawer {:?}", (p.x, p.y));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_stroke_starting_on_the_drawer_makes_no_ink() {
+        with_temp_root("drawer-noink", |_| {
+            let mut a = card_test_app();
+            write_test_snip(400, 300);
+            open_at(&mut a, DrawerEdge::Bottom);
+            let r = dr(&a).body;
+            let (x, y) = ((r.x + 40) as f32, (r.y + r.h - 20) as f32);
+            pen_stroke(&mut a, &[(x, y), (x + 100.0, y - 300.0), (x + 120.0, y - 600.0)]);
+            assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(), 0);
+            assert_eq!(ed_ref(&a).owner, Owner::None);
+        });
+    }
+
+    #[test]
+    fn live_clip_cuts_each_edge() {
+        with_temp_root("drawer-clip", |_| {
+            let mut a = card_test_app();
+            let full = Rect { x: 0, y: 0, w: a.w, h: a.h };
+            open_at(&mut a, DrawerEdge::Side);
+            let r = dr(&a).rect;
+            assert_eq!(drawer_live_clip(&a, full), Rect { x: 0, y: 0, w: r.x, h: a.h });
+            ed(&mut a).panel = Rect { x: 20, y: 100, w: 100, h: 400 };
+            drawer_relayout(&mut a);
+            let r = dr(&a).rect;
+            assert_eq!(r.x, 0);
+            assert_eq!(drawer_live_clip(&a, full), Rect { x: r.w, y: 0, w: a.w - r.w, h: a.h });
+            drawer_hide(&mut a);
+            open_at(&mut a, DrawerEdge::Top);
+            let r = dr(&a).rect;
+            assert_eq!(drawer_live_clip(&a, full), Rect { x: 0, y: r.y + r.h, w: a.w, h: a.h - r.y - r.h });
+            drawer_hide(&mut a);
+            open_at(&mut a, DrawerEdge::Bottom);
+            let r = dr(&a).rect;
+            assert_eq!(drawer_live_clip(&a, full), Rect { x: 0, y: 0, w: a.w, h: r.y });
+            drawer_hide(&mut a);
+            assert_eq!(drawer_live_clip(&a, full), full);
+        });
+    }
+
+    #[test]
+    fn a_pinch_starting_in_the_drawer_is_ignored() {
+        with_temp_root("drawer-pinch", |_| {
+            let mut a = card_test_app();
+            open_at(&mut a, DrawerEdge::Bottom);
+            let y = (dr(&a).body.y + 40) as f32;
+            let view = (ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy);
+            editor_event(&mut a, &InEvent { type_: InType::PinchBegin, x: 200.0, y, x2: 300.0, y2: y, value: 1, t_ms: 300, ..Default::default() });
+            assert!(!ed_ref(&a).pinching);
+            editor_event(&mut a, &InEvent { type_: InType::PinchMove, x: 100.0, y, x2: 400.0, y2: y, value: 1, t_ms: 310, ..Default::default() });
+            editor_event(&mut a, &InEvent { type_: InType::PinchEnd, t_ms: 320, ..Default::default() });
+            assert_eq!((ed_ref(&a).zoom, ed_ref(&a).ox, ed_ref(&a).oy), view);
+        });
+    }
+
+    #[test]
+    fn a_capture_never_has_the_drawer() {
+        with_temp_root("drawer-capture", |_| {
+            let mut a = card_test_app();
+            write_test_snip(400, 300);
+            let bx = Rect { x: 100, y: 700, w: 700, h: 600 };
+            let plain = snip_capture(&mut a, bx).expect("capture");
+            open_at(&mut a, DrawerEdge::Bottom);
+            assert!(rect_overlaps(dr(&a).rect, bx));
+            let with = snip_capture(&mut a, bx).expect("capture");
+            assert_eq!((plain.w, plain.h), (with.w, with.h));
+            assert!(plain.px == with.px, "the capture has drawer pixels");
+        });
+    }
+
+    #[test]
+    fn source_hides_the_drawer_when_it_covers_the_area() {
+        with_temp_root("drawer-source-hide", |root| {
+            let (mut a, nb_a, _nb_b) = source_app();
+            write_test_snip(300, 180);
+            open_at(&mut a, DrawerEdge::Side);
+            let r = dr(&a).inner;
+            let rect = Rect { x: r.x + 40, y: 1000, w: 100, h: 100 };
+            let m = source_meta(&nb_a, nb_a.page_ids[0], rect);
+            assert!(snip_go_source(&mut a, &m));
+            assert!(!dr(&a).shown());
+            let saved = drawer_saved_load();
+            assert!(!saved.open);
+            assert_eq!(saved.edge, DrawerEdge::Side);
+            assert!(std::fs::read_to_string(root.join(SNIP_DRAWER_FILE)).unwrap().contains("open=0"));
+        });
+    }
+
+    #[test]
+    fn source_keeps_it_when_it_does_not() {
+        with_temp_root("drawer-source-keep", |_| {
+            let (mut a, nb_a, _nb_b) = source_app();
+            write_test_snip(300, 180);
+            open_at(&mut a, DrawerEdge::Side);
+            let m = source_meta(&nb_a, nb_a.page_ids[0], Rect { x: 50, y: 1000, w: 100, h: 100 });
+            assert!(snip_go_source(&mut a, &m));
+            assert!(dr(&a).shown());
+        });
+    }
+
+    #[test]
+    fn it_sits_inside_a_card_on_the_same_edge() {
+        with_temp_root("drawer-card", |_| {
+            let mut a = card_test_app();
+            let file = write_test_snip(400, 200);
+            card_pin(&mut a, &file);
+            open_at(&mut a, DrawerEdge::Top);
+            let band = ed_ref(&a).snip.card.band;
+            assert_eq!(dr(&a).rect.y, band.y + band.h);
+            drawer_hide(&mut a);
+            open_at(&mut a, DrawerEdge::Side);
+            assert_eq!(dr(&a).rect.y, band.y + band.h);
         });
     }
 }
