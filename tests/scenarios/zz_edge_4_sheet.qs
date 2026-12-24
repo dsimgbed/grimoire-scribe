@@ -84,6 +84,21 @@ action edge-gestures
 wait 1100
 expect edgesheet.open is 1
 expect edgesheet.level is list
+# quick settings pulled down over the card come up over it (the card is drawn under them, as their contacts come
+# first), and closing them leaves the card as it was
+touch down 930 40
+touch move 930 140
+wait 150
+expect quick is 1
+expect edgesheet.open is 1
+touch up 930 140
+wait 700
+shot zz_edge_4_quick_over
+tap panel quick.close
+wait 700
+expect quick is 0
+expect edgesheet.open is 1
+expect edgesheet.level is list
 tap library edgesheet.row.0
 wait 1100
 expect edgesheet.level is groups

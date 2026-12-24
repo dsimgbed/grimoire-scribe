@@ -442,12 +442,12 @@ static K_SCREEN: [LearnRow; 10] = [
 
 static K_SYSTEM: [LearnRow; 7] = [ // fork: Edge gestures
     lr(None, [SHORTCUT_GESTURES, 0], IconKind::Grid),
-    lr(None, [SHORTCUT_EDGE_GESTURES, 0], IconKind::Grid), // fork: Edge gestures
     lr(None, [SHORTCUT_SHORTCUTS, 0], IconKind::Grid),
     lr(None, [SHORTCUT_BLUETOOTH_CONTROLLER, 0], IconKind::Gamepad),
     lr(None, [SHORTCUT_LANGUAGE, 0], IconKind::Language),
     lr(None, [SHORTCUT_SLEEP_AFTER, 0], IconKind::Exit),
     lr(None, [SHORTCUT_UPDATE_CHANNEL, 0], IconKind::Update),
+    lr(None, [SHORTCUT_EDGE_GESTURES, 0], IconKind::Grid), // fork: Edge gestures
 ];
 
 static K_GROUPS: [ActionGroup; N_GROUPS] = [

@@ -13220,7 +13220,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
                 H_SET_SLEEP => "sleep-clock", H_SET_CLOCK => "status-bar",
                 H_KOREADER => "ko", H_SHORTCUTS => "shortcuts", H_PAIR_MENU => "pair-menu", H_GESTURES => "gestures",
                 H_SHORTCUT_DEVICE => "shortcuts.device", H_SHORTCUT_OWN => "shortcuts.own", H_SHORTCUT_RELOAD => "shortcuts.reload",
-                H_UPDATES => "updates", H_CANCEL => "done", H_GESTURES_MASTER => "gestures.master", H_EDGE_GESTURES => "gestures.edge", // fork: Edge gestures
+                H_UPDATES => "updates", H_CANCEL => "done", H_GESTURES_MASTER => "gestures.master",
+                H_EDGE_GESTURES => "gestures.edge", // fork: Edge gestures
                 H_UPD_CHANNEL => "updates.channel", H_UPD_NOW => "updates.now",
                 H_UPD_PKG => "updates.pkg.",
                 H_UPD_PKG_PAGE => if hit.arg < 0 { "updates.pkg.prev" } else { "updates.pkg.next" },
@@ -16400,10 +16401,10 @@ mod tests {
         assert_eq!(learn_row_at(GROUP_MENUS, 11).unwrap().act, [SHORTCUT_SNIPS, 0]); // fork: Snip
         assert!(learn_row_at(GROUP_MENUS, 12).is_none()); // fork: Snip
         assert_eq!(group_row_count(GROUP_SCREEN), 10);
-        assert_eq!(group_row_count(GROUP_SYSTEM), 7); // (fork: Edge gestures)
-        assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 5);
+        assert_eq!(group_row_count(GROUP_SYSTEM), 7); // fork: Edge gestures
+        assert_eq!(binding_row_count(BUTTONS, GROUP_SYSTEM), 5); // fork: Edge gestures
         assert_eq!(binding_row_count(GESTURES, GROUP_EDITING), 12); // Hold eraser is pen-only here; Select and Symmetry are there.
-        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 2).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
         assert_eq!(learn_row_at(GROUP_TOOLS, 0).unwrap().act, [SHORTCUT_TOOL_BASE + TOOL_ORDER[0].0, 0]);
         assert_eq!(learn_row_at(GROUP_TOOLS, TOOL_PENS as usize).unwrap().act, [SHORTCUT_PREV_TOOL, SHORTCUT_NEXT_TOOL]);
         for g in 0..N_GROUPS {
@@ -16999,14 +17000,14 @@ mod tests {
             assert!(binding_row_index(GESTURES, GROUP_SCREEN, SHORTCUT_WARMTH_UP).is_some());
             test_light_cached(-1, -1);
         }
-        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (7, 5)); // (fork: Edge gestures)
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (7, 5)); // fork: Edge gestures
         test_services(Some(Services::without("sleep,pairing,updates")));
         // Screen: no Sleep screen, no Sleep now. System: Gestures, Shortcuts and Language for gestures;
         // Gestures and Language for buttons.
         assert_eq!(binding_row_count(GESTURES, GROUP_SCREEN), 8 - light_rows);
         assert_eq!(binding_row_count(BUTTONS, GROUP_SCREEN), 8 - light_rows);
-        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (4, 3));
-        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 2).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
+        assert_eq!((binding_row_count(GESTURES, GROUP_SYSTEM), binding_row_count(BUTTONS, GROUP_SYSTEM)), (4, 3)); // fork: Edge gestures
+        assert_eq!(binding_row_at(BUTTONS, GROUP_SYSTEM, 1).unwrap().act, [SHORTCUT_LANGUAGE, 0]);
         for kind in [BUTTONS, GESTURES] {
             for g in 0..N_GROUPS {
                 let n = binding_row_count(kind, g);

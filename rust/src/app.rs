@@ -3399,6 +3399,9 @@ fn app_flush_in(a: &mut App) {
     }
     toast_follow(a); // (a screen that moves its floor redraws, so there is something to flush)
     let mut m = a.dirty_mode;
+    // (the Corner & edge gestures card goes under the quick panel and the link's sheets, as their contacts come first) // fork: Edge gestures
+    let edge_covered = { let mut d = a.dirty; let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures
+    if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The quick panel is overlaid for this present, like the toast: its pixels are put back after.
     let quick_covered = {
         let mut d = a.dirty;
@@ -3443,8 +3446,6 @@ fn app_flush_in(a: &mut App) {
     if link_covered && m.strength() < RefreshMode::Ui.strength() {
         m = RefreshMode::Ui;
     }
-    let edge_covered = { let mut d = a.dirty; let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures
-    if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The chip over what it covers, put back after the present, as the toast is.
     let chip = a.chip_at;
     let mut chipped = !rect_is_empty(chip) && rect_overlaps(a.dirty, chip);
@@ -3503,13 +3504,13 @@ fn app_flush_in(a: &mut App) {
             }, chip.x, chip.y,
         );
     }
-    if edge_covered { crate::edgegest_sheet::es_uncover(a); } // fork: Edge gestures
     if link_covered {
         crate::linkui::linkui_uncover(a);
     }
     if quick_covered {
         crate::quick::quick_uncover(a);
     }
+    if edge_covered { crate::edgegest_sheet::es_uncover(a); } // fork: Edge gestures
     status_presented(a, a.dirty);
     a.dirty = RECT_EMPTY;
     a.dirty_mode = RefreshMode::Fast;
