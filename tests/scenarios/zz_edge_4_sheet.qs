@@ -103,7 +103,8 @@ tap library edgesheet.row.0
 wait 1100
 expect edgesheet.level is groups
 key 1 0
-wait 1100
+# (the next key waits until the card's new frame has been on the panel a while: longer, for a loaded machine)
+wait 1800
 expect edgesheet.level is list
 key 1 0
 wait 1100

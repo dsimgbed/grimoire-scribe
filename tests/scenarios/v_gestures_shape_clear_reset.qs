@@ -42,8 +42,9 @@ tap library gestures.reset.cancel
 wait 100
 expect gestures.shape_count is 1
 # (Reset gestures by its place: the list's twelfth row since 2.4's Selection and Pens groups came before it)
-expect library.ui_at.930.1990 is gestures.reset
-tap 930 1990
+# fork: Edge gestures (its row sits before Reset since 2026-12-24: one row lower)
+expect library.ui_at.930.2140 is gestures.reset
+tap 930 2140
 wait 100
 tap library gestures.reset.confirm
 wait 100
