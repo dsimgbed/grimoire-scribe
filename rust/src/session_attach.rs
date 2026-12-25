@@ -1,0 +1,314 @@
+//! Attaching a phone recording sent from the Share page to a finished ink session (fork: Sessions).
+//!
+//! Handles audio magic-byte validation, header probing (the deliberate gate relaxation before the
+//! user's confirmation), candidate session scanning and ranking via `session_align`, committing the
+//! uploaded recording next to the chosen session's `.ini`, and formatting the Kindle confirmation
+//! prompt.
+
+use std::cmp::Ordering;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::audio::AudioFail;
+use crate::audio_stream::probe;
+use crate::prelude::*;
+use crate::session::{session_ini_read, session_ini_write, sessions_dir};
+use crate::session_align::{best_session, line_up, name_start_ms, LineUp, Recording, SessionTimes, UploadClock};
+
+/// Maximum recording size accepted over `POST /upload-audio` (128 MiB).
+pub const AUDIO_UPLOAD_MAX: u64 = 134_217_728;
+/// Maximum time allowed for an audio upload body to finish arriving (20 minutes).
+pub const AUDIO_BODY_MS: u32 = 1_200_000;
+/// Temporary file name in `grimoire/.cache` while an audio upload is arriving or awaiting confirmation.
+pub const AUDIO_PART_NAME: &str = "share-audio.part";
+/// Number of leading bytes buffered and checked before writing any bytes to the temporary file.
+pub const AUDIO_MAGIC_LEN: usize = 12;
+
+/// A candidate finished session that an uploaded recording can be attached to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachOffer {
+    pub sid: String,
+    pub nb_id: String,
+    pub nb_title: String,
+    pub start_real_ms: i64,
+    pub stop_real_ms: i64,
+    pub duration_ms: u64,
+    pub lineup: LineUp,
+    pub replaces: bool,
+    pub ambiguous: bool,
+}
+
+/// Inspects the leading bytes of an uploaded recording and returns its container extension (`"m4a"`
+/// or `"mp3"`), or `None` if the magic bytes do not match either supported format.
+///
+/// - m4a: bytes 4..8 == `b"ftyp"`
+/// - mp3: bytes 0..3 == `b"ID3"`, or byte 0 == `0xFF` and `(byte 1 & 0xE0) == 0xE0`
+pub fn audio_ext(first12: &[u8]) -> Option<&'static str> {
+    if first12.len() >= 8 && &first12[4..8] == b"ftyp" {
+        return Some("m4a");
+    }
+    if (first12.len() >= 3 && &first12[..3] == b"ID3")
+        || (first12.len() >= 2 && first12[0] == 0xFF && (first12[1] & 0xE0) == 0xE0)
+    {
+        return Some("mp3");
+    }
+    None
+}
+
+/// Returns `true` when the leading bytes identify a supported m4a or mp3 recording.
+pub fn audio_magic_ok(first12: &[u8]) -> bool {
+    audio_ext(first12).is_some()
+}
+
+fn notebook_title(nb_id: &str) -> String {
+    let mut info = NotebookInfo::default();
+    if store_load_info(nb_id, &mut info) == 0 && !info.name.as_str().is_empty() {
+        info.name.as_str().to_string()
+    } else {
+        nb_id.to_string()
+    }
+}
+
+struct Candidate {
+    sid: String,
+    nb_id: String,
+    nb_title: String,
+    start_real_ms: i64,
+    stop_real_ms: i64,
+    times: SessionTimes,
+    replaces: bool,
+}
+
+fn scan_finished_sessions() -> Vec<Candidate> {
+    let notebooks_dir = PathBuf::from(store_root()).join("notebooks");
+    let Ok(nb_entries) = fs::read_dir(&notebooks_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for nb_ent in nb_entries.flatten() {
+        let nb_os = nb_ent.file_name();
+        let Some(nb_id) = nb_os.to_str() else { continue };
+        if nb_id.is_empty() || nb_id.starts_with('.') {
+            continue;
+        }
+        let sess_dir = nb_ent.path().join("sessions");
+        let Ok(sess_entries) = fs::read_dir(&sess_dir) else { continue };
+        let mut nb_title_cached: Option<String> = None;
+        for s_ent in sess_entries.flatten() {
+            let path = s_ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ini") {
+                continue;
+            }
+            let Some(sid) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if sid.is_empty() || sid.starts_with('.') {
+                continue;
+            }
+            let Some(ini) = session_ini_read(&path) else { continue };
+            let (Some(stop_boot), Some(stop_real)) = (ini.stop_boot_ms, ini.stop_real_ms) else {
+                continue;
+            };
+            let nb_title = nb_title_cached
+                .get_or_insert_with(|| notebook_title(nb_id))
+                .clone();
+            let dur_ms = stop_boot.saturating_sub(ini.start_boot_ms);
+            let replaces = ini.audio.as_deref().is_some_and(|a| !a.is_empty());
+            out.push(Candidate {
+                sid: sid.to_string(),
+                nb_id: nb_id.to_string(),
+                nb_title,
+                start_real_ms: ini.start_real_ms,
+                stop_real_ms: stop_real,
+                times: SessionTimes {
+                    start_boot_ms: ini.start_boot_ms,
+                    start_real_ms: ini.start_real_ms,
+                    dur_ms,
+                    boot_id: ini.boot_id,
+                },
+                replaces,
+            });
+        }
+    }
+    out
+}
+
+/// Probes `part`'s container header to obtain its duration, scans `notebooks/*/sessions/*.ini` for
+/// finished sessions, ranks them best first using `session_align`, and rotates the list by `pick`
+/// so `pick % len` is first.
+pub fn attach_offer(
+    part: &Path,
+    name: &str,
+    up: &UploadClock,
+    rec_last_modified_ms: i64,
+    tz_offset_min: i32,
+    pick: usize,
+) -> Result<Vec<AttachOffer>, AudioFail> {
+    let duration_ms = probe(part)?;
+    let candidates = scan_finished_sessions();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rec = Recording {
+        last_modified_ms: rec_last_modified_ms,
+        duration_ms,
+        name_start_ms: name_start_ms(name, tz_offset_min),
+    };
+    let times: Vec<SessionTimes> = candidates.iter().map(|c| c.times.clone()).collect();
+    let (_best_idx, ambiguous) = best_session(up, &rec, &times);
+
+    let mut offers: Vec<AttachOffer> = candidates
+        .into_iter()
+        .map(|c| {
+            let lineup = line_up(up, &rec, &c.times);
+            AttachOffer {
+                sid: c.sid,
+                nb_id: c.nb_id,
+                nb_title: c.nb_title,
+                start_real_ms: c.start_real_ms,
+                stop_real_ms: c.stop_real_ms,
+                duration_ms,
+                lineup,
+                replaces: c.replaces,
+                ambiguous,
+            }
+        })
+        .collect();
+
+    offers.sort_by(|a, b| match (a.lineup.plausible, b.lineup.plausible) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (true, true) => b
+            .lineup
+            .overlap_ms
+            .cmp(&a.lineup.overlap_ms)
+            .then_with(|| b.stop_real_ms.cmp(&a.stop_real_ms))
+            .then_with(|| b.sid.cmp(&a.sid)),
+        (false, false) => a
+            .replaces
+            .cmp(&b.replaces)
+            .then_with(|| b.stop_real_ms.cmp(&a.stop_real_ms))
+            .then_with(|| b.sid.cmp(&a.sid)),
+    });
+
+    let shift = pick % offers.len();
+    offers.rotate_left(shift);
+    Ok(offers)
+}
+
+fn valid_sid(sid: &str) -> bool {
+    !sid.is_empty()
+        && !sid.starts_with('.')
+        && !sid.contains('/')
+        && !sid.contains('\\')
+        && !sid.contains('\0')
+        && !sid.contains("..")
+}
+
+fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let tmp = dst.with_extension("tmp");
+            let copy_res = (|| -> io::Result<()> {
+                fs::copy(src, &tmp)?;
+                let f = fs::OpenOptions::new().read(true).open(&tmp)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, dst)?;
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Moves `part` to `notebooks/<nb>/sessions/<sid>.<m4a|mp3>`, updates `audio=`, `audio_ms=`,
+/// `offset_ms=`, `nudge_ms=0`, `approx=` in `<sid>.ini`, and removes any older audio file of that
+/// session after the new recording and ini are safely in place.
+pub fn attach_commit(part: &Path, ext: &str, o: &AttachOffer) -> io::Result<()> {
+    if !matches!(ext, "m4a" | "mp3") || !valid_sid(&o.sid) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid audio ext or sid"));
+    }
+    let dir = sessions_dir(&o.nb_id);
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid notebook id"));
+    }
+    let ini_path = dir.join(format!("{}.ini", o.sid));
+    let mut ini = session_ini_read(&ini_path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session ini not found"))?;
+    let old_audio = ini.audio.clone();
+
+    let new_audio_name = format!("{}.{}", o.sid, ext);
+    let dst_path = dir.join(&new_audio_name);
+    move_file(part, &dst_path)?;
+
+    ini.audio = Some(new_audio_name.clone());
+    ini.audio_ms = o.duration_ms;
+    ini.offset_ms = o.lineup.offset_ms;
+    ini.nudge_ms = 0;
+    ini.approx = o.lineup.approx;
+
+    if let Err(e) = session_ini_write(&ini_path, &ini) {
+        if old_audio.as_deref() != Some(new_audio_name.as_str()) {
+            let _ = fs::remove_file(&dst_path);
+        }
+        return Err(e);
+    }
+
+    if let Some(old) = old_audio {
+        if old != new_audio_name
+            && !old.is_empty()
+            && !old.contains('/')
+            && !old.contains('\\')
+            && old != "."
+            && old != ".."
+        {
+            let _ = fs::remove_file(dir.join(old));
+        }
+    }
+    Ok(())
+}
+
+/// Formats the Kindle confirmation question for an audio attachment offer.
+pub fn format_offer_question(name: &str, offer: &AttachOffer, clock_12h: bool) -> String {
+    let min = offer.duration_ms.div_ceil(60_000).max(1) as i32;
+    let mut start = String::new();
+    let mut stop = String::new();
+    format_clock_short(offer.start_real_ms / 1000, clock_12h, &mut start, 64);
+    format_clock_short(offer.stop_real_ms / 1000, clock_12h, &mut stop, 64);
+    // TRANSLATORS: confirmation question on the Kindle's Share screen when attaching a recording sent from the phone.
+    // %1$s: recording file name, %2$d: duration in minutes (rounded up), %3$s: notebook title, %4$s/%5$s: session start and stop local time (HH:MM).
+    // Room: wrapped up to 3 lines inside the Share confirmation sheet.
+    cformat!(
+        tr("Attach \"%s\" (%d min) to the session of \"%s\", %s\u{2013}%s?"),
+        name,
+        min,
+        offer.nb_title.as_str(),
+        start.as_str(),
+        stop.as_str()
+    )
+}
+
+/// Optional warning lines shown below the main question when the offer replaces an existing
+/// recording or when the recording's times do not plausibly overlap the session.
+pub fn format_offer_notes(offer: &AttachOffer) -> Vec<String> {
+    let mut lines = Vec::new();
+    if offer.replaces {
+        // TRANSLATORS: second line on the Share screen confirmation when the chosen ink session already has a recording attached.
+        // Room: one line inside the Share confirmation sheet.
+        lines.push(tr("Replaces its recording.").to_string());
+    }
+    if !offer.lineup.plausible {
+        // TRANSLATORS: second line on the Share screen confirmation when the recording's timestamp does not overlap the chosen session, so playback aligns from the session start.
+        // Room: wrapped up to 2 lines inside the Share confirmation sheet.
+        lines.push(tr("Times don't match; lined up from the session start.").to_string());
+    }
+    lines
+}

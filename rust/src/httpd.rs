@@ -345,7 +345,17 @@ struct Upload {
     code: String,
     /// Some for a PDF a paired computer sends (asked about before its body came)
     link: Option<LinkUpload>,
+    audio: Option<AudioUpload>, // fork: Sessions
 }
+
+struct AudioUpload { // fork: Sessions
+    clock: crate::session_align::UploadClock, // fork: Sessions
+    last_modified_ms: i64, // fork: Sessions
+    tz_offset_min: i32, // fork: Sessions
+    ext: &'static str, // fork: Sessions
+    offers: Vec<crate::session_attach::AttachOffer>, // fork: Sessions
+    pick: usize, // fork: Sessions
+} // fork: Sessions
 
 /// How an upload ended without the user's yes: what its connection is told, and what the log says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1464,6 +1474,41 @@ fn upload_box(b: &mut Buf) {
     buf_printf!(b, "</script>");
 }
 
+fn upload_audio_box(b: &mut Buf) { // fork: Sessions
+    let Some(token) = with(|s| s.token.clone()) else { return }; // fork: Sessions
+    buf_printf!(b, "<div id=upload-audio></div><script>window.GRIMOIRE_UPLOAD_AUDIO={\"token\":"); // fork: Sessions
+    json_str(b, token.as_bytes()); // fork: Sessions
+    buf_printf!(b, ",\"max\":%lld,\"words\":{", crate::upload::AUDIO_UPLOAD_MAX as i64); // fork: Sessions
+    // TRANSLATORS: the share index status when the chosen recording exceeds the size cap (%d: 128 MB). Room: one browser status line. // fork: Sessions
+    let big = cformat!(tr("Recording too big: over %d MB."), (crate::upload::AUDIO_UPLOAD_MAX >> 20) as i32); // fork: Sessions
+    let quiet_s = crate::upload::limit_ms("QUIET", crate::upload::UPLOAD_QUIET_MS).div_ceil(1000) as i32; // fork: Sessions
+    let mut n = 0; // fork: Sessions
+    // TRANSLATORS: the share index button in a phone's browser to send a voice recording to the Kindle. // fork: Sessions
+    live_word(b, &mut n, "send", tr("Send a recording to the Kindle")); // fork: Sessions
+    // TRANSLATORS: the share index progress line while uploading a voice recording ({percent}: "42%"). // fork: Sessions
+    live_word(b, &mut n, "sending", tr("Sending recording: {percent}")); // fork: Sessions
+    live_word(b, &mut n, "confirm", tr("Confirm on the Kindle.")); // fork: Sessions
+    live_word(b, &mut n, "code", tr("Code %s")); // fork: Sessions
+    // TRANSLATORS: the share index status after the owner taps Attach on the Kindle. // fork: Sessions
+    live_word(b, &mut n, "sent", tr("Attached to the session.")); // fork: Sessions
+    // TRANSLATORS: the share index status when a recording upload was cancelled or failed. // fork: Sessions
+    live_word(b, &mut n, "no", tr("Not attached.")); // fork: Sessions
+    // TRANSLATORS: the share index status when another upload is already active on the Kindle. // fork: Sessions
+    live_word(b, &mut n, "busy", tr("Another upload is being sent. Try again.")); // fork: Sessions
+    // TRANSLATORS: the share index status when no finished ink session exists to attach the recording to. // fork: Sessions
+    live_word(b, &mut n, "nosess", tr("No finished session on the Kindle.")); // fork: Sessions
+    live_word(b, &mut n, "reload", tr("Open Share on the Kindle, then reload this page.")); // fork: Sessions
+    live_word(b, &mut n, "wait", &cformat!(tr("Wait %d seconds, then send again."), quiet_s)); // fork: Sessions
+    live_word(b, &mut n, "big", &big); // fork: Sessions
+    // TRANSLATORS: the share index status when storage is too full to keep the uploaded recording. // fork: Sessions
+    live_word(b, &mut n, "full", tr("Couldn't attach recording. Is the storage full?")); // fork: Sessions
+    // TRANSLATORS: the share index status when the chosen file is not a valid m4a or mp3 recording. // fork: Sessions
+    live_word(b, &mut n, "bad", tr("Not a supported recording (m4a or mp3).")); // fork: Sessions
+    buf_printf!(b, "}};</script><script>"); // fork: Sessions
+    script_bare(b, WEB_UPLOAD_AUDIO_JS); // fork: Sessions
+    buf_printf!(b, "</script>"); // fork: Sessions
+} // fork: Sessions
+
 /// A script as a page carries it: without its comment lines, its blank lines and its indents (the file keeps them for
 /// its readers; a comment there is always on a line of its own).
 fn script_bare(b: &mut Buf, src: &[u8]) {
@@ -1498,6 +1543,7 @@ fn route_index() {
     html_esc_bold(&mut b, tr("Download everything (zip)").as_bytes());
     buf_printf!(&mut b, "</a></p>");
     upload_box(&mut b);
+    upload_audio_box(&mut b); // fork: Sessions
     if !folders.is_empty() {
         buf_printf!(&mut b, "<h2>");
         html_esc(&mut b, tr("Folders").as_bytes());
@@ -2759,6 +2805,97 @@ fn route_upload(c: usize) {
     }
 }
 
+fn route_upload_audio(c: usize) { // fork: Sessions
+    use crate::fsview::fsview_room_for; // fork: Sessions
+    use crate::upload::*; // fork: Sessions
+    let raw = with(|s| s.cl[c].req[..s.cl[c].reqlen].to_vec()); // fork: Sessions
+    let Some(hl) = head_len(&raw) else { return upload_refuse(c, 400, "bad request", "a head without its end") }; // fork: Sessions
+    let head = &raw[..hl]; // fork: Sessions
+    let one = |name: &str, cap: usize| header_one(head, name, cap); // fork: Sessions
+    if owners() & HTTPD_SHARE == 0 { // fork: Sessions
+        return upload_refuse(c, 403, "share is closed", "Share is closed"); // fork: Sessions
+    } // fork: Sessions
+    if !host_ok(head) { // fork: Sessions
+        return upload_refuse(c, 400, tr("use the address shown on the Kindle"), "another host"); // fork: Sessions
+    } // fork: Sessions
+    let Ok(host) = one("Host", 128) else { return upload_refuse(c, 400, "bad request", "a Host header twice") }; // fork: Sessions
+    let (Ok(origin), Ok(site)) = (one("Origin", 256), one("Sec-Fetch-Site", 32)) else { // fork: Sessions
+        return upload_refuse(c, 403, "another site", "an Origin or Sec-Fetch-Site header twice or too long"); // fork: Sessions
+    }; // fork: Sessions
+    if !same_origin(origin.as_deref(), host.as_deref(), site.as_deref()) { // fork: Sessions
+        return upload_refuse(c, 403, "another site", "another site"); // fork: Sessions
+    } // fork: Sessions
+    let page = with(|s| s.token.clone()).unwrap_or_default(); // fork: Sessions
+    match one("X-Grimoire-Token", 64) { // fork: Sessions
+        Ok(None) => return upload_refuse(c, 401, "token required", "no token"), // fork: Sessions
+        Ok(Some(t)) if same_token(&t, page.as_bytes()) => {} // fork: Sessions
+        _ => return upload_refuse(c, 401, "wrong token", "a wrong token"), // fork: Sessions
+    } // fork: Sessions
+    if !header_all(head, "Transfer-Encoding").is_empty() { // fork: Sessions
+        return upload_refuse(c, 411, "length required", "a chunked body"); // fork: Sessions
+    } // fork: Sessions
+    let Ok(length) = one("Content-Length", 32) else { return upload_refuse(c, 400, "bad request", "a Content-Length twice or too long") }; // fork: Sessions
+    let Some(len) = body_length(length.as_deref()) else { return upload_refuse(c, 411, "length required", "no length") }; // fork: Sessions
+    if len < AUDIO_MAGIC_LEN as u64 { // fork: Sessions
+        return upload_refuse(c, 415, "not a recording", "too short for a recording"); // fork: Sessions
+    } // fork: Sessions
+    if len > AUDIO_UPLOAD_MAX { // fork: Sessions
+        return upload_refuse(c, 413, "too big", "too big"); // fork: Sessions
+    } // fork: Sessions
+    if (raw.len() - hl) as u64 > len { // fork: Sessions
+        return upload_refuse(c, 400, "more than its length", "more bytes than its length"); // fork: Sessions
+    } // fork: Sessions
+    let Ok(pnow_h) = one("X-Grimoire-Phone-Now", 32) else { return upload_refuse(c, 400, "bad request", "bad phone clock header") }; // fork: Sessions
+    let Some(phone_now_ms) = header_i64(pnow_h.as_deref()) else { return upload_refuse(c, 400, "bad request", "missing phone clock header") }; // fork: Sessions
+    let Ok(lmod_h) = one("X-Grimoire-Last-Modified", 32) else { return upload_refuse(c, 400, "bad request", "bad last-modified header") }; // fork: Sessions
+    let Some(last_modified_ms) = header_i64(lmod_h.as_deref()) else { return upload_refuse(c, 400, "bad request", "missing last-modified header") }; // fork: Sessions
+    let tz_offset_min = match one("X-Grimoire-Phone-Tz", 16) { // fork: Sessions
+        Ok(None) => 0, // fork: Sessions
+        Ok(Some(v)) => match header_i32(Some(&v)) { // fork: Sessions
+            Some(tz) => tz, // fork: Sessions
+            None => return upload_refuse(c, 400, "bad request", "bad phone tz header"), // fork: Sessions
+        }, // fork: Sessions
+        Err(()) => return upload_refuse(c, 400, "bad request", "phone tz header twice or too long"), // fork: Sessions
+    }; // fork: Sessions
+    let clock = crate::session_align::UploadClock { // fork: Sessions
+        phone_now_ms, // fork: Sessions
+        kindle_boot_ms: crate::session::boot_ms(), // fork: Sessions
+        kindle_real_ms: crate::session::real_ms(), // fork: Sessions
+        boot_id: crate::session::boot_id(), // fork: Sessions
+    }; // fork: Sessions
+    if upload_is_link() || crate::link::push_pending() { // fork: Sessions
+        return upload_refuse(c, 409, "another upload is being sent", "a paired computer's PDF was under way"); // fork: Sessions
+    } // fork: Sessions
+    if upload_state() != UploadState::None { // fork: Sessions
+        upload_end(UploadEnd::Another); // fork: Sessions
+        return upload_refuse(c, 409, "another upload is being sent", "a second upload came while one was under way"); // fork: Sessions
+    } // fork: Sessions
+    let quiet = limit_ms("QUIET", UPLOAD_QUIET_MS); // fork: Sessions
+    if with(|s| s.quiet_from).is_some_and(|t| ms_since(now_ms(), t) < quiet as i32) || crate::link::push_ended_within(now_ms(), quiet) { // fork: Sessions
+        return upload_refuse(c, 503, "wait a few seconds", "too soon after the last one ended"); // fork: Sessions
+    } // fork: Sessions
+    if !free_bytes().is_some_and(|free| fsview_room_for(free, len)) { // fork: Sessions
+        return upload_refuse(c, 507, "no room", "no room: the storage would keep less than 100 MB"); // fork: Sessions
+    } // fork: Sessions
+    let Some(code) = new_code() else { return upload_refuse(c, 500, "could not store it", "no randomness") }; // fork: Sessions
+    let part = match Part::create_audio() { // fork: Sessions
+        Ok(p) => p, // fork: Sessions
+        Err(e) => return upload_refuse(c, 500, "could not store it", &strerror(e)), // fork: Sessions
+    }; // fork: Sessions
+    let name = audio_upload_name(header_get(head, "X-Grimoire-Name", 1024).as_deref()); // fork: Sessions
+    let now = now_ms(); // fork: Sessions
+    let audio = AudioUpload { clock, last_modified_ms, tz_offset_min, ext: "", offers: Vec::new(), pick: 0 }; // fork: Sessions
+    with(|s| { // fork: Sessions
+        let serial = s.upload.serial; // fork: Sessions
+        s.upload = Upload { st: UploadState::Receiving, client: c, part: Some(part), want: len, name, t0: now, last: now, serial, code, audio: Some(audio), ..Upload::default() }; // fork: Sessions
+        s.cl[c].st = ClientState::Body; // fork: Sessions
+    }); // fork: Sessions
+    qlog!("httpd: an audio upload of %u KB is coming in", (len >> 10) as u32); // fork: Sessions
+    if raw.len() > hl { // fork: Sessions
+        body_take_audio(c, &raw[hl..]); // fork: Sessions
+    } // fork: Sessions
+} // fork: Sessions
+
 /// An accepted PDF's body (linkhttp's push/body, section 9.6), on connection c: the upload starts with its records'
 /// opener in place of Share's question, Share's rules for the file (one temporary file, made afresh, removed on every
 /// way out). Busy and room are checked again; a refusal is answered sealed (link_push_done).
@@ -3011,7 +3148,76 @@ pub(crate) fn link_wipe_in_child() {
 /// can be checked (`%PDF-`, else refused, with nothing written), then everything into the temporary file. The last
 /// one ends the body: the file is closed, the Kindle asks, and the reply's head and the send's code go to the
 /// browser while its answer waits.
+fn body_take_audio(c: usize, b: &[u8]) { // fork: Sessions
+    use crate::session_attach::{attach_offer, audio_ext, AUDIO_MAGIC_LEN}; // fork: Sessions
+    let now = now_ms(); // fork: Sessions
+    let (b, mut held) = with(|s| { // fork: Sessions
+        let left = (s.upload.want - s.upload.got).min(b.len() as u64) as usize; // fork: Sessions
+        s.upload.got += left as u64; // fork: Sessions
+        s.upload.last = now; // fork: Sessions
+        (&b[..left], std::mem::take(&mut s.upload.magic)) // fork: Sessions
+    }); // fork: Sessions
+    let joined; // fork: Sessions
+    let mut write = b; // fork: Sessions
+    if held.len() < AUDIO_MAGIC_LEN { // fork: Sessions
+        let take = (AUDIO_MAGIC_LEN - held.len()).min(b.len()); // fork: Sessions
+        held.extend_from_slice(&b[..take]); // fork: Sessions
+        if held.len() < AUDIO_MAGIC_LEN { // fork: Sessions
+            with(|s| s.upload.magic = held); // fork: Sessions
+            return; // fork: Sessions
+        } // fork: Sessions
+        let Some(ext) = audio_ext(&held) else { // fork: Sessions
+            upload_drop(); // fork: Sessions
+            return upload_refuse(c, 415, "not a recording", "not an m4a or mp3 recording"); // fork: Sessions
+        }; // fork: Sessions
+        with(|s| { if let Some(a) = s.upload.audio.as_mut() { a.ext = ext; } }); // fork: Sessions
+        joined = [&held[..], &b[take..]].concat(); // fork: Sessions
+        write = &joined; // fork: Sessions
+    } // fork: Sessions
+    with(|s| s.upload.magic = held); // fork: Sessions
+    if let Err(e) = with(|s| s.upload.part.as_mut().map_or(Err(libc::EBADF), |p| p.write(write))) { // fork: Sessions
+        upload_drop(); // fork: Sessions
+        return if e == libc::ENOSPC { // fork: Sessions
+            upload_refuse(c, 507, "no room", "the storage is full") // fork: Sessions
+        } else { // fork: Sessions
+            upload_refuse(c, 500, "could not store it", &strerror(e)) // fork: Sessions
+        }; // fork: Sessions
+    } // fork: Sessions
+    let (got, want) = with(|s| (s.upload.got, s.upload.want)); // fork: Sessions
+    if got < want { // fork: Sessions
+        return; // fork: Sessions
+    } // fork: Sessions
+    let (name, clock, last_modified_ms, tz_offset_min) = with(|s| { // fork: Sessions
+        if let Some(p) = s.upload.part.as_mut() { p.close(); } // fork: Sessions
+        let a = s.upload.audio.as_ref().expect("audio upload"); // fork: Sessions
+        (s.upload.name.clone(), a.clock.clone(), a.last_modified_ms, a.tz_offset_min) // fork: Sessions
+    }); // fork: Sessions
+    let part_path = std::path::PathBuf::from(crate::upload::audio_part_path()); // fork: Sessions
+    let offers = match attach_offer(&part_path, &name, &clock, last_modified_ms, tz_offset_min, 0) { // fork: Sessions
+        Ok(v) if !v.is_empty() => v, // fork: Sessions
+        Ok(_) => { // fork: Sessions
+            upload_drop(); // fork: Sessions
+            return upload_refuse(c, 409, "no session to attach to", "no finished session found"); // fork: Sessions
+        } // fork: Sessions
+        Err(_) => { // fork: Sessions
+            upload_drop(); // fork: Sessions
+            return upload_refuse(c, 415, "not a recording", "recording failed to probe"); // fork: Sessions
+        } // fork: Sessions
+    }; // fork: Sessions
+    let code = with(|s| { // fork: Sessions
+        if let Some(a) = s.upload.audio.as_mut() { a.offers = offers; a.pick = 0; } // fork: Sessions
+        s.upload.st = UploadState::Asking; // fork: Sessions
+        s.upload.asked = now; // fork: Sessions
+        s.upload.serial = s.upload.serial.wrapping_add(1); // fork: Sessions
+        s.cl[c].st = ClientState::Waiting; // fork: Sessions
+        s.upload.code.clone() // fork: Sessions
+    }); // fork: Sessions
+    qlog!("httpd: an audio upload of %u KB is in; the Kindle asks", (want >> 10) as u32); // fork: Sessions
+    upload_reply_open(c, &code); // fork: Sessions
+} // fork: Sessions
+
 fn body_take(c: usize, b: &[u8]) {
+    if with(|s| s.upload.audio.is_some()) { return body_take_audio(c, b); } // fork: Sessions
     use crate::upload::PDF_MAGIC;
     let now = now_ms();
     let (b, mut held) = with(|s| {
@@ -3117,7 +3323,8 @@ fn upload_reply_end(c: usize, said: &str) {
 fn client_body(c: usize, now: u32) {
     use crate::upload::{limit_ms, UPLOAD_BODY_MS, UPLOAD_STALL_MS};
     let (t0, last) = with(|s| (s.upload.t0, s.upload.last));
-    if ms_since(now, last) > limit_ms("STALL", UPLOAD_STALL_MS) as i32 || ms_since(now, t0) > limit_ms("BODY", UPLOAD_BODY_MS) as i32 {
+    let body_ms = if with(|s| s.upload.audio.is_some()) { crate::upload::AUDIO_BODY_MS } else { UPLOAD_BODY_MS }; // fork: Sessions
+    if ms_since(now, last) > limit_ms("STALL", UPLOAD_STALL_MS) as i32 || ms_since(now, t0) > limit_ms("BODY", body_ms) as i32 { // fork: Sessions
         upload_drop();
         return upload_refuse(c, 408, "too slow", "its body was too slow");
     }
@@ -3236,6 +3443,59 @@ pub fn httpd_upload_question() -> Option<(u32, String, u64, String)> {
     with(|s| (s.upload.st == UploadState::Asking).then(|| (s.upload.serial, s.upload.name.clone(), s.upload.want, s.upload.code.clone())))
 }
 
+pub fn httpd_upload_audio_question() -> Option<(u32, String, String, crate::session_attach::AttachOffer, usize)> { // fork: Sessions
+    with(|s| { // fork: Sessions
+        if s.upload.st != UploadState::Asking { return None; } // fork: Sessions
+        let a = s.upload.audio.as_ref()?; // fork: Sessions
+        if a.offers.is_empty() { return None; } // fork: Sessions
+        let offer = a.offers[a.pick % a.offers.len()].clone(); // fork: Sessions
+        Some((s.upload.serial, s.upload.name.clone(), s.upload.code.clone(), offer, a.offers.len())) // fork: Sessions
+    }) // fork: Sessions
+} // fork: Sessions
+
+pub fn httpd_upload_audio_cycle(serial: u32) -> bool { // fork: Sessions
+    with(|s| { // fork: Sessions
+        if s.upload.st != UploadState::Asking || s.upload.serial != serial { return false; } // fork: Sessions
+        let Some(a) = s.upload.audio.as_mut() else { return false }; // fork: Sessions
+        if a.offers.len() < 2 { return false; } // fork: Sessions
+        a.pick = (a.pick + 1) % a.offers.len(); // fork: Sessions
+        s.upload.asked = now_ms(); // fork: Sessions
+        true // fork: Sessions
+    }) // fork: Sessions
+} // fork: Sessions
+
+pub fn httpd_upload_is_audio(serial: u32) -> bool { // fork: Sessions
+    with(|s| s.upload.st == UploadState::Asking && s.upload.serial == serial && s.upload.audio.is_some()) // fork: Sessions
+} // fork: Sessions
+
+fn httpd_upload_audio_commit(c: usize) -> Option<Result<String, i32>> { // fork: Sessions
+    let (mut part, audio) = with(|s| { // fork: Sessions
+        let taken = (s.upload.part.take(), s.upload.audio.take()); // fork: Sessions
+        s.upload = Upload { serial: s.upload.serial, ..Upload::default() }; // fork: Sessions
+        s.quiet_from = Some(now_ms()); // fork: Sessions
+        taken // fork: Sessions
+    }); // fork: Sessions
+    let Some(a) = audio else { return Some(Err(libc::EBADF)) }; // fork: Sessions
+    if a.offers.is_empty() { return Some(Err(libc::ENOENT)); } // fork: Sessions
+    let offer = &a.offers[a.pick % a.offers.len()]; // fork: Sessions
+    let part_path = std::path::PathBuf::from(crate::upload::audio_part_path()); // fork: Sessions
+    let r = match crate::session_attach::attach_commit(&part_path, a.ext, offer) { // fork: Sessions
+        Ok(()) => { // fork: Sessions
+            if let Some(p) = part.as_mut() { p.mark_kept(); } // fork: Sessions
+            qlog!("httpd: an audio upload was attached to a session"); // fork: Sessions
+            upload_reply_end(c, "attached"); // fork: Sessions
+            Ok(format!("{}.{}", offer.sid, a.ext)) // fork: Sessions
+        } // fork: Sessions
+        Err(e) => { // fork: Sessions
+            let err = e.raw_os_error().unwrap_or(libc::EIO); // fork: Sessions
+            qlog!("httpd: an audio upload could not be attached (%s); nothing kept", &strerror(err)); // fork: Sessions
+            upload_reply_end(c, if err == libc::ENOSPC { "no room" } else { "could not keep it" }); // fork: Sessions
+            Err(err) // fork: Sessions
+        } // fork: Sessions
+    }; // fork: Sessions
+    Some(r) // fork: Sessions
+} // fork: Sessions
+
 /// Where the upload is (the runner's checks).
 pub fn httpd_upload_state() -> UploadState {
     upload_state()
@@ -3275,6 +3535,7 @@ pub fn httpd_upload_answer(serial: u32, import: bool) -> Option<Result<String, i
         upload_end(UploadEnd::Declined);
         return None;
     }
+    if with(|s| s.upload.audio.is_some()) { return httpd_upload_audio_commit(c); } // fork: Sessions
     // (the quiet time follows an Import as it follows every end: no other question comes right over its toast)
     let (part, name) = with(|s| {
         let taken = (s.upload.part.take(), std::mem::take(&mut s.upload.name));
@@ -3510,6 +3771,9 @@ fn handle_request(c: usize) {
     if method == b"POST" && path == b"/upload" {
         return route_upload(c);
     }
+    if method == b"POST" && path == b"/upload-audio" { // fork: Sessions
+        return route_upload_audio(c); // fork: Sessions
+    } // fork: Sessions
     if method != b"GET" && method != b"HEAD" {
         return respond_text(405, "GET only");
     }
