@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Hard session duration cap: 2 hours (7,200,000 ms).
 pub const SESSION_MAX_MS: u64 = 7_200_000;
@@ -43,6 +44,18 @@ struct ActiveSession {
     buf: Vec<u8>,
     pages: HashMap<u32, Vec<StrokeKey>>,
     pages_order: Vec<u32>,
+}
+
+static SESSION_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter bumped whenever session `.ini` files change (stop, attach, nudge, write).
+pub(crate) fn session_cache_gen() -> u64 {
+    SESSION_CACHE_GEN.load(Ordering::Acquire)
+}
+
+/// Invalidates cached session `.ini` lookups across threads.
+pub(crate) fn session_cache_bump() {
+    SESSION_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 thread_local! {
@@ -306,6 +319,7 @@ pub fn session_ini_write(path: &Path, ini: &SessionIni) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    session_cache_bump();
     Ok(())
 }
 
@@ -558,6 +572,7 @@ pub fn session_stop() {
         let now_b = boot_ms();
         let now_r = real_ms();
         finalize_session(st, now_b, now_r);
+        session_cache_bump();
     }
 }
 

@@ -897,12 +897,12 @@ pub(crate) fn ed(a: &mut App) -> &mut EditorState {
 pub(crate) fn ed_ref(a: &App) -> &EditorState {
     a.ed.as_deref().unwrap()
 }
-pub(crate) fn session_open_ctx(a: &App) -> Option<(String, u32, i32, i32, bool)> { let s = ed_ref(a); let pid = s.open_pid(); (s.open && pid != 0).then(|| (s.nb.id.as_str().to_string(), pid, s.pgw, s.pgh, s.sel.state == crate::editor::select::SelState::Off)) } // fork: Sessions
+pub(crate) fn session_open_ctx(a: &App) -> Option<(String, u32, i32, i32, f32, bool)> { let s = ed_ref(a); let pid = s.open_pid(); (s.open && pid != 0).then(|| (s.nb.id.as_str().to_string(), pid, s.pgw, s.pgh, s.zoom, s.sel.state == crate::editor::select::SelState::Off)) } // fork: Sessions
 pub(crate) fn session_with_open_page<R>(a: &App, f: impl FnOnce(&str, u32, &Page) -> R) -> Option<R> { let s = ed_ref(a); let pid = s.open_pid(); (s.open && pid != 0).then(|| s.open_page().map(|p| f(s.nb.id.as_str(), pid, p))).flatten() } // fork: Sessions
 pub(crate) fn session_page_to_screen(a: &App, p: Rect) -> Rect { page_to_screen(a, p) } // fork: Sessions
 pub(crate) fn session_screen_to_page(a: &App, sx: f32, sy: f32) -> (f32, f32) { let (mut px, mut py) = (0.0, 0.0); to_page(ed_ref(a), sx, sy, &mut px, &mut py); (px, py) } // fork: Sessions
 pub(crate) fn session_redraw(a: &mut App, r: Rect, m: RefreshMode) { if !rect_is_empty(r) { compose(a, r); app_invalidate(a, r, m); } } // fork: Sessions
-pub(crate) fn session_bar_blocked(a: &App, x: i32, y: i32) -> bool { let s = ed_ref(a); !s.open || rect_contains(s.panel, x, y) || s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open || s.lt.open || s.card.open || s.qs.open || s.lb.open } // fork: Sessions
+pub(crate) fn session_bar_blocked(a: &App, x: i32, y: i32) -> bool { let s = ed_ref(a); !s.open || rect_contains(s.panel, x, y) || s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open || s.lt.open || s.card.open || s.qs.open || s.lb.open || s.lm.state != LmState::Off } // fork: Sessions
 pub(crate) fn session_coach_top_right(a: &App, pid: u32, band_bottom: i32) -> i32 { feedback::feedback_top_right(a, pid, band_bottom) } // fork: Sessions
 
 /// A page's identity while it is boxed in the session cache: its address, as the C compares Page
@@ -7795,6 +7795,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     ask::ask_on_open(a); // fork: Ask
     snip::card_relayout(a); // fork: Snip
     feedback::feedback_on_open(a); // fork: Coach
+    crate::session_ui::on_open(a); // fork: Sessions
     nav_jumped(a);
 }
 
@@ -11979,7 +11980,7 @@ fn link_follow(a: &mut App, x: f32, y: f32) {
             follow_target(a, &format!("p{}", d.target));
         } else if let Some((w, _)) = web_link_under(a, x, y) {
             card_show_web(a, &w);
-        }
+        } else { crate::session_ui::follow_ink(a, x, y); } // fork: Sessions
         return;
     }
     if ed_ref(a).nav.links_writable && nav_target_state(l.target.as_str()).is_some_and(|t| nav_target_broken(&t)) {

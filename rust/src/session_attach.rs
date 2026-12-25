@@ -14,7 +14,7 @@ use crate::audio::AudioFail;
 use crate::audio_stream::probe;
 use crate::fsview::FS_NAME_MAX;
 use crate::prelude::*;
-use crate::session::{session_ini_read, session_ini_write, sessions_dir};
+use crate::session::{session_cache_bump, session_ini_read, session_ini_write, sessions_dir};
 use crate::session_align::{best_session, line_up, name_start_ms, LineUp, Recording, SessionTimes, UploadClock};
 use crate::upload::unseen;
 
@@ -277,6 +277,7 @@ pub fn attach_commit(part: &Path, ext: &str, o: &AttachOffer) -> io::Result<()> 
             let _ = fs::remove_file(dir.join(old));
         }
     }
+    session_cache_bump();
     Ok(())
 }
 

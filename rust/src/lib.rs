@@ -156,6 +156,7 @@ pub mod session; // fork: Sessions
 pub mod session_align; // fork: Sessions
 pub mod session_replay; // fork: Sessions
 pub mod session_attach; // fork: Sessions
+pub mod session_bar; // fork: Sessions
 pub mod session_ui; // fork: Sessions
 pub mod audio_stream; // fork: Sessions
 pub mod notebookpicker;

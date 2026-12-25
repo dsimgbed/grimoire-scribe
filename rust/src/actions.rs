@@ -1507,8 +1507,8 @@ static ACTIONS: [ActionInfo; 115] = [ // fork: Snip, Edge gestures, Sessions
         GROUP_SELECTION, 0, ActionKind::OneShot, SRC_ALL,
     ), // fork: Snip
     ai( // fork: Sessions
-        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold) // fork: Sessions
-        // on a page: starts or stops an ink + audio session for this notebook. // fork: Sessions
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold)
+        // on a page: starts or stops an ink + audio session for this notebook.
         SHORTCUT_SESSION, "session", n_("Session"), None, IconKind::Clock, // fork: Sessions
         GROUP_TOOLS, 0, ActionKind::OneShot, SRC_ALL, // fork: Sessions
     ), // fork: Sessions
