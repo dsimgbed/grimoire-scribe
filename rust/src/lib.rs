@@ -154,6 +154,7 @@ pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks 
 pub mod session_log; // fork: Sessions
 pub mod session; // fork: Sessions
 pub mod session_align; // fork: Sessions
+pub mod audio_stream; // fork: Sessions
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;

@@ -83,7 +83,7 @@ pub fn safe_path(root: &Path, name: &str) -> Result<PathBuf, AudioFail> {
 
 /// Linear resampling from `from` Hz to RATE, frame by frame, so the source never has to be held whole. Output
 /// frame k lies at source position k * from / RATE; the arithmetic is in whole numbers, so nothing drifts.
-struct Resampler {
+pub(crate) struct Resampler {
     from: u64,
     /// The next output frame's number.
     k: u64,
@@ -93,12 +93,12 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(from: u32) -> Self {
+    pub(crate) fn new(from: u32) -> Self {
         Resampler { from: u64::from(from), k: 0, seen: 0, prev: [0; 2] }
     }
 
     /// Takes the next source frame, appends the output frames that lie up to it.
-    fn push(&mut self, cur: [i16; 2], out: &mut Vec<i16>) {
+    pub(crate) fn push(&mut self, cur: [i16; 2], out: &mut Vec<i16>) {
         let cur = [i32::from(cur[0]), i32::from(cur[1])];
         let rate = u64::from(RATE);
         let i = self.seen;
@@ -222,6 +222,8 @@ pub const IDLE_CLOSE_MS: u64 = 60_000;
 pub const CLOSE_WAIT_MS: u64 = 2000;
 /// Frames in one write: 40 ms. A sound starts and stops on these boundaries.
 pub const CHUNK_FRAMES: usize = 1764;
+/// How often `AudioEvent::Position` is reported while streaming, in milliseconds of audio played.
+pub const POSITION_STEP_MS: u64 = 250;
 
 /// How the engine tells the time: milliseconds from any fixed start.
 pub trait AudioClock {
@@ -269,6 +271,24 @@ pub enum AudioEvent {
     Failed(u64, AudioFail),
     /// The stream was closed for being idle.
     Closed,
+    /// Streaming playback position: `(tag, ms)` in the file's own time, sent every 250 ms of audio played.
+    Position(u64, u64),
+}
+
+/// A pull-based stereo 44.1 kHz PCM source for streaming playback.
+pub trait PcmSource: Send {
+    /// Fills `out` with interleaved stereo samples at `RATE`; returns the number of `i16` samples written
+    /// (always even; 0 means end of stream).
+    fn fill(&mut self, out: &mut [i16]) -> usize;
+}
+
+struct ActiveStream {
+    source: Box<dyn PcmSource>,
+    from_ms: u64,
+    played_frames: u64,
+    next_pos_ms: u64,
+    eof: bool,
+    scratch: Vec<i16>,
 }
 
 type OpenSink = Box<dyn FnMut() -> std::io::Result<Box<dyn PcmSink>>>;
@@ -286,6 +306,8 @@ pub struct Engine {
     /// The sound playing: its clips, and where the front one has got to (a sample index).
     queue: VecDeque<Pcm>,
     at: usize,
+    /// The streaming source playing, if any (mutually exclusive with `queue`).
+    stream: Option<ActiveStream>,
     tag: Option<u64>,
     last_tag: u64,
     /// The player failed and nobody has asked for it again.
@@ -310,6 +332,7 @@ impl Engine {
             warm_until: 0,
             queue: VecDeque::new(),
             at: 0,
+            stream: None,
             tag: None,
             last_tag: 0,
             dead: false,
@@ -344,6 +367,7 @@ impl Engine {
     pub fn disarm(&mut self) {
         self.close_sink();
         self.queue.clear();
+        self.stream = None;
         self.tag = None;
         self.dead = false;
     }
@@ -366,6 +390,27 @@ impl Engine {
         }
         self.queue = clips;
         self.at = 0;
+        self.tag = Some(tag);
+        self.pending.push(AudioEvent::Started(tag));
+    }
+
+    /// Plays a streaming source starting from `from_ms` as the sound `tag`, in place of whatever plays.
+    pub fn play_stream(&mut self, source: Box<dyn PcmSource>, from_ms: u64, tag: u64, now: u64) {
+        self.last_now = now;
+        self.drop_playing();
+        self.last_tag = tag;
+        self.dead = false;
+        if !self.open_stream(now) {
+            return;
+        }
+        self.stream = Some(ActiveStream {
+            source,
+            from_ms,
+            played_frames: 0,
+            next_pos_ms: POSITION_STEP_MS,
+            eof: false,
+            scratch: vec![0i16; CHUNK_FRAMES * CHANNELS],
+        });
         self.tag = Some(tag);
         self.pending.push(AudioEvent::Started(tag));
     }
@@ -410,7 +455,22 @@ impl Engine {
                 break;
             }
             self.written += CHUNK_FRAMES as u64;
-            if self.tag.is_some() && self.queue.is_empty() {
+            if let Some(active) = self.stream.as_mut() {
+                let played_ms = active.played_frames * 1000 / u64::from(RATE);
+                if played_ms >= active.next_pos_ms {
+                    if let Some(tag) = self.tag {
+                        events.push(AudioEvent::Position(tag, active.from_ms + played_ms));
+                    }
+                    while active.next_pos_ms <= played_ms {
+                        active.next_pos_ms += POSITION_STEP_MS;
+                    }
+                }
+                if active.eof {
+                    self.stream = None;
+                    events.extend(self.tag.take().map(AudioEvent::Finished));
+                    self.idle_since = now;
+                }
+            } else if self.tag.is_some() && self.queue.is_empty() {
                 events.extend(self.tag.take().map(AudioEvent::Finished));
                 self.idle_since = now;
             }
@@ -426,6 +486,22 @@ impl Engine {
         }
         let first = self.warm_until.saturating_sub(self.written).min(CHUNK_FRAMES as u64) as usize;
         let mut at = first * CHANNELS * 2;
+        if let Some(active) = self.stream.as_mut() {
+            if first >= CHUNK_FRAMES {
+                return;
+            }
+            let want = (CHUNK_FRAMES - first) * CHANNELS;
+            let n = active.source.fill(&mut active.scratch[..want]);
+            let n = n - (n % CHANNELS);
+            for (i, s) in active.scratch[..n].iter().enumerate() {
+                chunk[at + i * 2..at + i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+            }
+            active.played_frames += (n / CHANNELS) as u64;
+            if n < want {
+                active.eof = true;
+            }
+            return;
+        }
         while at < chunk.len() {
             let Some(clip) = self.queue.front() else { break };
             let room = (chunk.len() - at) / 2;
@@ -446,6 +522,7 @@ impl Engine {
     fn drop_playing(&mut self) {
         self.queue.clear();
         self.at = 0;
+        self.stream = None;
         if let Some(tag) = self.tag.take() {
             self.pending.push(AudioEvent::Finished(tag));
         }
@@ -486,6 +563,7 @@ impl Engine {
         let tag = self.tag.take().unwrap_or(self.last_tag);
         self.queue.clear();
         self.at = 0;
+        self.stream = None;
         self.close_sink();
         self.dead = true;
         events.push(AudioEvent::Failed(tag, AudioFail::Output));
@@ -669,6 +747,7 @@ enum Cmd {
     Arm,
     Disarm,
     Play { root: PathBuf, names: Vec<String>, tag: u64 },
+    PlayStream { path: PathBuf, from_ms: u64, tag: u64 },
     Stop,
     Headphones,
     Quit,
@@ -777,6 +856,15 @@ fn run_thread(rx: mpsc::Receiver<Cmd>, done: mpsc::Sender<()>) {
                 // wants a decode thread of its own.
                 engine.play(clips, tag, clock.now_ms());
             }
+            Some(Cmd::PlayStream { path, from_ms, tag }) => {
+                match crate::audio_stream::StreamSource::open(&path, from_ms) {
+                    Ok(src) => engine.play_stream(Box::new(src), from_ms, tag, clock.now_ms()),
+                    Err(why) => {
+                        crate::qlog!("audio: %s not played: %s", path.to_string_lossy().as_ref(), format!("{why:?}").as_str());
+                        lock(&SHARED.events).push(AudioEvent::Failed(tag, why));
+                    }
+                }
+            }
         }
         let events = engine.pump(clock.now_ms());
         if !events.is_empty() {
@@ -814,6 +902,12 @@ impl AudioPlayer {
 
     pub fn play(&self, root: &Path, names: &[String], tag: u64) {
         if !self.send(Cmd::Play { root: root.to_path_buf(), names: names.to_vec(), tag }) {
+            lock(&SHARED.events).push(AudioEvent::Failed(tag, AudioFail::Output));
+        }
+    }
+
+    pub fn play_stream(&self, path: &Path, from_ms: u64, tag: u64) {
+        if !self.send(Cmd::PlayStream { path: path.to_path_buf(), from_ms, tag }) {
             lock(&SHARED.events).push(AudioEvent::Failed(tag, AudioFail::Output));
         }
     }
@@ -915,6 +1009,15 @@ pub fn audio_play(root: &Path, names: &[String], tag: u64) {
     }
 }
 
+/// Plays the m4a/mp3 file `path` from `from_ms` as the sound `tag`, in place of what plays.
+/// Opened and decoded incrementally on the audio thread; `AudioEvent::Position(tag, ms)` reports
+/// the file's own position every 250 ms of audio played. Never blocks.
+pub fn audio_play_stream(path: &Path, from_ms: u64, tag: u64) {
+    if !with_player(|p| p.play_stream(path, from_ms, tag)) {
+        lock(&SHARED.events).push(AudioEvent::Failed(tag, AudioFail::Output));
+    }
+}
+
 /// Silences the stream from the next chunk (the player keeps running).
 pub fn audio_stop() {
     if let Some(p) = lock(&PLAYER).as_ref() {
@@ -936,4 +1039,118 @@ pub fn audio_headphones_query() {
 /// The answer to the last `audio_headphones_query`: `None` while it is out, then `Some(connected)`.
 pub fn audio_headphones() -> Option<bool> {
     *lock(&SHARED.headphones)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct FakeSink {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl PcmSink for FakeSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+            lock(&self.bytes).extend_from_slice(data);
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+
+    struct FakeSource {
+        remaining_frames: usize,
+        sample: i16,
+    }
+
+    impl PcmSource for FakeSource {
+        fn fill(&mut self, out: &mut [i16]) -> usize {
+            let cap_frames = out.len() / CHANNELS;
+            let n_frames = cap_frames.min(self.remaining_frames);
+            for i in 0..n_frames {
+                out[i * CHANNELS] = self.sample;
+                out[i * CHANNELS + 1] = self.sample;
+            }
+            self.remaining_frames -= n_frames;
+            n_frames * CHANNELS
+        }
+    }
+
+    fn make_engine() -> (Engine, Arc<Mutex<Vec<u8>>>) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let b2 = bytes.clone();
+        let e = Engine::new(Box::new(move || Ok(Box::new(FakeSink { bytes: b2.clone() }) as Box<dyn PcmSink>)));
+        (e, bytes)
+    }
+
+    #[test]
+    fn stream_reports_positions_every_250ms() {
+        let (mut e, _bytes) = make_engine();
+        let from_ms = 10_000u64;
+        let dur_ms = 1_000u64;
+        let frames = (dur_ms * u64::from(RATE) / 1000) as usize;
+        e.play_stream(Box::new(FakeSource { remaining_frames: frames, sample: 1234 }), from_ms, 42, 0);
+
+        let mut warmup_events = e.pump(0);
+        let mut t = 0u64;
+        while t < WARMUP_MS - LEAD_MS {
+            t += 20;
+            warmup_events.extend(e.pump(t));
+        }
+        assert_eq!(warmup_events, vec![AudioEvent::Started(42)], "no positions during warm-up: {warmup_events:?}");
+
+        let mut events = Vec::new();
+        while t < WARMUP_MS + dur_ms + 500 {
+            t += 20;
+            events.extend(e.pump(t));
+        }
+
+        let positions: Vec<u64> = events
+            .iter()
+            .filter_map(|ev| match *ev {
+                AudioEvent::Position(tag, ms) => {
+                    assert_eq!(tag, 42);
+                    Some(ms)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(positions.len(), 4, "expected 4 position events for 1000 ms at 250 ms step, got {positions:?}");
+        assert!(
+            (from_ms + 250..=from_ms + 290).contains(&positions[0]),
+            "first position should be near from_ms + 250, got {}",
+            positions[0]
+        );
+        for w in positions.windows(2) {
+            let delta = w[1].saturating_sub(w[0]);
+            assert!((200..=290).contains(&delta), "position step should be ~250 ms, got {delta} ({w:?})");
+        }
+        assert_eq!(*positions.last().unwrap(), from_ms + 1_000, "final 1000 ms tick: {positions:?}");
+        assert_eq!(events.last(), Some(&AudioEvent::Finished(42)), "Finished must come last: {events:?}");
+    }
+
+    #[test]
+    fn stream_stop_silences_and_finishes() {
+        let (mut e, bytes) = make_engine();
+        let frames = (5_000 * u64::from(RATE) / 1000) as usize;
+        e.play_stream(Box::new(FakeSource { remaining_frames: frames, sample: 999 }), 1_000, 7, 0);
+        let mut t = 0u64;
+        while t < WARMUP_MS + 600 {
+            t += 20;
+            let _ = e.pump(t);
+        }
+        e.stop();
+        let after_stop = e.pump(t + 20);
+        assert_eq!(after_stop, vec![AudioEvent::Finished(7)]);
+        let len_at_stop = lock(&bytes).len();
+        let mut more = Vec::new();
+        for _ in 0..20 {
+            t += 20;
+            more.extend(e.pump(t));
+        }
+        assert!(more.is_empty(), "no events after stop: {more:?}");
+        let tail = &lock(&bytes)[len_at_stop..];
+        assert!(!tail.is_empty() && tail.iter().all(|&b| b == 0), "silence after stop");
+    }
 }
