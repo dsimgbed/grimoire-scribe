@@ -152,6 +152,7 @@ pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, tran
 pub mod github_fetch; // Two-way GitHub: fetch PDFs from a destination's fetch folder into import/ // fork: Two-way GitHub
 pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks that come back onto a notebook) // fork: Coach
 pub mod session_log; // fork: Sessions
+pub mod session; // fork: Sessions
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;

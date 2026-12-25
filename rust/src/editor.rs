@@ -7504,6 +7504,7 @@ fn go_to_page(a: &mut App, index: i32) -> bool {
     // as before. The 30th UI refresh flashes anyway (app_invalidate_all), so ghosts still clear.
     compose_all(a, if view_identity(a) { RefreshMode::Ui } else { RefreshMode::Full });
     crate::digest_job::digest_note_page(&ed_ref(a).nb, index); // fork: Digest
+    crate::session::session_note_open_view(ed_ref(a).nb.id.as_str(), &ed_ref(a).nb.page_ids, index, ed_ref(a).open_page()); // fork: Sessions
     arrive_readonly(a);
     true
 }
@@ -7584,6 +7585,7 @@ fn closed_record(a: &mut App) {
 fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
+    crate::session::session_stop_if(ed_ref(a).nb.id.as_str()); // fork: Sessions
     nav_note_here(a);
     anki::anki_close(a); // fork: Anki (after the place is noted: a review's own is never noted)
     files_drop(a); // (the picture pick goes with its notebook)
@@ -7884,6 +7886,7 @@ fn mark_changed(s: &mut EditorState) {
     s.page_dirty = true;
     s.changed = true;
     s.last_up = now_ms();
+    crate::session::session_note_open_page(s.nb.id.as_str(), &s.nb.page_ids, s.index, s.open_page()); // fork: Sessions
 }
 
 fn sample_of(s: &EditorState, ev: &InEvent) -> PenSample {
@@ -18034,6 +18037,7 @@ pub fn editor_tick(a: &mut App, now: u32) {
     }
     snip::snip_tick(a, now); // fork: Snip
     anki::anki_tick(a, now); // fork: Anki
+    crate::session::session_tick(); // fork: Sessions
     // (and its Rename's keyboard: a held delete's repeats, its grayscale refresh once typing pauses)
     let s = ed(a);
     if s.open && s.stk.open && s.stk.kb.open {
