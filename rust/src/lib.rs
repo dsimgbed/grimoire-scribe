@@ -104,6 +104,8 @@ pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, 
 pub mod snip; // fork: Snip
 pub mod snipsheet; // fork: Snip
 pub mod snipcard; // fork: Snip
+pub mod edgegest; // fork: Edge gestures
+pub mod edgegest_sheet; // fork: Edge gestures
 pub mod snipdrawer; // fork: Snip
 pub mod shape;
 pub mod graph;
@@ -127,11 +129,14 @@ pub mod anki_decks; // Anki review: the Library modal (sign-in, deck list, full-
 pub mod anki_card; // Anki review: a card's HTML drawn as gray pixels, the paper-paint registry // fork: Anki
 pub mod anki_audio; // Anki review: what a session does with card sounds (the player is audio.rs) // fork: Anki
 pub mod anki_tray; // Anki review: the Mistakes tray (snapshots of highlighted cards, its sheet, Save as notebook) // fork: Anki
+pub mod anki_info; // Anki review: a note's info fields assembled into one HTML document for the Info sheet // fork: Anki
 pub mod ai_context; // Ask: target pages, section ranges, source PDF lookup, request parts and the cost estimate // fork: Ask
 pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fork: Ask
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
 pub mod ai_prompts; // Ask: prompt boxes (overlays) store and painting // fork: Ask
 pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto Naskh Arabic) // fork: Ask
+pub mod ai_mathfont; // Ask: the embedded math face answer formulas are drawn in (STIX Two Math) // fork: Ask
+pub mod ai_math; // Ask: LaTeX-subset formulas on answer pages: parse, lay out, draw // fork: Ask
 pub mod vocab_deck; // Vocabulary cards: the deck file and its spaced-repetition schedule // fork: Vocab
 pub mod vocab_ask; // Vocabulary cards: the Ask sheet's Vocab query (prompt, schema, reply parser) // fork: Vocab
 pub mod vocab_review; // Vocabulary cards: the daily review screen (a Library modal) // fork: Vocab
@@ -277,6 +282,7 @@ pub mod prelude {
     pub use crate::clipboard::*;
     pub use crate::stickers::*;
     pub use crate::snip::*; // fork: Snip
+    pub use crate::edgegest::*; // fork: Edge gestures
     pub use crate::linkoutline::*;
     pub use crate::light::*;
     pub use crate::linkbar::*;

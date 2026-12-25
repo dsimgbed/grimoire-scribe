@@ -26,6 +26,7 @@ use crate::anki_sync::*;
 use crate::prelude::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// A deck shown must be sync'd at least this recently, else opening the list syncs in the background (s).
 const STALE_SYNC_S: i64 = 10 * 60;
@@ -152,6 +153,19 @@ pub struct AnkiDecks {
     press: Press,
     pressed: Hit,
     has_pressed: bool,
+}
+
+static KNOWN_DECKS: Mutex<Option<Vec<DeckRow>>> = Mutex::new(None);
+
+fn set_known_decks(rows: &[DeckRow]) {
+    if let Ok(mut g) = KNOWN_DECKS.lock() {
+        *g = Some(rows.to_vec());
+    }
+}
+
+/// The last deck list the helper answered with, or `None` before any has arrived.
+pub fn anki_known_decks() -> Option<Vec<DeckRow>> {
+    KNOWN_DECKS.lock().ok()?.clone()
 }
 
 // ---- the launcher's cache: <store_root>/anki/anki.ini ----
@@ -415,7 +429,10 @@ fn pump(d: &mut AnkiDecks) -> bool {
 fn orphan_done(done: AnkiBgDone) -> Option<(bool, u32)> {
     match done {
         AnkiBgDone::Status(Ok(st)) => anki_cache_update(Some(st.due), Some(st.last_sync)),
-        AnkiBgDone::Decks(Ok((_, due))) => anki_cache_update(Some(due), None),
+        AnkiBgDone::Decks(Ok((rows, due))) => {
+            anki_cache_update(Some(due), None);
+            set_known_decks(&rows);
+        }
         AnkiBgDone::Sync(Ok(SyncResult::Synced { counts, .. })) => {
             anki_cache_update(None, Some(now()));
             anki_cache_set_counts(counts.as_ref().map(SyncSummary::from_counts));
@@ -478,6 +495,7 @@ fn finished(d: &mut AnkiDecks, step: Step, done: AnkiBgDone) -> bool {
         (Step::Status, AnkiBgDone::Status(Err(e))) => fail(d, &e, AdScreen::Checking),
         (Step::Decks, AnkiBgDone::Decks(Ok((rows, due)))) => {
             anki_cache_update(Some(due), None);
+            set_known_decks(&rows);
             d.decks = rows;
             d.first = d.first.min(d.decks.len().saturating_sub(1));
             if !matches!(d.screen, AdScreen::FullSync | AdScreen::Confirm) {

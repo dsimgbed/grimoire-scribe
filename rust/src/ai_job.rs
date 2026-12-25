@@ -20,6 +20,24 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+/// What every answer query is told about formulas, so the answer pages can typeset them (ai_math.rs). fork: Ask
+pub const MATH_RULE: &str = "Write formulas in LaTeX: $…$ inline, $$…$$ on its own line; no other LaTeX.";
+
+/// The system instruction of a run: the query's prompt, the quiz's answer key when there is one, and `MATH_RULE`
+/// (not for the vocab and quiz-grading runs, whose JSON becomes cards, not pages). fork: Ask
+pub fn answer_system(prompt: &str, quiz_key: Option<&str>, preset_id: &str) -> String {
+    let mut out = prompt.to_string();
+    if let Some(k) = quiz_key {
+        out.push_str("\n\n");
+        out.push_str(k);
+    }
+    if preset_id != crate::vocab_ask::VOCAB_ID && preset_id != crate::vocab_quiz::GRADE_QUIZ_ID {
+        out.push_str("\n\n");
+        out.push_str(MATH_RULE);
+    }
+    out
+}
+
 pub struct AiEnv {
     pub ai_dir: PathBuf,
     pub curl: String,
@@ -914,10 +932,8 @@ fn run_steps(env: &AiEnv, nb_id: &str, now: i64, key: &mut String, work: &Work) 
     if quiz.is_some() && crate::vocab_deck::quiz_is_graded(&vdir, nb_id) {
         return Err(fail("quiz_graded", ""));
     }
-    let system = match &quiz {
-        Some(_) => format!("{}\n\n{}", preset.prompt, crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default()),
-        None => preset.prompt.clone(),
-    };
+    let quiz_key = quiz.as_ref().map(|_| crate::vocab_quiz::quiz_key(&vdir, nb_id).unwrap_or_default());
+    let system = answer_system(&preset.prompt, quiz_key.as_deref(), &preset.id); // fork: Ask — and formulas in LaTeX
     let mut greq = GeminiRequest {
         model: model.clone(),
         system,
@@ -1259,9 +1275,14 @@ const PNG_MAX: u64 = 32 << 20;
 /// long answer stays in order), else after the page `anchor` names (the end when it is gone; `after` itself,
 /// or the last page of the answer `after` is on, for a follow-up: `followup_anchor`), else (`after` 0) before
 /// the first document page (the start when the notebook has none).
-fn insert_at(nb: &NotebookInfo, papers: &[PaperKind], after: u32, anchor: u32, prev: Option<(u32, usize)>) -> usize {
+///
+/// `to_end` (fork: Ask, an answer that is no follow-up and no brief): after the notebook's last page instead.
+fn insert_at(nb: &NotebookInfo, papers: &[PaperKind], after: u32, anchor: u32, prev: Option<(u32, usize)>, to_end: bool) -> usize {
     if let Some((_, at)) = prev.filter(|(a, _)| *a == after) {
         return at + 1;
+    }
+    if to_end {
+        return nb.page_ids.len();
     }
     if after != 0 {
         return nb.page_ids.iter().position(|&p| p == anchor).map_or(nb.page_ids.len(), |i| i + 1);
@@ -1280,7 +1301,7 @@ enum Applied {
 /// or a new one at `at`.
 ///
 /// `anchor` is the page the new page goes after (`followup_anchor` of the page the insert is after).
-fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, ins: &PendingInsert, anchor: u32, prev: Option<(u32, usize)>) -> Result<Applied, String> {
+fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, ins: &PendingInsert, anchor: u32, prev: Option<(u32, usize)>, to_end: bool) -> Result<Applied, String> {
     let name = |e: &dyn std::fmt::Display| format!("{}: {e}", ins.png.display());
     let bytes = match std::fs::metadata(&ins.png).and_then(|m| if m.len() <= PNG_MAX { std::fs::read(&ins.png) } else { Err(std::io::ErrorKind::InvalidData.into()) }) {
         Ok(b) => b,
@@ -1327,7 +1348,7 @@ fn apply_one(nb: &mut NotebookInfo, papers: &mut Vec<PaperKind>, bgdir: &str, in
     if let Some(at) = papers.iter().position(|&p| p == paper) {
         return Ok(Applied::Page { at, added: false, paper });
     }
-    let at = insert_at(nb, papers, ins.after_page_id, anchor, prev);
+    let at = insert_at(nb, papers, ins.after_page_id, anchor, prev, to_end);
     // (the notebook's own paper as the page is made: what a page added after an answer page gets, store_new_page_paper)
     if store_add_page(nb, at as i32, nb.paper) != 0 {
         return Err("cannot add a page".to_string());
@@ -1366,7 +1387,7 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
     // (the result file stays until ai_clear_work, so the prompt lines can be read at any point before it)
     let prompts = ai_result_prompts(env, &nb_id);
     let mut state = answers_load(&env.ai_dir, &nb_id);
-    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, &inserts, None)?;
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, &inserts, None, InsertMode::AnswersAtEnd)?;
     if let Some(e) = failure {
         // (what was done is kept, the pages the run covered are not recorded: the result is still to apply)
         let _ = answers_save(&env.ai_dir, &nb_id, &state);
@@ -1407,7 +1428,7 @@ pub fn ai_apply_pending(nb: &mut NotebookInfo, env: &AiEnv) -> Result<u32, Strin
 pub fn ai_apply_inserts(nb: &mut NotebookInfo, env: &AiEnv, inserts: &[PendingInsert], tag: Option<&str>) -> Result<u32, String> {
     let nb_id = nb.id.as_str().to_string();
     let mut state = answers_load(&env.ai_dir, &nb_id);
-    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, inserts, tag)?;
+    let (added, failure) = apply_inserts(nb, &nb_id, &mut state, inserts, tag, InsertMode::Anchored)?;
     let saved = answers_save(&env.ai_dir, &nb_id, &state) == 0;
     match failure {
         Some(e) => Err(e),
@@ -1510,13 +1531,23 @@ pub(crate) fn after_deleted(after: u32, deleted: &[u32], old_ids: &[u32]) -> u32
 /// saves it), no tag. fork: Coach
 pub(crate) fn apply_inserts_into(nb: &mut NotebookInfo, state: &mut NotebookAnswers, inserts: &[PendingInsert]) -> Result<(u32, Option<String>), String> {
     let id = nb.id; // (Copy: the borrow of nb ends here)
-    apply_inserts(nb, id.as_str(), state, inserts, None)
+    apply_inserts(nb, id.as_str(), state, inserts, None, InsertMode::Anchored)
+}
+
+/// Where `apply_inserts` puts pages. fork: Ask
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InsertMode {
+    /// after the page each insert names (the digest's pages, Coach feedback)
+    Anchored,
+    /// Ask's answers: at the end of the notebook, except a follow-up (after the answer it goes on) and a page for
+    /// before the document (after_page_id 0); the answer section's boundary is stored as they go in
+    AnswersAtEnd,
 }
 
 /// The pages of `inserts` put into `nb`, named, and recorded in `state` (the caller saves it): how many were
 /// added, and the error that stopped the run, if one did (what was done is kept). Err only for a notebook that is
 /// not there. See `ai_apply_pending` and `ai_apply_inserts`.
-fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers, inserts: &[PendingInsert], tag: Option<&str>) -> Result<(u32, Option<String>), String> {
+fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers, inserts: &[PendingInsert], tag: Option<&str>, mode: InsertMode) -> Result<(u32, Option<String>), String> {
     let mut bgdir = String::new();
     if bgimage_dir(nb_id, &mut bgdir, 700) != 0 {
         return Err("no such notebook".to_string());
@@ -1548,6 +1579,15 @@ fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers
     }
     let (mut added, mut failure) = (0u32, None);
     let mut prev: Option<(u32, usize)> = None;
+    // fork: Ask — the section as it is before the new answers go in, and the first answer put at the end
+    let at_end = mode == InsertMode::AnswersAtEnd;
+    let section_before = if at_end {
+        let feedback = crate::coach_feedback::feedback_page_ids(nb, &crate::coach_feedback::feedback_store_dir());
+        answers_boundary(state, &nb.page_ids, &generated_pages(state, &feedback))
+    } else {
+        None
+    };
+    let mut first_at_end: Option<u32> = None;
     if state.legacy_continuations {
         // (a state written before continuation pages were recorded: what it guessed is recorded now, from the pages as they are)
         state.continuations = guess_continuations(state, &nb.page_ids);
@@ -1559,11 +1599,15 @@ fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers
         let anchor = followup_anchor(state, &nb.page_ids, ins.after_page_id);
         // (an insert that goes on after the one before it is a long answer's next page)
         let chained = prev.is_some_and(|(a, _)| a == ins.after_page_id);
-        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev) {
+        let to_end = at_end && ins.after_page_id != 0 && !state.answer_pages.contains_key(&ins.after_page_id);
+        match apply_one(nb, &mut papers, &bgdir, ins, anchor, prev, to_end) {
             Ok(Applied::Skipped) => {}
             Ok(Applied::Page { at, added: new, paper }) => {
                 let pid = nb.page_ids[at];
                 added += new as u32;
+                if to_end && !chained && first_at_end.is_none() {
+                    first_at_end = Some(pid);
+                }
                 prev = Some((ins.after_page_id, at));
                 if nav_name(&nav, pid).is_empty() {
                     // (the number is the answered page's now, with the answers before this one already in)
@@ -1589,6 +1633,13 @@ fn apply_inserts(nb: &mut NotebookInfo, nb_id: &str, state: &mut NotebookAnswers
                 failure = Some(e);
                 break;
             }
+        }
+    }
+    // fork: Ask — the answer section, stored once answers go at the end: where it was (a stored boundary still valid,
+    // or the answers the notebook already ended with), else the first answer put at the end now
+    if let Some(first) = first_at_end {
+        if state.section_start.is_none() || state.section_start != section_before {
+            state.section_start = section_before.or(Some(first));
         }
     }
     let _ = nav_save(nb_id, &mut nav, nb);

@@ -54,6 +54,8 @@ pub const ANKI_SYNC_TIMEOUT_MS: u64 = 600_000;
 pub const ANKI_REPLY_TIMEOUT_MS: u64 = 10_000;
 /// How long a session waits for the helper to leave after `quit`, before it is killed.
 const ANKI_QUIT_WAIT_MS: u64 = 2_000;
+/// Extra note fields kept from a card's `info` array, at most.
+pub const INFO_FIELDS_MAX: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnkiConfig {
@@ -670,6 +672,8 @@ pub struct DeckRow {
     pub new: u32,
     pub learn: u32,
     pub review: u32,
+    /// Whether this is a filtered (custom study) deck; `false` from an older helper.
+    pub filtered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -767,6 +771,7 @@ fn parse_decks(d: &Doc) -> Result<(Vec<DeckRow>, u32), AnkiError> {
             new: d.u32(t, "new").unwrap_or(0),
             learn: d.u32(t, "learn").unwrap_or(0),
             review: d.u32(t, "review").unwrap_or(0),
+            filtered: d.bool(t, "filtered").unwrap_or(false),
         });
     }
     Ok((rows, d.u32(0, "due_total").unwrap_or(0)))
@@ -845,6 +850,38 @@ pub struct CardView {
     pub replay_q: bool,
     /// The intervals the four answer buttons would give, such as `<10m`, `4d`.
     pub buttons: [String; 4],
+    /// Extra note fields (`(name, html)`), at most [`INFO_FIELDS_MAX`] entries, each HTML cut at
+    /// [`crate::anki_card::CARD_HTML_MAX`]; empty from an older helper.
+    pub info: Vec<(String, String)>,
+    /// The card's own home deck (`Parent::Child`), or `None` when absent or empty.
+    pub deck: Option<String>,
+}
+
+fn parse_info(d: &Doc, card: i32) -> Vec<(String, String)> {
+    let Some(items) = d.items(card, "info") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(INFO_FIELDS_MAX));
+    for t in items {
+        if out.len() >= INFO_FIELDS_MAX {
+            break;
+        }
+        if d.type_of(t) != JsonType::Object {
+            continue;
+        }
+        let (Some(name), Some(mut html)) = (d.str(t, "name"), d.str(t, "html")) else {
+            continue;
+        };
+        if html.len() > crate::anki_card::CARD_HTML_MAX {
+            let mut end = crate::anki_card::CARD_HTML_MAX;
+            while !html.is_char_boundary(end) {
+                end -= 1;
+            }
+            html.truncate(end);
+        }
+        out.push((name, html));
+    }
+    out
 }
 
 fn parse_card(d: &Doc, card: i32) -> Result<CardView, AnkiError> {
@@ -868,6 +905,8 @@ fn parse_card(d: &Doc, card: i32) -> Result<CardView, AnkiError> {
         autoplay: d.bool(card, "autoplay").unwrap_or(true),
         replay_q: d.bool(card, "replay_q").unwrap_or(true),
         buttons,
+        info: parse_info(d, card),
+        deck: d.str(card, "deck").filter(|s| !s.is_empty()),
     })
 }
 

@@ -118,9 +118,11 @@ wait 100
 tap library gestures.group.system
 wait 100
 expect library.gestures_group is system
-expect library.ui_has.gestures.row.5 is 1
-expect library.ui_has.gestures.row.6 is 0
+expect library.ui_has.gestures.row.6 is 1
+expect library.ui_has.gestures.row.7 is 0
 expect library.gestures.4 has Language
 expect library.gestures.5 has Update channel
+# fork: Edge gestures adds its row last
+expect library.gestures.6 has Corner & edge gestures
 shot 06-gestures-system
 quit

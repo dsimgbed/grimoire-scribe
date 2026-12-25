@@ -55,7 +55,8 @@ wait 100
 expect library.gestures_group is system
 expect library.gestures.3 has Language
 expect library.gestures.4 has Sleep after
-expect library.ui_has.gestures.row.5 is 0
+# fork: Edge gestures (its System row is the last one: the list's end moves down one)
+expect library.ui_has.gestures.row.6 is 0
 shot 02-gestures-system
 tap library done
 wait 100
@@ -68,7 +69,8 @@ wait 100
 tap library buttons.group.system
 wait 100
 expect library.buttons_group is system
-expect library.ui_has.buttons.row.3 is 1
-expect library.ui_has.buttons.row.4 is 0
+# fork: Edge gestures (its System row is the last one: the list's end moves down one)
+expect library.ui_has.buttons.row.4 is 1
+expect library.ui_has.buttons.row.5 is 0
 shot 03-buttons-system
 quit
