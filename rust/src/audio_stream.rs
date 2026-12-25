@@ -76,7 +76,10 @@ pub fn probe(path: &Path) -> Result<u64, AudioFail> {
         if hdr_ms.is_none() {
             if let (Some(frames), Some(rate)) = (track.num_frames, params.sample_rate) {
                 if frames > 0 && rate > 0 {
-                    hdr_ms = Some((u128::from(frames) * 1000 / u128::from(rate)) as u64);
+                    let ms = (u128::from(frames) * 1000 / u128::from(rate)) as u64;
+                    if ms > 0 {
+                        hdr_ms = Some(ms);
+                    }
                 }
             }
         }
@@ -129,14 +132,17 @@ pub fn probe(path: &Path) -> Result<u64, AudioFail> {
     if let Some(tb) = time_base {
         if let Some(time) = tb.calc_duration(Duration::new(ticks)) {
             let ms = time.as_millis();
-            if ms >= 0 {
+            if ms > 0 {
                 return u64::try_from(ms).map_err(|_| AudioFail::Decode);
             }
         }
     }
     if let Some(rate) = sample_rate {
         if rate > 0 {
-            return Ok((u128::from(ticks) * 1000 / u128::from(rate)) as u64);
+            let ms = (u128::from(ticks) * 1000 / u128::from(rate)) as u64;
+            if ms > 0 {
+                return Ok(ms);
+            }
         }
     }
     Err(AudioFail::Decode)

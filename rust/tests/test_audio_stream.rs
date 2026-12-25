@@ -177,3 +177,57 @@ fn open_past_end_returns_zero_frames() {
     let mut buf = [0i16; 1764 * CHANNELS];
     assert_eq!(src.fill(&mut buf), 0);
 }
+
+fn patch_mp4_zero_duration(bytes: &mut [u8]) {
+    fn walk(buf: &mut [u8], mut off: usize, end: usize) {
+        while off + 8 <= end {
+            let sz = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let sz = if sz == 0 { end - off } else { sz };
+            if sz < 8 || off + sz > end {
+                break;
+            }
+            let typ = &buf[off + 4..off + 8];
+            match typ {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    walk(buf, off + 8, off + sz);
+                }
+                b"mvhd" | b"mdhd" if sz >= 28 && buf[off + 8] == 0 => {
+                    buf[off + 24..off + 28].fill(0);
+                }
+                b"tkhd" if sz >= 32 && buf[off + 8] == 0 => {
+                    buf[off + 28..off + 32].fill(0);
+                }
+                b"stts" if sz >= 16 => {
+                    let n = u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                    for i in 0..n {
+                        let delta_off = off + 16 + i * 8 + 4;
+                        if delta_off + 4 <= off + sz {
+                            buf[delta_off..delta_off + 4].fill(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            off += sz;
+        }
+    }
+    let len = bytes.len();
+    walk(bytes, 0, len);
+}
+
+#[test]
+fn zero_duration_packets_is_decode() {
+    let mut data = std::fs::read(fixture("speech60.m4a")).expect("read speech60.m4a");
+    patch_mp4_zero_duration(&mut data);
+    let dir = std::env::temp_dir().join(format!("grimoire-audio-zero-dur-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("zero_dur.m4a");
+    std::fs::write(&path, &data).expect("write zero_dur.m4a");
+
+    let res = probe(&path);
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+
+    assert_eq!(res, Err(AudioFail::Decode));
+}
