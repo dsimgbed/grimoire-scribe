@@ -349,11 +349,11 @@ pub fn audio_upload_name(raw: Option<&[u8]>) -> String {
                 c => c,
             })
             .collect();
-        let mut s = mapped.trim_matches(|c| c == ' ' || c == '.').to_string();
+        let mut s = mapped.trim_matches([' ', '.']).to_string();
         while s.len() > FS_NAME_MAX {
             s.pop();
         }
-        let s = s.trim_end_matches(|c| c == ' ' || c == '.').to_string();
+        let s = s.trim_end_matches([' ', '.']).to_string();
         (!s.is_empty()).then_some(s)
     };
     raw.and_then(percent_decoded).and_then(|n| clean(&n)).unwrap_or_else(|| AUDIO_FALLBACK.to_string())

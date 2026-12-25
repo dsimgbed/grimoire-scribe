@@ -140,7 +140,7 @@ pub fn session_action(a: &mut App) {
         return;
     }
 
-    let started = session_with_open_page(a, |nb_id, pid, page| session_start(nb_id, pid, page));
+    let started = session_with_open_page(a, session_start);
     match started {
         Some(Ok(info)) => {
             if let Some(pr) = compute_pill_rect(a, 0) {
