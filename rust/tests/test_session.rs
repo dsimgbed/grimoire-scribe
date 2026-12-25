@@ -479,3 +479,29 @@ fn view_second_page_and_ini_roundtrip() {
     let got: SessionIni = session_ini_read(&ini_path).expect("read ini with audio");
     assert_eq!(got, ini);
 }
+
+#[test]
+fn flush_updates_ini_pages_when_new_page_visited() {
+    let _env = TestEnv::new("flush_ini_pages");
+    let nb = "nb-flush-pages";
+    let boot0 = 10_000u64;
+    let real0 = 1_766_670_000_000i64;
+    test_clock_set(boot0, real0, "boot-fp");
+
+    let page1 = page_new(1860, 2480, PAPER_BLANK);
+    let info = session_start(nb, 1, &page1).expect("start");
+    let ini_path = sessions_dir(nb).join(format!("{}.ini", info.sid));
+    assert_eq!(session_ini_read(&ini_path).unwrap().pages, vec![1]);
+
+    let page2 = page_new(1860, 2480, PAPER_BLANK);
+    test_clock_set(boot0 + 2_500, real0 + 2_500, "boot-fp");
+    session_note_view(nb, 2, &page2);
+    session_tick();
+
+    // Even before session_stop(), the flushed ini must list both pages.
+    let mid = session_ini_read(&ini_path).expect("ini mid-session");
+    assert_eq!(mid.pages, vec![1, 2], "flush must update ini pages= when page list grew");
+    assert!(mid.stop_boot_ms.is_none());
+
+    session_stop();
+}

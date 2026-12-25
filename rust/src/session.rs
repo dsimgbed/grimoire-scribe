@@ -46,6 +46,7 @@ struct ActiveSession {
     buf: Vec<u8>,
     pages: HashMap<u32, Vec<StrokeKey>>,
     pages_order: Vec<u32>,
+    ini_pages_len: usize,
 }
 
 static SESSION_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -60,11 +61,33 @@ pub(crate) fn session_cache_bump() {
     SESSION_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Reason a session stopped automatically from `session_tick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStopReason {
+    TimeLimit,
+    SizeLimit,
+}
+
 thread_local! {
     static TEST_CLOCK: RefCell<Option<TestClock>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<ActiveSession>> = const { RefCell::new(None) };
+    static LAST_AUTO_STOP: RefCell<Option<SessionStopReason>> = const { RefCell::new(None) };
     #[cfg(test)]
     static TEST_FAIL_WRITE_AFTER: RefCell<Option<usize>> = const { RefCell::new(None) };
+}
+
+/// Takes and clears the most recent auto-stop reason recorded by `session_tick`.
+pub fn session_take_auto_stop() -> Option<SessionStopReason> {
+    LAST_AUTO_STOP.with(|c| c.borrow_mut().take())
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_written_bytes(bytes: u64) {
+    STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.written_bytes = bytes;
+        }
+    });
 }
 
 /// Summary of the currently running ink session.
@@ -422,6 +445,12 @@ fn flush_buf(st: &mut ActiveSession, now_boot_ms: u64) -> bool {
             st.buf.clear();
             st.last_flush_boot_ms = now_boot_ms;
             st.retry_after_boot_ms = 0;
+            if st.pages_order.len() > st.ini_pages_len {
+                let ini = build_ini(st, None, None);
+                if session_ini_write(&st.ini_path, &ini).is_ok() {
+                    st.ini_pages_len = st.pages_order.len();
+                }
+            }
             true
         }
         Err(_) => {
@@ -570,6 +599,7 @@ pub fn session_start(nb_id: &str, page_id: u32, page: &Page) -> Result<SessionIn
         buf: Vec::new(),
         pages,
         pages_order: vec![page_id],
+        ini_pages_len: 1,
     };
 
     let ini = build_ini(&st, None, None);
@@ -578,6 +608,9 @@ pub fn session_start(nb_id: &str, page_id: u32, page: &Page) -> Result<SessionIn
         return Err(SessionErr::Io);
     }
 
+    LAST_AUTO_STOP.with(|c| {
+        *c.borrow_mut() = None;
+    });
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(st);
     });
@@ -682,17 +715,24 @@ pub fn session_note_open_view(nb_id: &str, page_ids: &[u32], index: i32, page: O
 /// - Flushes buffered records to `<sid>.log` when >= 2 s elapsed since the last write or >= 256 KiB
 ///   is buffered.
 pub fn session_tick() {
-    let should_stop = STATE.with(|cell| {
+    let stop_reason = STATE.with(|cell| {
         let guard = cell.borrow();
-        let Some(st) = guard.as_ref() else {
-            return false;
-        };
+        let st = guard.as_ref()?;
         let now_b = boot_ms();
         let elapsed = now_b.saturating_sub(st.start_boot_ms);
-        elapsed >= SESSION_MAX_MS || total_buffered_bytes(st) >= SESSION_LOG_MAX_BYTES
+        if elapsed >= SESSION_MAX_MS {
+            Some(SessionStopReason::TimeLimit)
+        } else if total_buffered_bytes(st) >= SESSION_LOG_MAX_BYTES {
+            Some(SessionStopReason::SizeLimit)
+        } else {
+            None
+        }
     });
 
-    if should_stop {
+    if let Some(reason) = stop_reason {
+        LAST_AUTO_STOP.with(|c| {
+            *c.borrow_mut() = Some(reason);
+        });
         session_stop();
         return;
     }
