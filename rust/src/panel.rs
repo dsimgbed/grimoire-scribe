@@ -155,19 +155,31 @@ pub fn panel_height(f: PanelFit, pins: i32) -> i32 {
     panel_head_h(f) + panel_gap(f) + body + ui_px(6.0)
 }
 
+/// (fork) `panel_height` with `extra` buttons drawn under the library (Ask's `?`, the Snips drawer's): in one
+/// column they count as pins do; in two they go under the library, at the foot of the second column.
+pub fn panel_height_with(f: PanelFit, pins: i32, extra: i32) -> i32 {
+    if f.cols != 2 {
+        return panel_height(f, pins + extra);
+    }
+    let row = panel_btn_h(f) + panel_gap(f);
+    let left = (7 + pins) * row + panel_div_h(f);
+    let right = (7 + extra) * row + panel_label_h(f) + panel_gap(f) + panel_div_h(f);
+    panel_head_h(f) + panel_gap(f) + left.max(right) + ui_px(6.0)
+}
+
 /// The fit in `cols` columns for a screen screen_h px tall: full size where the panel fits within its margins;
 /// else the room between the buttons down to half, then everything, each step measured in whole pixels as the
 /// panel is drawn (the measures round, so a scale that should fit can round back over).
-fn fit_in(screen_h: i32, pins: i32, cols: i32) -> PanelFit {
+fn fit_in(screen_h: i32, pins: i32, extra: i32, cols: i32) -> PanelFit { // fork: extra
     let mut f = PanelFit { scale: 1.0, space: 1.0, cols };
     let room = screen_h - 2 * ui_px(PANEL_MARGIN as f32);
     let mut s = 95;
-    while s >= 50 && panel_height(f, pins) > room {
+    while s >= 50 && panel_height_with(f, pins, extra) > room {
         f.space = s as f32 / 100.0;
         s -= 5;
     }
     let mut s = 99;
-    while s >= 20 && panel_height(f, pins) > room {
+    while s >= 20 && panel_height_with(f, pins, extra) > room {
         f.scale = s as f32 / 100.0;
         s -= 1;
     }
@@ -178,11 +190,16 @@ fn fit_in(screen_h: i32, pins: i32, cols: i32) -> PanelFit {
 /// PANEL_MIN_BUTTON; on a shorter screen two columns, shrunk as they must in turn, where their buttons come out
 /// bigger than the one column's would.
 pub fn panel_fit(screen_h: i32, pins: i32) -> PanelFit {
-    let one = fit_in(screen_h, pins, 1);
+    panel_fit_with(screen_h, pins, 0)
+}
+
+/// (fork) `panel_fit` with `extra` buttons under the library (see `panel_height_with`).
+pub fn panel_fit_with(screen_h: i32, pins: i32, extra: i32) -> PanelFit {
+    let one = fit_in(screen_h, pins, extra, 1);
     if panel_btn_h(one) >= ui_px(PANEL_MIN_BUTTON as f32) {
         return one;
     }
-    let two = fit_in(screen_h, pins, 2);
+    let two = fit_in(screen_h, pins, extra, 2);
     if panel_btn_h(two) > panel_btn_h(one) {
         two
     } else {

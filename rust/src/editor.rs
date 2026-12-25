@@ -112,6 +112,7 @@ const P_PICK_SELECT: i32 = 66;
 /// the Ask button under the toolbar's others (ask.rs; fork: ids from 200 so upstream's new ones never collide)
 const P_ASK: i32 = 200; // fork: Ask
 const P_PICK_SNIPS: i32 = 201; // fork: Snip
+const P_SNIP_DRAWER: i32 = 202; // fork: Snip
 // Saved pens (2.4, #397, savedpens.rs): a pinned one on the panel (arg: its number), one in the picker (its number),
 // the picker's Save pen, and the held one's Rename, Delete and Done.
 const P_SAVED: i32 = 67;
@@ -3024,14 +3025,14 @@ fn npins(st: &Settings) -> i32 {
 }
 
 fn fit_panel_to(st: &Settings, screen_h: i32) {
-    let f = panel_fit(screen_h, npins(st) + ask::ask_button_extra()); // fork: Ask
+    let f = panel_fit_with(screen_h, npins(st), ask::ask_button_extra() + snip::drawer_button_extra()); // fork: Ask, Snip
     G_FIT.with(|g| g.set(f));
 }
 
 fn panel_rect_at(a: &App, x: i32, y: i32) -> Rect {
     let s = ed_ref(a);
     let w = if s.collapsed { box_() } else { pw() };
-    let h = if s.collapsed { box_() } else { panel_height(g_fit(), npins(&a.settings) + ask::ask_button_extra()) }; // fork: Ask
+    let h = if s.collapsed { box_() } else { panel_height_with(g_fit(), npins(&a.settings), ask::ask_button_extra() + snip::drawer_button_extra()) }; // fork: Ask, Snip
     // Anywhere on the screen, up to its very edges (fit_panel_to still sizes it with room to spare).
     let x = clampi(x, 0, a.w - w);
     let y = clampi(y, 0, a.h - h);
@@ -3426,6 +3427,7 @@ fn draw_panel(a: &mut App) {
         y += btn_h() + gap();
     }
     ask::ask_panel_button(c, s, x, &mut y, w); // fork: Ask
+    snip::drawer_panel_button(c, s, x, &mut y, w); // fork: Snip
 }
 
 /// The expanded panel's button at (x, y): the one there, or for a finger landing between buttons (a
@@ -3476,6 +3478,7 @@ fn panel_name(h: &Hit) -> String {
         P_SETTINGS => "settings".into(),
         P_LIBRARY => "library".into(),
         P_ASK => "ask".into(), // fork: Ask
+        P_SNIP_DRAWER => "snips-drawer".into(), // fork: Snip
         _ => String::new(),
     }
 }
@@ -6222,6 +6225,7 @@ fn compose(a: &mut App, r: Rect) {
     draw_area_wait(a, r);
     draw_card_border(a, r);
     snip::card_draw(a, r); // fork: Snip
+    snip::drawer_draw(a, r); // fork: Snip
     anki::anki_draw(a, r); // fork: Anki
     draw_widgets(a, r);
     if rect_overlaps(r, ed(a).panel) && !ed(a).live_no_panel {
@@ -9290,6 +9294,7 @@ pub fn editor_live_style(a: &App, ev: &InEvent, out: &mut LiveStyle) {
         },
     );
     out.clip = snip::card_live_clip(a, out.clip); // fork: Snip
+    out.clip = snip::drawer_live_clip(a, out.clip); // fork: Snip
     out.clip = anki::live_clip(a, out.clip); // fork: Anki
     out.exclude = s.panel;
 }
@@ -14347,6 +14352,7 @@ fn panel_act(a: &mut App, h: Hit) {
         P_SHAPES => open_shape_menu(a),
         P_WIDGETS => open_widgets(a),
         P_ASK => ask::open_ask(a), // fork: Ask
+        P_SNIP_DRAWER => snip::drawer_toggle(a), // fork: Snip
         P_PAGES => pages_show(a),
         // The dedicated toolbar button creates a link; the upward swipe opens the Links bar.
         P_LINKS => {
@@ -15080,6 +15086,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
     } else if action == SHORTCUT_GO_FORWARD {
         return nav_go(a, crate::navhistory::Dir::Forward);
     } else if action == SHORTCUT_SNIP { snip::snip_mode_enter(a); // fork: Snip
+    } else if action == SHORTCUT_SNIPS_DRAWER { snip::drawer_toggle(a); // fork: Snip
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -15241,6 +15248,7 @@ fn editor_back(a: &mut App) -> bool {
         close_front(a, true);
         return true;
     }
+    if snip::drawer_back(a) { return true; } // fork: Snip
     panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
     true
 }
@@ -15935,7 +15943,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
         // legacy one's, with the zoom setting). Regrab sends value 1 (zoom) or 2 (pan).
         let classified = ev.value != 0;
         // (The bar does not pan or zoom the page behind it.)
-        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
+        if s.owner != Owner::None || anki::band_cuts_pinch(s, ev, band) /* fork: Anki */ || s.paper_open || s.mb.open || s.ts.open || s.stk.open || s.snip.sheet.open || snip::card_cuts_pinch(s, ev) || snip::drawer_cuts_pinch(s, ev) || s.lb.open || s.find.open || s.lt.open || s.card.open || s.qs.open || (!classified && !pinch_zoom) { // fork: Snip
             return;
         }
         let regrab = s.pinching;
@@ -17283,7 +17291,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::PenDrag => {}
         Owner::Draw => {
             if ph == 1 {
-                if snip::card_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
+                if snip::card_cuts(a, ev) || snip::drawer_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Snip
                 if anki::band_cuts(a, ev) { draw_end(a); ed(a).owner = Owner::Modal; return; } // fork: Anki
                 draw_sample(a, ev);
             } else {
@@ -17291,7 +17299,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             }
         }
         Owner::Erase => {
-            if snip::card_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
+            if snip::card_cuts(a, ev) || snip::drawer_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Snip
             if anki::band_cuts(a, ev) { erase_end(a); if ph == 1 { ed(a).owner = Owner::Modal; } return; } // fork: Anki
             erase_segment(a, ev.x, ev.y, ev.pressure);
             if ph == 2 {

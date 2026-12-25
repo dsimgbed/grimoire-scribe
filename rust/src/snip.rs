@@ -20,6 +20,10 @@
 //!
 //! The currently pinned card (at most one at a time) is persisted in `root/snip-pinned.txt`; if
 //! that file is renamed or deleted outside the tray, `snip_pin_load` drops the stale pin file.
+//!
+//! The owner's order of the snips (the drawer's pick-up and drop, followed by the tray too) is
+//! `root/snip-order.txt`, one file name a line, first shown first. Snips not listed there (new
+//! captures, files added in Files or on a PC) come before the listed ones, newest first.
 
 use crate::fsview::{fsview_name_check, FsStat, FsStorage, FsWriteErr, NameRule, StoragePath};
 use crate::prelude::*;
@@ -36,6 +40,8 @@ pub const SNIP_EXT: &str = ".png";
 pub const SNIP_CHUNK_KEY: &str = "grimoire-snip";
 /// Pin state file in `store_root()`, storing the pinned snip's file name and dock edge.
 pub const SNIP_PIN_FILE: &str = "snip-pinned.txt";
+/// The owner's order of the snips in `store_root()`: one file name a line, first shown first.
+pub const SNIP_ORDER_FILE: &str = "snip-order.txt";
 
 /// Notebook-folder file listing the pictures a placed snip made (phase B): one 6-hex-digit id a line.
 pub const SNIP_PAPERS_FILE: &str = "snip-papers.txt";
@@ -115,10 +121,15 @@ fn snip_stem(file: &str) -> Option<&str> {
     (n > 0 && file.is_char_boundary(n) && file[n..].eq_ignore_ascii_case(SNIP_EXT)).then(|| &file[..n])
 }
 
+/// The snips in the owner's order (`snip-order.txt`, applied by `snip_order_apply` to `snips_by_time`).
+pub fn snips_list() -> Vec<SnipEntry> {
+    snip_order_apply(snips_by_time(), &snip_order_load())
+}
+
 /// Plain `*.png` files in `snips_dir()`, newest first (ties broken by higher `name_cmp`, so
 /// "Snip 2" precedes "Snip 1" on whole-second filesystems), at most `SNIPS_MAX`. Symlinks,
 /// subdirectories, non-UTF-8 names and names refused by `fsview::part_refused` are skipped.
-pub fn snips_list() -> Vec<SnipEntry> {
+fn snips_by_time() -> Vec<SnipEntry> {
     let Ok(dir) = std::fs::read_dir(snips_dir()) else { return Vec::new() };
     let mut v: Vec<SnipEntry> = Vec::new();
     for e in dir.flatten() {
@@ -527,6 +538,7 @@ pub fn snip_rename(file: &str, name: &str) -> Result<Option<String>, crate::stic
     match st.rename(&p, &stat, new_file.as_bytes()) {
         Ok(_) => {
             qlog!("snips: renamed one");
+            snip_order_rename(file, &new_file);
             Ok(Some(new_file))
         }
         Err(FsWriteErr::Name(rule)) => refuse(crate::browser::name_refusal(rule, file.as_bytes(), new_file.as_bytes()), true),
@@ -549,6 +561,83 @@ pub fn snip_trash(file: &str) -> Result<Vec<u8>, FsWriteErr> {
     let entry = st.trash(&p, &stat)?;
     qlog!("snips: one went to the trash");
     Ok(entry)
+}
+
+// ---- the owner's order ----
+
+fn order_file_path() -> String {
+    format!("{}/{}", store_root(), SNIP_ORDER_FILE)
+}
+
+/// Whether `f` is a name a snip file can have here (one path part, `.png`, no line breaks).
+fn snip_file_name_ok(f: &str) -> bool {
+    !f.is_empty()
+        && !f.contains(['/', '\n', '\r', '\0'])
+        && snip_stem(f).is_some()
+        && !crate::fsview::part_refused(f.as_bytes())
+}
+
+/// The saved order (`snip-order.txt`): file names, first shown first. Missing or unreadable: empty.
+pub fn snip_order_load() -> Vec<String> {
+    let Some(bytes) = read_file_max(&order_file_path(), 64 * 1024) else { return Vec::new() };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Vec::new() };
+    text.lines().map(str::trim).filter(|l| snip_file_name_ok(l)).map(str::to_string).collect()
+}
+
+/// Saves the order atomically (invalid names left out). Returns `0` on success.
+pub fn snip_order_save(files: &[String]) -> i32 {
+    let mut text = String::new();
+    for f in files.iter().filter(|f| snip_file_name_ok(f)) {
+        text.push_str(f);
+        text.push('\n');
+    }
+    write_file_atomic(&order_file_path(), text.as_bytes())
+}
+
+/// `by_time` (newest first) in the owner's order: entries not in `order` first, as they come, then
+/// the listed ones in `order`'s order. Names in `order` with no entry are ignored.
+pub fn snip_order_apply(by_time: Vec<SnipEntry>, order: &[String]) -> Vec<SnipEntry> {
+    let (mut listed, mut out): (Vec<SnipEntry>, Vec<SnipEntry>) = by_time.into_iter().partition(|e| order.contains(&e.file));
+    listed.sort_by_key(|e| order.iter().position(|f| *f == e.file));
+    out.append(&mut listed);
+    out
+}
+
+/// `files` with the one at `from` now at index `to` (it takes the tapped one's place, the others shift;
+/// `to == files.len()` is the end).
+pub fn snip_order_moved(files: &[String], from: usize, to: usize) -> Vec<String> {
+    let mut v = files.to_vec();
+    if from >= v.len() {
+        return v;
+    }
+    let f = v.remove(from);
+    v.insert(to.min(v.len()), f);
+    v
+}
+
+/// Replaces `old` by `new` in the saved order, if it is listed there.
+fn snip_order_rename(old: &str, new: &str) {
+    let mut order = snip_order_load();
+    if let Some(i) = order.iter().position(|f| f == old) {
+        order[i] = new.to_string();
+        snip_order_save(&order);
+    }
+}
+
+/// A snip's width and height from its PNG header (no decode), or `None`.
+pub fn snip_png_size(file: &str) -> Option<(i32, i32)> {
+    use std::io::Read;
+    if !snip_file_name_ok(file) {
+        return None;
+    }
+    let mut head = [0u8; 24];
+    std::fs::File::open(format!("{}/{}", snips_dir(), file)).ok()?.read_exact(&mut head).ok()?;
+    if head[..8] != PNG_SIG || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    (w > 0 && h > 0 && w <= i32::MAX as u32 && h <= i32::MAX as u32).then_some((w as i32, h as i32))
 }
 
 // ---- pinned card persistence ----

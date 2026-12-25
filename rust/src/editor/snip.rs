@@ -9,6 +9,10 @@
 use super::*;
 
 mod place; // phase B: a snip placed onto the open page's paper
+mod drawer; // the Snips drawer beside the page
+pub(super) use drawer::{
+    drawer_back, drawer_button_extra, drawer_cuts, drawer_cuts_pinch, drawer_draw, drawer_live_clip, drawer_panel_button, drawer_toggle,
+};
 pub(super) use place::snip_place_begin;
 
 /// Minimum box width and height in millimetres; a smaller drag is treated as a tap and ignored.
@@ -99,6 +103,16 @@ pub(crate) struct SnipState {
     place_file: String,
     /// Placing a picked-up snip (phase A): the paper it was first placed onto, which Place puts it onto again.
     place_base: Option<PaperKind>,
+    /// The Snips drawer beside the page (editor/snip/drawer.rs).
+    pub drawer: crate::snipdrawer::SnipDrawer,
+    /// Whether `Owner::Snip` belongs to a contact that started on the drawer.
+    drawer_active: bool,
+    /// The drawer's hit under that contact: `(rect, id, arg)`.
+    drawer_pressed: Option<(Rect, i32, i32)>,
+    /// Press tracker for a tap on the drawer.
+    drawer_press: Press,
+    /// The contact on the drawer has picked a snip up (held): its lift does nothing more.
+    drawer_hold_fired: bool,
 }
 
 impl SnipState {
@@ -427,6 +441,9 @@ pub(super) fn snip_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
         snips_result(a, r, d);
         return true;
     }
+    if drawer::drawer_down(a, ev) {
+        return true;
+    }
     snip_stale_clear(a);
     let mode = ed_ref(a).snip.mode;
     if matches!(mode, SnipMode::Off | SnipMode::Saving) {
@@ -531,6 +548,10 @@ pub(super) fn snip_pointer(a: &mut App, ph: i32, ev: &InEvent) {
             ed(a).owner = Owner::None;
         }
         snips_result(a, r, d);
+        return;
+    }
+    if ed_ref(a).snip.drawer_active {
+        drawer::drawer_pointer(a, ph, ev);
         return;
     }
     if ed_ref(a).snip.card_active {
@@ -759,6 +780,7 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
         app_keyboard_tick(a, &mut kb, now);
         ed(a).snip.sheet.kb = kb;
     }
+    drawer::drawer_tick(a, now);
     if snip_hold_tick(a, now) {
         return;
     }
@@ -797,6 +819,7 @@ pub(super) fn snip_tick(a: &mut App, now: u32) {
             }
             // TRANSLATORS: a toast (one line): a captured snip was saved to grimoire/snips.
             app_toast(a, tr("Snip saved"), 3000);
+            drawer::drawer_snips_changed(a);
             if pin_after {
                 card_pin(a, &file);
             }
@@ -938,13 +961,22 @@ pub(super) fn snip_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -
             csnprintf!(out, cap, "%s", side);
             0
         }
-        _ => -1,
+        _ => match drawer::drawer_probe(a, key) {
+            Some(v) => {
+                csnprintf!(out, cap, "%s", &v);
+                0
+            }
+            None => -1,
+        },
     }
 }
 
 /// Named control points for `tap panel snip.save`, `snip.pin`, `snip.cancel`, and
 /// `snip.card.source`, `snip.card.side`, `snip.card.close`.
 pub(super) fn snip_point(s: &EditorState, name: &str) -> Option<(f32, f32)> {
+    if let Some(n) = name.strip_prefix("drawer.") {
+        return drawer::drawer_point(s, n);
+    }
     if let Some(sub) = name.strip_prefix("card.") {
         let id = match sub {
             "source" => crate::snipcard::CH_SOURCE,
@@ -1128,6 +1160,12 @@ fn card_flip_layout(a: &mut App) -> Option<(Rect, Rect)> {
 /// and lays out the band for the current `(a.w, a.h)` and status-bar state.
 /// Drops the pin and removes `snip-pinned.txt` silently if the file is gone or unreadable.
 pub(super) fn card_relayout(a: &mut App) {
+    card_relayout_card(a);
+    // (the drawer sits inside the card's band: laid out after it)
+    drawer::drawer_relayout(a);
+}
+
+fn card_relayout_card(a: &mut App) {
     if a.ed.is_none() {
         return;
     }
@@ -1266,39 +1304,44 @@ fn card_can_take_down(a: &App, ev: &InEvent) -> bool {
         return false;
     }
     let (x, y) = (ev.x.floor() as i32, ev.y.floor() as i32);
-    if !rect_contains(s.snip.card.band, x, y) {
-        return false;
-    }
+    rect_contains(s.snip.card.band, x, y) && !controls_above(a, ev)
+}
+
+/// Whether a contact at `ev` lands on a control `compose` draws above the pinned card and the drawer (the panel, the
+/// link strip, the selection bar, the Zotero bar, widgets, the status bar's groups).
+fn controls_above(a: &App, ev: &InEvent) -> bool {
+    let s = ed_ref(a);
+    let (x, y) = (ev.x.floor() as i32, ev.y.floor() as i32);
     if rect_contains(s.panel, x, y) {
-        return false;
+        return true;
     }
     if (s.lm.state == LmState::Armed || s.lm.state == LmState::Lasso) && rect_contains(s.lm.strip, x, y) {
-        return false;
+        return true;
     }
     if s.lm.state == LmState::Off
         && s.sel.state != SelState::Off
         && s.sel.state != SelState::Lasso
         && rect_contains(s.sel.bar, x, y)
     {
-        return false;
+        return true;
     }
     if zotero_bar_hit(a, ev.x, ev.y) != 0 {
-        return false;
+        return true;
     }
     if s.widgets.hit(ev.x.round_ties_even() as i32, ev.y.round_ties_even() as i32).is_some() {
-        return false;
+        return true;
     }
     if let Some(groups) = editor_bar_groups(a) {
         if groups.boxes().iter().any(|&r| rect_contains(r, x, y)) {
-            return false;
+            return true;
         }
         if let Some((pr, _)) = crate::status::status_page_spot(a, &groups, &editor_bar_above(a)) {
             if rect_contains(pr, x, y) {
-                return false;
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 fn card_down(a: &mut App, ev: &InEvent) -> bool {
@@ -1405,8 +1448,25 @@ pub(super) fn snip_go_source(a: &mut App, m: &SnipMeta) -> bool {
         bands = card_flip_layout(a);
         snip_bring_into_view(a, m.rect);
     }
+    // The drawer over the area: it hides for this jump (as it was, so its button shows it again), with no refresh of
+    // its own: the page's open, or the view's move, refreshes the screen.
+    let drawer_covers = {
+        let s = ed_ref(a);
+        s.snip.drawer.shown() && rect_overlaps(snip_rect_on_screen(s, m.rect), s.snip.drawer.rect)
+    };
+    let mut drawer_old = RECT_EMPTY;
+    if drawer_covers {
+        drawer_old = drawer::drawer_hide_for_source(a);
+    }
     if (ed_ref(a).ox, ed_ref(a).oy) != view0 {
         snip_compose_all(a);
+    } else if !rect_is_empty(drawer_old) {
+        compose(a, drawer_old);
+        app_invalidate(a, drawer_old, RefreshMode::Ui);
+        for r in bands.iter().flat_map(|&(o, n)| [o, n]).filter(|r| !rect_is_empty(*r)) {
+            compose(a, r);
+            app_invalidate(a, r, RefreshMode::Ui);
+        }
     } else if let Some((old, new_band)) = bands {
         for r in [old, new_band].into_iter().filter(|r| !rect_is_empty(*r)) {
             compose(a, r);
@@ -1534,6 +1594,7 @@ pub(super) fn snips_result(a: &mut App, r: crate::snipsheet::SnResult, d: Rect) 
         if matches_pin {
             card_unpin(a);
         }
+        drawer::drawer_snips_changed(a);
     }
     match r {
         SnResult::Pin => {
@@ -1686,7 +1747,7 @@ mod tests {
         InEvent { type_: InType::PenUp, x, y, t_ms: 140, ..Default::default() }
     }
 
-    fn with_temp_root(tag: &str, f: impl FnOnce(&std::path::Path)) {
+    pub(super) fn with_temp_root(tag: &str, f: impl FnOnce(&std::path::Path)) {
         let prev = store_root();
         let base = std::env::var("GRIMOIRE_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
         let root = base.join(format!("grimoire-snip-ed-{tag}-{}", std::process::id()));
@@ -1751,7 +1812,7 @@ mod tests {
     }
 
     /// Whether the refresh waiting (since `a.dirty` was cleared) is a Ui one covering `r`.
-    fn ui_refresh_covers(a: &App, r: Rect) -> bool {
+    pub(super) fn ui_refresh_covers(a: &App, r: Rect) -> bool {
         let r = rect_intersect(r, Rect { x: 0, y: 0, w: a.w, h: a.h });
         a.dirty_mode == RefreshMode::Ui && rect_union(a.dirty, r) == a.dirty
     }
@@ -2302,7 +2363,7 @@ mod tests {
         });
     }
 
-    fn card_test_app() -> App {
+    pub(super) fn card_test_app() -> App {
         #[cfg(feature = "sim")]
         {
             let (mut sw, mut sh) = (0, 0);
@@ -2322,7 +2383,7 @@ mod tests {
         a
     }
 
-    fn write_test_snip(w: i32, h: i32) -> String {
+    pub(super) fn write_test_snip(w: i32, h: i32) -> String {
         let mut c = Canvas::default();
         assert_eq!(canvas_init(&mut c, w, h), 0);
         canvas_fill(&mut c, Rect { x: 0, y: 0, w, h }, 200);
@@ -2782,7 +2843,7 @@ mod tests {
     }
 
     // Go to source: two real notebooks under the test root (A has two pages), the editor open on A.
-    fn source_app() -> (App, NotebookInfo, NotebookInfo) {
+    pub(super) fn source_app() -> (App, NotebookInfo, NotebookInfo) {
         source_app_in(0)
     }
 
@@ -2815,7 +2876,7 @@ mod tests {
         (a, nb_a, nb_b)
     }
 
-    fn source_meta(nb: &NotebookInfo, page: u32, rect: Rect) -> SnipMeta {
+    pub(super) fn source_meta(nb: &NotebookInfo, page: u32, rect: Rect) -> SnipMeta {
         SnipMeta {
             v: 1,
             created: "2026-12-14T10:00:00".into(),

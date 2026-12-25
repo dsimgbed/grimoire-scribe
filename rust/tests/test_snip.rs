@@ -189,3 +189,64 @@ fn read_refuses_too_large_file() {
     drop(big);
     assert!(matches!(snip_read("Huge.png"), Err(SnipErr::TooLarge)));
 }
+
+// ---- the owner's order (snip drawer) ----
+
+fn entry(name: &str, t: i64) -> SnipEntry {
+    SnipEntry { file: format!("{name}.png"), name: name.into(), mtime: (t, 0) }
+}
+
+fn files(v: &[SnipEntry]) -> Vec<String> {
+    v.iter().map(|e| e.file.clone()).collect()
+}
+
+#[test]
+fn order_apply_puts_unlisted_first_then_the_owners_order() {
+    let by_time = vec![entry("A", 4), entry("B", 3), entry("C", 2), entry("D", 1)];
+    let order = vec!["C.png".to_string(), "A.png".to_string(), "gone.png".to_string()];
+    let got = snip_order_apply(by_time, &order);
+    assert_eq!(files(&got), ["B.png", "D.png", "C.png", "A.png"]);
+}
+
+#[test]
+fn order_moved_takes_the_tapped_place() {
+    let v: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(snip_order_moved(&v, 3, 0), ["d", "a", "b", "c"]);
+    assert_eq!(snip_order_moved(&v, 0, 2), ["b", "c", "a", "d"]);
+    assert_eq!(snip_order_moved(&v, 1, 4), ["a", "c", "d", "b"]);
+    assert_eq!(snip_order_moved(&v, 2, 2), v);
+}
+
+#[test]
+fn snips_list_follows_the_saved_order() {
+    let _root = with_root("order-list");
+    let c = gray_canvas(40, 30, 128);
+    let first = snip_write(&c, &sample_meta()).expect("write 1");
+    let second = snip_write(&c, &sample_meta()).expect("write 2");
+    let third = snip_write(&c, &sample_meta()).expect("write 3");
+    assert_eq!(snip_order_save(&[first.clone(), third.clone()]), 0);
+    assert_eq!(files(&snips_list()), [second.clone(), first.clone(), third.clone()]);
+    let fourth = snip_write(&c, &sample_meta()).expect("write 4");
+    assert_eq!(snips_list()[0].file, fourth);
+}
+
+#[test]
+fn rename_keeps_the_place_in_the_order() {
+    let _root = with_root("order-rename");
+    let c = gray_canvas(40, 30, 128);
+    let x = snip_write(&c, &sample_meta()).expect("write x");
+    let y = snip_write(&c, &sample_meta()).expect("write y");
+    assert_eq!(snip_order_save(&[x.clone(), y.clone()]), 0);
+    assert_eq!(snip_rename(&x, "Zed"), Ok(Some("Zed.png".into())));
+    assert_eq!(snip_order_load(), ["Zed.png".to_string(), y.clone()]);
+    assert_eq!(files(&snips_list()), ["Zed.png".to_string(), y]);
+}
+
+#[test]
+fn png_size_reads_the_header() {
+    let _root = with_root("png-size");
+    let c = gray_canvas(300, 120, 200);
+    let f = snip_write(&c, &sample_meta()).expect("write");
+    assert_eq!(snip_png_size(&f), Some((300, 120)));
+    assert_eq!(snip_png_size("nothing here.png"), None);
+}
