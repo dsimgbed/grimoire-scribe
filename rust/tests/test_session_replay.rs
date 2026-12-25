@@ -358,3 +358,41 @@ fn stroke_at_borrows_live_stroke_by_index() {
     assert_eq!(stroke_at(&r, 1, 500, step.added[0]).unwrap().seed, 44);
     assert!(stroke_at(&r, 1, 500, 3).is_none());
 }
+
+#[test]
+fn ink_time_at_skips_pre_session_base_snapshot_ink() {
+    let b1 = make_stroke(TOOL_INK_PEN, 101, &[(100.0, 100.0), (110.0, 100.0)]);
+    let b2 = make_stroke(TOOL_INK_PEN, 102, &[(150.0, 100.0), (160.0, 100.0)]);
+    let b2_moved = make_stroke(TOOL_INK_PEN, 102, &[(150.0, 200.0), (160.0, 200.0)]);
+    let s1 = make_stroke(TOOL_INK_PEN, 103, &[(300.0, 300.0), (310.0, 300.0)]);
+    let b3 = make_stroke(TOOL_INK_PEN, 201, &[(200.0, 200.0), (210.0, 200.0)]);
+    let s2 = make_stroke(TOOL_INK_PEN, 202, &[(400.0, 400.0), (410.0, 400.0)]);
+    let kb2 = stroke_key(&b2);
+
+    let r = replay_load(vec![
+        Rec::Anchor { t: 0, boot_ms: 1000, real_ms: 2000 },
+        Rec::View { t: 0, page: 1 },
+        Rec::Add { t: 0, page: 1, key: stroke_key(&b1), stroke: b1 },
+        Rec::Add { t: 0, page: 1, key: kb2, stroke: b2 },
+        Rec::Add { t: 1500, page: 1, key: stroke_key(&s1), stroke: s1 },
+        Rec::Remove { t: 2000, page: 1, key: kb2 },
+        Rec::Add { t: 2000, page: 1, key: stroke_key(&b2_moved), stroke: b2_moved },
+        Rec::View { t: 5000, page: 2 },
+        Rec::Add { t: 5000, page: 2, key: stroke_key(&b3), stroke: b3 },
+        Rec::Add { t: 6200, page: 2, key: stroke_key(&s2), stroke: s2 },
+        Rec::Stop { t: 7000 },
+    ]);
+
+    // Base snapshot strokes still render in replay.
+    assert_eq!(page_at(&r, 1, 0, 1000, 1400, PAPER_BLANK).strokes.len(), 2);
+    assert_eq!(page_at(&r, 2, 5000, 1000, 1400, PAPER_BLANK).strokes.len(), 1);
+
+    // Tapping pre-session base ink on page 1 (t=0) or page 2 (first visit t=5000) does NOT seek.
+    assert_eq!(ink_time_at(&r, 1, 100.0, 100.0, 20.0), None);
+    assert_eq!(ink_time_at(&r, 2, 200.0, 200.0, 20.0), None);
+
+    // Tapping ink drawn or moved during the session still seeks to its timestamp.
+    assert_eq!(ink_time_at(&r, 1, 300.0, 300.0, 20.0), Some(1500));
+    assert_eq!(ink_time_at(&r, 1, 150.0, 200.0, 20.0), Some(2000));
+    assert_eq!(ink_time_at(&r, 2, 400.0, 400.0, 20.0), Some(6200));
+}

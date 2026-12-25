@@ -4,6 +4,12 @@
 //! looked like at log time `t`, which page was being viewed at `t`, what changed between two
 //! timestamps, and which logged stroke is nearest a tap. Never reads or modifies live `.qpg` page
 //! files or editor state.
+//!
+//! Base-snapshot rule: for each page, `Add` records at the exact timestamp `t` of that page's
+//! very first record in the session (before any `Remove`, later timestamp, or second `View` on
+//! that page) are marked `base = true`. They are included in `page_at`/`stroke_at`/`steps_between`
+//! so replay reproduces pre-session ink, and skipped by `ink_time_at` so tapping pre-session ink
+//! never jumps the audio.
 
 use crate::page::{Page, Stroke};
 use crate::paper::PaperKind;
@@ -14,6 +20,7 @@ use std::collections::HashMap;
 struct TimedStroke {
     add_t: u32,
     remove_t: Option<u32>,
+    base: bool,
     stroke: Box<Stroke>,
 }
 
@@ -77,22 +84,39 @@ pub fn replay_load(mut recs: Vec<Rec>) -> Replay {
     let mut pages: HashMap<u32, PageTimeline> = HashMap::new();
     let mut views = Vec::new();
     let mut live_by_page: HashMap<u32, HashMap<StrokeKey, Vec<usize>>> = HashMap::new();
+    // Per-page first-sight snapshot tracker: `(first_t, snapshot_open)`.
+    let mut snap_by_page: HashMap<u32, (u32, bool)> = HashMap::new();
 
     for rec in recs {
         match rec {
             Rec::Anchor { .. } | Rec::Stop { .. } => {}
             Rec::View { t, page } => {
                 note_page(&mut pages_order, &mut pages, page);
+                snap_by_page
+                    .entry(page)
+                    .and_modify(|(_, open)| *open = false)
+                    .or_insert((t, true));
                 views.push((t, page));
             }
             Rec::Add { t, page, key, stroke } => {
                 let tl = note_page(&mut pages_order, &mut pages, page);
+                let snap = snap_by_page.entry(page).or_insert((t, true));
+                let base = if snap.1 && t == snap.0 {
+                    true
+                } else {
+                    snap.1 = false;
+                    false
+                };
                 let idx = tl.strokes.len();
-                tl.strokes.push(TimedStroke { add_t: t, remove_t: None, stroke });
+                tl.strokes.push(TimedStroke { add_t: t, remove_t: None, base, stroke });
                 live_by_page.entry(page).or_default().entry(key).or_default().push(idx);
             }
             Rec::Remove { t, page, key } => {
                 let tl = note_page(&mut pages_order, &mut pages, page);
+                snap_by_page
+                    .entry(page)
+                    .and_modify(|(_, open)| *open = false)
+                    .or_insert((t, false));
                 if let Some(idx) = live_by_page
                     .get_mut(&page)
                     .and_then(|m| m.get_mut(&key))
@@ -204,7 +228,7 @@ pub fn ink_time_at(r: &Replay, page: u32, x: f32, y: f32, radius_px: f32) -> Opt
     let r2 = (radius_px as f64) * (radius_px as f64);
     let mut best: Option<(f64, u32)> = None;
     for entry in &tl.strokes {
-        if entry.remove_t.is_some() {
+        if entry.remove_t.is_some() || entry.base {
             continue;
         }
         for pt in &entry.stroke.pts {

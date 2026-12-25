@@ -18,6 +18,11 @@
 //!     - Kind 5 (`Stop`):   `u32 t` (4 bytes).
 //!
 //! `t` is milliseconds since session start on the monotonic boot clock (`CLOCK_BOOTTIME`).
+//! Base-snapshot convention: when a page is first seen in a session (`session_start` at `t = 0`,
+//! or the first `View` / touch of a page at `t_first`), any pre-existing strokes on that page are
+//! emitted as `Add` records at that exact same `t_first` before any `Remove`, later timestamp, or
+//! subsequent `View` of the page. Replay renders those base strokes normally, while tap-to-seek
+//! (`session_replay::ink_time_at`) skips them so tapping pre-session ink does not jump.
 //! Decoding stops cleanly at the first truncated record, unknown kind, or unparseable payload and
 //! returns all valid records decoded before it so a crash mid-write never discards earlier ink.
 
