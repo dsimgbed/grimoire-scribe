@@ -3393,7 +3393,7 @@ fn draw_panel(a: &mut App) {
     hits_add(&mut s.hits, lr, P_PAGES, 0);
     s.panel_cells.push(lr);
     y += label_h() + gap();
-    let last = s.index >= s.nb.npages() - 1;
+    let last = s.index >= s.nb.npages() - 1 || ask::ask_next_adds(s); // fork: Ask
     let rn = Rect { x, y, w, h: btn_h() ,
     };
     ui_button(c, rn, if last { IconKind::Plus } else { IconKind::Next }, "", ButtonStyle::Plain,
@@ -14311,13 +14311,17 @@ fn panel_act(a: &mut App, h: Hit) {
         P_NEXT => {
             // On the last page (its button a +), a new page on this page's paper (store_new_page_paper).
             let s = ed(a);
-            if s.index >= s.nb.npages() - 1 {
+            let before_answers = ask::ask_next_adds(s); // fork: Ask — the last page of notes, the answers after it
+            if s.index >= s.nb.npages() - 1 || before_answers {
                 if !save_page(a) {
                     return;
                 }
+                if before_answers {
+                    ask::ask_store_boundary(a); // fork: Ask
+                }
                 let s = ed(a);
                 let paper = s.open_page().map_or(s.nb.paper, |p| p.paper);
-                let n = s.nb.npages();
+                let n = if before_answers { s.index + 1 } else { s.nb.npages() }; // fork: Ask
                 if store_add_page(&mut s.nb, n, paper) != 0 {
                     app_toast(a, tr("Couldn't add page"), 3000);
                     return;
@@ -15032,6 +15036,11 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
             if action == SHORTCUT_NEXT_PAGE && index >= npages - 1 && !may_add {
                 return true;
             }
+            // fork: Ask — on the last page of notes a turn that adds nothing goes on into the answers
+            if action == SHORTCUT_NEXT_PAGE && !may_add && ask::ask_next_adds(ed_ref(a)) {
+                go_to_page(a, index + 1);
+                return true;
+            }
             if action == SHORTCUT_PREV_PAGE && index <= 0 {
                 return true;
             }
@@ -15618,7 +15627,7 @@ fn ui_pointer(a: &mut App, ph: i32, ev: &InEvent, modal: bool) {
 
 // Whether the panel's next-page button is its + now: on the last page, where a tap adds a page and goes to it.
 fn next_adds(s: &EditorState) -> bool {
-    s.index >= s.nb.npages() - 1
+    s.index >= s.nb.npages() - 1 || ask::ask_next_adds(s) // fork: Ask
 }
 
 // ---- screen interface ----

@@ -72,7 +72,7 @@ expect editor.ask.web is on
 # Cancel sends nothing.
 tap panel ask.cancel
 expect editor.ask.state is closed
-# Ask: the static notice, then the answers come in after the pages they answer.
+# Ask: the static notice, then the answers come in at the end of the notebook, in order (fork: Ask, answers at the end).
 tap panel ask
 tap panel ask.ask
 expect editor.ask.state is closed
@@ -80,18 +80,19 @@ expect toast is Asking Gemini…
 waitbg
 expect toast is 2 answer pages added
 expect editor.pages is 6
-# (the open page, 3, is page 4 now: the answer to page 2 went in before it)
-expect editor.page is 4
-shot after-ask
-tap panel previous
+# (the open page, 3, stays page 3: the answers went in after page 4)
 expect editor.page is 3
+shot after-ask
+action last-page
+tap panel previous
+expect editor.page is 5
 shot answer
 # The answer's heading links back to its mark, and the mark's badge to its answer.
 tap 930 200
 expect editor.page is 2
 shot badges
 tap 603 451
-expect editor.page is 3
+expect editor.page is 5
 # Nothing new to ask about now: Explain my marks is off.
 tap panel ask
 expect editor.ask.state is open
@@ -100,8 +101,8 @@ expect editor.ask.ask is disabled
 expect editor.ask.line is No new marks to explain
 shot sheet-nothing-new
 tap panel ask.cancel
-# A new mark on page 2 makes it ask again, about that page alone.
-tap panel previous
+# A new mark on page 2 makes it ask again, about that page alone (the answer's heading leads back to it).
+tap 930 200
 expect editor.page is 2
 pen line 700 1500 1100 1540 8 0.6 0.6
 wait 400
