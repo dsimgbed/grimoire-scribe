@@ -75,9 +75,10 @@ FONTS := TerminessNerdFontMono-Regular.ttf TerminessNerdFontMono-Bold.ttf Jacqua
 # no Classic font: Noto Naskh Arabic, which Ask's answer pages draw Arabic script in (ai_script.rs, a fork
 # addition, taken whole from its release, not made by make fonts-subset); it is listed so that
 # tests/package_check.sh holds it to the same rules (its OFL text in the package, embedded by assets.rs).
+# fork: Ask — STIX Two Math, the face answer pages draw formulas in (ai_mathfont.rs; made by tools/fonts_classic.py).
 FONTS_CLASSIC := AtkinsonHyperlegibleNext-Regular.ttf AtkinsonHyperlegibleNext-Bold.ttf \
          NotoSans-Regular.ttf NotoSans-Bold.ttf Literata-Regular.ttf Literata-Bold.ttf \
-         NotoNaskhArabic-Regular.ttf
+         NotoNaskhArabic-Regular.ttf STIXTwoMath-Regular.ttf
 $(BUILD)/gen/fonts.c: $(addprefix assets/,$(FONTS))
 	@mkdir -p $(BUILD)/gen
 	( cd assets && for f in $(FONTS); do xxd -i $$f; done ) > $@.tmp && mv $@.tmp $@

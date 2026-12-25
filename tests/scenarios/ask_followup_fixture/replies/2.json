@@ -5,7 +5,7 @@
     "role": "model",
     "parts": [
      {
-      "text": "{\"items\": [{\"page\": 3, \"box\": [470, 360, 510, 610], \"quote\": \"\", \"question\": \"Why did it take so long?\", \"answer\": \"The Christian kingdoms were often at war with each other, and the Moorish taifas paid tribute to buy peace.\\n\\nGranada held out until 1492 largely because of its mountains.\", \"source_kind\": \"background\", \"sources\": []}], \"sources\": []}"
+      "text": "{\"items\": [{\"page\": 5, \"box\": [470, 360, 510, 610], \"quote\": \"\", \"question\": \"Why did it take so long?\", \"answer\": \"The Christian kingdoms were often at war with each other, and the Moorish taifas paid tribute to buy peace.\\n\\nGranada held out until 1492 largely because of its mountains.\", \"source_kind\": \"background\", \"sources\": []}], \"sources\": []}"
      }
     ]
    },

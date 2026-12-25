@@ -11,6 +11,7 @@
 //! Design: docs/superpowers/specs/2026-12-01-grimoire-ask-gemini-design.md, section 7, and
 //! docs/superpowers/specs/2026-12-01-ask-pashto-script-design.md.
 
+use crate::ai_math::{math_draw, math_layout, math_plain, math_ranges, math_spans, math_split_top, MathBox, Span};
 use crate::ai_script::{draw_run, is_arabic_script, line_metrics, shape_rtl, ShapedRun};
 use crate::canvas::*;
 use crate::cformat;
@@ -20,6 +21,7 @@ use crate::page::Page;
 use crate::util::{mm_to_px, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -32,6 +34,8 @@ pub enum Block {
     Sources(Vec<(u32, String, String)>),
     /// the search queries the model ran
     Searched(Vec<String>),
+    /// a display formula (`$$…$$`, `\[…\]`): its LaTeX, without the delimiters. fork: Ask
+    Math(String),
 }
 
 // ---- text Grimoire cannot draw ----
@@ -160,6 +164,37 @@ fn tidy_line(line: &str) -> String {
     out
 }
 
+/// `tidy_line` on the words of `line` only: its formulas (`$…$`, `$$…$$`, `\(…\)`) stand as written, LaTeX's empty
+/// groups (`{}^{14}C`, `&{}=`) with them, and the space on each side of a formula stays. fork: Ask
+fn tidy_outside_math(line: &str) -> String {
+    let ranges = math_ranges(line, true);
+    if ranges.is_empty() {
+        return tidy_line(line);
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    let words = |out: &mut String, t: &str| {
+        let lead = t.starts_with(char::is_whitespace) && !out.is_empty();
+        let tidy = tidy_line(t);
+        if lead && !tidy.is_empty() && !tidy.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}']) {
+            out.push(' ');
+        }
+        out.push_str(&tidy);
+        tidy.is_empty()
+    };
+    for (a, _, _, d) in ranges {
+        let gap = &line[at..a];
+        let empty = words(&mut out, gap);
+        if (empty && gap.chars().any(char::is_whitespace) || !empty && gap.ends_with(char::is_whitespace)) && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(&line[a..d]);
+        at = d;
+    }
+    words(&mut out, &line[at..]);
+    out
+}
+
 /// Text as the answer pages can draw it. Arabic script is kept: ai_script.rs shapes and draws it. What the
 /// Latin faces cannot draw is the combining marks, which the typesetter does not attach to a letter, so:
 /// composes the ones it can (macron, dot below, acute, diaeresis, `x` + caron), swaps the ṛ and ẍ the fonts
@@ -192,7 +227,7 @@ pub fn strip_undrawable(s: &str) -> String {
                 return kept;
             }
             let indent = kept.len() - kept.trim_start().len();
-            format!("{}{}", &kept[..indent], tidy_line(&kept[indent..]))
+            format!("{}{}", &kept[..indent], tidy_outside_math(&kept[indent..]))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -204,6 +239,56 @@ pub fn strip_undrawable(s: &str) -> String {
 /// `---` rules, and paragraphs (their lines joined; an indented line continues the bullet above it).
 /// Inline `**bold**` stays in the text.
 pub fn parse_light_markdown(md: &str) -> Vec<Block> {
+    // (display math first, so a formula's lines are never read as list items or paragraphs) // fork: Ask
+    let mut out: Vec<Block> = Vec::new();
+    for (math, piece) in display_math_split(md) {
+        if math {
+            out.push(Block::Math(piece));
+        } else {
+            out.extend(parse_markdown_lines(&piece));
+        }
+    }
+    out
+}
+
+/// `md` cut into Markdown and display formulas (`$$…$$`, `\[…\]`, the LaTeX between them trimmed, possibly over
+/// several lines): (true, formula) or (false, Markdown). A delimiter that does not close, or holds nothing, stays
+/// in the text. fork: Ask
+fn display_math_split(md: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let (mut i, mut start) = (0usize, 0usize);
+    while i < md.len() {
+        let rest = &md[i..];
+        let close = if rest.starts_with("$$") {
+            Some(("$$", 2))
+        } else if rest.starts_with("\\[") && md[..i].rsplit('\n').next().is_some_and(|l| l.trim().is_empty()) {
+            Some(("\\]", 2))
+        } else {
+            None
+        };
+        if let Some((end, open_len)) = close {
+            if let Some(k) = rest[open_len..].find(end) {
+                let inner = rest[open_len..open_len + k].trim();
+                if !inner.is_empty() {
+                    out.push((false, md[start..i].to_string()));
+                    out.push((true, inner.to_string()));
+                    i += open_len + k + end.len();
+                    start = i;
+                    continue;
+                }
+            }
+            i += open_len;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    out.push((false, md[start..].to_string()));
+    out.retain(|(m, t)| *m || !t.trim().is_empty());
+    out
+}
+
+/// The line-by-line part of `parse_light_markdown`, for Markdown with no display math in it.
+fn parse_markdown_lines(md: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     // the last block an unindented text line may extend: a paragraph. Indented lines extend a list item.
     let mut open_para = false;
@@ -368,6 +453,9 @@ const HEAD_MM: f32 = 5.0;
 const SMALL_MM: f32 = 3.1;
 /// leading: a line's pitch is its text size times this
 const LEADING: f32 = 1.32;
+/// Formulas are set at this much of the text's size: STIX Two Math's letters are larger than Literata's at one size,
+/// and this matches their x-heights on the page. fork: Ask
+const MATH_SIZE: f32 = 0.93;
 const INK: u8 = 0;
 /// secondary text and rules: dark enough to read on e-ink (never thin light grey)
 const SOFT: u8 = 55;
@@ -393,6 +481,11 @@ struct Item {
     rule: bool,
     /// the last line may not be the last on a page (a heading with nothing under it)
     keep_next: bool,
+    /// the formulas the runs hold, each as one placeholder character (`math_ph`): its LaTeX and the scale it is
+    /// drawn at (below 1 when it had to shrink to fit the line). fork: Ask
+    maths: Vec<(String, f32)>,
+    /// a display formula: its lines centred, the formulas in display style. fork: Ask
+    display: bool,
 }
 
 /// Which face draws an atom: the Latin family in force, Noto Naskh Arabic, or nothing (the space between words).
@@ -401,6 +494,8 @@ enum Kind {
     Latin,
     Naskh,
     Space,
+    /// a formula (ai_math.rs), drawn as laid out; its `text` is the formula as words. fork: Ask
+    Math,
 }
 
 /// A piece of a line drawn as one unit: text of one face, one bold setting (Latin only: the Naskh face has
@@ -415,6 +510,8 @@ struct Atom {
     width: i32,
     /// the shaped glyphs of a Naskh atom
     run: Option<ShapedRun>,
+    /// the laid-out formula of a Math atom. fork: Ask
+    math: Option<Rc<MathBox>>,
 }
 
 /// A wrapped line: atoms in logical order, a space atom between two words. Atoms joined without a space
@@ -427,6 +524,32 @@ struct Line {
     rtl: bool,
     /// the line's pitch (its height with the space under it): the item's, or more for Arabic script
     pitch: i32,
+}
+
+/// The placeholder character a run holds for its item's formula `k`: one of Supplementary Private Use Area-A, which
+/// no answer text has (strip_undrawable keeps it, and the bidi pass reads it as left to right). fork: Ask
+fn math_ph(k: usize) -> char {
+    char::from_u32(0xF0000 + k.min(0xFFFD) as u32).unwrap_or('\u{F0000}')
+}
+
+fn ph_index(c: char) -> Option<usize> {
+    let v = c as u32;
+    (0xF0000..=0xFFFFD).contains(&v).then(|| (v - 0xF0000) as usize)
+}
+
+/// `s` with each inline formula replaced by its placeholder, the formulas pushed onto `maths`. fork: Ask
+fn with_placeholders(s: &str, maths: &mut Vec<(String, f32)>) -> String {
+    let mut out = String::with_capacity(s.len());
+    for sp in math_spans(s) {
+        match sp {
+            Span::Text(t) => out.push_str(&t),
+            Span::Inline(m) => {
+                out.push(math_ph(maths.len()));
+                maths.push((m, 1.0));
+            }
+        }
+    }
+    out
 }
 
 fn face(bold: bool) -> FontFace {
@@ -450,21 +573,29 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
     let list_indent = mm_to_px(7.0, dpi) as i32;
     let gap = (body * 0.7) as i32;
     let mut items = Vec::new();
-    let text = |fam, px, label: Option<String>, indent, s: &str, before, after| Item {
-        fam,
-        px,
-        gray: INK,
-        all_bold: false,
-        label,
-        indent,
-        hang: false,
-        runs: bold_runs(s),
-        before,
-        after,
-        rule: false,
-        keep_next: false,
+    let text = |fam, px, label: Option<String>, indent, s: &str, before, after| {
+        let mut maths = Vec::new();
+        let s = with_placeholders(s, &mut maths);
+        Item {
+            fam,
+            px,
+            gray: INK,
+            all_bold: false,
+            label,
+            indent,
+            hang: false,
+            runs: bold_runs(&s),
+            before,
+            after,
+            rule: false,
+            keep_next: false,
+            maths,
+            display: false,
+        }
     };
+    let mut prev_list = false;
     for b in blocks {
+        let list = matches!(b, Block::Bullet(_) | Block::Numbered(..)) || (prev_list && matches!(b, Block::Math(_)));
         match b {
             Block::Heading(s) => {
                 let mut it = text(Fam::Head, head, None, 0, s, gap * 2, gap / 2);
@@ -473,6 +604,25 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
                 items.push(it);
             }
             Block::Para(s) => items.push(text(Fam::Body, body, None, 0, s, 0, gap)),
+            Block::Math(s) => {
+                // fork: Ask — a display formula, under a list item indented as it
+                items.push(Item {
+                    fam: Fam::Body,
+                    px: body,
+                    gray: INK,
+                    all_bold: false,
+                    label: None,
+                    indent: if prev_list { list_indent } else { 0 },
+                    hang: false,
+                    runs: vec![(math_ph(0).to_string(), false)],
+                    before: gap / 2,
+                    after: gap,
+                    rule: false,
+                    keep_next: false,
+                    maths: vec![(s.clone(), 1.0)],
+                    display: true,
+                });
+            }
             Block::Bullet(s) => items.push(text(Fam::Body, body, Some("\u{2022}".into()), list_indent, s, 0, gap / 2)),
             Block::Numbered(n, s) => items.push(text(Fam::Body, body, Some(format!("{n}.")), list_indent, s, 0, gap / 2)),
             Block::Rule => items.push(Item {
@@ -488,6 +638,8 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
                 after: gap,
                 rule: true,
                 keep_next: false,
+                maths: Vec::new(),
+                display: false,
             }),
             Block::Searched(qs) => {
                 if qs.is_empty() {
@@ -511,8 +663,52 @@ fn items_of(blocks: &[Block], dpi: f32) -> Vec<Item> {
                 }
             }
         }
+        prev_list = list;
     }
     items
+}
+
+/// Formulas too wide for their item's line made to fit (fork: Ask): cut at top-level relations (else `+`/`-`) into
+/// pieces, a space between them so the lines can break there, and a piece still too wide drawn smaller, down to
+/// 70%; past that the page's clip cuts it. `width` is the column's.
+fn fit_math(items: &mut [Item], width: i32) {
+    for it in items.iter_mut().filter(|it| !it.maths.is_empty()) {
+        let avail = (width - it.indent).max(1);
+        let (fam, px, display) = (it.fam, it.px, it.display);
+        let width_of = |src: &str| in_fam(fam, || math_layout(src, px * MATH_SIZE, display).width);
+        let scale_for = |w: i32| if w > avail { (avail as f32 / w as f32).max(0.7) } else { 1.0 };
+        let n = it.maths.len();
+        for k in 0..n {
+            let w = width_of(&it.maths[k].0);
+            if w <= avail {
+                continue;
+            }
+            let pieces = math_split_top(&it.maths[k].0);
+            if pieces.len() < 2 {
+                it.maths[k].1 = scale_for(w);
+                continue;
+            }
+            let mut phs = Vec::new();
+            for (j, piece) in pieces.iter().enumerate() {
+                let scale = scale_for(width_of(piece));
+                if j == 0 {
+                    it.maths[k] = (piece.clone(), scale);
+                    phs.push(math_ph(k));
+                } else {
+                    phs.push(math_ph(it.maths.len()));
+                    it.maths.push((piece.clone(), scale));
+                }
+            }
+            let joined: String = phs.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+            let ph = math_ph(k);
+            for (run, _) in it.runs.iter_mut() {
+                if run.contains(ph) {
+                    *run = run.replacen(ph, &joined, 1);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // ---- bidi, the small subset ----
@@ -548,7 +744,7 @@ fn classify(c: char) -> Bidi {
         }
     } else if c.is_ascii_digit() {
         Bidi::D
-    } else if c.is_alphanumeric() {
+    } else if c.is_alphanumeric() || ph_index(c).is_some() {
         Bidi::L
     } else {
         Bidi::N
@@ -714,14 +910,21 @@ impl Atom {
     /// An atom of `text`, measured in the face in force (call inside `in_fam`).
     fn new(text: &str, bold: bool, kind: Kind, level: u8, px: f32) -> Atom {
         let (width, run) = match kind {
-            Kind::Latin => (font_measure(face(bold), px, &latin_visual(text, level)), None),
+            // (a formula is made by `Atom::formula`; one made here is its words)
+            Kind::Latin | Kind::Math => (font_measure(face(bold), px, &latin_visual(text, level)), None),
             Kind::Space => (font_measure(face(bold), px, " "), None),
             Kind::Naskh => {
                 let run = naskh_run(text, level, px);
                 (run.width, Some(run))
             }
         };
-        Atom { text: text.to_string(), bold, kind, level, width, run }
+        Atom { text: text.to_string(), bold, kind, level, width, run, math: None }
+    }
+
+    /// A formula's atom: `src` laid out at `px` times `scale`, display or inline. fork: Ask
+    fn formula(src: &str, scale: f32, display: bool, level: u8, px: f32) -> Atom {
+        let b = math_layout(src, px * scale * MATH_SIZE, display);
+        Atom { text: math_plain(src), bold: false, kind: Kind::Math, level, width: b.width, run: None, math: Some(Rc::new(b)) }
     }
 
     fn space(bold: bool, level: u8, px: f32) -> Atom {
@@ -729,12 +932,22 @@ impl Atom {
     }
 }
 
-/// The atoms of one piece of text (`levels`: one per character of it): maximal runs of one face and level.
-fn atoms_of(text: &str, bold: bool, levels: &[u8], px: f32) -> Vec<Atom> {
+/// The atoms of one piece of text (`levels`: one per character of it): maximal runs of one face and level, and each
+/// formula placeholder an atom of its own (`maths`: the item's formulas; `display`: the item is a display formula).
+fn atoms_of(text: &str, bold: bool, levels: &[u8], px: f32, maths: &[(String, f32)], display: bool) -> Vec<Atom> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut key: Option<(Kind, u8)> = None;
     for ((at, c), &level) in text.char_indices().zip(levels) {
+        if let Some((src, scale)) = ph_index(c).and_then(|k| maths.get(k)) {
+            // fork: Ask — a formula
+            if let Some((kind, lv)) = key.take() {
+                out.push(Atom::new(&text[start..at], bold, kind, lv, px));
+            }
+            out.push(Atom::formula(src, *scale, display, level, px));
+            start = at + c.len_utf8();
+            continue;
+        }
         let k = (if is_naskh(c) { Kind::Naskh } else { Kind::Latin }, level);
         if key != Some(k) {
             if let Some((kind, lv)) = key {
@@ -820,7 +1033,7 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
             let mut atoms = Vec::new();
             for (w, b) in cl {
                 let n = w.chars().count();
-                atoms.extend(atoms_of(w, *b, &levels[at..at + n], it.px));
+                atoms.extend(atoms_of(w, *b, &levels[at..at + n], it.px, &it.maths, it.display));
                 at += n;
             }
             spaced.push((space_level, atoms));
@@ -859,7 +1072,8 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
             for a in atoms {
                 let mut rest = a;
                 loop {
-                    if used + rest.width <= avail(first) {
+                    // (a formula is never cut between letters: fit_math made it fit, or the clip cuts it)
+                    if used + rest.width <= avail(first) || (rest.kind == Kind::Math && cur.is_empty()) {
                         used += rest.width;
                         cur.push(rest);
                         break;
@@ -891,12 +1105,25 @@ fn wrap_item(ix: usize, it: &Item, width: i32) -> Vec<Line> {
 /// A line's pitch: the item's, or, for a line with Arabic script, at least the Naskh face's own line box (its
 /// ascent and descent at the size it is drawn at), which is taller than Latin text's.
 fn line_pitch(it: &Item, atoms: &[Atom]) -> i32 {
-    if atoms.iter().any(|a| a.kind == Kind::Naskh) {
+    let p = if atoms.iter().any(|a| a.kind == Kind::Naskh) {
         let (asc, desc) = line_metrics(naskh_px(it.px));
         pitch(it).max(asc + desc)
     } else {
         pitch(it)
+    };
+    // fork: Ask — a formula taller than the text: the line grows by what it reaches past the text's ascent and descent
+    let (ma, md) = math_extent(atoms);
+    if ma == 0 && md == 0 {
+        return p;
     }
+    let (fa, fd) = (font_ascent(face(it.all_bold), it.px), font_descent(face(it.all_bold), it.px));
+    let gap = if it.display { (it.px * 0.3) as i32 } else { 0 };
+    p + (ma - fa).max(0) + (md - fd).max(0) + gap
+}
+
+/// The tallest formula's ascent and deepest depth on a line ((0, 0) with none). fork: Ask
+fn math_extent(atoms: &[Atom]) -> (i32, i32) {
+    atoms.iter().filter_map(|a| a.math.as_ref()).fold((0, 0), |(a, d), b| (a.max(b.ascent), d.max(b.depth)))
 }
 
 /// Where a line goes: its item, its top (px from the page's top) and the page it is on.
@@ -982,6 +1209,9 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
                 asc = asc.max(a);
                 desc = desc.max(d);
             }
+            let (ma, md) = math_extent(&l.atoms); // fork: Ask
+            asc = asc.max(ma);
+            desc = desc.max(md);
             let base = p.y + (l.pitch - (asc + desc)) / 2 + asc;
             if let (true, Some(lab)) = (l.first, &it.label) {
                 let lab_x = if l.rtl { g.margin + g.inner_w - font_measure(face(it.all_bold), it.px, lab) } else { g.margin };
@@ -990,6 +1220,10 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
             let levels: Vec<u8> = l.atoms.iter().map(|a| a.level).collect();
             let total: i32 = l.atoms.iter().map(|a| a.width).sum();
             let mut x = if l.rtl { g.margin + g.inner_w - inset - total } else { g.margin + inset };
+            if it.display {
+                // fork: Ask — a display formula's lines are centred in what the indent leaves
+                x = g.margin + inset + (g.inner_w - inset - total).max(0) / 2;
+            }
             for &k in &visual_order(&levels) {
                 let a = &l.atoms[k];
                 match (a.kind, &a.run) {
@@ -997,6 +1231,11 @@ fn draw_page(items: &[Item], lines: &[Line], placed: &[Placed], g: &Geom, n: usi
                         font_draw(&mut c, face(a.bold), it.px, x, base, &latin_visual(&a.text, a.level), it.gray);
                     }
                     (Kind::Naskh, Some(run)) => draw_run(&mut c, run, naskh_px(it.px), x, base, it.gray),
+                    (Kind::Math, _) => {
+                        if let Some(b) = &a.math {
+                            math_draw(&mut c, b, x, base, it.gray);
+                        }
+                    }
                     _ => {}
                 }
                 x += a.width;
@@ -1041,7 +1280,8 @@ pub fn typeset_pages_with(blocks: &[Block], w: i32, h: i32, dpi: f32, footer: &d
         bottom: h - margin - (footer_px * 1.9) as i32,
         footer_px,
     };
-    let items = items_of(blocks, dpi);
+    let mut items = items_of(blocks, dpi);
+    fit_math(&mut items, g.inner_w); // fork: Ask
     let mut lines: Vec<Line> = Vec::new();
     for (ix, it) in items.iter().enumerate() {
         lines.extend(wrap_item(ix, it, g.inner_w));
@@ -1060,13 +1300,30 @@ pub fn layout_text(blocks: &[Block], w: i32, dpi: f32) -> Vec<String> {
     let was_gothic = font_gothic();
     font_set_gothic(false);
     let margin = (mm_to_px(MARGIN_MM, dpi) as i32).min(w / 3);
-    let items = items_of(blocks, dpi);
+    let mut items = items_of(blocks, dpi);
+    fit_math(&mut items, w - 2 * margin); // fork: Ask
     let mut out = Vec::new();
     for (ix, it) in items.iter().enumerate() {
         for l in wrap_item(ix, it, w - 2 * margin) {
             let t: String = l.atoms.iter().map(|a| a.text.as_str()).collect();
             out.push(t);
         }
+    }
+    font_set_gothic(was_gothic);
+    out
+}
+
+/// The pitch of each wrapped line, as `layout_text` lays them out: for tests of the line heights. fork: Ask
+pub fn layout_pitches(blocks: &[Block], w: i32, dpi: f32) -> Vec<i32> {
+    font_init();
+    let was_gothic = font_gothic();
+    font_set_gothic(false);
+    let margin = (mm_to_px(MARGIN_MM, dpi) as i32).min(w / 3);
+    let mut items = items_of(blocks, dpi);
+    fit_math(&mut items, w - 2 * margin);
+    let mut out = Vec::new();
+    for (ix, it) in items.iter().enumerate() {
+        out.extend(wrap_item(ix, it, w - 2 * margin).iter().map(|l| l.pitch));
     }
     font_set_gothic(was_gothic);
     out
@@ -1142,12 +1399,49 @@ pub struct NotebookAnswers {
     /// every place that skips an answer page as the reader's own (Ask's context, new marks, chapter planning)
     /// skips these too. Their pictures are also in `pictures`. // fork: Digest
     pub digest_pages: HashMap<u32, String>,
+    /// The first page of the answer section at the end of the notebook, once one was stored (`section_start=` in
+    /// the file): where new answers stack up after, and the page before it is the last notes page. A stored page
+    /// that is gone or no answer page is ignored (`answers_boundary` works it out again). // fork: Ask
+    pub section_start: Option<u32>,
 }
 
 impl Default for NotebookAnswers {
     fn default() -> Self {
-        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false, digest_pages: HashMap::new() }
+        NotebookAnswers { fingerprints: HashMap::new(), items: Vec::new(), answer_pages: HashMap::new(), next_n: 1, stats: HashMap::new(), pictures: HashSet::new(), prompts: crate::ai_prompts::NotebookPrompts { next_id: 1, boxes: Vec::new() }, continuations: HashSet::new(), legacy_continuations: false, digest_pages: HashMap::new(), section_start: None }
     }
+}
+
+/// The pages Ask and its neighbours made, which are no notes: the answer pages, the digest's pages and the Coach
+/// feedback pages (`feedback`, from the feedback store). fork: Ask
+pub fn generated_pages(a: &NotebookAnswers, feedback: &HashSet<u32>) -> HashSet<u32> {
+    a.answer_pages.keys().chain(a.digest_pages.keys()).chain(feedback.iter()).copied().collect()
+}
+
+/// Where the answer section starts in `page_ids`: the stored `section_start` while that page is there, is a
+/// generated page and has a page before it; else the first page of the run of generated pages the notebook ends
+/// with, when a page comes before that run; else None (no section: the last page is a notes page, or every page
+/// is generated). fork: Ask
+pub fn answers_boundary(a: &NotebookAnswers, page_ids: &[u32], generated: &HashSet<u32>) -> Option<u32> {
+    if let Some(id) = a.section_start {
+        if page_ids.iter().position(|&p| p == id).is_some_and(|i| i > 0) && generated.contains(&id) {
+            return Some(id);
+        }
+    }
+    let notes = page_ids.iter().rposition(|p| !generated.contains(p))?;
+    page_ids.get(notes + 1).copied()
+}
+
+/// Stores `boundary` as the answer section's start in `nb_id`'s state (`page_ids`: the notebook's pages now). fork: Ask
+/// An old state's guessed continuation pages are written down with it (as `ai_apply_pending` does), so saving never
+/// drops them. 0 on success, -1 on a failed write.
+pub fn answers_set_section(ai_dir: &Path, nb_id: &str, page_ids: &[u32], boundary: u32) -> i32 {
+    let mut st = answers_load(ai_dir, nb_id);
+    if st.legacy_continuations {
+        st.continuations = guess_continuations(&st, page_ids);
+        st.legacy_continuations = false;
+    }
+    st.section_start = Some(boundary);
+    answers_save(ai_dir, nb_id, &st)
 }
 
 /// Length and modified time (ns since the epoch, 0 when the system gives none) of a plain file, by a stat.
@@ -1382,6 +1676,7 @@ pub fn answers_load_file(path: &Path) -> NotebookAnswers {
         let (k, v) = (k.trim(), v.trim());
         match section {
             "" if k == "next_n" => next_n = v.parse().unwrap_or(1),
+            "" if k == "section_start" => a.section_start = v.parse().ok(), // fork: Ask
             "fingerprints" => {
                 if let (Ok(id), Ok(fp)) = (k.parse::<u32>(), u64::from_str_radix(v, 16)) {
                     a.fingerprints.insert(id, fp);
@@ -1451,7 +1746,11 @@ pub fn answers_save_file(path: &Path, a: &NotebookAnswers) -> i32 {
             return -1;
         }
     }
-    let mut out = format!("next_n={}\n\n[fingerprints]\n", a.next_n);
+    let mut out = format!("next_n={}\n", a.next_n);
+    if let Some(id) = a.section_start {
+        out.push_str(&format!("section_start={id}\n")); // fork: Ask
+    }
+    out.push_str("\n[fingerprints]\n");
     let mut fps: Vec<(&u32, &u64)> = a.fingerprints.iter().collect();
     fps.sort();
     for (id, fp) in fps {

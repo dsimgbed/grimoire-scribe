@@ -31,6 +31,11 @@ bytes); the gate never runs it.
      others of the subset the source lacks are named; the weight is the one asked, the family name
      is the source's) and writes the font and the family's OFL text into the output folder.
 
+Also (fork: Ask) the math face Ask's answer pages draw formulas with, assets/STIXTwoMath-Regular.ttf:
+STIX Two Math, a static font, subset to Latin-1, Greek, the math symbol blocks and the italic and bold
+math letters, with its MATH, GSUB and GPOS tables dropped (rust/src/ai_math.rs lays formulas out itself).
+Its OFL reserves the name "TM Math" only, so the subset keeps the family's name.
+
 With --verify it writes nothing: it makes every font in memory and fails unless each matches the
 file already in the output folder byte for byte (the same fontTools version makes the same bytes).
 """
@@ -97,6 +102,26 @@ REQUIRED = (list(range(0x20, 0x7F)) + [ord(c) for c in
             "\u00ee\u00ef\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f8\u00f9\u00fa\u00fb\u00fc\u0153"
             "\u2019\u2026\u2039\u203a\u20ac\u2212"])
 NAME_IDS = [0, 1, 2, 3, 4, 5, 6, 13, 14]
+# fork: Ask — the math face (static: no instancing), from Google Fonts' repository like the others.
+MATH = {
+    "stem": "STIXTwoMath",
+    "family": "STIX Two Math",
+    "dir": "ofl/stixtwomath",
+    "commit": "823468bd7825152bce2b8fd2cf740432ad2fce8d",  # 2026-04-29, version 2.13 b171
+    "font": "STIXTwoMath-Regular.ttf",
+    "font_sha256": "562551b15b836e6e01d1b7350909baf3c8c8d83260c1190fbf4544333e6936de",
+    "ofl_sha256": "0c8825913b60d858aacdb33c4ca6660a7d64b0d6464702efbb19313f5765861a",
+    "reserved": b'Reserved Font Name "TM Math"',
+}
+# Basic Latin, Latin-1, Greek, General Punctuation, Letterlike, Arrows, Math Operators, Misc Technical
+# (the bracket pieces), Supplemental Math Operators, and the Math Alphanumerics' Latin and Greek styles.
+MATH_UNICODES = (list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + list(range(0x370, 0x400))
+                 + list(range(0x2000, 0x2070)) + list(range(0x2100, 0x2150)) + list(range(0x2190, 0x2400))
+                 + list(range(0x2A00, 0x2B00)) + list(range(0x1D400, 0x1D500)) + list(range(0x1D6A8, 0x1D7CC)))
+# What the formula typesetter draws and must find (ai_mathfont.rs's tests check the same).
+MATH_REQUIRED = [ord(c) for c in "\u222b\u2202\u2211\u220f\u221a\u221e\u2248\u2260\u2264\u2265\u00b1\u00d7\u00b7\u2212"
+                 "\u2192\u21d2\u2207\u0394\u03b4\u03b8\u03b7\u03b3\u00b0\u239b\u239c\u239d\u239e\u239f\u23a0"] + [0x1D44E, 0x1D44A, 0x1D450]
+MATH_MAX = 256000
 # The fontTools that made the committed fonts: --verify matches them byte for byte with it.
 FONTTOOLS = "4.68.0"
 
@@ -178,6 +203,34 @@ def make(src_bytes, fam, style, weight):
     return out.getvalue()
 
 
+def make_math(src_bytes):
+    """The math face, subset (fork: Ask): the font's bytes."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+    font = TTFont(io.BytesIO(src_bytes), recalcBBoxes=False, recalcTimestamp=False)
+    opts = subset.Options()
+    opts.layout_features = []
+    opts.name_IDs = NAME_IDS
+    opts.notdef_outline = True
+    opts.hinting = False
+    opts.glyph_names = False
+    opts.recalc_timestamp = False
+    opts.drop_tables += ["MATH", "GSUB", "GPOS", "STAT", "vhea", "vmtx"]
+    sub = subset.Subsetter(options=opts)
+    sub.populate(unicodes=MATH_UNICODES)
+    sub.subset(font)
+    out = io.BytesIO()
+    font.save(out)
+    data = out.getvalue()
+    got = TTFont(io.BytesIO(data))
+    need = [cp for cp in MATH_REQUIRED if cp not in got.getBestCmap()]
+    if need:
+        fail("STIXTwoMath-Regular.ttf: lacks %s" % ["U+%04X" % c for c in need])
+    if len(data) > MATH_MAX:
+        fail("STIXTwoMath-Regular.ttf: %d bytes, more than %d" % (len(data), MATH_MAX))
+    return data
+
+
 def check_result(data, fam, style, weight, label):
     from fontTools.ttLib import TTFont
     got = TTFont(io.BytesIO(data))
@@ -241,7 +294,16 @@ def main():
             check_result(data, fam, style, weight, name)
             made[name] = data
             total += len(data)
-    print("fonts-classic: %d fonts, %d bytes in all" % (len(FAMILIES) * len(WEIGHTS), total))
+    # fork: Ask — the math face
+    ofl = fetch(args.cache, MATH, "OFL.txt", MATH["ofl_sha256"])
+    head = ofl.split(b"This Font Software is licensed", 1)[0]
+    if b"SIL Open Font License, Version 1.1" not in ofl or head.count(b"Reserved Font Name") != 1 or MATH["reserved"] not in head:
+        fail("STIX Two Math's OFL.txt does not reserve only the name it is expected to")
+    made["%s-OFL-1.1.txt" % MATH["stem"]] = ofl
+    data = make_math(fetch(args.cache, MATH, MATH["font"], MATH["font_sha256"]))
+    made["%s-Regular.ttf" % MATH["stem"]] = data
+    total += len(data)
+    print("fonts-classic: %d fonts, %d bytes in all" % (len(FAMILIES) * len(WEIGHTS) + 1, total))
     if args.verify:
         for name, data in made.items():
             path = os.path.join(args.out, name)

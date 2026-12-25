@@ -133,6 +133,8 @@ pub mod ai_job; // Ask: the background job, spend ledger and offline queue // fo
 pub mod ai_sheet; // Ask: the Ask sheet (rows, cost line, Cancel / Ask) // fork: Ask
 pub mod ai_prompts; // Ask: prompt boxes (overlays) store and painting // fork: Ask
 pub mod ai_script; // Ask: shapes and draws Arabic-script runs (rustybuzz, Noto Naskh Arabic) // fork: Ask
+pub mod ai_mathfont; // Ask: the embedded math face answer formulas are drawn in (STIX Two Math) // fork: Ask
+pub mod ai_math; // Ask: LaTeX-subset formulas on answer pages: parse, lay out, draw // fork: Ask
 pub mod vocab_deck; // Vocabulary cards: the deck file and its spaced-repetition schedule // fork: Vocab
 pub mod vocab_ask; // Vocabulary cards: the Ask sheet's Vocab query (prompt, schema, reply parser) // fork: Vocab
 pub mod vocab_review; // Vocabulary cards: the daily review screen (a Library modal) // fork: Vocab
