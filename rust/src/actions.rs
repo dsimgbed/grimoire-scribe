@@ -110,6 +110,7 @@ pub const SHORTCUT_SNIPS: i32 = 202; // fork: Snip
 pub const SHORTCUT_EDGE_GESTURES: i32 = 204; // fork: Edge gestures
 /// (fork: Snip) the Snips drawer beside the page, shown or hidden (unbound by default).
 pub const SHORTCUT_SNIPS_DRAWER: i32 = 203; // fork: Snip
+pub const SHORTCUT_SESSION: i32 = 205; // fork: Sessions
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -542,7 +543,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 103] = [ // fork: Snip, Edge gestures
+pub static K_ACTIONS: [(&str, i32); 104] = [ // fork: Snip, Edge gestures, Sessions
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -643,6 +644,7 @@ pub static K_ACTIONS: [(&str, i32); 103] = [ // fork: Snip, Edge gestures
     ("snips", SHORTCUT_SNIPS), // fork: Snip
     ("edge-gestures", SHORTCUT_EDGE_GESTURES), // fork: Edge gestures
     ("snips-drawer", SHORTCUT_SNIPS_DRAWER), // fork: Snip
+    ("session", SHORTCUT_SESSION), // fork: Sessions
 ];
 
 /// The tools offered, by their action names: TOOL_PICKER's and the Shader's, the Highlighter's tip (2.4, #400:
@@ -662,7 +664,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER + 1] = [
     ("tool:shader", SHORTCUT_TOOL_BASE + 12),
 ];
 
-static ACTIONS: [ActionInfo; 114] = [ // fork: Snip, Edge gestures
+static ACTIONS: [ActionInfo; 115] = [ // fork: Snip, Edge gestures, Sessions
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -1504,6 +1506,12 @@ static ACTIONS: [ActionInfo; 114] = [ // fork: Snip, Edge gestures
         SHORTCUT_SNIP, "snip", n_("Snip"), None, IconKind::Image,
         GROUP_SELECTION, 0, ActionKind::OneShot, SRC_ALL,
     ), // fork: Snip
+    ai( // fork: Sessions
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold) // fork: Sessions
+        // on a page: starts or stops an ink + audio session for this notebook. // fork: Sessions
+        SHORTCUT_SESSION, "session", n_("Session"), None, IconKind::Clock, // fork: Sessions
+        GROUP_TOOLS, 0, ActionKind::OneShot, SRC_ALL, // fork: Sessions
+    ), // fork: Sessions
     ai(
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
         // on a page: the tool picker with the keyboard that names the pen in use, to save it.

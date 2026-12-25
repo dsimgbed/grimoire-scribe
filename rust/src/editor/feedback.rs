@@ -75,6 +75,11 @@ fn page_badges(a: &App, pid: u32) -> Vec<(u32, Rect)> {
     .unwrap_or_default()
 }
 
+/// Rightmost x edge (page px) of any feedback badge overlapping the top band `[0, band_bottom)`, or 0. // fork: Sessions
+pub(super) fn feedback_top_right(a: &App, pid: u32, band_bottom: i32) -> i32 { // fork: Sessions
+    page_badges(a, pid).into_iter().filter(|(_, r)| r.y < band_bottom).map(|(_, r)| r.x + r.w).max().unwrap_or(0) // fork: Sessions
+} // fork: Sessions
+
 /// The numbered square badges of the remarks on the open page, over the strokes (never into them): a black
 /// square, a white one inside it, the number in bold. The same size and place as Ask's disc would have.
 pub(super) fn feedback_badges_paint(a: &mut App, r: Rect) {
