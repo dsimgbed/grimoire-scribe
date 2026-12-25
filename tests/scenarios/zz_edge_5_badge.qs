@@ -2,7 +2,9 @@
 # the page's own tap would, and the corner's action does not run; elsewhere in the corner, and on the unmarked
 # top of an answer page (whose tap otherwise goes back), the corner's tap is still the corner's. The reply in
 # edge_badge_fixture puts page 1's answer badge in the bottom-right corner (the top-right one is the Zotero bar's
-# here: the fixture is a Zotero document); the map binds tap-bottom-right and tap-top-left to last-page.
+# here: the fixture is a Zotero document); the map binds tap-bottom-right to first-page and tap-top-left to
+# previous-page, so neither lands where the badge or the answer page's go-back would. With answers at the end
+# (fork: Ask), page 1's answer is the notebook's last page, 5.
 # rust-only
 # copy: tests/scenarios/ask_book notebooks/spain
 # copy: tests/scenarios/edge_badge_fixture ai
@@ -25,18 +27,18 @@ pen leave
 # the pen window: contact-level touch after the pen waits it out (and the toast over the bottom goes)
 wait 3000
 shot badge
-# the badge, inside the bottom-right corner: its answer (page 2) opens; the corner's last-page does not run
+# the badge, inside the bottom-right corner: its answer (page 5) opens; the corner's first-page does not run
 touch down 1792 2398
 wait 60
 touch up 1792 2398
 wait 200
-expect editor.page is 2
+expect editor.page is 5
 expect edge.fired is 0
-# on the answer page the top's tap would go back to page 1; in the corner it is the corner's: the last page
+# on the answer page the top's tap would go back to page 1; in the corner it is the corner's: the page before
 touch down 40 130
 wait 60
 touch up 40 130
 wait 200
-expect editor.page is 5
+expect editor.page is 4
 expect edge.last is tap-top-left
 expect edge.fired is 1
