@@ -5162,6 +5162,73 @@ refreshes covered while it was down cleaned once after the lift. While an app is
 open the keys are its own, before the shortcuts; only `back` and `home` act, and leave it (`app.rs`,
 `APP_LEAVE_ACTIONS`). On the Kindle keys are read only while Settings > Shortcuts is on.
 
+## Corner & edge gestures (fork: Edge gestures, design in docs/superpowers/specs/2026-12-24-corner-edge-gestures-design.md)
+
+Sixteen one-finger gestures on an open page, each bound to any action a touch can do on a page, or to nothing: a tap and
+a hold (450 ms, still) in each corner, and a swipe along each edge each way. They are the fork's own system beside
+upstream's Gestures (`touchgest.rs`, `gestures.ini`), in `edgegest.rs` (the ini codec, the pure recognizer, the page and
+status-bar glue) and `editor/edge.rs` (the page-is-free test), kept in `<root>/edge-gestures.ini` (FORMAT.md; unknown
+lines carried, an unreadable file means no gestures and no writes until Reset).
+
+**Zones and gating.** A corner is a 12 mm square, an edge strip 8 mm deep between the corners; a swipe may start in a
+strip or in either of its corner squares, goes 25 mm along the edge, strays at most 14 mm from it and goes twice as far
+along it as across. The top corners and side strips start under the status strip; the top-edge swipes happen on the
+strip itself, where a sideways move did nothing before. Only a touch that would become "a finger on the page" is
+considered (the panel, widgets, a selection, any sheet, menu or keyboard keep theirs), only with upstream's Gestures
+switch on, the page idle, and the pen not near (the palm rules). A gesture with no action is not recognized at all, so
+with nothing assigned the feature is inert. A corner gives way to what is drawn under the finger: a corner's tap on a
+badge (Ask's, a coach's, Zotero's), an Ask prompt box's tag or border, or a link opens that as the page's own tap
+would, and a corner's hold on one of the user's links that has a card (links writable) leaves it the card; the unmarked
+top of an answer or feedback page (whose tap goes back) does not count, so the top corners still work there.
+When one fires, the page's own handling of that contact is cancelled and
+the action runs as a two-finger gesture's does (`editor_shortcut_at`, `ActionSrc::Touch`), with a 1.2 s toast naming it
+when it changed something and raised no toast of its own.
+
+**Hooks in upstream files.** Every Rust line below carries `// fork: Edge gestures` (`# fork: Edge gestures` in a `.qs`),
+so they can be found with `grep -rn "fork: Edge gestures" rust tests`. After an upstream merge each must still be
+there, and its neighbours may have moved. Whole new files (`edgegest.rs`, `edgegest_sheet.rs`, `editor/edge.rs`,
+`rust/tests/test_edgegest.rs`, `tests/scenarios/zz_edge_*.qs`, `tests/fixtures/edge-gestures*`) need nothing.
+- `lib.rs`: `pub mod edgegest;`, `pub mod edgegest_sheet;` and the `pub use crate::edgegest::*;` in the prelude.
+- `editor.rs`: `pub(crate) mod edge;` (near the top); the Edge-gestures case of `editor_shortcut_in`
+  (`SHORTCUT_EDGE_GESTURES` opens the screen); the finger's down on the page (`edge_page_down`, in the not-quiet branch
+  of the pointer-down); `owner_pointer`'s first line (`edge_page_pointer`: the page's moves and lift); `editor_tick`'s
+  line after the Library/Settings early return (`edge_page_tick`).
+- `app.rs`: the two fields on `App` (`edge`, `edge_sheet`); the load in app start; `es_free` in the free path;
+  `es_key` before the key shortcuts; `edge_top_event` before quick settings and `es_event` after Link to Napture's sheets,
+  both in `app_event_screens`; `app_overlay_rect` (one added `let toast = ...es_rect` line above the unchanged `rect_union` line);
+  `es_sleep` in `app_sleep`; the cover and uncover in `app_flush` (the comment line, `edge_covered`, the `Ui` mode line,
+  and `es_uncover`; the union with `self_dirty` also lets `quick_cover` repaint over a hiding toast, which is
+  intended); the `edge.` and `edgesheet.` probe prefixes.
+- `editor/ask.rs` and `editor/feedback.rs` (fork files, Ask's and Coach's): `ask_follow` and `feedback_follow` are
+  wrappers of `ask_follow_in` / `feedback_follow_in`, whose `back` flag (false for a corner's tap) leaves out the top of
+  an answer or feedback page; the flag is the first test in each `back_to` closure.
+- `quick.rs`: the `quick_tracking` accessor (one line; the edge code asks whether quick settings has a contact).
+- `library.rs`: `H_EDGE_GESTURES` (421); `app_edge_load` where Settings reloads the gesture files; the one row pushed on
+  the Gestures sheet; its tap handler arm; the `gestures.edge` probe name arm; `library_shortcut`'s Edge-gestures case;
+  the `edgesheet.` prefix in the tap-target resolver; and the test counts of the System group (7 rows, 5 on Buttons,
+  and the (7, 5) and (4, 3) pairs).
+- `actions.rs`: `SHORTCUT_EDGE_GESTURES` (204) and its comment; `K_SYSTEM`'s length and row; `K_ACTIONS` (length and the
+  `edge-gestures` name); `ACTIONS` (length and the entry); the `PL_ALL` places row; the places assertion in its test.
+- `tests/scenarios/z_services_4_actions.qs`: the Gestures and Buttons System list's end moved down one row (two
+  commented blocks); `v_gestures_shape_clear_reset.qs`: Reset gestures' tap point, one row lower (a comment line).
+- `docs/FORMAT.md` (no marker, markdown): the `edge-gestures.ini` line of the root's file list.
+Probes: `edge.*` (`edge_probe`) and `edgesheet.*` (`es_probe`, with the `tap library edgesheet.NAME` targets of
+`es_point`); scenarios `zz_edge_*`.
+
+**The screen** (`edgegest_sheet.rs`, action `edge-gestures`, id 204, System group, offered everywhere; also a row on the
+Gestures sheet) is an app-level overlay in the pattern of `linkui.rs`, so it opens over the Library, Settings and a page
+alike: its contacts and keys come first while it is up, `app_flush` overlays it for the present and puts the screen's
+pixels back after. Its list view is a card with a small picture of the page (a spot for each slot: a dot for a tap, a
+ringed dot for a hold, an arrow for a swipe, filled when the slot has an action), the sixteen rows (the slot, what it
+does now), Reset and Done; the rows are one column when each keeps an 8 mm target, else two (taps and holds, then
+swipes), and the picture is the left column. A row or a spot opens the picker: Nothing and the nine groups, then a
+group's actions that pass `action_sources & SRC_TOUCH`, `action_places & PL_PAGE` and `action_offered` (each member of a
+pair its own row), paged by arrows when it is long, never scrolled. A pick is saved by copy: the map is cloned, the slot
+set, the clone written atomically, and only then is it the live map (a refused write toasts and keeps the old map).
+Reset asks first when a slot is set, and is also the way out of an unreadable file. Esc or Back steps back (picker,
+list, close). Refreshes are Ui (GL16) of the card, over the old and new card when the view changes; never Full, no
+animation. Contacts that came down before the new view reached the panel (`app_asked_seen`) answer nothing.
+
 ## Ask sheet query list (fork: Ask, design in docs/superpowers/specs/2026-12-11-ask-sheet-query-list-and-auto-digest-switch-design.md)
 
 A tap on the Ask sheet's Query row opens a card listing every query (built-in presets, then the reader's own), the

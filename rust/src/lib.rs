@@ -104,6 +104,8 @@ pub mod stickers; // root/stickers/: saved lasso selections, placed again (2.4, 
 pub mod snip; // fork: Snip
 pub mod snipsheet; // fork: Snip
 pub mod snipcard; // fork: Snip
+pub mod edgegest; // fork: Edge gestures
+pub mod edgegest_sheet; // fork: Edge gestures
 pub mod shape;
 pub mod graph;
 pub mod musicbuild;
@@ -278,6 +280,7 @@ pub mod prelude {
     pub use crate::clipboard::*;
     pub use crate::stickers::*;
     pub use crate::snip::*; // fork: Snip
+    pub use crate::edgegest::*; // fork: Edge gestures
     pub use crate::linkoutline::*;
     pub use crate::light::*;
     pub use crate::linkbar::*;

@@ -60,6 +60,8 @@ pub struct App {
     pub live_holds: Vec<crate::live_keys::LiveKey>,
     /// what each touch gesture does: the built-ins and gestures.ini (app_gestures_load)
     pub gestures: GestureMap,
+    pub edge: crate::edgegest::EdgeState, // fork: Edge gestures
+    pub edge_sheet: crate::edgegest_sheet::EdgeSheet, // fork: Edge gestures
     pub pb_config: PbConfig,
     /// A bound pen drag defers non-Fast presents and toasts until the nib lifts.
     pub pen_action_down: bool,
@@ -784,6 +786,7 @@ pub fn app_init(a: &mut App, w: i32, h: i32, dpi: f32) -> i32 {
     }
     app_shortcuts_load(a);
     app_gestures_load(a);
+    crate::edgegest::app_edge_load(a); // fork: Edge gestures
     // The owner's touch trace (docs/KINDLE.md): an empty <root>/touch-trace asks for
     // <root>/touch-trace.txt, written while Grimoire has the panel (only the Kindle writes one).
     a.shape_log = std::path::Path::new(&cformat!("%s/shape-log", &store_root())).is_file();
@@ -946,6 +949,7 @@ pub fn app_shutdown(a: &mut App) {
     canvas_free(&mut a.koreader_wallpaper);
     crate::quick::quick_free(a);
     crate::linkui::linkui_free(a);
+    crate::edgegest_sheet::es_free(a); // fork: Edge gestures
     canvas_free(&mut a.toast_under);
     canvas_free(&mut a.chip_under);
     canvas_free(&mut a.screen);
@@ -1195,6 +1199,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
             note_input(a);
             return;
         }
+        if crate::edgegest_sheet::es_key(a, ev) { note_input(a); return; } // fork: Edge gestures
         // While a PDF fill's pages go into their notebook (2.2, a few ticks), a key or a controller button does
         // nothing, as pen and touch do nothing then (below): no shortcut, sheet or dialog comes between the commit's
         // steps. (A key's release still ends Erase while held.)
@@ -1422,6 +1427,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
     }
     // The system quick settings panel is over every screen: its pull and its contacts come before
     // the screen's own, and it is drawn again by app_flush.
+    if crate::edgegest::edge_top_event(a, ev) { live_block(false); return; } // fork: Edge gestures
     if crate::quick::quick_event(a, ev) {
         live_block(false);
         return;
@@ -1432,6 +1438,7 @@ fn app_event_screens(a: &mut App, ev: &InEvent) {
         live_block(false);
         return;
     }
+    if crate::edgegest_sheet::es_event(a, ev) { live_block(false); return; } // fork: Edge gestures
     // A pump inside UI work must not preview the old page or tool before that work finishes.
     let mut before = LiveStyle::default();
     if live_on() && a.scr == ScreenId::Editor {
@@ -1781,6 +1788,7 @@ fn notice_live(a: &App) {
 pub fn app_overlay_rect(a: &App) -> Rect {
     let toast = if a.toast_visible { a.toast_rect } else { RECT_EMPTY };
     let quick = if a.quick.open { a.quick.rect } else { RECT_EMPTY };
+    let toast = rect_union(toast, crate::edgegest_sheet::es_rect(a)); // fork: Edge gestures (the settings card is an overlay too)
     rect_union(rect_union(rect_union(toast, a.notice.rect), quick), crate::linkui::linkui_rect(a))
 }
 
@@ -2059,6 +2067,7 @@ fn app_sleep(a: &mut App) {
     a.wake_fallback_at = 0;
     live_set_state(LIVE_ASLEEP); // (the sleep screen is never streamed: it is never pushed)
     crate::linkui::linkui_sleep(a); // (the pairing card closes; a question comes up again after the wake)
+    crate::edgegest_sheet::es_sleep(a); // fork: Edge gestures
     crate::link::link_on_sleep(); // (every session, question and transfer of the link ends; the keys stay)
     crate::httpd::httpd_link_live_end(); // (a paired computer watches no sleeping Kindle; Share's Live view is its own)
     app_watch_server(a);
@@ -3391,6 +3400,9 @@ fn app_flush_in(a: &mut App) {
     }
     toast_follow(a); // (a screen that moves its floor redraws, so there is something to flush)
     let mut m = a.dirty_mode;
+    // (the Corner & edge gestures card goes under the quick panel and the link's sheets, as their contacts come first) // fork: Edge gestures
+    let edge_covered = { let mut d = rect_union(a.dirty, with(|s| s.self_dirty)); let c = crate::edgegest_sheet::es_cover(a, &mut d); a.dirty = d; c }; // fork: Edge gestures (a toast going away repaints only self_dirty: the card is redrawn over it. The union with self_dirty also lets quick_cover, below, repaint the panel over a hiding toast: intended, keep it when merging upstream)
+    if edge_covered && m.strength() < RefreshMode::Ui.strength() { m = RefreshMode::Ui; } // fork: Edge gestures
     // The quick panel is overlaid for this present, like the toast: its pixels are put back after.
     let quick_covered = {
         let mut d = a.dirty;
@@ -3499,6 +3511,7 @@ fn app_flush_in(a: &mut App) {
     if quick_covered {
         crate::quick::quick_uncover(a);
     }
+    if edge_covered { crate::edgegest_sheet::es_uncover(a); } // fork: Edge gestures
     status_presented(a, a.dirty);
     a.dirty = RECT_EMPTY;
     a.dirty_mode = RefreshMode::Fast;
@@ -3790,9 +3803,11 @@ pub fn app_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if key == "quick" || key.starts_with("quick.") {
         return crate::quick::quick_probe(a, key, out, cap);
     }
+    if key.starts_with("edge.") { return crate::edgegest::edge_probe(a, key, out, cap); } // fork: Edge gestures
     if let Some(k) = key.strip_prefix("linkui.") {
         return crate::linkui::linkui_probe(a, k, out, cap);
     }
+    if let Some(k) = key.strip_prefix("edgesheet.") { return crate::edgegest_sheet::es_probe(a, k, out, cap); } // fork: Edge gestures
     if let Some(k) = key.strip_prefix("annotate.") {
         return annotate_app_probe(a, k, out, cap);
     }

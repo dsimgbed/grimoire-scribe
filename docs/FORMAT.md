@@ -56,6 +56,7 @@ root/shortcuts.ini                      keyboard and controller mappings the own
 root/controller.ini                     controller buttons learned in Settings (2.0; settings.ini)
 root/shortcuts/<device>.ini             one keyboard's or controller's own shortcuts, with .controller.ini and .off beside it (2.0.0-beta.2; settings.ini)
 root/gestures.ini                       touch, pen-button bindings and recorded finger shapes, over the built-ins (2.0; settings.ini)
+root/edge-gestures.ini                  corner and edge gesture bindings (fork)
 root/live-keys.ini                      the keys a Live view browser sends, the owner edits (2.0; settings.ini)
 root/.link/state                        Link to Napture's record: this Kindle's link id and name and each paired computer with its keys, written by rust/src/link.rs; secret (2.4; settings.ini's `link_on`)
 root/touch-trace                        an empty file the owner makes: asks for touch-trace.txt (2.0)

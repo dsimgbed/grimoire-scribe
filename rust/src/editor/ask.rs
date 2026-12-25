@@ -844,6 +844,12 @@ fn box_menu_hit(sr: Rect, x: i32, y: i32, dpi: f32) -> bool {
 /// A finger's tap at (x, y) on the page: a badge goes to the answer it numbers; the top of an answer page goes
 /// back to the page it answers. True when it did either.
 pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
+    ask_follow_in(a, x, y, true)
+}
+
+/// `ask_follow`, the top of an answer page going back only when `back` (a corner's tap gives way to a badge,
+/// not to that unmarked band: fork: Edge gestures).
+pub(super) fn ask_follow_in(a: &mut App, x: f32, y: f32, back: bool) -> bool {
     if !ask_on() {
         return false;
     }
@@ -886,7 +892,7 @@ pub(super) fn ask_follow(a: &mut App, x: f32, y: f32) -> bool {
         }
     }
     let back_to = || {
-        if px < 0.0 || px >= pw as f32 || py < 0.0 || py >= mm_to_px(BACK_MM, dpi) {
+        if !back || px < 0.0 || px >= pw as f32 || py < 0.0 || py >= mm_to_px(BACK_MM, dpi) {
             return None;
         }
         with_answers(&id, |st| st.answer_pages.get(&pid).copied()).flatten()
