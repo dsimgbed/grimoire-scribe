@@ -421,6 +421,13 @@ impl Engine {
         self.idle_since = self.last_now;
     }
 
+    /// A stream that could not be opened in place of what plays: what plays stops (its `Finished` first), as
+    /// `play` and `play_stream` replace it, then `Failed` for the new tag. Both come out of the next `pump`.
+    pub fn fail_stream(&mut self, tag: u64, why: AudioFail) {
+        self.stop();
+        self.pending.push(AudioEvent::Failed(tag, why));
+    }
+
     /// Writes what brings the stream to `now + LEAD_MS`, and says what happened since the last call.
     pub fn pump(&mut self, now: u64) -> Vec<AudioEvent> {
         self.last_now = now;
@@ -861,7 +868,7 @@ fn run_thread(rx: mpsc::Receiver<Cmd>, done: mpsc::Sender<()>) {
                     Ok(src) => engine.play_stream(Box::new(src), from_ms, tag, clock.now_ms()),
                     Err(why) => {
                         crate::qlog!("audio: %s not played: %s", path.to_string_lossy().as_ref(), format!("{why:?}").as_str());
-                        lock(&SHARED.events).push(AudioEvent::Failed(tag, why));
+                        engine.fail_stream(tag, why);
                     }
                 }
             }
@@ -1081,6 +1088,27 @@ mod tests {
         let b2 = bytes.clone();
         let e = Engine::new(Box::new(move || Ok(Box::new(FakeSink { bytes: b2.clone() }) as Box<dyn PcmSink>)));
         (e, bytes)
+    }
+
+    #[test]
+    fn failed_stream_open_stops_what_plays() {
+        let (mut e, _bytes) = make_engine();
+        let frames = (5_000 * u64::from(RATE) / 1000) as usize;
+        e.play_stream(Box::new(FakeSource { remaining_frames: frames, sample: 1234 }), 0, 42, 0);
+        let mut t = 0u64;
+        while t < WARMUP_MS + 1_000 {
+            t += 20;
+            e.pump(t);
+        }
+        e.fail_stream(43, AudioFail::Decode);
+        let mut events = Vec::new();
+        for _ in 0..50 {
+            t += 20;
+            events.extend(e.pump(t));
+        }
+        assert_eq!(&events[..2], &[AudioEvent::Finished(42), AudioEvent::Failed(43, AudioFail::Decode)], "{events:?}");
+        assert!(!events.iter().any(|ev| matches!(ev, AudioEvent::Position(42, _))), "old stream went on: {events:?}");
+        assert_eq!(e.playing(), None);
     }
 
     #[test]
