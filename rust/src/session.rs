@@ -20,6 +20,7 @@ pub const SESSION_MAX_MS: u64 = 7_200_000;
 pub const SESSION_LOG_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const FLUSH_INTERVAL_MS: u64 = 2_000;
+const FLUSH_RETRY_BACKOFF_MS: u64 = 2_000;
 const FLUSH_BYTES_THRESHOLD: usize = 256 * 1024;
 const ANCHOR_DRIFT_MS: i128 = 1_000;
 const SID_COLLISION_MAX: u32 = 9_999;
@@ -39,6 +40,7 @@ struct ActiveSession {
     start_real_ms: i64,
     boot_id: String,
     last_flush_boot_ms: u64,
+    retry_after_boot_ms: u64,
     last_anchor_offset_ms: i128,
     written_bytes: u64,
     buf: Vec<u8>,
@@ -61,6 +63,8 @@ pub(crate) fn session_cache_bump() {
 thread_local! {
     static TEST_CLOCK: RefCell<Option<TestClock>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<ActiveSession>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static TEST_FAIL_WRITE_AFTER: RefCell<Option<usize>> = const { RefCell::new(None) };
 }
 
 /// Summary of the currently running ink session.
@@ -384,23 +388,44 @@ fn total_buffered_bytes(st: &ActiveSession) -> u64 {
     st.written_bytes.saturating_add(st.buf.len() as u64)
 }
 
+fn write_buf_bytes(f: &mut fs::File, buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(limit) = TEST_FAIL_WRITE_AFTER.with(|c| c.borrow_mut().take()) {
+        let partial = limit.min(buf.len());
+        if partial > 0 {
+            f.write_all(&buf[..partial])?;
+        }
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    f.write_all(buf)
+}
+
 fn flush_buf(st: &mut ActiveSession, now_boot_ms: u64) -> bool {
     if st.buf.is_empty() {
         return true;
     }
+    let known_good = st.written_bytes;
     let res = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&st.log_path)
-        .and_then(|mut f| f.write_all(&st.buf));
+        .and_then(|mut f| match write_buf_bytes(&mut f, &st.buf) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = f.set_len(known_good);
+                Err(e)
+            }
+        });
     match res {
         Ok(()) => {
             st.written_bytes = st.written_bytes.saturating_add(st.buf.len() as u64);
             st.buf.clear();
             st.last_flush_boot_ms = now_boot_ms;
+            st.retry_after_boot_ms = 0;
             true
         }
         Err(_) => {
+            st.retry_after_boot_ms = now_boot_ms.saturating_add(FLUSH_RETRY_BACKOFF_MS);
             qlog!("session: flush failed for %s", st.sid.as_str());
             false
         }
@@ -539,6 +564,7 @@ pub fn session_start(nb_id: &str, page_id: u32, page: &Page) -> Result<SessionIn
         start_real_ms: r,
         boot_id: bid,
         last_flush_boot_ms: b,
+        retry_after_boot_ms: 0,
         last_anchor_offset_ms: (r as i128) - (b as i128),
         written_bytes: initial.len() as u64,
         buf: Vec::new(),
@@ -692,6 +718,7 @@ pub fn session_tick() {
 
         let since_flush = now_b.saturating_sub(st.last_flush_boot_ms);
         if !st.buf.is_empty()
+            && now_b >= st.retry_after_boot_ms
             && (since_flush >= FLUSH_INTERVAL_MS || st.buf.len() >= FLUSH_BYTES_THRESHOLD)
         {
             flush_buf(st, now_b);
@@ -721,6 +748,7 @@ mod tests {
     impl Drop for Guard {
         fn drop(&mut self) {
             session_stop();
+            TEST_FAIL_WRITE_AFTER.with(|c| *c.borrow_mut() = None);
             test_clock_clear();
             let _ = fs::remove_dir_all(&self.0);
         }
@@ -925,5 +953,59 @@ mod tests {
         let ini = session_ini_read(&sessions_dir(&nb_id).join(format!("{}.ini", info.sid))).unwrap();
         assert_eq!(ini.pages, vec![pid1, pid2]);
         assert_eq!(ini.stop_boot_ms, Some(boot0 + 3_500));
+    }
+
+    #[test]
+    fn partial_write_rolls_back_and_backs_off() {
+        let _g = Guard::new("partial_write");
+        let nb = "nb-partial-write";
+        let boot0 = 50_000u64;
+        let real0 = 1_766_670_050_000i64;
+        test_clock_set(boot0, real0, "b-pw");
+
+        let mut p1 = page_new(1860, 2480, PAPER_BLANK);
+        let info = session_start(nb, 1, &p1).expect("start");
+        let log_path = sessions_dir(nb).join(format!("{}.log", info.sid));
+        let len_good = fs::metadata(&log_path).unwrap().len();
+
+        test_clock_set(boot0 + 500, real0 + 500, "b-pw");
+        p1.strokes.push(stroke_sample(7, 100.0, 200.0));
+        session_note_page(nb, 1, &p1);
+
+        // Simulate ENOSPC after 7 partial bytes on the first flush attempt.
+        TEST_FAIL_WRITE_AFTER.with(|c| *c.borrow_mut() = Some(7));
+        test_clock_set(boot0 + 2_100, real0 + 2_100, "b-pw");
+        session_tick();
+
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            len_good,
+            "failed partial write must truncate log back to known-good length"
+        );
+
+        // Within the 2 s backoff window, session_tick must NOT retry yet.
+        test_clock_set(boot0 + 3_500, real0 + 3_500, "b-pw");
+        session_tick();
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            len_good,
+            "must back off 2 s before retrying flush"
+        );
+
+        // Once 2 s have passed since the failure, retry succeeds cleanly with no corrupted seam.
+        test_clock_set(boot0 + 4_100, real0 + 4_100, "b-pw");
+        session_tick();
+        assert!(
+            fs::metadata(&log_path).unwrap().len() > len_good,
+            "retry after backoff must append buffered records"
+        );
+
+        test_clock_set(boot0 + 5_000, real0 + 5_000, "b-pw");
+        session_stop();
+        let bytes = fs::read(&log_path).unwrap();
+        let (recs, clean) = log_decode(&bytes);
+        assert!(clean, "log after rollback and retry must decode cleanly");
+        assert!(recs.iter().any(|r| matches!(r, Rec::Add { t: 500, page: 1, .. })));
+        assert!(matches!(recs.last(), Some(Rec::Stop { t: 5_000 })));
     }
 }
