@@ -348,6 +348,8 @@ struct Upload {
     audio: Option<AudioUpload>, // fork: Sessions
 }
 
+static AUDIO_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); // fork: Sessions
+
 struct AudioUpload { // fork: Sessions
     clock: crate::session_align::UploadClock, // fork: Sessions
     last_modified_ms: i64, // fork: Sessions
@@ -355,6 +357,17 @@ struct AudioUpload { // fork: Sessions
     ext: &'static str, // fork: Sessions
     offers: Vec<crate::session_attach::AttachOffer>, // fork: Sessions
     pick: usize, // fork: Sessions
+    probing_id: Option<String>, // fork: Sessions
+} // fork: Sessions
+
+impl Drop for AudioUpload { // fork: Sessions
+    fn drop(&mut self) { // fork: Sessions
+        if let Some(id) = self.probing_id.take() { // fork: Sessions
+            let part = crate::upload::audio_part_path(); // fork: Sessions
+            let _ = crate::bgjob::bg_unqueue(crate::bgjob::BgKind::AudioProbe, &id, &part); // fork: Sessions
+            crate::session_attach::remove_audio_probe_result(std::path::Path::new(&part), &id); // fork: Sessions
+        } // fork: Sessions
+    } // fork: Sessions
 } // fork: Sessions
 
 /// How an upload ended without the user's yes: what its connection is told, and what the log says.
@@ -2875,6 +2888,9 @@ fn route_upload_audio(c: usize) { // fork: Sessions
     if with(|s| s.quiet_from).is_some_and(|t| ms_since(now_ms(), t) < quiet as i32) || crate::link::push_ended_within(now_ms(), quiet) { // fork: Sessions
         return upload_refuse(c, 503, "wait a few seconds", "too soon after the last one ended"); // fork: Sessions
     } // fork: Sessions
+    if !crate::session_attach::has_candidate_session() { // fork: Sessions
+        return upload_refuse(c, 409, "no session to attach to", "no finished session found"); // fork: Sessions
+    } // fork: Sessions
     if !free_bytes().is_some_and(|free| fsview_room_for(free, len)) { // fork: Sessions
         return upload_refuse(c, 507, "no room", "no room: the storage would keep less than 100 MB"); // fork: Sessions
     } // fork: Sessions
@@ -2885,7 +2901,7 @@ fn route_upload_audio(c: usize) { // fork: Sessions
     }; // fork: Sessions
     let name = audio_upload_name(header_get(head, "X-Grimoire-Name", 1024).as_deref()); // fork: Sessions
     let now = now_ms(); // fork: Sessions
-    let audio = AudioUpload { clock, last_modified_ms, tz_offset_min, ext: "", offers: Vec::new(), pick: 0 }; // fork: Sessions
+    let audio = AudioUpload { clock, last_modified_ms, tz_offset_min, ext: "", offers: Vec::new(), pick: 0, probing_id: None }; // fork: Sessions
     with(|s| { // fork: Sessions
         let serial = s.upload.serial; // fork: Sessions
         s.upload = Upload { st: UploadState::Receiving, client: c, part: Some(part), want: len, name, t0: now, last: now, serial, code, audio: Some(audio), ..Upload::default() }; // fork: Sessions
@@ -3146,7 +3162,7 @@ pub(crate) fn link_wipe_in_child() {
 }
 
 fn body_take_audio(c: usize, b: &[u8]) { // fork: Sessions
-    use crate::session_attach::{attach_offer, audio_ext, AUDIO_MAGIC_LEN}; // fork: Sessions
+    use crate::session_attach::{audio_ext, AUDIO_MAGIC_LEN}; // fork: Sessions
     let now = now_ms(); // fork: Sessions
     let (b, mut held) = with(|s| { // fork: Sessions
         let left = (s.upload.want - s.upload.got).min(b.len() as u64) as usize; // fork: Sessions
@@ -3184,23 +3200,54 @@ fn body_take_audio(c: usize, b: &[u8]) { // fork: Sessions
     if got < want { // fork: Sessions
         return; // fork: Sessions
     } // fork: Sessions
-    let (name, clock, last_modified_ms, tz_offset_min) = with(|s| { // fork: Sessions
+    let probe_id = format!("ap-{}", AUDIO_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)); // fork: Sessions
+    let part_path = crate::upload::audio_part_path(); // fork: Sessions
+    with(|s| { // fork: Sessions
         if let Some(p) = s.upload.part.as_mut() { p.close(); } // fork: Sessions
-        let a = s.upload.audio.as_ref().expect("audio upload"); // fork: Sessions
-        (s.upload.name.clone(), a.clock.clone(), a.last_modified_ms, a.tz_offset_min) // fork: Sessions
+        if let Some(a) = s.upload.audio.as_mut() { a.probing_id = Some(probe_id.clone()); } // fork: Sessions
+        s.upload.last = now; // fork: Sessions
     }); // fork: Sessions
+    crate::bgjob::bg_queue(crate::bgjob::BgKind::AudioProbe, Some(&probe_id), Some(&part_path), 0.0, true); // fork: Sessions
+    qlog!("httpd: an audio upload of %u KB is in; probing in background", (want >> 10) as u32); // fork: Sessions
+} // fork: Sessions
+
+/// Called from `app.rs::poll_jobs` when the `BgKind::AudioProbe` child finishes probing the // fork: Sessions
+/// uploaded recording. Advances the waiting upload to `UploadState::Asking` or refuses it. // fork: Sessions
+pub fn httpd_audio_probe_done(probe_id: &str, ok: bool) { // fork: Sessions
     let part_path = std::path::PathBuf::from(crate::upload::audio_part_path()); // fork: Sessions
-    let offers = match attach_offer(&part_path, &name, &clock, last_modified_ms, tz_offset_min, 0) { // fork: Sessions
-        Ok(v) if !v.is_empty() => v, // fork: Sessions
-        Ok(_) => { // fork: Sessions
-            upload_drop(); // fork: Sessions
-            return upload_refuse(c, 409, "no session to attach to", "no finished session found"); // fork: Sessions
-        } // fork: Sessions
-        Err(_) => { // fork: Sessions
-            upload_drop(); // fork: Sessions
-            return upload_refuse(c, 415, "not a recording", "recording failed to probe"); // fork: Sessions
-        } // fork: Sessions
+    let matched = with(|s| { // fork: Sessions
+        if s.upload.st != UploadState::Receiving { return None; } // fork: Sessions
+        let a = s.upload.audio.as_mut()?; // fork: Sessions
+        if a.probing_id.as_deref() != Some(probe_id) { return None; } // fork: Sessions
+        a.probing_id = None; // fork: Sessions
+        Some((s.upload.client, s.upload.want, s.upload.name.clone(), a.clock.clone(), a.last_modified_ms, a.tz_offset_min)) // fork: Sessions
+    }); // fork: Sessions
+    let Some((c, want, name, clock, last_modified_ms, tz_offset_min)) = matched else { // fork: Sessions
+        crate::session_attach::remove_audio_probe_result(&part_path, probe_id); // fork: Sessions
+        return; // fork: Sessions
     }; // fork: Sessions
+    let duration_ms = if ok { // fork: Sessions
+        crate::session_attach::read_audio_probe_result(&part_path, probe_id) // fork: Sessions
+    } else { // fork: Sessions
+        crate::session_attach::remove_audio_probe_result(&part_path, probe_id); // fork: Sessions
+        None // fork: Sessions
+    }; // fork: Sessions
+    let Some(duration_ms) = duration_ms else { // fork: Sessions
+        upload_drop(); // fork: Sessions
+        qlog!("httpd: an upload was refused (recording failed to probe)"); // fork: Sessions
+        upload_reply(c, 415, "Not a supported recording", false); // fork: Sessions
+        client_write(c, now_ms()); // fork: Sessions
+        return; // fork: Sessions
+    }; // fork: Sessions
+    let offers = crate::session_attach::attach_offer_with_duration(duration_ms, &name, &clock, last_modified_ms, tz_offset_min, 0); // fork: Sessions
+    if offers.is_empty() { // fork: Sessions
+        upload_drop(); // fork: Sessions
+        qlog!("httpd: an upload was refused (no finished session found)"); // fork: Sessions
+        upload_reply(c, 409, "no session to attach to", false); // fork: Sessions
+        client_write(c, now_ms()); // fork: Sessions
+        return; // fork: Sessions
+    } // fork: Sessions
+    let now = now_ms(); // fork: Sessions
     let code = with(|s| { // fork: Sessions
         if let Some(a) = s.upload.audio.as_mut() { a.offers = offers; a.pick = 0; } // fork: Sessions
         s.upload.st = UploadState::Asking; // fork: Sessions
@@ -3323,12 +3370,24 @@ fn upload_reply_end(c: usize, said: &str) {
 /// or takes too long, forgotten when the browser hangs up before its end.
 fn client_body(c: usize, now: u32) {
     use crate::upload::{limit_ms, UPLOAD_BODY_MS, UPLOAD_STALL_MS};
-    let (t0, last) = with(|s| (s.upload.t0, s.upload.last));
+    let (t0, last, probing) = with(|s| (s.upload.t0, s.upload.last, s.upload.audio.as_ref().is_some_and(|a| a.probing_id.is_some()))); // fork: Sessions
     let body_ms = if with(|s| s.upload.audio.is_some()) { crate::upload::AUDIO_BODY_MS } else { UPLOAD_BODY_MS }; // fork: Sessions
-    if ms_since(now, last) > limit_ms("STALL", UPLOAD_STALL_MS) as i32 || ms_since(now, t0) > limit_ms("BODY", body_ms) as i32 { // fork: Sessions
+    if (!probing && ms_since(now, last) > limit_ms("STALL", UPLOAD_STALL_MS) as i32) || ms_since(now, t0) > limit_ms("BODY", body_ms) as i32 { // fork: Sessions
         upload_drop();
         return upload_refuse(c, 408, "too slow", "its body was too slow");
     }
+    if probing { // fork: Sessions
+        let mut b = 0u8; // fork: Sessions
+        // SAFETY: recv writes at most one byte into the local b. // fork: Sessions
+        let r = unsafe { libc::recv(with(|s| s.cl[c].fd), &mut b as *mut u8 as *mut libc::c_void, 1, libc::MSG_DONTWAIT) }; // fork: Sessions
+        let e = errno(); // fork: Sessions
+        if r > 0 { return upload_end(UploadEnd::TooLong); } // fork: Sessions
+        if r == 0 || (r < 0 && e != libc::EAGAIN && e != libc::EWOULDBLOCK && e != libc::EINTR) { // fork: Sessions
+            qlog!("httpd: an upload was cut short; nothing kept"); // fork: Sessions
+            client_close(c); // fork: Sessions
+        } // fork: Sessions
+        return; // fork: Sessions
+    } // fork: Sessions
     let mut buf = [0u8; 64 * 1024];
     for _ in 0..4 {
         let (st, fd, left) = with(|s| (s.cl[c].st, s.cl[c].fd, s.upload.want - s.upload.got));

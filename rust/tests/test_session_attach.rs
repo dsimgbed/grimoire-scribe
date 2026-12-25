@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use grimoire::audio::AudioFail;
 use grimoire::app::{App, Asked, ScreenId};
-use grimoire::prelude::PEN_REOPEN_MS;
+use grimoire::bgjob::{bg_poll_job, BgKind};
+use grimoire::prelude::{FixedStr, PEN_REOPEN_MS};
 use grimoire::canvas::canvas_init;
 use grimoire::font::font_init;
 use grimoire::httpd::{
-    httpd_acquire, httpd_poll, httpd_release, httpd_stop, httpd_upload_answer,
-    httpd_upload_audio_cycle, httpd_upload_audio_question, httpd_upload_discard,
-    httpd_upload_question, httpd_upload_state, UploadEnd, UploadState, HTTPD_LIVE, HTTPD_SHARE,
+    httpd_acquire, httpd_audio_probe_done, httpd_poll, httpd_release, httpd_stop,
+    httpd_upload_answer, httpd_upload_audio_cycle, httpd_upload_audio_question,
+    httpd_upload_discard, httpd_upload_question, httpd_upload_state, UploadEnd, UploadState,
+    HTTPD_LIVE, HTTPD_SHARE,
 };
 use grimoire::input::{InEvent, InType};
 use grimoire::share::{
@@ -60,6 +62,20 @@ fn connect(port: i32) -> TcpStream {
     s
 }
 
+fn poll_audio_bg() {
+    let mut done = -1;
+    let mut done_id = FixedStr::new();
+    let r = bg_poll_job(Some(&mut done), Some(&mut done_id));
+    if done == BgKind::AudioProbe as i32 {
+        httpd_audio_probe_done(done_id.as_str(), r > 0);
+    }
+}
+
+fn poll_server() {
+    httpd_poll();
+    poll_audio_bg();
+}
+
 fn send_all(s: &mut TcpStream, b: &[u8]) -> bool {
     let mut at = 0;
     let until = Instant::now() + Duration::from_secs(30);
@@ -67,7 +83,7 @@ fn send_all(s: &mut TcpStream, b: &[u8]) -> bool {
         match s.write(&b[at..]) {
             Ok(n) => at += n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                httpd_poll();
+                poll_server();
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => return false,
@@ -83,7 +99,7 @@ fn read_until_eof(mut s: TcpStream) -> (String, String) {
     let mut buf = [0u8; 8192];
     let until = Instant::now() + Duration::from_secs(30);
     loop {
-        httpd_poll();
+        poll_server();
         match s.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
@@ -109,7 +125,7 @@ fn read_early(s: &mut TcpStream, want: &[u8]) -> Vec<u8> {
     let mut buf = [0u8; 4096];
     let until = Instant::now() + Duration::from_secs(10);
     while !out.windows(want.len()).any(|w| w == want) {
-        httpd_poll();
+        poll_server();
         match s.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
@@ -126,7 +142,7 @@ fn read_early(s: &mut TcpStream, want: &[u8]) -> Vec<u8> {
 fn poll_until(mut cond: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
-        httpd_poll();
+        poll_server();
         if cond() {
             return true;
         }
@@ -823,7 +839,9 @@ fn upload_audio_gate_parity_with_upload() {
             assert_eq!(statuses[0], statuses[1], "{}: /upload and /upload-audio status mismatch", c.label);
         }
 
-        // PDF body sent to /upload-audio must be refused with 415 and leave no audio part.
+        // PDF body sent to /upload-audio must be refused with 415 and leave no audio part
+        // (create a candidate session so the route reaches magic-byte checking instead of 409).
+        let _ = make_session("GateNB", "s-gate", 10_000, 1_766_671_320_000, 60_000, "b-gate", None);
         let s = post_audio_request(port, &tok, "paper.pdf", 1_766_671_440_000, 1_766_671_380_000, body);
         let (head, _) = read_until_eof(s);
         assert!(
@@ -875,6 +893,7 @@ fn audio_part_removed_on_every_exit() {
     std::thread::spawn(move || {
         let root = temp_root("exit_magic415");
         assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let _ = make_session("MagicNB", "s-magic", 10_000, base_real, 60_000, "b-magic", None);
         let port = free_port();
         assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
         let (tok, _) = fetch_token(port);
@@ -1098,6 +1117,232 @@ fn audio_question_timeout_and_tap_race_toast_not_attached() {
         let _ = read_until_eof(s);
         share_leave(&mut a);
         share_free(&mut a);
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn crashed_session_without_stop_is_recovered() {
+    std::thread::spawn(move || {
+        use grimoire::page::{page_new, stroke_append, stroke_new};
+        use grimoire::prelude::{PenSample, ToolParams, TOOL_BALLPOINT};
+        use grimoire::session::{session_start, session_stop};
+        use grimoire::session_log::{rec_encode, stroke_key, Rec, LOG_MAGIC};
+        use grimoire::store::{store_add_page, store_save_info};
+
+        let root = temp_root("recover_crash");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let base_real: i64 = 1_766_671_320_000;
+
+        let mut nb = NotebookInfo::default();
+        assert_eq!(store_create("CrashedNB", "", PAPER_BLANK, &mut nb), 0);
+        assert!(store_add_page(&mut nb, 1, PAPER_BLANK) >= 0);
+        assert_eq!(store_save_info(&mut nb), 0);
+        let nb_id = nb.id.as_str().to_string();
+        let p1 = nb.page_ids[0];
+        let p2 = nb.page_ids[1];
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_s = |seed: u32, x0: f32| {
+            let mut s = stroke_new(TOOL_BALLPOINT, &ToolParams::default(), seed);
+            stroke_append(&mut s, &PenSample { x: x0, y: 100.0, pressure: 0.5, t_ms: 0, ..Default::default() }, 300.0);
+            stroke_append(&mut s, &PenSample { x: x0 + 20.0, y: 110.0, pressure: 0.5, t_ms: 20, ..Default::default() }, 300.0);
+            s
+        };
+        let s1 = make_s(1, 100.0);
+        let s2 = make_s(2, 200.0);
+
+        let mut log_bytes = Vec::new();
+        log_bytes.extend_from_slice(LOG_MAGIC);
+        rec_encode(&Rec::Anchor { t: 0, boot_ms: 10_000, real_ms: base_real }, 1860, 2480, &mut log_bytes);
+        rec_encode(&Rec::View { t: 0, page: p1 }, 1860, 2480, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 10_000, page: p1, key: stroke_key(&s1), stroke: s1 }, 1860, 2480, &mut log_bytes);
+        rec_encode(&Rec::View { t: 20_000, page: p2 }, 1860, 2480, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 45_000, page: p2, key: stroke_key(&s2), stroke: s2 }, 1860, 2480, &mut log_bytes);
+        fs::write(dir.join("s-crashed.log"), &log_bytes).unwrap();
+
+        let ini_path = dir.join("s-crashed.ini");
+        let crashed_ini = SessionIni {
+            version: 1,
+            notebook: nb_id.clone(),
+            start_boot_ms: 10_000,
+            start_real_ms: base_real,
+            stop_boot_ms: None,
+            stop_real_ms: None,
+            boot_id: "b-rec".to_string(),
+            pages: vec![p1],
+            audio: None,
+            audio_ms: 0,
+            offset_ms: 0,
+            nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&ini_path, &crashed_ini).unwrap();
+
+        // Also start a currently-active session on the same notebook: it must NOT be recovered.
+        test_clock_set(100_000, base_real + 90_000, "b-rec");
+        let empty_page = page_new(1860, 2480, PAPER_BLANK);
+        let active_info = session_start(&nb_id, p1, &empty_page).expect("start active");
+
+        let up = UploadClock {
+            phone_now_ms: base_real + 120_000,
+            kindle_boot_ms: 130_000,
+            kindle_real_ms: base_real + 120_000,
+            boot_id: "b-rec".to_string(),
+        };
+        let offers = attach_offer(&fixture("speech60.m4a"), "clip.m4a", &up, base_real + 60_000, 0, 0).unwrap();
+        assert_eq!(offers.len(), 1, "only crashed session should be recovered, not active one");
+        assert_eq!(offers[0].sid, "s-crashed");
+        assert_eq!(offers[0].stop_real_ms, base_real + 45_000);
+
+        let updated = session_ini_read(&ini_path).expect("recovered ini");
+        assert_eq!(updated.stop_boot_ms, Some(55_000));
+        assert_eq!(updated.stop_real_ms, Some(base_real + 45_000));
+        assert_eq!(updated.pages, vec![p1, p2]);
+
+        let active_ini = session_ini_read(&dir.join(format!("{}.ini", active_info.sid))).unwrap();
+        assert!(active_ini.stop_boot_ms.is_none(), "active session must stay unstopped");
+
+        session_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn upload_audio_refuses_409_before_body_when_no_session() {
+    std::thread::spawn(move || {
+        let root = temp_root("m5_409_early");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let base_real: i64 = 1_766_671_320_000;
+        test_clock_set(130_000, base_real + 120_000, "b-m5");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        // Send headers ONLY with a large Content-Length and zero body bytes.
+        let req = format!(
+            "POST /upload-audio HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             X-Grimoire-Token: {tok}\r\n\
+             X-Grimoire-Name: clip.m4a\r\n\
+             X-Grimoire-Phone-Now: {}\r\n\
+             X-Grimoire-Last-Modified: {}\r\n\
+             Content-Length: 100000\r\n\r\n",
+            base_real + 120_000,
+            base_real + 61_000
+        );
+        let mut s = connect(port);
+        assert!(send_all(&mut s, req.as_bytes()));
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            httpd_poll();
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.windows(4).any(|w| w == b"\r\n\r\n") && out.windows(10).any(|w| w == b"no session") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        let resp = String::from_utf8_lossy(&out);
+        assert!(
+            resp.starts_with("HTTP/1.0 409") && resp.contains("no session"),
+            "expected immediate 409 before body, got {resp:?}"
+        );
+        assert!(!Path::new(&audio_part_path()).exists(), "409 before body must not create part file");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn audio_probe_waits_for_bg_job_instead_of_blocking_main_loop() {
+    std::thread::spawn(move || {
+        let root = temp_root("i2_bg_probe");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let base_real: i64 = 1_766_671_320_000;
+        let (_nb, _ini) = make_session("BgProbeNB", "s-bgp", 10_000, base_real, 60_000, "b-bgp", None);
+        test_clock_set(130_000, base_real + 120_000, "b-bgp");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let body = fs::read(fixture("speech60.m4a")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.m4a", base_real + 120_000, base_real + 61_000, &body);
+        // Pump httpd_poll ONLY (without draining bg_poll_job).
+        for _ in 0..50 {
+            httpd_poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            httpd_upload_state(),
+            UploadState::Receiving,
+            "upload must stay Receiving while background probe runs (not probe synchronously on UI loop)"
+        );
+        assert!(httpd_upload_question().is_none(), "question must not appear before bg probe finishes");
+
+        // Now pump the bg job poll like app.rs::poll_jobs does -> transitions to Asking.
+        assert!(poll_until(|| httpd_upload_state() == UploadState::Asking), "bg probe should finish and ask");
+        let (serial, _, _, _) = httpd_upload_question().expect("upload question after bg probe");
+        let (_, _, _, offer, _) = httpd_upload_audio_question().expect("audio offer after bg probe");
+        assert_eq!(offer.nb_title, "BgProbeNB");
+        assert_eq!(httpd_upload_answer(serial, false), None);
+        let _ = read_until_eof(s);
+
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+
+    // Malformed m4a (valid ftyp magic so it reaches bg probe) -> child fails -> 415 + no part/probe files.
+    std::thread::spawn(move || {
+        let root = temp_root("i2_bg_probe_malformed");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let base_real: i64 = 1_766_671_320_000;
+        let (_nb, _ini) = make_session("BadM4aNB", "s-bad", 10_000, base_real, 60_000, "b-bad", None);
+        test_clock_set(130_000, base_real + 120_000, "b-bad");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let mut malformed = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'M', b'4', b'A', b' '];
+        malformed.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let s = post_audio_request(port, &tok, "corrupt.m4a", base_real + 120_000, base_real + 61_000, &malformed);
+        let (head, body) = read_until_eof(s);
+        assert!(status_line(&head).starts_with("HTTP/1.0 415"), "expected 415 for corrupt m4a, got {head:?} {body:?}");
+        assert!(body.contains("Not a supported recording"), "expected clear 415 message, got {body:?}");
+        assert!(!Path::new(&audio_part_path()).exists(), "corrupt m4a must remove share-audio.part");
+        let cache_dir = root.join(".cache");
+        if let Ok(rd) = fs::read_dir(&cache_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with("share-audio-probe-"), "leaked probe sidecar {name}");
+            }
+        }
+        assert_eq!(httpd_upload_state(), UploadState::None);
+
+        httpd_stop();
         test_clock_clear();
     })
     .join()

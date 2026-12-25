@@ -14,8 +14,9 @@ use crate::audio::AudioFail;
 use crate::audio_stream::probe;
 use crate::fsview::FS_NAME_MAX;
 use crate::prelude::*;
-use crate::session::{session_cache_bump, session_ini_read, session_ini_write, sessions_dir};
+use crate::session::{session_active, session_cache_bump, session_ini_read, session_ini_write, sessions_dir, SessionIni};
 use crate::session_align::{best_session, line_up, name_start_ms, LineUp, Recording, SessionTimes, UploadClock};
+use crate::session_log::{log_decode, Rec};
 use crate::upload::unseen;
 
 /// Maximum recording size accepted over `POST /upload-audio` (128 MiB).
@@ -84,7 +85,41 @@ struct Candidate {
     replaces: bool,
 }
 
+/// Recovers an unclosed session (missing stop times after a crash or power loss) by decoding
+/// `<sid>.log`, deriving `stop_boot_ms` / `stop_real_ms` from the last record timestamp and
+/// `pages` from `View`/`Add` order, and atomically rewriting `<sid>.ini`.
+fn recover_unclosed_session(sess_dir: &Path, sid: &str, ini_path: &Path, ini: &mut SessionIni) -> bool {
+    let log_path = sess_dir.join(format!("{sid}.log"));
+    let Ok(bytes) = fs::read(&log_path) else {
+        return false;
+    };
+    let (recs, _) = log_decode(&bytes);
+    let mut last_t: u32 = 0;
+    let mut pages: Vec<u32> = Vec::new();
+    for rec in &recs {
+        let (t, page) = match rec {
+            Rec::Anchor { t, .. } | Rec::Stop { t } | Rec::Remove { t, .. } => (*t, None),
+            Rec::View { t, page } | Rec::Add { t, page, .. } => (*t, Some(*page)),
+        };
+        if t > last_t {
+            last_t = t;
+        }
+        if let Some(pid) = page {
+            if !pages.contains(&pid) {
+                pages.push(pid);
+            }
+        }
+    }
+    ini.stop_boot_ms = Some(ini.start_boot_ms.saturating_add(last_t as u64));
+    ini.stop_real_ms = Some(ini.start_real_ms.saturating_add(last_t as i64));
+    if !pages.is_empty() {
+        ini.pages = pages;
+    }
+    session_ini_write(ini_path, ini).is_ok()
+}
+
 fn scan_finished_sessions() -> Vec<Candidate> {
+    let active = session_active();
     let notebooks_dir = PathBuf::from(store_root()).join("notebooks");
     let Ok(nb_entries) = fs::read_dir(&notebooks_dir) else {
         return Vec::new();
@@ -108,7 +143,15 @@ fn scan_finished_sessions() -> Vec<Candidate> {
             if sid.is_empty() || sid.starts_with('.') {
                 continue;
             }
-            let Some(ini) = session_ini_read(&path) else { continue };
+            let Some(mut ini) = session_ini_read(&path) else { continue };
+            if ini.stop_boot_ms.is_none() || ini.stop_real_ms.is_none() {
+                if active.as_ref().is_some_and(|a| a.nb_id == nb_id && a.sid == sid) {
+                    continue;
+                }
+                if !recover_unclosed_session(&sess_dir, sid, &path, &mut ini) {
+                    continue;
+                }
+            }
             let (Some(stop_boot), Some(stop_real)) = (ini.stop_boot_ms, ini.stop_real_ms) else {
                 continue;
             };
@@ -136,21 +179,71 @@ fn scan_finished_sessions() -> Vec<Candidate> {
     out
 }
 
-/// Probes `part`'s container header to obtain its duration, scans `notebooks/*/sessions/*.ini` for
-/// finished sessions, ranks them best first using `session_align`, and rotates the list by `pick`
-/// so `pick % len` is first.
-pub fn attach_offer(
-    part: &Path,
+/// Returns `true` when at least one finished (or recoverable crashed) session exists.
+pub fn has_candidate_session() -> bool {
+    !scan_finished_sessions().is_empty()
+}
+
+/// Sidecar result path written by the `BgKind::AudioProbe` child beside `part` in `.cache`.
+pub fn audio_probe_result_path(part: &Path, probe_id: &str) -> PathBuf {
+    part.with_file_name(format!("share-audio-probe-{probe_id}.txt"))
+}
+
+/// Removes any sidecar probe result file left for `probe_id`.
+pub fn remove_audio_probe_result(part: &Path, probe_id: &str) {
+    let p = audio_probe_result_path(part, probe_id);
+    let _ = fs::remove_file(&p);
+    let _ = fs::remove_file(p.with_extension("tmp"));
+}
+
+/// Background child worker (`BgKind::AudioProbe`): probes `part_path` in the forked child so a
+/// large packet scan or decoder panic cannot freeze or abort the UI process. Writes the probed
+/// duration in ms to the sidecar file on success and returns 0; returns 1 on failure.
+pub fn bg_audio_probe(probe_id: &str, part_path: &str) -> i32 {
+    let part = Path::new(part_path);
+    let out_path = audio_probe_result_path(part, probe_id);
+    let tmp_path = out_path.with_extension("tmp");
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&tmp_path);
+    let Ok(duration_ms) = probe(part) else {
+        return 1;
+    };
+    if duration_ms == 0 {
+        return 1;
+    }
+    if fs::write(&tmp_path, format!("{duration_ms}
+")).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return 1;
+    }
+    if fs::rename(&tmp_path, &out_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return 1;
+    }
+    0
+}
+
+/// Reads and removes the duration written by `bg_audio_probe` for `probe_id`.
+pub fn read_audio_probe_result(part: &Path, probe_id: &str) -> Option<u64> {
+    let out_path = audio_probe_result_path(part, probe_id);
+    let text = fs::read_to_string(&out_path).ok();
+    remove_audio_probe_result(part, probe_id);
+    text.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+}
+
+/// Builds and ranks candidate session offers using a previously probed `duration_ms`.
+pub fn attach_offer_with_duration(
+    duration_ms: u64,
     name: &str,
     up: &UploadClock,
     rec_last_modified_ms: i64,
     tz_offset_min: i32,
     pick: usize,
-) -> Result<Vec<AttachOffer>, AudioFail> {
-    let duration_ms = probe(part)?;
+) -> Vec<AttachOffer> {
     let candidates = scan_finished_sessions();
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     let rec = Recording {
@@ -197,7 +290,29 @@ pub fn attach_offer(
 
     let shift = pick % offers.len();
     offers.rotate_left(shift);
-    Ok(offers)
+    offers
+}
+
+/// Probes `part`'s container header to obtain its duration, scans `notebooks/*/sessions/*.ini` for
+/// finished sessions, ranks them best first using `session_align`, and rotates the list by `pick`
+/// so `pick % len` is first.
+pub fn attach_offer(
+    part: &Path,
+    name: &str,
+    up: &UploadClock,
+    rec_last_modified_ms: i64,
+    tz_offset_min: i32,
+    pick: usize,
+) -> Result<Vec<AttachOffer>, AudioFail> {
+    let duration_ms = probe(part)?;
+    Ok(attach_offer_with_duration(
+        duration_ms,
+        name,
+        up,
+        rec_last_modified_ms,
+        tz_offset_min,
+        pick,
+    ))
 }
 
 fn valid_sid(sid: &str) -> bool {

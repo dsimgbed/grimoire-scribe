@@ -76,6 +76,8 @@ pub enum BgKind {
     Digest = 16, // fork: Digest
     /// id: "auto" or "manual", path: the send dir; "Two-way GitHub" (github_fetch.rs) fetches new PDFs into import/. Ends 0 or 1.
     GithubFetch = 17, // fork: Two-way GitHub
+    /// id: probe id, path: temporary recording path; probes uploaded session audio in a child. Ends 0 or 1. // fork: Sessions
+    AudioProbe = 18, // fork: Sessions
 }
 
 /// Queues a job (a queued duplicate, same kind, id and path, is merged). notify: report the result
@@ -397,6 +399,7 @@ pub fn bg_detach_rest() {
     if pictures > 0 {
         qlog!("bg: %d package picture(s) dropped (Grimoire ends)", pictures as i32);
     }
+    with(|s| s.q.retain(|j| j.kind != BgKind::AudioProbe)); // fork: Sessions
     let pdf_pages = with(|s| {
         let n = s.q.len();
         s.q.retain(|j| !template_pdf(j));
@@ -476,7 +479,7 @@ struct Job {
 }
 
 // (by the kind's number)
-const K_KIND_NAMES: [&str; 18] = [ // fork: Digest, Two-way GitHub (two more than upstream's 16)
+const K_KIND_NAMES: [&str; 19] = [ // fork: Sessions
     "export",
     "compaction",
     "template",
@@ -495,6 +498,7 @@ const K_KIND_NAMES: [&str; 18] = [ // fork: Digest, Two-way GitHub (two more tha
     "ask", // fork: Ask
     "digest", // fork: Digest
     "github fetch", // fork: Two-way GitHub
+    "audio probe", // fork: Sessions
 ];
 
 /// bgjob.c's g_q, g_n, g_pid, g_running_notify and g_running.
@@ -616,6 +620,7 @@ fn run_job(j: &Job) -> i32 {
         BgKind::AiQuery => crate::ai_job::ai_job_run(j.id.as_str(), j.dir.as_str()), // fork: Ask
         BgKind::Digest => crate::digest_job::digest_job_run(j.id.as_str(), j.dir.as_str()), // fork: Digest
         BgKind::GithubFetch => crate::github_fetch::fetch_job_run(j.id.as_str(), j.dir.as_str()), // fork: Two-way GitHub
+        BgKind::AudioProbe => crate::session_attach::bg_audio_probe(j.id.as_str(), j.dir.as_str()), // fork: Sessions
     }
 }
 
@@ -708,6 +713,7 @@ fn rank(j: &Job) -> i32 {
         BgKind::Digest => 3,
         // (an automatic GitHub fetch: behind exports and the mirror, with the imports of what it brings) // fork: Two-way GitHub
         BgKind::GithubFetch => 3,
+        BgKind::AudioProbe => 0, // fork: Sessions
         // (an idle warm-up of the Pages view's previews: after anything asked for, with compaction)
         BgKind::PagePreviews => 5,
         _ => 5,
