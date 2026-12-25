@@ -54,8 +54,25 @@ fn format_mm_ss(ms: u64) -> String {
     format!("{:02}:{:02}", total_s / 60, total_s % 60)
 }
 
-fn bar_time_text(pos_ms: u64, dur_ms: u64) -> String {
-    format!("{} / {}", format_mm_ss(pos_ms), format_mm_ss(dur_ms))
+/// Formats a non-zero alignment nudge in tenths of a second (e.g. `+1.5 s`, `−0.5 s`).
+/// Returns `None` when `nudge_ms == 0`.
+pub fn format_nudge(nudge_ms: i64) -> Option<String> {
+    if nudge_ms == 0 {
+        return None;
+    }
+    let sign = if nudge_ms > 0 { "+" } else { "\u{2212}" };
+    let abs_tenths = (nudge_ms.unsigned_abs() + 50) / 100;
+    let whole = abs_tenths / 10;
+    let frac = abs_tenths % 10;
+    Some(format!("{sign}{whole}.{frac} s"))
+}
+
+/// Formats the player bar clock (`mm:ss / mm:ss`), appending the signed nudge when non-zero.
+pub fn bar_time_text(pos_ms: u64, dur_ms: u64, nudge_ms: i64) -> String {
+    match format_nudge(nudge_ms) {
+        Some(n) => format!("{} / {}  {n}", format_mm_ss(pos_ms), format_mm_ss(dur_ms)),
+        None => format!("{} / {}", format_mm_ss(pos_ms), format_mm_ss(dur_ms)),
+    }
 }
 
 fn play_label(playing: bool) -> &'static str {
@@ -105,10 +122,14 @@ pub fn bar_layout(bar: &mut SessionBar, w: i32, h: i32, dpi: f32) {
     let row1_y = bar.rect.y + pad;
 
     let ss = ui_small_size();
-    let sample_time = "000:00 / 000:00";
+    let sample_time = "000:00 / 000:00  +10.0 s";
+    let cur_time = bar_time_text(bar.pos_ms, bar.dur_ms, bar.nudge_ms);
     let approx_w = font_measure(FontFace::Regular, ss, approx_label());
-    let time_w = (font_measure(FontFace::Bold, ss, sample_time).max(approx_w) + mm_to_px(2.0, dpi).round() as i32)
-        .min(inn_w * 35 / 100);
+    let need_w = font_measure(FontFace::Bold, ss, sample_time)
+        .max(font_measure(FontFace::Bold, ss, &cur_time))
+        .max(approx_w);
+    let time_w = (need_w + mm_to_px(2.0, dpi).round() as i32)
+        .min(inn_w * 42 / 100);
     let track_w = (inn_w - time_w - gap).max(mm_to_px(16.0, dpi).round() as i32);
     bar.track_rect = Rect { x: inn_x, y: row1_y, w: track_w, h: track_h };
     bar.time_rect = Rect { x: inn_x + track_w + gap, y: row1_y, w: (inn_w - track_w - gap).max(1), h: track_h };
@@ -233,8 +254,8 @@ pub fn bar_draw_into(bar: &mut SessionBar, a: &mut App, r: Rect) {
     canvas_disc_aa(&mut a.screen, knob_x, knob_y, knob_r, 0, 1.0);
     canvas_disc_aa(&mut a.screen, knob_x, knob_y, (knob_r * 0.45).max(3.0), 255, 1.0);
 
-    // Time text (`mm:ss / mm:ss`) + optional `approximate` label.
-    let time_str = bar_time_text(bar.pos_ms, bar.dur_ms);
+    // Time text (`mm:ss / mm:ss` + optional nudge) + optional `approximate` label.
+    let time_str = bar_time_text(bar.pos_ms, bar.dur_ms, bar.nudge_ms);
     let ss = ui_small_size();
     if bar.approx {
         let top_r = Rect { x: bar.time_rect.x, y: bar.time_rect.y, w: bar.time_rect.w, h: bar.time_rect.h / 2 };
@@ -413,5 +434,38 @@ mod tests {
         assert_eq!(tap_bar(&mut bar, x, y), SbResult::Nudge(NUDGE_STEP_MS));
         let (x, y) = hit_center(&bar, SB_CLOSE);
         assert_eq!(tap_bar(&mut bar, x, y), SbResult::Close);
+    }
+
+    #[test]
+    fn nudge_amount_changes_clock_rendering() {
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (w, h) = (1860, 2480);
+        let mut a0 = App { w, h, dpi: 300.0, ..Default::default() };
+        assert_eq!(canvas_init(&mut a0.screen, w, h), 0);
+        canvas_fill(&mut a0.screen, Rect { x: 0, y: 0, w, h }, 255);
+        let mut bar0 = SessionBar { open: true, pos_ms: 462_000, dur_ms: 1_390_000, nudge_ms: 0, ..Default::default() };
+        bar_draw_into(&mut bar0, &mut a0, Rect { x: 0, y: 0, w, h });
+
+        let mut a1 = App { w, h, dpi: 300.0, ..Default::default() };
+        assert_eq!(canvas_init(&mut a1.screen, w, h), 0);
+        canvas_fill(&mut a1.screen, Rect { x: 0, y: 0, w, h }, 255);
+        let mut bar1 = SessionBar { open: true, pos_ms: 462_000, dur_ms: 1_390_000, nudge_ms: 1_500, ..Default::default() };
+        bar_draw_into(&mut bar1, &mut a1, Rect { x: 0, y: 0, w, h });
+
+        let r = rect_union(bar0.time_rect, bar1.time_rect);
+        let mut diffs = 0usize;
+        for y in r.y..(r.y + r.h) {
+            for x in r.x..(r.x + r.w) {
+                let i = (y * w + x) as usize;
+                if a0.screen.px[i] != a1.screen.px[i] {
+                    diffs += 1;
+                }
+            }
+        }
+        assert!(diffs > 0, "time label area must visually change when nudge_ms is non-zero");
+        assert_eq!(bar_time_text(462_000, 1_390_000, 0), "07:42 / 23:10");
+        assert_eq!(bar_time_text(462_000, 1_390_000, 1_500), "07:42 / 23:10  +1.5 s");
+        assert_eq!(bar_time_text(462_000, 1_390_000, -500), "07:42 / 23:10  \u{2212}0.5 s");
     }
 }

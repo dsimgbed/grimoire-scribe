@@ -1037,6 +1037,11 @@ pub fn audio_events() -> Vec<AudioEvent> {
     std::mem::take(&mut *lock(&SHARED.events))
 }
 
+#[cfg(test)]
+pub(crate) fn push_event_for_test(ev: AudioEvent) {
+    lock(&SHARED.events).push(ev);
+}
+
 /// Asks the audio thread whether earbuds are connected; the answer comes from `audio_headphones`.
 pub fn audio_headphones_query() {
     *lock(&SHARED.headphones) = None;

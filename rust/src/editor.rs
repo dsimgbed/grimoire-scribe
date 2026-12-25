@@ -7599,8 +7599,8 @@ fn closed_record(a: &mut App) {
 fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
-    crate::session::session_stop_if(ed_ref(a).nb.id.as_str()); // fork: Sessions
-    crate::session_ui::on_close(); // fork: Sessions
+    let nb_id = ed_ref(a).nb.id; // fork: Sessions
+    crate::session_ui::on_notebook_close(a, nb_id.as_str()); // fork: Sessions
     nav_note_here(a);
     anki::anki_close(a); // fork: Anki (after the place is noted: a review's own is never noted)
     files_drop(a); // (the picture pick goes with its notebook)

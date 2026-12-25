@@ -24,7 +24,8 @@ use crate::editor::{
 use crate::prelude::*;
 use crate::session::{
     session_active, session_cache_bump, session_cache_gen, session_ini_read, session_ini_write,
-    session_start, session_stop, sessions_dir, SessionErr, SessionIni,
+    session_start, session_stop, session_take_auto_stop, sessions_dir, SessionErr, SessionIni,
+    SessionStopReason,
 };
 use crate::session_align::audio_pos_ms;
 pub use crate::session_bar::{
@@ -90,6 +91,21 @@ struct ActivePlayback {
     failed_toasted: bool,
     playing_tag: Option<u64>,
     pending_from_ms: Option<u64>,
+    cache_gen: u64,
+}
+
+fn has_active_session_audio(st: &UiState) -> bool {
+    st.bar.open
+        && st.active.as_ref().is_some_and(|act| {
+            act.playing_tag.is_some()
+                || act.pending_from_ms.is_some()
+                || act.asking
+                || act.armed
+        })
+}
+
+fn audio_fields_changed(a: &SessionIni, b: &SessionIni) -> bool {
+    a.audio != b.audio || a.audio_ms != b.audio_ms || a.offset_ms != b.offset_ms || a.approx != b.approx
 }
 
 /// Per-notebook cache of newest session with `audio=` per page id, keyed by `(nb_id, session_cache_gen())`.
@@ -669,7 +685,9 @@ fn open_bar(a: &mut App, nb_id: String, sid: String, ini_path: PathBuf, ini: Ses
     let audio_path = sessions_dir(&nb_id).join(audio_name);
     let replay = load_replay(&nb_id, &sid);
     let avail = audio_available();
-    let _ = audio_events();
+    if UI.with(|c| has_active_session_audio(&c.borrow())) {
+        let _ = audio_events();
+    }
 
     let bar_rect = UI.with(|c| {
         let mut st = c.borrow_mut();
@@ -702,6 +720,7 @@ fn open_bar(a: &mut App, nb_id: String, sid: String, ini_path: PathBuf, ini: Ses
             failed_toasted: false,
             playing_tag: None,
             pending_from_ms: None,
+            cache_gen: session_cache_gen(),
         });
         st.bar.rect
     });
@@ -863,29 +882,48 @@ fn apply_bar_result(a: &mut App, res: SbResult, dirty: Rect) {
             }
         }
         SbResult::Nudge(delta_ms) => {
-            let (rect, full_redraw) = UI.with(|c| {
+            let (aw, ah) = (a.w, a.h);
+            let (rect, full_redraw, audio_changed) = UI.with(|c| {
                 let mut st = c.borrow_mut();
                 let UiState { bar, active, .. } = &mut *st;
                 let mut full = false;
+                let mut changed = false;
+                let mut redraw = dirty;
                 if let Some(act) = active.as_mut() {
-                    act.ini.nudge_ms = act.ini.nudge_ms.saturating_add(delta_ms);
-                    bar.nudge_ms = act.ini.nudge_ms;
-                    if session_ini_write(&act.ini_path, &act.ini).is_err() {
+                    let mut disk = session_ini_read(&act.ini_path).unwrap_or_else(|| act.ini.clone());
+                    changed = audio_fields_changed(&act.ini, &disk);
+                    disk.nudge_ms = disk.nudge_ms.saturating_add(delta_ms);
+                    if session_ini_write(&act.ini_path, &disk).is_err() {
                         qlog!("session_ui: failed to save nudge_ms for %s", act.sid.as_str());
                     }
-                    if let Some(ov) = act.replay_ov.as_mut() {
-                        let new_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
-                        let pid = view_at(&act.replay, new_t).unwrap_or(ov.page_id);
-                        replay_render_full(ov, &act.replay, pid, new_t, bar.pos_ms, dpi);
-                        full = true;
+                    if !changed {
+                        let prev_time_rect = bar.time_rect;
+                        act.ini.nudge_ms = disk.nudge_ms;
+                        bar.nudge_ms = disk.nudge_ms;
+                        act.cache_gen = session_cache_gen();
+                        bar_layout(bar, aw, ah, dpi);
+                        let label_r = if bar.time_rect != prev_time_rect {
+                            bar_progress_rect(bar)
+                        } else {
+                            bar.time_rect
+                        };
+                        redraw = rect_union(dirty, label_r);
+                        if let Some(ov) = act.replay_ov.as_mut() {
+                            let new_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
+                            let pid = view_at(&act.replay, new_t).unwrap_or(ov.page_id);
+                            replay_render_full(ov, &act.replay, pid, new_t, bar.pos_ms, dpi);
+                            full = true;
+                        }
                     }
                 }
-                (bar.rect, full)
+                (redraw, full, changed)
             });
             invalidate_badge_cache();
-            if full_redraw {
+            if audio_changed {
+                close_bar(a);
+            } else if full_redraw {
                 compose_all(a, RefreshMode::Ui);
-            } else {
+            } else if !rect_is_empty(rect) {
                 session_redraw(a, rect, RefreshMode::Ui);
             }
         }
@@ -1037,7 +1075,44 @@ pub fn tick(a: &mut App) {
         session_redraw(a, pr, RefreshMode::Ui);
     }
 
-    // 2. Audio events + headphones polling while the player bar is open.
+    // 1b. Notify when session_tick auto-stopped a session on its 2 h or 64 MiB cap.
+    if let Some(reason) = session_take_auto_stop() {
+        invalidate_badge_cache();
+        match reason {
+            SessionStopReason::TimeLimit | SessionStopReason::SizeLimit => {
+                // TRANSLATORS: a toast (about 1700 px at 44 px in bold): an ink session stopped automatically because it hit its time or log size limit.
+                app_toast(a, tr("Session stopped: time limit reached."), 4000);
+            }
+        }
+    }
+
+    // 1c. If the open player bar's recording was re-attached or removed on disk, close the bar.
+    let stale_audio = UI.with(|c| {
+        let mut st = c.borrow_mut();
+        if !st.bar.open {
+            return false;
+        }
+        let Some(act) = st.active.as_mut() else {
+            return false;
+        };
+        let gen = session_cache_gen();
+        if gen == act.cache_gen {
+            return false;
+        }
+        act.cache_gen = gen;
+        match session_ini_read(&act.ini_path) {
+            Some(disk) => audio_fields_changed(&act.ini, &disk),
+            None => true,
+        }
+    });
+    if stale_audio {
+        close_bar(a);
+    }
+
+    // 2. Audio events + headphones polling only while session audio is active (never drain Anki's events).
+    if !UI.with(|c| has_active_session_audio(&c.borrow())) {
+        return;
+    }
     tick_audio_events(a, audio_events());
 }
 
@@ -1212,6 +1287,22 @@ pub fn on_open(a: &App) {
     if let Some((nb_id, ..)) = session_open_ctx(a) {
         ensure_badge_cache(&nb_id);
     }
+}
+
+/// Called when a notebook closes (`close_notebook`): stops any session running on `nb_id` with
+/// a toast notice, then stops audio, disarms stream, closes the bar, and clears badge caches.
+pub fn on_notebook_close(a: &mut App, nb_id: &str) {
+    if let Some(info) = session_active() {
+        if info.nb_id == nb_id {
+            let mins = (info.elapsed_ms / 60_000) as i32;
+            session_stop();
+            invalidate_badge_cache();
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold): an ink session just stopped; %d is its length in whole minutes.
+            let msg = cformat!(tr("Session stopped (%d min)."), mins);
+            app_toast(a, &msg, 4000);
+        }
+    }
+    on_close();
 }
 
 /// Called when a notebook closes (`close_notebook`): stops audio, disarms stream, closes the bar,
@@ -2207,5 +2298,148 @@ mod tests {
         assert_eq!(count_after, 2, "pen input must work again after closing replay");
 
         editor_free(&mut a);
+    }
+
+    #[test]
+    fn tick_with_bar_closed_preserves_anki_audio_events() {
+        let _g = Guard::new("anki_events");
+        let (mut a, nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("s_anki.ini");
+        let ini = SessionIni {
+            version: 1,
+            notebook: nb_id.clone(),
+            start_boot_ms: 1_000,
+            start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(61_000),
+            stop_real_ms: Some(1_766_670_061_000),
+            boot_id: "b1".to_string(),
+            pages: vec![pid1],
+            audio: Some("s_anki.m4a".to_string()),
+            audio_ms: 60_000,
+            offset_ms: 0,
+            nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&ini_path, &ini).unwrap();
+
+        let _ = audio_events();
+        crate::audio::push_event_for_test(AudioEvent::Finished(42));
+        tick(&mut a);
+        assert_eq!(
+            audio_events(),
+            vec![AudioEvent::Finished(42)],
+            "session_ui::tick must not drain shared audio events while bar is closed"
+        );
+
+        crate::audio::push_event_for_test(AudioEvent::Finished(43));
+        open_bar(&mut a, nb_id, "s_anki".to_string(), ini_path, ini);
+        tick(&mut a);
+        assert_eq!(
+            audio_events(),
+            vec![AudioEvent::Finished(43)],
+            "open_bar and idle bar tick must not drain Anki audio events when no session audio is active"
+        );
+
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn nudge_preserves_reattached_audio_fields() {
+        let _g = Guard::new("nudge_reattach");
+        let (mut a, nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("s_nr.ini");
+        let ini = SessionIni {
+            version: 1,
+            notebook: nb_id.clone(),
+            start_boot_ms: 1_000,
+            start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(61_000),
+            stop_real_ms: Some(1_766_670_061_000),
+            boot_id: "b1".to_string(),
+            pages: vec![pid1],
+            audio: Some("s_nr.m4a".to_string()),
+            audio_ms: 60_000,
+            offset_ms: 1_000,
+            nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&ini_path, &ini).unwrap();
+        open_bar(&mut a, nb_id, "s_nr".to_string(), ini_path.clone(), ini.clone());
+
+        // Simulate re-attach changing audio fields on disk while the bar is open.
+        let mut reattached = ini;
+        reattached.audio = Some("s_nr.mp3".to_string());
+        reattached.audio_ms = 90_000;
+        reattached.offset_ms = -2_500;
+        reattached.approx = true;
+        reattached.nudge_ms = 0;
+        session_ini_write(&ini_path, &reattached).unwrap();
+
+        let (nx, ny) = bar_hit_center(SB_NUDGE_PLUS).expect("nudge+ hit");
+        finger_tap(&mut a, nx, ny, 200);
+
+        let on_disk = session_ini_read(&ini_path).expect("ini on disk");
+        assert_eq!(on_disk.audio.as_deref(), Some("s_nr.mp3"), "nudge must not clobber re-attached audio");
+        assert_eq!(on_disk.audio_ms, 90_000);
+        assert_eq!(on_disk.offset_ms, -2_500);
+        assert!(on_disk.approx);
+        assert!(!bar_is_open(), "bar should close when re-attached audio changed on disk");
+
+        // Also test normal nudge updates the rendered clock+nudge label.
+        open_bar(&mut a, on_disk.notebook.clone(), "s_nr".to_string(), ini_path.clone(), on_disk.clone());
+        let before_nudge = UI.with(|c| crate::session_bar::bar_time_text(c.borrow().bar.pos_ms, c.borrow().bar.dur_ms, c.borrow().bar.nudge_ms));
+        let (nx, ny) = bar_hit_center(SB_NUDGE_PLUS).expect("nudge+ hit");
+        finger_tap(&mut a, nx, ny, 250);
+        let after_nudge = UI.with(|c| crate::session_bar::bar_time_text(c.borrow().bar.pos_ms, c.borrow().bar.dur_ms, c.borrow().bar.nudge_ms));
+        assert_ne!(before_nudge, after_nudge, "nudge tap must change bar clock label text");
+        assert!(after_nudge.contains("+1.0 s") || after_nudge.contains("+0.5 s"), "got {after_nudge:?}");
+
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn auto_stop_shows_toast() {
+        let _g = Guard::new("auto_stop_toast");
+        let (mut a, _nb) = make_app();
+        test_clock_set(100_000, 1_766_670_100_000, "b1");
+
+        // 1. 2-hour cap auto-stop toast.
+        session_action(&mut a);
+        assert!(session_active().is_some());
+        a.toast.clear();
+        test_clock_set(100_000 + crate::session::SESSION_MAX_MS, 1_766_670_100_000 + crate::session::SESSION_MAX_MS as i64, "b1");
+        crate::session::session_tick();
+        tick(&mut a);
+        assert!(session_active().is_none());
+        assert_eq!(a.toast.as_str(), "Session stopped: time limit reached.");
+
+        // 2. 64 MiB log size cap auto-stop toast.
+        test_clock_set(8_500_000, 1_766_679_000_000, "b1");
+        session_action(&mut a);
+        assert!(session_active().is_some());
+        a.toast.clear();
+        crate::session::test_set_written_bytes(crate::session::SESSION_LOG_MAX_BYTES);
+        crate::session::session_tick();
+        tick(&mut a);
+        assert!(session_active().is_none());
+        assert_eq!(a.toast.as_str(), "Session stopped: time limit reached.");
+
+        // 3. Notebook close while running toast.
+        test_clock_set(9_000_000, 1_766_680_000_000, "b1");
+        session_action(&mut a);
+        assert!(session_active().is_some());
+        a.toast.clear();
+        test_clock_set(9_000_000 + 180_000, 1_766_680_180_000, "b1");
+        editor_free(&mut a);
+        assert!(session_active().is_none());
+        assert_eq!(a.toast.as_str(), "Session stopped (3 min).");
     }
 }
