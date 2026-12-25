@@ -13,7 +13,7 @@
 # Steps: card 1 with a pen stroke, Again: the tray stays at 0. Card 2 with a highlighter stroke, Good: Tray 1. Card 3
 # highlighted and answered Easy: Tray 2; Undo takes the answer back and the snapshot with it: Tray 1; card 3 again, highlighted,
 # Hard: Tray 2. The tray sheet lists the two cards (thumbnails come from the picture worker), a tap shows one full size with its
-# strokes, Save as notebook makes "Anki mistakes YYYY-MM-DD", Clear tray asks once and empties it. Done card: Back to decks reopens
+# strokes, Save as notebook makes "Anki mistakes <deck> YYYY-MM-DD", Clear tray asks once and empties it. Done card: Back to decks reopens
 # the Anki deck list. `editor.anki.tray` is the count; `editor.anki.tray.view|items|thumbs|full|saving|page` are the sheet's;
 # points: `tap panel anki.tray`, `anki.tray.item.1`, `anki.tray.clear|save|close|back|confirm|cancel|prev|next`.
 wait 300
@@ -90,7 +90,7 @@ tap panel anki.tray.back
 expect editor.anki.tray.view is list
 # Save as notebook: a toast with the notebook's name, the tray keeps its cards
 tap panel anki.tray.save
-waitfor toast has Saved as Anki mistakes
+waitfor toast has Saved as Anki mistakes Pashto · Words
 expect editor.anki.tray is 2
 # Clear tray asks once; Keep leaves the cards, Clear takes them out
 tap panel anki.tray.clear

@@ -23,14 +23,15 @@
 //! the card. Grading, Undo, Back and the end of the session stop what plays; leaving and the end close the stream.
 //! The button's look is the only thing audio redraws.
 //!
-//! Refresh: FAST only for live ink and the pressed button (the editor does the ink), UI for the band and the paper,
-//! one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
+//! Refresh: FAST only for live ink and the pressed button (the editor does the ink), UI for the band, the paper, and
+//! the tray and Info sheets, one FULL every 10 cards to clear ghosting. Nothing flashes on a tap.
 
 use super::*;
 use crate::anki_audio::{replay_sounds, sounds_for, Note, ReviewAudio, Toast};
 use crate::anki_card::{card_render, paper_set, CardPicture};
-use crate::anki_decks::{anki_cache_get, anki_cache_set};
-use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TraySheet, TsResult};
+use crate::anki_decks::{anki_cache_get, anki_cache_set, anki_known_decks};
+use crate::anki_info::{InfoSheet, IsResult};
+use crate::anki_tray::{tray_add_async, tray_count, tray_forget_async, tray_jobs_done, wants_snapshot, TrayScope, TraySheet, TsResult};
 use crate::anki_sync::*;
 use crate::picwork::PicPool;
 use crate::sandbox::mono_ms;
@@ -64,8 +65,12 @@ const B_DECKS: i32 = 15;
 /// The header's Play button, and the Play hint on a front that is only a sound.
 const B_PLAY: i32 = 16;
 const B_HINT: i32 = 17;
+/// The header's Info button (opens the card's extra info fields sheet).
+const B_INFO: i32 = 18;
 /// The Mistakes tray sheet's controls come after these: its own id plus this.
 const TRAY_BASE: i32 = 1000;
+/// The Info sheet's controls come after these: its own id plus this.
+const INFO_BASE: i32 = 2000;
 
 /// Bumped for every card shown and when the session ends: the render thread skips what is older.
 static GEN: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +109,7 @@ enum Cmd {
 }
 
 enum Evt {
-    Card(Result<Option<CardView>, AnkiError>),
+    Card(Result<Option<Box<CardView>>, AnkiError>),
     Answered(Result<(), AnkiError>),
     Undone(Result<i64, AnkiError>),
 }
@@ -170,9 +175,12 @@ pub(crate) struct AnkiReview {
     press: Press,
     /// A contact that began on a control or the band is down.
     active: bool,
-    /// The Mistakes tray: its sheet, the cards it holds (read when the review starts and when its writer finishes a
-    /// job), the writer jobs counted so far, and the card whose snapshot the last answer made (an undo takes it back).
+    /// The Mistakes tray: its scope (this deck and its subdecks, or all cards for a filtered deck), its sheet, the
+    /// cards it holds (read when the review starts and when its writer finishes a job), the writer jobs counted so
+    /// far, and the card whose snapshot the last answer made (an undo takes it back).
+    scope: TrayScope,
     tray: TraySheet,
+    info: InfoSheet,
     tray_n: usize,
     tray_jobs: u64,
     last_snap: Option<i64>,
@@ -209,6 +217,8 @@ fn label(id: i32) -> &'static str {
         B_DECKS => c_("anki", "Back to decks"),
         // TRANSLATORS: Anki review's hint on a card that is only a sound (a button about 500 px wide at 44 px, a play triangle at its left): plays the card's sound.
         B_HINT => c_("anki", "Play"),
+        // TRANSLATORS: Anki review's header button (about 200 px wide at 34 px): opens the card's extra info fields sheet.
+        B_INFO => c_("anki", "Info"),
         _ => "",
     }
 }
@@ -312,10 +322,43 @@ fn hint_rect(a: &App, g: &Geom) -> Rect {
     Rect { x: g.card.x + (g.card.w - w) / 2, y: g.card.y + (g.card.h - h) / 2, w, h }
 }
 
+/// Whether the header has an Info button: showing the answer of a card that has info fields.
+fn info_shown(st: &AnkiReview) -> bool {
+    st.phase == Phase::Card
+        && st.side == Some(Side::Back)
+        && st.card.as_ref().is_some_and(|c| !c.info.is_empty())
+}
+
+/// The Info button's place: in the header between the title and the Play button (or pager), >= 9 mm.
+fn info_rect(a: &App, g: &Geom, st: &AnkiReview) -> Rect {
+    let right = if play_shown(st) {
+        play_rect(a, g, st).x - mm(a, 2.0)
+    } else if st.phase == Phase::Card && st.pages > 1 {
+        g.head.x + g.head.w - 2 * g.head.h - mm(a, 14.0) - mm(a, 2.0)
+    } else {
+        g.head.x + g.head.w
+    };
+    let h = g.head.h.max(mm(a, 9.0));
+    let w = mm(a, 16.0).max(h).max(ui_button_need_w(h, IconKind::None, label(B_INFO), ButtonStyle::Plain));
+    let y = (g.head.y + g.head.h - h).max(g.card.y);
+    Rect { x: right - w, y, w, h }
+}
+
+/// The header band including the >= 9 mm Info button's vertical extent.
+fn head_band(a: &App, g: &Geom) -> Rect {
+    let h = g.head.h.max(mm(a, 9.0));
+    let y = (g.head.y + g.head.h - h).max(g.card.y);
+    Rect { x: g.head.x, y, w: g.head.w, h }
+}
+
 /// Every control now: (id, rect). Row 1 is the tool strip, row 2 the answer buttons, the header the Back arrow and the pager.
 fn controls(a: &App) -> Vec<(i32, Rect)> {
     let Some(s) = a.ed.as_deref() else { return Vec::new() };
     let st = &s.anki;
+    if st.info.open {
+        // (the Info sheet is over everything: its controls are the only ones)
+        return st.info.controls().iter().map(|(id, r)| (INFO_BASE + id, *r)).collect();
+    }
     if st.tray.open {
         // (the tray's sheet is over everything: its controls are the only ones)
         return st.tray.controls().iter().map(|(id, r)| (TRAY_BASE + id, *r)).collect();
@@ -345,6 +388,9 @@ fn controls(a: &App) -> Vec<(i32, Rect)> {
     }
     // (the header's Back arrow, at its left)
     v.push((B_BACK, Rect { x: g.head.x, y: g.head.y, w: g.head.h, h: g.head.h }));
+    if info_shown(st) {
+        v.push((B_INFO, info_rect(a, &g, st)));
+    }
     if play_shown(st) {
         v.push((B_PLAY, play_rect(a, &g, st)));
     }
@@ -372,6 +418,9 @@ fn title_rect(a: &App) -> Option<Rect> {
     let mut right = if st.phase == Phase::Card && st.pages > 1 { g.head.x + g.head.w - 2 * g.head.h - mm(a, 14.0) - mm(a, 2.0) } else { g.head.x + g.head.w };
     if play_shown(st) {
         right = play_rect(a, &g, st).x - mm(a, 2.0);
+    }
+    if info_shown(st) {
+        right = info_rect(a, &g, st).x - mm(a, 2.0);
     }
     let left = g.head.x + g.head.h + mm(a, 2.0);
     Some(Rect { x: left, y: g.head.y, w: (right - left).max(0), h: g.head.h })
@@ -440,7 +489,7 @@ fn session_thread(deck: i64, rx: Receiver<Cmd>, tx: Sender<Evt>) {
         }
         let s = sess.get_or_insert_with(|| start_waiting(deck));
         let evt = match (s, cmd) {
-            (Ok(s), Cmd::Next) => Evt::Card(s.next()),
+            (Ok(s), Cmd::Next) => Evt::Card(s.next().map(|o| o.map(Box::new))),
             (Ok(s), Cmd::Answer { id, rating, ms }) => Evt::Answered(s.answer(id, rating, ms)),
             (Ok(s), Cmd::Undo) => Evt::Undone(s.undo()),
             (Err(e), Cmd::Next) => Evt::Card(Err(e.clone())),
@@ -513,6 +562,12 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
         GEN.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let known = anki_known_decks();
+    let scope = TrayScope {
+        deck: deck_name.to_string(),
+        all: known.as_ref().is_some_and(|rows| rows.iter().any(|r| r.id == deck_id && r.filtered)),
+        known: known.map(|rows| rows.into_iter().map(|r| r.name).collect()).unwrap_or_default(),
+    };
     {
         let s = ed(a);
         s.anki = AnkiReview {
@@ -524,6 +579,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
             keep,
             gen,
             busy: Some(Busy::Next),
+            scope,
             audio: ReviewAudio::new(), // fork: audio
             cmd_tx: Some(cmd_tx),
             evt_rx: Some(evt_rx),
@@ -542,7 +598,7 @@ pub fn anki_review_start(a: &mut App, deck_id: i64, deck_name: &str) {
     {
         // (the cards the tray holds from earlier sessions; the writer's finished jobs are counted from here)
         let st = &mut ed(a).anki;
-        st.tray_n = tray_count();
+        st.tray_n = tray_count(&st.scope);
         st.tray_jobs = tray_jobs_done();
     }
     let all = Rect { x: 0, y: 0, w: a.w, h: a.h };
@@ -558,6 +614,7 @@ pub(super) fn anki_close(a: &mut App) {
         return;
     }
     let mut st = std::mem::take(&mut s.anki);
+    st.info.close();
     st.tray.close();
     st.audio.end(); // (the sound stops, the stream closes, the player is reaped on its own thread) // fork: audio
     GEN.fetch_add(1, Ordering::Relaxed);
@@ -594,6 +651,9 @@ fn side_html(st: &AnkiReview, side: Side) -> Option<String> {
 
 /// A new card (or the first): its front and its back are laid out ahead, on the render thread.
 fn show_card(a: &mut App, c: CardView) {
+    if ed_ref(a).anki.info.open {
+        info_close(a);
+    }
     let gen = GEN.fetch_add(1, Ordering::Relaxed) + 1;
     {
         let keep = ed_ref(a).anki.keep;
@@ -651,6 +711,9 @@ fn show_text(a: &mut App, phase: Phase, html: String) {
 }
 
 fn show_failed(a: &mut App, e: &AnkiError) {
+    if ed_ref(a).anki.info.open {
+        info_close(a);
+    }
     // TRANSLATORS: the heading of Anki review's card when the review could not go on (about 1200 px at 60 px).
     let title = tr("The review stopped");
     let msg = e.message();
@@ -660,6 +723,9 @@ fn show_failed(a: &mut App, e: &AnkiError) {
 }
 
 fn show_done(a: &mut App) {
+    if ed_ref(a).anki.info.open {
+        info_close(a);
+    }
     let n = ed_ref(a).anki.reviewed;
     ed(a).anki.card = None;
     ed(a).anki.audio.end();
@@ -708,7 +774,7 @@ fn before_answer_clear(a: &mut App, card: &CardView, _rating: u8) {
     let shown = st.shown.or(st.want);
     let Some(pic) = shown.and_then(|(sd, pg)| st.cache.iter().find(|(c_sd, c_pg, _)| *c_sd == sd && *c_pg == pg)).map(|(_, _, p)| p) else { return };
     let front = plain_text(&card.q);
-    if tray_add_async(card.id, &st.deck_name, &front, &pic.gray, pic.w, pic.h, &strokes) {
+    if tray_add_async(card.id, card.deck.as_deref().unwrap_or(&st.deck_name), &front, &pic.gray, pic.w, pic.h, &strokes) {
         ed(a).anki.last_snap = Some(card.id);
     }
 }
@@ -777,7 +843,7 @@ fn show_paper(a: &mut App) {
 
 fn redraw_band(a: &mut App) {
     if let Some(g) = geom(a) {
-        let r = rect_union(g.band, g.head);
+        let r = rect_union(g.band, head_band(a, &g));
         compose(a, r);
         app_invalidate(a, r, RefreshMode::Ui);
     }
@@ -809,6 +875,9 @@ pub(super) fn anki_tick(a: &mut App, _now: u32) {
     if ed_ref(a).anki.on {
         tray_tick(a);
     }
+    if ed_ref(a).anki.on {
+        info_tick(a);
+    }
 }
 
 fn on_rendered(a: &mut App, d: RenderDone) {
@@ -826,7 +895,7 @@ fn on_event(a: &mut App, evt: Evt) {
     match evt {
         Evt::Card(Ok(Some(c))) => {
             ed(a).anki.busy = None;
-            show_card(a, c);
+            show_card(a, *c);
         }
         Evt::Card(Ok(None)) => {
             ed(a).anki.busy = None;
@@ -893,6 +962,9 @@ fn grade(a: &mut App, rating: u8) {
     st.busy = Some(Busy::Answer(rating));
     if let Some(tx) = &st.cmd_tx {
         let _ = tx.send(Cmd::Answer { id, rating, ms });
+    }
+    if ed_ref(a).anki.info.open {
+        info_close(a);
     }
     audio_stop(a); // (a sound that is still playing is cut, and the next card's does not overlap it) // fork: audio
 }
@@ -995,6 +1067,9 @@ pub(super) fn anki_on(s: &EditorState) -> bool {
 /// Back to decks: the Library, then its Anki deck list again (where the review began). The header's Back arrow, the
 /// Back to decks button and the Back actions (`anki_shortcut`) all end here.
 fn anki_leave(a: &mut App) {
+    if ed_ref(a).anki.info.open {
+        info_close(a);
+    }
     panel_act(a, Hit { id: P_LIBRARY, ..Default::default() });
     if a.scr == ScreenId::Library {
         crate::library::library_open_anki_decks(a); // fork: Anki
@@ -1002,9 +1077,10 @@ fn anki_leave(a: &mut App) {
 }
 
 /// What a shortcut action (a key, a controller, a touch gesture) does in review, called by the editor once no sheet,
-/// selection or menu is in front of the page. Go back and Back leave like Back to decks, the tray's own Back first.
-/// Go forward and the page turns and new pages are taken and do nothing: the session notebook keeps its one page and
-/// the reading history never moves. False for every other action (and when no review is on, or something is in front).
+/// selection or menu is in front of the page. Go back and Back close the Info or tray sheet first, otherwise leave like
+/// Back to decks. Page turns turn the Info sheet's pages when it is open, and otherwise (with Go forward and new pages)
+/// are taken and do nothing: the session notebook keeps its one page and the reading history never moves. False for
+/// every other action (and when no review is on, or something is in front).
 pub(super) fn anki_shortcut(a: &mut App, action: i32) -> bool {
     let Some(s) = a.ed.as_deref().filter(|s| s.anki.on) else { return false };
     if sheet_open(s) || s.sel.state != SelState::Off || s.lm.state != LmState::Off || front_menu(s) != 0 {
@@ -1012,19 +1088,49 @@ pub(super) fn anki_shortcut(a: &mut App, action: i32) -> bool {
     }
     match action {
         SHORTCUT_GO_BACK | SHORTCUT_BACK => {
-            if s.anki.tray.open {
+            if s.anki.info.open {
+                info_close(a);
+            } else if s.anki.tray.open {
                 tray_close(a);
             } else {
                 anki_leave(a);
             }
             true
         }
-        SHORTCUT_GO_FORWARD | SHORTCUT_NEXT_PAGE | SHORTCUT_PREV_PAGE | SHORTCUT_NEW_PAGE | SHORTCUT_NEW_PAGES => true,
+        SHORTCUT_NEXT_PAGE => {
+            if s.anki.info.open {
+                info_turn(a, 1);
+            }
+            true
+        }
+        SHORTCUT_PREV_PAGE => {
+            if s.anki.info.open {
+                info_turn(a, -1);
+            }
+            true
+        }
+        SHORTCUT_GO_FORWARD | SHORTCUT_NEW_PAGE | SHORTCUT_NEW_PAGES => true,
         _ => false,
     }
 }
 
 fn tap(a: &mut App, id: i32) {
+    let (info_open_now, tray_open_now) = {
+        let st = &ed_ref(a).anki;
+        (st.info.open, st.tray.open)
+    };
+    if info_open_now {
+        if let Some(sub) = id.checked_sub(INFO_BASE).filter(|&i| i >= 0) {
+            info_tap(a, sub);
+        }
+        return;
+    }
+    if tray_open_now {
+        if let Some(sub) = id.checked_sub(TRAY_BASE).filter(|&i| i >= 0) {
+            tray_tap(a, sub);
+        }
+        return;
+    }
     match id {
         B_BACK | B_DECKS => anki_leave(a),
         B_CLEAR => {
@@ -1045,10 +1151,14 @@ fn tap(a: &mut App, id: i32) {
                 if let Some(tx) = &st.cmd_tx {
                     let _ = tx.send(Cmd::Undo);
                 }
+                if ed_ref(a).anki.info.open {
+                    info_close(a);
+                }
                 audio_stop(a);
             }
         }
         B_PLAY | B_HINT => play_tap(a),
+        B_INFO => info_open(a),
         B_TRAY => tray_open(a),
         B_SHOW => show_answer(a),
         B_AGAIN => grade(a, 1),
@@ -1057,7 +1167,6 @@ fn tap(a: &mut App, id: i32) {
         B_EASY => grade(a, 4),
         B_PREV => page_to(a, -1),
         B_NEXT => page_to(a, 1),
-        i if i >= TRAY_BASE => tray_tap(a, i - TRAY_BASE),
         _ => {}
     }
 }
@@ -1094,7 +1203,9 @@ fn tray_open(a: &mut App) {
         return;
     }
     let (area, dpi) = (tray_area(a), a.dpi);
-    ed(a).anki.tray.open(area, dpi);
+    let st = &mut ed(a).anki;
+    let scope = st.scope.clone();
+    st.tray.open(area, dpi, scope);
     tray_redraw(a);
 }
 
@@ -1109,8 +1220,8 @@ fn tray_close(a: &mut App) {
 
 /// The tray's count read again (the sheet cleared it, or the writer finished a card): true when it changed.
 fn tray_recount(a: &mut App) -> bool {
-    let n = tray_count();
     let st = &mut ed(a).anki;
+    let n = tray_count(&st.scope);
     let changed = st.tray_n != n;
     st.tray_n = n;
     changed
@@ -1149,6 +1260,61 @@ fn tray_tick(a: &mut App) {
     }
 }
 
+// ---- the Info sheet ----
+
+fn info_redraw(a: &mut App) {
+    let r = ed_ref(a).anki.info.rect();
+    if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
+}
+
+fn info_open(a: &mut App) {
+    if ed_ref(a).anki.info.open {
+        return;
+    }
+    let fields = match ed_ref(a).anki.card.as_ref().filter(|_| info_shown(&ed_ref(a).anki)) {
+        Some(c) => c.info.clone(),
+        None => return,
+    };
+    let (area, dpi) = (tray_area(a), a.dpi);
+    ed(a).anki.info.open(area, dpi, fields, anki_media_dir());
+    info_redraw(a);
+}
+
+fn info_close(a: &mut App) {
+    let r = ed_ref(a).anki.info.rect();
+    ed(a).anki.info.close();
+    if !rect_is_empty(r) {
+        compose(a, r);
+        app_invalidate(a, r, RefreshMode::Ui);
+    }
+}
+
+fn info_result(a: &mut App, r: IsResult) {
+    match r {
+        IsResult::None => {}
+        IsResult::Close => info_close(a),
+        IsResult::Changed => info_redraw(a),
+    }
+}
+
+fn info_tap(a: &mut App, id: i32) {
+    let r = ed(a).anki.info.tap(id);
+    info_result(a, r);
+}
+
+fn info_turn(a: &mut App, delta: i32) {
+    let r = ed(a).anki.info.turn(delta);
+    info_result(a, r);
+}
+
+fn info_tick(a: &mut App) {
+    let r = ed(a).anki.info.poll();
+    info_result(a, r);
+}
+
 // ---- the hooks ----
 
 /// The pen or a finger lands: on a control (pressed), or in the band (swallowed, never ink). False elsewhere, where
@@ -1164,7 +1330,7 @@ pub(super) fn anki_down(a: &mut App, ev: &InEvent, _pen: bool) -> bool {
     }
     let hit = controls(a).into_iter().rev().find(|(_, r)| rect_contains(*r, x, y));
     // (the tray's sheet takes every contact, as the Ask sheet does; the panel's own taps went on above)
-    let in_band = s.anki.tray.open || geom(a).is_some_and(|g| rect_contains(g.band, x, y));
+    let in_band = s.anki.info.open || s.anki.tray.open || geom(a).is_some_and(|g| rect_contains(g.band, x, y));
     if hit.is_none() && !in_band {
         return false;
     }
@@ -1236,6 +1402,9 @@ pub(super) fn band_cuts_pinch(s: &EditorState, ev: &InEvent, a_band: Option<Rect
 /// The band's rect, for `band_cuts_pinch`.
 pub(super) fn band_rect(a: &App) -> Option<Rect> {
     let s = a.ed.as_deref().filter(|s| s.anki.on)?;
+    if s.anki.info.open {
+        return Some(s.anki.info.rect());
+    }
     if s.anki.tray.open {
         return Some(s.anki.tray.rect());
     }
@@ -1269,11 +1438,18 @@ pub(super) fn anki_draw(a: &mut App, r: Rect) {
         sheet.draw(&mut a.screen, r, pressed);
         ed(a).anki.tray = sheet;
     }
+    if ed_ref(a).anki.info.open {
+        let pressed = ed_ref(a).anki.pressed.map(|(pr, _)| pr);
+        let sheet = std::mem::take(&mut ed(a).anki.info);
+        sheet.draw(&mut a.screen, r, pressed);
+        ed(a).anki.info = sheet;
+    }
 }
 
 fn draw_parts(a: &mut App, r: Rect) {
     let Some(g) = geom(a) else { return };
-    let head_r = Rect { x: g.card.x, y: g.card.y, w: g.card.w, h: g.head.y + g.head.h - g.card.y };
+    let hb = head_band(a, &g);
+    let head_r = Rect { x: g.card.x, y: g.card.y, w: g.card.w, h: hb.y + hb.h - g.card.y };
     let (want_head, want_band) = (rect_overlaps(r, head_r), rect_overlaps(r, g.band));
     let ctrls = controls(a);
     let want_hint = ctrls.iter().any(|(id, br)| *id == B_HINT && rect_overlaps(r, *br));
@@ -1314,7 +1490,7 @@ fn draw_parts(a: &mut App, r: Rect) {
         canvas_fill(c, Rect { x: g.band.x, y: g.band.y, w: g.band.w, h: ui_px(2.0).max(1) }, 0);
     }
     for (id, br) in ctrls {
-        if !rect_overlaps(r, br) {
+        if id >= TRAY_BASE || !rect_overlaps(r, br) {
             continue;
         }
         let style = if pressed == Some(br) || (sounding && matches!(id, B_PLAY | B_HINT)) {
@@ -1419,6 +1595,9 @@ pub(super) fn anki_probe(a: &App, key: &str) -> Option<String> {
         "anki.page" => (st.page + 1).to_string(),
         "anki.tray" => st.tray_n.to_string(),
         k if k.starts_with("anki.tray.") => return st.tray.probe(&k["anki.tray.".len()..]),
+        "anki.info_button" => u8::from(info_shown(st)).to_string(),
+        "anki.info" => u8::from(st.info.open).to_string(),
+        k if k.starts_with("anki.info.") => return st.info.probe(&k["anki.info.".len()..]),
         "anki.error" => st.msg.clone(),
         // sound: off, armed, playing:<tag> or paused; the sounds asked for and their files; the sounds a stop or a grade cut; the audio toasts
         "anki.audio" => st.audio.state(),
@@ -1443,6 +1622,9 @@ pub(super) fn anki_probe(a: &App, key: &str) -> Option<String> {
 /// The centre of a control for `tap panel anki.NAME`.
 pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
     // (`tray.item.2`, `tray.clear`, `tray.save`, `tray.close`, ...: the open sheet's controls)
+    if let Some(ctl) = name.strip_prefix("info.") {
+        return a.ed.as_deref()?.anki.info.point(ctl);
+    }
     if let Some(ctl) = name.strip_prefix("tray.") {
         return a.ed.as_deref()?.anki.tray.point(ctl);
     }
@@ -1462,6 +1644,7 @@ pub(super) fn anki_point(a: &App, name: &str) -> Option<(f32, f32)> {
         "decks" => B_DECKS,
         "play" => B_PLAY,
         "hint" => B_HINT,
+        "info" => B_INFO,
         _ => return None,
     };
     controls(a).into_iter().find(|(i, _)| *i == id).map(|(_, r)| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32))

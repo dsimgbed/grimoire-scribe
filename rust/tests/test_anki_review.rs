@@ -51,6 +51,8 @@ fn card(q: &[&str], a: &[&str], replay_q: bool) -> CardView {
         autoplay: true,
         replay_q,
         buttons: Default::default(),
+        info: Vec::new(),
+        deck: None,
     }
 }
 
