@@ -26,6 +26,29 @@ fn probe_mp3_is_60s() {
 }
 
 #[test]
+fn probe_cbr_mp3_without_xing_is_60s() {
+    let ms = probe(&fixture("cbr_noxing60.mp3")).expect("probe cbr_noxing60.mp3");
+    assert!((59_900..=60_100).contains(&ms), "cbr no-xing mp3 duration {ms} ms, expected 60000 ± 100 ms");
+}
+
+#[test]
+fn probe_mp3_without_header_duration_scans_packets() {
+    let mut data = std::fs::read(fixture("speech60.mp3")).expect("read speech60.mp3");
+    let pos = data.windows(4).position(|w| w == b"Info" || w == b"Xing").expect("Info/Xing tag");
+    // Clear Xing/Info flags so container exposes no frame count or duration.
+    data[pos + 4..pos + 8].copy_from_slice(&[0, 0, 0, 0]);
+    let dir = std::env::temp_dir().join(format!("grimoire-probe-scan-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("no_duration_header.mp3");
+    std::fs::write(&path, &data).expect("write temp mp3");
+    let res = probe(&path);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+    let ms = res.expect("probe mp3 with no header duration should scan packets");
+    assert!((59_900..=60_100).contains(&ms), "packet-scanned mp3 duration {ms} ms, expected 60000 ± 100 ms");
+}
+
+#[test]
 fn broken_m4a_is_decode_error() {
     assert_eq!(probe(&fixture("broken.m4a")), Err(AudioFail::Decode));
     assert!(matches!(StreamSource::open(&fixture("broken.m4a"), 0), Err(AudioFail::Decode)));

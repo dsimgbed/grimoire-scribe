@@ -48,31 +48,95 @@ fn make_hint(path: &Path) -> Hint {
     hint
 }
 
-/// Reads container headers only and returns the audio duration in milliseconds.
+/// Returns the audio duration in milliseconds from container headers, falling back to scanning
+/// packets (without decoding) when the container omits duration/frame count, within `MAX_STREAM_BYTES`.
 pub fn probe(path: &Path) -> Result<u64, AudioFail> {
     let file = open_checked(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let format = symphonia::default::get_probe()
+    let mut format = symphonia::default::get_probe()
         .probe(&make_hint(path), mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|_| AudioFail::Decode)?;
-    let track = format.default_track(TrackType::Audio).ok_or(AudioFail::Decode)?;
-    let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or(AudioFail::Decode)?;
-    // Verify we actually have a decoder for the track's codec.
-    symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|_| AudioFail::Decode)?;
+    let (track_id, time_base, sample_rate, hdr_ms) = {
+        let track = format.default_track(TrackType::Audio).ok_or(AudioFail::Decode)?;
+        let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or(AudioFail::Decode)?;
+        // Verify we actually have a decoder for the track's codec.
+        symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|_| AudioFail::Decode)?;
 
-    if let (Some(dur), Some(tb)) = (track.duration, track.time_base) {
-        if let Some(time) = tb.calc_duration(dur) {
+        let mut hdr_ms = None;
+        if let (Some(dur), Some(tb)) = (track.duration, track.time_base) {
+            if let Some(time) = tb.calc_duration(dur) {
+                let ms = time.as_millis();
+                if ms > 0 {
+                    hdr_ms = u64::try_from(ms).ok();
+                }
+            }
+        }
+        if hdr_ms.is_none() {
+            if let (Some(frames), Some(rate)) = (track.num_frames, params.sample_rate) {
+                if frames > 0 && rate > 0 {
+                    hdr_ms = Some((u128::from(frames) * 1000 / u128::from(rate)) as u64);
+                }
+            }
+        }
+        (track.id, track.time_base, params.sample_rate, hdr_ms)
+    };
+    if let Some(ms) = hdr_ms {
+        return Ok(ms);
+    }
+
+    // Container omitted duration: scan packet durations/timestamps without decoding, within MAX_STREAM_BYTES.
+    let mut saw_packet = false;
+    let mut scanned_bytes: u64 = 0;
+    let mut total_dur: u64 = 0;
+    let mut min_pts: Option<i64> = None;
+    let mut max_end_pts: Option<i64> = None;
+    loop {
+        match format.next_packet() {
+            Ok(Some(packet)) => {
+                if packet.track_id != track_id {
+                    continue;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(packet.data.len() as u64);
+                if scanned_bytes > MAX_STREAM_BYTES {
+                    return Err(AudioFail::TooBig);
+                }
+                saw_packet = true;
+                let dur = packet.dur.get();
+                total_dur = total_dur.saturating_add(dur);
+                let pts = packet.pts.get();
+                min_pts = Some(min_pts.map_or(pts, |m| m.min(pts)));
+                if let Some(end) = i64::try_from(dur).ok().and_then(|d| pts.checked_add(d)) {
+                    max_end_pts = Some(max_end_pts.map_or(end, |m| m.max(end)));
+                }
+            }
+            Ok(None) => break,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return Err(AudioFail::Decode),
+        }
+    }
+    if !saw_packet {
+        return Err(AudioFail::Decode);
+    }
+    let ticks = if total_dur > 0 {
+        total_dur
+    } else if let (Some(start), Some(end)) = (min_pts, max_end_pts) {
+        u64::try_from(end.saturating_sub(start)).unwrap_or(0)
+    } else {
+        0
+    };
+    if let Some(tb) = time_base {
+        if let Some(time) = tb.calc_duration(Duration::new(ticks)) {
             let ms = time.as_millis();
             if ms >= 0 {
                 return u64::try_from(ms).map_err(|_| AudioFail::Decode);
             }
         }
     }
-    if let (Some(frames), Some(rate)) = (track.num_frames, params.sample_rate) {
+    if let Some(rate) = sample_rate {
         if rate > 0 {
-            return Ok((u128::from(frames) * 1000 / u128::from(rate)) as u64);
+            return Ok((u128::from(ticks) * 1000 / u128::from(rate)) as u64);
         }
     }
     Err(AudioFail::Decode)

@@ -39,7 +39,6 @@ pub const PART_NAME: &str = "share-upload.part";
 /// The first bytes of every PDF the import takes, checked before the Kindle asks.
 pub const PDF_MAGIC: &[u8; 5] = b"%PDF-";
 pub use crate::session_attach::{audio_magic_ok, AUDIO_BODY_MS, AUDIO_MAGIC_LEN, AUDIO_PART_NAME, AUDIO_UPLOAD_MAX}; // fork: Sessions
-pub const AUDIO_FALLBACK: &str = "Recording"; // fork: Sessions
 
 /// The name the Kindle shows and the file in import/ takes: the client's, percent-decoded and cleaned (`cleaned`), so
 /// that what the question shows is what the file is called, and a name fsview's rules let a file of Grimoire's folders
@@ -381,35 +380,6 @@ pub fn audio_part_path() -> String { // fork: Sessions
     format!("{}/.cache/{}", store_root(), AUDIO_PART_NAME) // fork: Sessions
 } // fork: Sessions
 
-pub fn audio_upload_name(raw: Option<&[u8]>) -> String { // fork: Sessions
-    let clean = |n: &str| -> Option<String> { // fork: Sessions
-        let mapped: String = n.chars().filter(|&c| !unseen(c)).map(|c| match c { // fork: Sessions
-            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{2800}' | '\u{3000}' => ' ', // fork: Sessions
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{fdd0}'..='\u{fdef}' | '\u{fffd}'..='\u{ffff}' => '_', // fork: Sessions
-            c if c.is_control() || matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0x10ffff) || (c as u32 & 0xfffe) == 0xfffe => '_', // fork: Sessions
-            c => c, // fork: Sessions
-        }).collect(); // fork: Sessions
-        let mut s = mapped.trim_matches(|c| c == ' ' || c == '.').to_string(); // fork: Sessions
-        while s.len() > FS_NAME_MAX { s.pop(); } // fork: Sessions
-        let s = s.trim_end_matches(|c| c == ' ' || c == '.').to_string(); // fork: Sessions
-        (!s.is_empty()).then_some(s) // fork: Sessions
-    }; // fork: Sessions
-    raw.and_then(percent_decoded).and_then(|n| clean(&n)).unwrap_or_else(|| AUDIO_FALLBACK.to_string()) // fork: Sessions
-} // fork: Sessions
-
-pub fn header_i64(v: Option<&[u8]>) -> Option<i64> { // fork: Sessions
-    let v = v?.trim_ascii(); // fork: Sessions
-    if v.is_empty() || v.len() > 17 { return None; } // fork: Sessions
-    let digits = v.strip_prefix(b"-").unwrap_or(v); // fork: Sessions
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) { return None; } // fork: Sessions
-    std::str::from_utf8(v).ok()?.parse::<i64>().ok() // fork: Sessions
-} // fork: Sessions
-
-pub fn header_i32(v: Option<&[u8]>) -> Option<i32> { // fork: Sessions
-    let n = header_i64(v)?; // fork: Sessions
-    (-840..=840).contains(&n).then_some(n as i32) // fork: Sessions
-} // fork: Sessions
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,27 +490,4 @@ mod tests {
         }
         assert_eq!(body_length(None), None);
     }
-
-    #[test] // fork: Sessions
-    fn audio_upload_rules_work() { // fork: Sessions
-        assert_eq!(AUDIO_UPLOAD_MAX, 134_217_728); // fork: Sessions
-        assert_eq!(AUDIO_BODY_MS, 1_200_000); // fork: Sessions
-        assert_eq!(audio_upload_name(Some(b"Voice%20251225_140200.m4a")), "Voice 251225_140200.m4a"); // fork: Sessions
-        assert_eq!(audio_upload_name(Some(b"..%2F..%2Fevil.mp3")), "_.._evil.mp3"); // fork: Sessions
-        assert_eq!(audio_upload_name(Some(b"x%E2%80%AE.m4a")), "x.m4a"); // fork: Sessions
-        assert_eq!(audio_upload_name(Some(b" . ")), AUDIO_FALLBACK); // fork: Sessions
-        assert_eq!(audio_upload_name(None), AUDIO_FALLBACK); // fork: Sessions
-        assert_eq!(header_i64(Some(b"1766671320000")), Some(1_766_671_320_000)); // fork: Sessions
-        assert_eq!(header_i64(Some(b" -42 ")), Some(-42)); // fork: Sessions
-        assert_eq!(header_i64(Some(b"+5")), None); // fork: Sessions
-        assert_eq!(header_i64(Some(b"")), None); // fork: Sessions
-        assert_eq!(header_i64(Some(b"12a")), None); // fork: Sessions
-        assert_eq!(header_i32(Some(b"-300")), Some(-300)); // fork: Sessions
-        assert_eq!(header_i32(Some(b"480")), Some(480)); // fork: Sessions
-        assert_eq!(header_i32(Some(b"900")), None); // fork: Sessions
-        assert!(audio_magic_ok(b"\x00\x00\x00\x1cftypM4A ")); // fork: Sessions
-        assert!(audio_magic_ok(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00")); // fork: Sessions
-        assert!(audio_magic_ok(&[0xFF, 0xFB, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // fork: Sessions
-        assert!(!audio_magic_ok(b"%PDF-1.4\n1 0")); // fork: Sessions
-    } // fork: Sessions
 }

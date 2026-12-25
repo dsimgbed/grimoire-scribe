@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 
 use crate::audio::AudioFail;
 use crate::audio_stream::probe;
+use crate::fsview::FS_NAME_MAX;
 use crate::prelude::*;
 use crate::session::{session_ini_read, session_ini_write, sessions_dir};
 use crate::session_align::{best_session, line_up, name_start_ms, LineUp, Recording, SessionTimes, UploadClock};
+use crate::upload::unseen;
 
 /// Maximum recording size accepted over `POST /upload-audio` (128 MiB).
 pub const AUDIO_UPLOAD_MAX: u64 = 134_217_728;
@@ -24,6 +26,8 @@ pub const AUDIO_BODY_MS: u32 = 1_200_000;
 pub const AUDIO_PART_NAME: &str = "share-audio.part";
 /// Number of leading bytes buffered and checked before writing any bytes to the temporary file.
 pub const AUDIO_MAGIC_LEN: usize = 12;
+/// Fallback display name when an uploaded recording's `X-Grimoire-Name` header is absent or cleans to empty.
+pub const AUDIO_FALLBACK: &str = "Recording";
 
 /// A candidate finished session that an uploaded recording can be attached to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,4 +315,92 @@ pub fn format_offer_notes(offer: &AttachOffer) -> Vec<String> {
         lines.push(tr("Times don't match; lined up from the session start.").to_string());
     }
     lines
+}
+
+fn percent_decoded(raw: &[u8]) -> Option<String> {
+    let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
+    let mut o = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let (Some(a), Some(b)) = (hex(raw.get(i + 1)), hex(raw.get(i + 2))) else { return None };
+            o.push((a * 16 + b) as u8);
+            i += 3;
+        } else {
+            o.push(raw[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&o).into_owned())
+}
+
+/// Cleans the percent-encoded `X-Grimoire-Name` header for an uploaded recording (same character
+/// sanitization as PDF upload names, without appending `.pdf`).
+pub fn audio_upload_name(raw: Option<&[u8]>) -> String {
+    let clean = |n: &str| -> Option<String> {
+        let mapped: String = n
+            .chars()
+            .filter(|&c| !unseen(c))
+            .map(|c| match c {
+                '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{2800}' | '\u{3000}' => ' ',
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{fdd0}'..='\u{fdef}' | '\u{fffd}'..='\u{ffff}' => '_',
+                c if c.is_control() || matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0x10ffff) || (c as u32 & 0xfffe) == 0xfffe => '_',
+                c => c,
+            })
+            .collect();
+        let mut s = mapped.trim_matches(|c| c == ' ' || c == '.').to_string();
+        while s.len() > FS_NAME_MAX {
+            s.pop();
+        }
+        let s = s.trim_end_matches(|c| c == ' ' || c == '.').to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    raw.and_then(percent_decoded).and_then(|n| clean(&n)).unwrap_or_else(|| AUDIO_FALLBACK.to_string())
+}
+
+/// Parses a signed decimal `i64` HTTP header value (up to 17 ASCII bytes, optional leading `-`).
+pub fn header_i64(v: Option<&[u8]>) -> Option<i64> {
+    let v = v?.trim_ascii();
+    if v.is_empty() || v.len() > 17 {
+        return None;
+    }
+    let digits = v.strip_prefix(b"-").unwrap_or(v);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(v).ok()?.parse::<i64>().ok()
+}
+
+/// Parses a browser timezone offset in minutes (`-840..=840`) from an HTTP header value.
+pub fn header_i32(v: Option<&[u8]>) -> Option<i32> {
+    let n = header_i64(v)?;
+    (-840..=840).contains(&n).then_some(n as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_upload_rules_work() {
+        assert_eq!(AUDIO_UPLOAD_MAX, 134_217_728);
+        assert_eq!(AUDIO_BODY_MS, 1_200_000);
+        assert_eq!(audio_upload_name(Some(b"Voice%20251225_140200.m4a")), "Voice 251225_140200.m4a");
+        assert_eq!(audio_upload_name(Some(b"..%2F..%2Fevil.mp3")), "_.._evil.mp3");
+        assert_eq!(audio_upload_name(Some(b"x%E2%80%AE.m4a")), "x.m4a");
+        assert_eq!(audio_upload_name(Some(b" . ")), AUDIO_FALLBACK);
+        assert_eq!(audio_upload_name(None), AUDIO_FALLBACK);
+        assert_eq!(header_i64(Some(b"1766671320000")), Some(1_766_671_320_000));
+        assert_eq!(header_i64(Some(b" -42 ")), Some(-42));
+        assert_eq!(header_i64(Some(b"+5")), None);
+        assert_eq!(header_i64(Some(b"")), None);
+        assert_eq!(header_i64(Some(b"12a")), None);
+        assert_eq!(header_i32(Some(b"-300")), Some(-300));
+        assert_eq!(header_i32(Some(b"480")), Some(480));
+        assert_eq!(header_i32(Some(b"900")), None);
+        assert!(audio_magic_ok(b"\x00\x00\x00\x1cftypM4A "));
+        assert!(audio_magic_ok(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00"));
+        assert!(audio_magic_ok(&[0xFF, 0xFB, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!audio_magic_ok(b"%PDF-1.4\n1 0"));
+    }
 }

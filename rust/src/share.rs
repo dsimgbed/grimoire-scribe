@@ -81,6 +81,7 @@ struct Ask {
     swallow: bool,
     /// the row the contact under way came down on
     down: Option<i32>,
+    audio: bool, // fork: Sessions
 }
 
 /// The screen's state, which share_init has made (the C's `S`, a->share).
@@ -890,10 +891,6 @@ fn code_line(code: &str) -> String {
     cformat!(tr("Code %s"), code)
 }
 
-/// The question over the screen, when one is asked: the Library's question sheet (its title, the send's code in big
-/// type, a Primary row and a plain one), drawn as Files draws its Delete question. Drawn for the first time or at a
-/// new place (the screen turned), it has not been shown yet (app_ask): every draw of it is invalidated with the
-/// screen's.
 fn draw_ask_audio(a: &mut App, name: &str, code_raw: &str, offer: &crate::session_attach::AttachOffer, total: usize) { // fork: Sessions
     let (aw, ah, twelve) = (a.w, a.h, a.settings.clock_12h); // fork: Sessions
     let Some(was) = s(a).ask.as_ref().map(|k| k.rect) else { return }; // fork: Sessions
@@ -947,6 +944,7 @@ fn draw_ask_audio(a: &mut App, name: &str, code_raw: &str, offer: &crate::sessio
         hits_add(&mut hits, r, *id, 0); // fork: Sessions
     } // fork: Sessions
     if let Some(k) = s(a).ask.as_mut() { // fork: Sessions
+        k.audio = true; // fork: Sessions
         k.rect = rect; // fork: Sessions
         k.hits = hits; // fork: Sessions
     } // fork: Sessions
@@ -968,11 +966,31 @@ fn ask_audio_toast(a: &mut App, attach: bool, r: Option<Result<String, i32>>) { 
         Some(Err(libc::ENOSPC)) => app_toast(a, tr("Couldn't attach recording. Is the storage full?"), 4000), // fork: Sessions
         // TRANSLATORS: toast on the Kindle when attaching a recording failed for another reason (%s: grimoire.log). // fork: Sessions
         Some(Err(_)) => app_toast(a, &cformat!(tr("Couldn't attach recording (see %s)."), "grimoire.log"), 4000), // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when a recording was not attached (timed out or ended before Attach). Room: one toast line. // fork: Sessions
         None if attach => app_toast(a, tr("Not attached."), 3000), // fork: Sessions
         None => {} // fork: Sessions
     } // fork: Sessions
 } // fork: Sessions
 
+fn ask_audio_sync(a: &mut App) -> bool { // fork: Sessions
+    let Some((serial, old)) = s(a).ask.as_ref().filter(|k| k.audio).map(|k| (k.serial, k.rect)) else { return false }; // fork: Sessions
+    if httpd_upload_is_audio(serial) { return false; } // fork: Sessions
+    s(a).ask = None; // fork: Sessions
+    draw(a); // fork: Sessions
+    app_invalidate(a, old, RefreshMode::Ui); // fork: Sessions
+    // TRANSLATORS: toast on the Kindle when a recording confirmation timed out or ended without attaching. Room: one toast line. // fork: Sessions
+    app_toast(a, tr("Not attached."), 3000); // fork: Sessions
+    true // fork: Sessions
+} // fork: Sessions
+
+fn ask_audio_mark(a: &mut App) { // fork: Sessions
+    if let Some(k) = s(a).ask.as_mut() { if httpd_upload_is_audio(k.serial) { k.audio = true; } } // fork: Sessions
+} // fork: Sessions
+
+/// The question over the screen, when one is asked: the Library's question sheet (its title, the send's code in big
+/// type, a Primary row and a plain one), drawn as Files draws its Delete question. Drawn for the first time or at a
+/// new place (the screen turned), it has not been shown yet (app_ask): every draw of it is invalidated with the
+/// screen's.
 fn draw_ask(a: &mut App) {
     let (aw, ah) = (a.w, a.h);
     let Some(k) = s(a).ask.as_ref() else { return };
@@ -1035,11 +1053,10 @@ fn ask_sync(a: &mut App) {
 /// ended in the same moment without this answer (the browser gone, its time up).
 fn ask_answer(a: &mut App, import: bool) {
     let Some(k) = s(a).ask.take() else { return };
-    let is_audio = httpd_upload_is_audio(k.serial); // fork: Sessions
     let r = httpd_upload_answer(k.serial, import);
     draw(a);
     app_invalidate(a, k.rect, RefreshMode::Ui);
-    if is_audio { return ask_audio_toast(a, import, r); } // fork: Sessions
+    if k.audio { return ask_audio_toast(a, import, r); } // fork: Sessions
     match r {
         Some(Ok(_)) => app_toast(a, &cformat!(tr("Copied to %s."), crate::pdfimport::own_folder_shown("import").as_str()), 3000),
         Some(Err(libc::ENOSPC)) => app_toast(a, tr("Couldn't import PDF. Is the storage full?"), 4000),
@@ -1393,7 +1410,7 @@ pub fn share_back(a: &mut App) -> bool {
 
 pub fn share_tick(a: &mut App, now: u32) {
     httpd_poll();
-    ask_sync(a);
+    if !ask_audio_sync(a) { ask_sync(a); ask_audio_mark(a); } // fork: Sessions
     if s(a).wifi_open {
         if !wifi_busy()
             && !wifi_failed()

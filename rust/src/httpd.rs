@@ -2807,6 +2807,7 @@ fn route_upload(c: usize) {
 
 fn route_upload_audio(c: usize) { // fork: Sessions
     use crate::fsview::fsview_room_for; // fork: Sessions
+    use crate::session_attach::{audio_upload_name, header_i32, header_i64}; // fork: Sessions
     use crate::upload::*; // fork: Sessions
     let raw = with(|s| s.cl[c].req[..s.cl[c].reqlen].to_vec()); // fork: Sessions
     let Some(hl) = head_len(&raw) else { return upload_refuse(c, 400, "bad request", "a head without its end") }; // fork: Sessions
@@ -3144,10 +3145,6 @@ pub(crate) fn link_wipe_in_child() {
     linkhttp::wipe_in_child();
 }
 
-/// Bytes of the upload's body from its connection c, never past the length it said: its first five held until they
-/// can be checked (`%PDF-`, else refused, with nothing written), then everything into the temporary file. The last
-/// one ends the body: the file is closed, the Kindle asks, and the reply's head and the send's code go to the
-/// browser while its answer waits.
 fn body_take_audio(c: usize, b: &[u8]) { // fork: Sessions
     use crate::session_attach::{attach_offer, audio_ext, AUDIO_MAGIC_LEN}; // fork: Sessions
     let now = now_ms(); // fork: Sessions
@@ -3216,6 +3213,10 @@ fn body_take_audio(c: usize, b: &[u8]) { // fork: Sessions
     upload_reply_open(c, &code); // fork: Sessions
 } // fork: Sessions
 
+/// Bytes of the upload's body from its connection c, never past the length it said: its first five held until they
+/// can be checked (`%PDF-`, else refused, with nothing written), then everything into the temporary file. The last
+/// one ends the body: the file is closed, the Kindle asks, and the reply's head and the send's code go to the
+/// browser while its answer waits.
 fn body_take(c: usize, b: &[u8]) {
     if with(|s| s.upload.audio.is_some()) { return body_take_audio(c, b); } // fork: Sessions
     use crate::upload::PDF_MAGIC;

@@ -7,11 +7,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use grimoire::audio::AudioFail;
+use grimoire::app::{App, Asked, ScreenId};
+use grimoire::prelude::PEN_REOPEN_MS;
+use grimoire::canvas::canvas_init;
+use grimoire::font::font_init;
 use grimoire::httpd::{
-    httpd_acquire, httpd_poll, httpd_stop, httpd_upload_answer, httpd_upload_audio_cycle,
-    httpd_upload_audio_question, httpd_upload_question, httpd_upload_state, UploadState,
-    HTTPD_SHARE,
+    httpd_acquire, httpd_poll, httpd_release, httpd_stop, httpd_upload_answer,
+    httpd_upload_audio_cycle, httpd_upload_audio_question, httpd_upload_discard,
+    httpd_upload_question, httpd_upload_state, UploadEnd, UploadState, HTTPD_LIVE, HTTPD_SHARE,
 };
+use grimoire::input::{InEvent, InType};
+use grimoire::share::{
+    share_control_point, share_enter, share_event, share_free, share_init, share_leave, share_tick,
+};
+use grimoire::ui::ui_init;
+use grimoire::util::now_ms;
 use grimoire::paper::PAPER_BLANK;
 use grimoire::session::{
     session_ini_read, session_ini_write, sessions_dir, test_clock_clear, test_clock_set,
@@ -23,7 +33,7 @@ use grimoire::session_attach::{
     AttachOffer, AUDIO_UPLOAD_MAX,
 };
 use grimoire::store::{store_create, store_init, NotebookInfo};
-use grimoire::upload::audio_part_path;
+use grimoire::upload::{audio_part_path, part_path};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -656,4 +666,440 @@ fn http_attach_and_cycle_and_broken_audio_cleanup() {
         0,
     );
     assert_eq!(err, Err(AudioFail::Decode));
+}
+
+
+fn status_line(head: &str) -> &str {
+    head.lines().next().unwrap_or("")
+}
+
+fn post_audio_request(port: i32, tok: &str, name: &str, phone_now: i64, last_mod: i64, body: &[u8]) -> TcpStream {
+    let req_head = format!(
+        "POST /upload-audio HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Origin: http://127.0.0.1:{port}\r\n\
+         Sec-Fetch-Site: same-origin\r\n\
+         X-Grimoire-Token: {tok}\r\n\
+         X-Grimoire-Name: {name}\r\n\
+         X-Grimoire-Phone-Now: {phone_now}\r\n\
+         X-Grimoire-Last-Modified: {last_mod}\r\n\
+         X-Grimoire-Phone-Tz: 0\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut s = connect(port);
+    assert!(send_all(&mut s, req_head.as_bytes()));
+    assert!(send_all(&mut s, body));
+    s
+}
+
+#[test]
+fn upload_audio_gate_parity_with_upload() {
+    std::thread::spawn(|| {
+        let root = temp_root("gate_parity");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE | HTTPD_LIVE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let body = b"%PDF-1.4\n1 0 obj\n%%EOF\n";
+        let wrong_tok = "0".repeat(32);
+
+        struct Case<'a> {
+            label: &'a str,
+            want_status: &'a str,
+            headers: String,
+        }
+        let cases = [
+            Case {
+                label: "wrong_token",
+                want_status: "HTTP/1.0 401",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Origin: http://127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: same-origin\r\n\
+                     X-Grimoire-Token: {wrong_tok}\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Content-Length: {}\r\n",
+                    body.len()
+                ),
+            },
+            Case {
+                label: "missing_token",
+                want_status: "HTTP/1.0 401",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Origin: http://127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: same-origin\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Content-Length: {}\r\n",
+                    body.len()
+                ),
+            },
+            Case {
+                label: "foreign_origin",
+                want_status: "HTTP/1.0 403",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Origin: http://evil.example\r\n\
+                     X-Grimoire-Token: {tok}\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Content-Length: {}\r\n",
+                    body.len()
+                ),
+            },
+            Case {
+                label: "cross_site",
+                want_status: "HTTP/1.0 403",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: cross-site\r\n\
+                     X-Grimoire-Token: {tok}\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Content-Length: {}\r\n",
+                    body.len()
+                ),
+            },
+            Case {
+                label: "chunked_body",
+                want_status: "HTTP/1.0 411",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Origin: http://127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: same-origin\r\n\
+                     X-Grimoire-Token: {tok}\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Transfer-Encoding: chunked\r\n"
+                ),
+            },
+            Case {
+                label: "duplicate_content_length",
+                want_status: "HTTP/1.0 400",
+                headers: format!(
+                    "Host: 127.0.0.1:{port}\r\n\
+                     Origin: http://127.0.0.1:{port}\r\n\
+                     Sec-Fetch-Site: same-origin\r\n\
+                     X-Grimoire-Token: {tok}\r\n\
+                     X-Grimoire-Name: clip.m4a\r\n\
+                     X-Grimoire-Phone-Now: 1766671440000\r\n\
+                     X-Grimoire-Last-Modified: 1766671380000\r\n\
+                     Content-Length: {}\r\n\
+                     Content-Length: {}\r\n",
+                    body.len(),
+                    body.len()
+                ),
+            },
+        ];
+
+        for c in &cases {
+            let mut statuses = Vec::new();
+            for path in ["/upload", "/upload-audio"] {
+                let req = format!("POST {path} HTTP/1.1\r\n{}\r\n", c.headers);
+                let mut s = connect(port);
+                assert!(send_all(&mut s, req.as_bytes()), "{}:{path} head", c.label);
+                let _ = send_all(&mut s, body);
+                let (head, _) = read_until_eof(s);
+                let st = status_line(&head).to_string();
+                assert!(
+                    st.starts_with(c.want_status),
+                    "{}:{path}: expected {}, got {st:?}",
+                    c.label,
+                    c.want_status
+                );
+                assert!(!Path::new(&audio_part_path()).exists(), "{}:{path}: audio part leaked", c.label);
+                assert!(!Path::new(&part_path()).exists(), "{}:{path}: pdf part leaked", c.label);
+                statuses.push(st);
+            }
+            assert_eq!(statuses[0], statuses[1], "{}: /upload and /upload-audio status mismatch", c.label);
+        }
+
+        // PDF body sent to /upload-audio must be refused with 415 and leave no audio part.
+        let s = post_audio_request(port, &tok, "paper.pdf", 1_766_671_440_000, 1_766_671_380_000, body);
+        let (head, _) = read_until_eof(s);
+        assert!(
+            status_line(&head).starts_with("HTTP/1.0 415"),
+            "pdf sent to /upload-audio: expected 415, got {:?}",
+            status_line(&head)
+        );
+        assert!(!Path::new(&audio_part_path()).exists(), "pdf to audio route left part file");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+
+        // Share closed (HTTPD_LIVE keeps server listening, HTTPD_SHARE released): both routes return 403.
+        httpd_release(HTTPD_SHARE);
+        let mut closed_statuses = Vec::new();
+        for path in ["/upload", "/upload-audio"] {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Sec-Fetch-Site: same-origin\r\n\
+                 X-Grimoire-Token: {tok}\r\n\
+                 X-Grimoire-Name: clip.m4a\r\n\
+                 X-Grimoire-Phone-Now: 1766671440000\r\n\
+                 X-Grimoire-Last-Modified: 1766671380000\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut s = connect(port);
+            assert!(send_all(&mut s, req.as_bytes()));
+            let _ = send_all(&mut s, body);
+            let (head, _) = read_until_eof(s);
+            let st = status_line(&head).to_string();
+            assert!(st.starts_with("HTTP/1.0 403"), "share_closed:{path}: expected 403, got {st:?}");
+            assert!(!Path::new(&audio_part_path()).exists());
+            closed_statuses.push(st);
+        }
+        assert_eq!(closed_statuses[0], closed_statuses[1], "share_closed status mismatch");
+
+        httpd_stop();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn audio_part_removed_on_every_exit() {
+    let base_real: i64 = 1_766_671_320_000;
+
+    // 1. Magic-byte 415 (body >= 12 bytes, neither m4a nor mp3)
+    std::thread::spawn(move || {
+        let root = temp_root("exit_magic415");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let garbage = b"NOT_AN_AUDIO_FILE_AT_ALL_0123456";
+        let s = post_audio_request(port, &tok, "bad.bin", base_real + 120_000, base_real + 61_000, garbage);
+        let (head, _) = read_until_eof(s);
+        assert!(status_line(&head).starts_with("HTTP/1.0 415"), "expected 415, got {head}");
+        assert!(!Path::new(&audio_part_path()).exists(), "magic-byte 415 left share-audio.part");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+        httpd_stop();
+    })
+    .join()
+    .unwrap();
+
+    // 2. 409 no session
+    std::thread::spawn(move || {
+        let root = temp_root("exit_nosess409");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        test_clock_set(130_000, base_real + 120_000, "b-none");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        let (head, _) = read_until_eof(s);
+        assert!(status_line(&head).starts_with("HTTP/1.0 409"), "expected 409, got {head}");
+        assert!(!Path::new(&audio_part_path()).exists(), "409 no session left share-audio.part");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+
+    // 3. No answer on the Kindle (question timeout)
+    std::thread::spawn(move || {
+        let root = temp_root("exit_timeout");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let (_nb, _ini) = make_session("TimeoutNB", "s-to", 10_000, base_real, 60_000, "b-to", None);
+        test_clock_set(130_000, base_real + 120_000, "b-to");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        #[cfg(feature = "sim")]
+        std::env::set_var("GRIMOIRE_UPLOAD_ASK_MS", "100");
+
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        assert!(poll_until(|| httpd_upload_question().is_some()));
+        assert!(Path::new(&audio_part_path()).exists(), "part should exist while asking");
+
+        #[cfg(feature = "sim")]
+        {
+            assert!(poll_until(|| httpd_upload_question().is_none()), "question should time out");
+            std::env::remove_var("GRIMOIRE_UPLOAD_ASK_MS");
+        }
+        #[cfg(not(feature = "sim"))]
+        httpd_upload_discard(UploadEnd::NoAnswer);
+
+        let (_head, reply_body) = read_until_eof(s);
+        assert_eq!(
+            reply_body.trim_end().rsplit('\n').next(),
+            Some("no answer on the Kindle"),
+            "unexpected timeout reply: {reply_body:?}"
+        );
+        assert!(!Path::new(&audio_part_path()).exists(), "question timeout left share-audio.part");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+
+    // 4. Kindle asleep
+    std::thread::spawn(move || {
+        let root = temp_root("exit_asleep");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let (_nb, _ini) = make_session("SleepNB", "s-slp", 10_000, base_real, 60_000, "b-slp", None);
+        test_clock_set(130_000, base_real + 120_000, "b-slp");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        assert!(poll_until(|| httpd_upload_question().is_some()));
+        assert!(Path::new(&audio_part_path()).exists(), "part should exist while asking");
+
+        httpd_upload_discard(UploadEnd::Asleep);
+        let (_head, reply_body) = read_until_eof(s);
+        assert_eq!(
+            reply_body.trim_end().rsplit('\n').next(),
+            Some("the Kindle is asleep"),
+            "unexpected asleep reply: {reply_body:?}"
+        );
+        assert!(!Path::new(&audio_part_path()).exists(), "Kindle asleep left share-audio.part");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+
+    // 5. Commit failure (session ini removed before Attach)
+    std::thread::spawn(move || {
+        let root = temp_root("exit_commit_fail");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        let (_nb, ini_path) = make_session("FailNB", "s-cf", 10_000, base_real, 60_000, "b-cf", None);
+        test_clock_set(130_000, base_real + 120_000, "b-cf");
+        let port = free_port();
+        assert_eq!(httpd_acquire(HTTPD_SHARE, port, 300.0, true), 0);
+        let (tok, _) = fetch_token(port);
+
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        assert!(poll_until(|| httpd_upload_question().is_some()));
+        assert!(Path::new(&audio_part_path()).exists(), "part should exist while asking");
+        let (serial, _, _, _) = httpd_upload_question().unwrap();
+
+        fs::remove_file(&ini_path).unwrap();
+        let ans = httpd_upload_answer(serial, true);
+        assert!(matches!(ans, Some(Err(_))), "expected commit failure, got {ans:?}");
+
+        let (_head, reply_body) = read_until_eof(s);
+        assert_eq!(
+            reply_body.trim_end().rsplit('\n').next(),
+            Some("could not keep it"),
+            "unexpected commit failure reply: {reply_body:?}"
+        );
+        assert!(!Path::new(&audio_part_path()).exists(), "commit failure left share-audio.part");
+        assert_eq!(httpd_upload_state(), UploadState::None);
+        httpd_stop();
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn audio_question_timeout_and_tap_race_toast_not_attached() {
+    let base_real: i64 = 1_766_671_320_000;
+
+    // Case A: audio question ends externally (timeout / drop) -> share_tick toasts "Not attached."
+    std::thread::spawn(move || {
+        let root = temp_root("toast_timeout");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (_nb, _ini) = make_session("ToastNB1", "s-t1", 10_000, base_real, 60_000, "b-t1", None);
+        test_clock_set(130_000, base_real + 120_000, "b-t1");
+
+        let port = free_port();
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        a.settings.http_port = port;
+        share_init(&mut a);
+        a.scr = ScreenId::Share;
+        share_enter(&mut a);
+
+        let (tok, _) = fetch_token(port);
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        assert!(poll_until(|| {
+            share_tick(&mut a, now_ms());
+            share_control_point(&a, "ask.attach").is_some()
+        }));
+
+        httpd_upload_discard(UploadEnd::NoAnswer);
+        share_tick(&mut a, now_ms());
+
+        assert!(share_control_point(&a, "ask.attach").is_none(), "sheet should be dismissed");
+        assert_eq!(a.toast.as_str(), "Not attached.");
+
+        let _ = read_until_eof(s);
+        share_leave(&mut a);
+        share_free(&mut a);
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
+
+    // Case B: audio question ends right before user taps Attach -> ask_answer toasts "Not attached."
+    std::thread::spawn(move || {
+        let root = temp_root("toast_race");
+        assert_eq!(store_init(root.to_str().unwrap()), 0);
+        ui_init(300.0);
+        assert_eq!(font_init(), 0);
+        let (_nb, _ini) = make_session("ToastNB2", "s-t2", 10_000, base_real, 60_000, "b-t2", None);
+        test_clock_set(130_000, base_real + 120_000, "b-t2");
+
+        let port = free_port();
+        let mut a = App { w: 1860, h: 2480, dpi: 300.0, ..Default::default() };
+        assert_eq!(canvas_init(&mut a.screen, a.w, a.h), 0);
+        a.settings.http_port = port;
+        share_init(&mut a);
+        a.scr = ScreenId::Share;
+        share_enter(&mut a);
+
+        let (tok, _) = fetch_token(port);
+        let body = fs::read(fixture("speech60.mp3")).unwrap();
+        let s = post_audio_request(port, &tok, "clip.mp3", base_real + 120_000, base_real + 61_000, &body);
+        assert!(poll_until(|| {
+            share_tick(&mut a, now_ms());
+            share_control_point(&a, "ask.attach").is_some()
+        }));
+        let (ax, ay) = share_control_point(&a, "ask.attach").unwrap();
+        let t = now_ms();
+        a.asked = Asked::Shown(t.wrapping_sub(PEN_REOPEN_MS + 10));
+
+        // Upload ends before the tap arrives and before share_tick runs.
+        httpd_upload_discard(UploadEnd::NoAnswer);
+        share_event(&mut a, &InEvent { type_: InType::TouchDown, x: ax, y: ay, t_ms: t, ..Default::default() });
+        share_event(&mut a, &InEvent { type_: InType::TouchUp, x: ax, y: ay, t_ms: t + 50, ..Default::default() });
+
+        assert!(share_control_point(&a, "ask.attach").is_none(), "sheet should be dismissed");
+        assert_eq!(a.toast.as_str(), "Not attached.");
+
+        let _ = read_until_eof(s);
+        share_leave(&mut a);
+        share_free(&mut a);
+        test_clock_clear();
+    })
+    .join()
+    .unwrap();
 }
