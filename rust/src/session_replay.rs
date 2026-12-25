@@ -144,6 +144,25 @@ pub fn view_at(r: &Replay, t: u32) -> Option<u32> {
     }
 }
 
+/// Returns a borrowed reference to the `index`-th stroke present on `page` at log time `t`
+/// (same indexing as `page_at(r, page, t, ..).strokes` and `Step.added`).
+pub fn stroke_at(r: &Replay, page: u32, t: u32, index: usize) -> Option<&Stroke> {
+    let tl = r.pages.get(&page)?;
+    let mut live_idx = 0usize;
+    for entry in &tl.strokes {
+        if entry.add_t > t {
+            break;
+        }
+        if entry.remove_t.is_none_or(|rt| rt > t) {
+            if live_idx == index {
+                return Some(&entry.stroke);
+            }
+            live_idx += 1;
+        }
+    }
+    None
+}
+
 /// Reports what changed on `page` in `(from_t, to_t]`: indices into `page_at(r, page, to_t, ..)`
 /// of newly added strokes still present at `to_t`, and whether any stroke was removed in that window.
 pub fn steps_between(r: &Replay, page: u32, from_t: u32, to_t: u32) -> Step {

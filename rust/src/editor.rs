@@ -904,6 +904,7 @@ pub(crate) fn session_screen_to_page(a: &App, sx: f32, sy: f32) -> (f32, f32) { 
 pub(crate) fn session_redraw(a: &mut App, r: Rect, m: RefreshMode) { if !rect_is_empty(r) { compose(a, r); app_invalidate(a, r, m); } } // fork: Sessions
 pub(crate) fn session_bar_blocked(a: &App, x: i32, y: i32) -> bool { let s = ed_ref(a); !s.open || rect_contains(s.panel, x, y) || s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open || s.lt.open || s.card.open || s.qs.open || s.lb.open || s.lm.state != LmState::Off } // fork: Sessions
 pub(crate) fn session_coach_top_right(a: &App, pid: u32, band_bottom: i32) -> i32 { feedback::feedback_top_right(a, pid, band_bottom) } // fork: Sessions
+pub(crate) fn session_blit_canvas(a: &mut App, pc: &Canvas, r: Rect) { let top = status_reserved(a); let r = rect_intersect(r, Rect { x: 0, y: top, w: a.w, h: a.h - top }); let (z, ox, oy) = { let s = ed_ref(a); (s.zoom, s.ox, s.oy) }; blit_canvas(&mut a.screen, pc, z, ox, oy, r); } // fork: Sessions
 
 /// A page's identity while it is boxed in the session cache: its address, as the C compares Page
 /// pointers (canvas_page). Compared, never dereferenced.
@@ -3515,6 +3516,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     }
     // The picture pick over the page (#146): files.* as the Library's; the sheet's From a file... tile and Back
     if let Some(n) = name.strip_prefix("anki.") { return anki::anki_point(&*a, n); } // fork: Anki
+    if let Some(n) = name.strip_prefix("session.") { return crate::session_ui::control_point(a, n); } // fork: Sessions
     if let Some(n)=name.strip_prefix("files.") {return s.files.open.then(||s.files.point(n)).flatten();}
     if let Some(n)=name.strip_prefix("templates.") {return (s.ts.open && !s.files.open).then(||tplsheet_point(&s.ts,n)).flatten();}
     // The Stickers sheet (issue #403): stickers.tile.N, stickers.prev, stickers.next, stickers.cancel, stickers.edit,
@@ -18339,6 +18341,7 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if let Some(v) = anki::anki_probe(a, key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Anki
+    if let Some(v) = crate::session_ui::probe(a, key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Sessions
     if let Some(k) = key.strip_prefix("ask.") { // fork: Ask
         return ask::ask_probe(a, k, out, cap); // fork: Ask
     }

@@ -36,6 +36,7 @@ pub struct SessionBar {
     pub pos_ms: u64,
     pub dur_ms: u64,
     pub playing: bool,
+    pub replaying: bool,
     pub approx: bool,
     pub nudge_ms: i64,
     pub rect: Rect,
@@ -255,7 +256,7 @@ pub fn bar_draw_into(bar: &mut SessionBar, a: &mut App, r: Rect) {
             continue;
         }
         let is_pressed = bar.has_pressed && bar.pressed.id == h.id;
-        let base_style = if h.id == SB_TOGGLE { ButtonStyle::Primary } else { ButtonStyle::Plain };
+        let base_style = if h.id == SB_TOGGLE { ButtonStyle::Primary } else if h.id == SB_REPLAY && bar.replaying { ButtonStyle::Selected } else { ButtonStyle::Plain };
         let style = if is_pressed { ButtonStyle::Selected } else { base_style };
         match h.id {
             SB_BACK10 => ui_button(&mut a.screen, h.r, IconKind::Prev, "10", style),

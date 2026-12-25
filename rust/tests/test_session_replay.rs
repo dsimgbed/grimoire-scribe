@@ -5,7 +5,7 @@
 use grimoire::prelude::*;
 use grimoire::session_log::{stroke_key, Rec};
 use grimoire::session_replay::{
-    ink_time_at, page_at, replay_end_t, replay_load, replay_pages, steps_between, view_at, Step,
+    ink_time_at, page_at, replay_end_t, replay_load, replay_pages, steps_between, stroke_at, view_at, Step,
 };
 
 fn make_stroke(tool: ToolKind, seed: u32, pts: &[(f32, f32)]) -> Box<Stroke> {
@@ -312,4 +312,49 @@ fn ink_time_at_none_when_far() {
     // Empty replay.
     let empty = replay_load(Vec::new());
     assert_eq!(ink_time_at(&empty, 1, 100.0, 100.0, 50.0), None);
+}
+
+#[test]
+fn stroke_at_borrows_live_stroke_by_index() {
+    let s0 = make_stroke(TOOL_INK_PEN, 11, &[(10.0, 10.0), (20.0, 10.0)]);
+    let s1 = make_stroke(TOOL_INK_PEN, 22, &[(30.0, 30.0), (40.0, 30.0)]);
+    let s2 = make_stroke(TOOL_INK_PEN, 33, &[(50.0, 50.0), (60.0, 50.0)]);
+    let s3 = make_stroke(TOOL_INK_PEN, 44, &[(70.0, 70.0), (80.0, 70.0)]);
+    let k1 = stroke_key(&s1);
+
+    let r = replay_load(vec![
+        Rec::View { t: 0, page: 1 },
+        Rec::Add { t: 100, page: 1, key: stroke_key(&s0), stroke: s0 },
+        Rec::Add { t: 200, page: 1, key: k1, stroke: s1 },
+        Rec::Add { t: 300, page: 1, key: stroke_key(&s2), stroke: s2 },
+        Rec::Remove { t: 400, page: 1, key: k1 },
+        Rec::Add { t: 500, page: 1, key: stroke_key(&s3), stroke: s3 },
+    ]);
+
+    // Before first stroke.
+    assert!(stroke_at(&r, 1, 50, 0).is_none());
+    // Unknown page.
+    assert!(stroke_at(&r, 99, 500, 0).is_none());
+
+    // At t = 300, live strokes are [s0, s1, s2].
+    let p300 = page_at(&r, 1, 300, 1000, 1400, PAPER_BLANK);
+    for (idx, expected) in p300.strokes.iter().enumerate() {
+        let got = stroke_at(&r, 1, 300, idx).expect("expected live stroke");
+        assert_eq!(got.seed, expected.seed);
+        assert_eq!(got.pts.len(), expected.pts.len());
+    }
+    assert!(stroke_at(&r, 1, 300, 3).is_none());
+
+    // After s1 removed at t = 400 and s3 added at t = 500, live strokes are [s0, s2, s3].
+    let step = steps_between(&r, 1, 300, 500);
+    assert!(step.removed);
+    assert_eq!(step.added, vec![2]);
+    let p500 = page_at(&r, 1, 500, 1000, 1400, PAPER_BLANK);
+    assert_eq!(p500.strokes.len(), 3);
+    for (idx, expected) in p500.strokes.iter().enumerate() {
+        let got = stroke_at(&r, 1, 500, idx).expect("expected live stroke at 500");
+        assert_eq!(got.seed, expected.seed);
+    }
+    assert_eq!(stroke_at(&r, 1, 500, step.added[0]).unwrap().seed, 44);
+    assert!(stroke_at(&r, 1, 500, 3).is_none());
 }

@@ -895,10 +895,10 @@ fn draw_ask_audio(a: &mut App, name: &str, code_raw: &str, offer: &crate::sessio
     let (aw, ah, twelve) = (a.w, a.h, a.settings.clock_12h); // fork: Sessions
     let Some(was) = s(a).ask.as_ref().map(|k| k.rect) else { return }; // fork: Sessions
     let (rh, gap, ch) = (ui_px(140.0), ui_px(20.0), ui_px(150.0)); // fork: Sessions
-    // TRANSLATORS: primary button on the Share screen confirmation to attach an uploaded recording to the shown session. // fork: Sessions
+    // TRANSLATORS: primary button on the Share screen confirmation to attach an uploaded recording to the shown session.
     let mut rows: Vec<(i32, IconKind, &str)> = vec![(H_ASK_IMPORT, IconKind::Music, tr("Attach"))]; // fork: Sessions
     if total >= 2 { // fork: Sessions
-        // TRANSLATORS: button on the Share screen confirmation to cycle to another candidate ink session. // fork: Sessions
+        // TRANSLATORS: button on the Share screen confirmation to cycle to another candidate ink session.
         rows.push((H_ASK_OTHER, IconKind::Next, tr("Other session"))); // fork: Sessions
     } // fork: Sessions
     rows.push((H_ASK_CANCEL, IconKind::Close, tr("Cancel"))); // fork: Sessions
@@ -960,13 +960,13 @@ fn ask_other(a: &mut App) { // fork: Sessions
 
 fn ask_audio_toast(a: &mut App, attach: bool, r: Option<Result<String, i32>>) { // fork: Sessions
     match r { // fork: Sessions
-        // TRANSLATORS: toast on the Kindle after attaching a recording to a session. // fork: Sessions
+        // TRANSLATORS: toast on the Kindle after attaching a recording to a session.
         Some(Ok(_)) => app_toast(a, tr("Attached to the session."), 3000), // fork: Sessions
-        // TRANSLATORS: toast on the Kindle when storage is full while attaching a recording. // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when storage is full while attaching a recording.
         Some(Err(libc::ENOSPC)) => app_toast(a, tr("Couldn't attach recording. Is the storage full?"), 4000), // fork: Sessions
-        // TRANSLATORS: toast on the Kindle when attaching a recording failed for another reason (%s: grimoire.log). // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when attaching a recording failed for another reason (%s: grimoire.log).
         Some(Err(_)) => app_toast(a, &cformat!(tr("Couldn't attach recording (see %s)."), "grimoire.log"), 4000), // fork: Sessions
-        // TRANSLATORS: toast on the Kindle when a recording was not attached (timed out or ended before Attach). Room: one toast line. // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when a recording was not attached (timed out or ended before Attach). Room: one toast line.
         None if attach => app_toast(a, tr("Not attached."), 3000), // fork: Sessions
         None => {} // fork: Sessions
     } // fork: Sessions
@@ -978,7 +978,7 @@ fn ask_audio_sync(a: &mut App) -> bool { // fork: Sessions
     s(a).ask = None; // fork: Sessions
     draw(a); // fork: Sessions
     app_invalidate(a, old, RefreshMode::Ui); // fork: Sessions
-    // TRANSLATORS: toast on the Kindle when a recording confirmation timed out or ended without attaching. Room: one toast line. // fork: Sessions
+    // TRANSLATORS: toast on the Kindle when a recording confirmation timed out or ended without attaching. Room: one toast line.
     app_toast(a, tr("Not attached."), 3000); // fork: Sessions
     true // fork: Sessions
 } // fork: Sessions

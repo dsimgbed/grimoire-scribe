@@ -1,10 +1,8 @@
 //! In-app UI for ink + audio sessions (fork: Sessions).
 //!
 //! State, editor hooks, top-left status pill, cached page speaker badge, audio playback polling,
-//! nudge persistence to `<sid>.ini`, and tap-on-ink seek with 3 s lead. Pure bar layout/draw/pointer
-//! live in `crate::session_bar`.
-//!
-//! Part B will wire `SbResult::Replay` to the non-destructive replay overlay.
+//! nudge persistence to `<sid>.ini`, tap-on-ink seek with 3 s lead, and the non-destructive
+//! "Replay ink" overlay canvas. Pure bar layout/draw/pointer live in `crate::session_bar`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,8 +17,9 @@ use crate::audio::{
     audio_play_stream, audio_stop, AudioEvent, AudioFail,
 };
 use crate::editor::{
-    ed, session_bar_blocked, session_coach_top_right, session_open_ctx, session_page_to_screen,
-    session_redraw, session_screen_to_page, session_with_open_page, Owner,
+    compose_all, ed, session_bar_blocked, session_blit_canvas, session_coach_top_right,
+    session_open_ctx, session_page_to_screen, session_redraw, session_screen_to_page,
+    session_with_open_page, Owner,
 };
 use crate::prelude::*;
 use crate::session::{
@@ -32,8 +31,17 @@ pub use crate::session_bar::{
     bar_draw_into, bar_layout, bar_pointer, bar_progress_rect, track_ms_at_x, SbResult, SessionBar,
     JUMP_STEP_MS, NUDGE_STEP_MS,
 };
+use crate::session_bar::{
+    SB_BACK10, SB_CLOSE, SB_FWD10, SB_NUDGE_MINUS, SB_NUDGE_PLUS, SB_REPLAY, SB_TOGGLE, SB_TRACK,
+};
 use crate::session_log::log_decode;
-use crate::session_replay::{ink_time_at, replay_load, Replay};
+use crate::session_replay::{
+    ink_time_at, page_at, replay_load, replay_pages, steps_between, stroke_at, view_at, Replay,
+};
+
+/// Minimum audio-time advance between incremental replay steps (ms, <= 300 ms limit; matches
+/// `audio::POSITION_STEP_MS` so steady playback advances every 250 ms while bursts batch).
+const REPLAY_BATCH_MS: u64 = 250;
 
 /// Lead subtracted when tapping ink to jump audio (ms).
 pub const SEEK_LEAD_MS: u64 = 3_000;
@@ -56,7 +64,16 @@ fn next_audio_tag() -> u64 {
     AUDIO_TAG.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug)]
+struct ReplayOverlay {
+    canvas: Canvas,
+    page_id: u32,
+    log_t: u32,
+    last_audio_ms: u64,
+    pgw: i32,
+    pgh: i32,
+    paper: PaperKind,
+}
+
 struct ActivePlayback {
     sid: String,
     nb_id: String,
@@ -64,6 +81,7 @@ struct ActivePlayback {
     ini: SessionIni,
     audio_path: PathBuf,
     replay: Replay,
+    replay_ov: Option<ReplayOverlay>,
     avail: bool,
     hp: Option<bool>,
     asking: bool,
@@ -114,6 +132,8 @@ pub fn session_action(a: &mut App) {
         if let Some(pr) = old_rect {
             session_redraw(a, pr, RefreshMode::Ui);
         }
+        #[cfg(feature = "sim")]
+        maybe_attach_test_audio(a, &info.nb_id, &info.sid);
         // TRANSLATORS: a toast (about 1700 px at 44 px in bold): an ink session just stopped; %d is its length in whole minutes.
         let msg = cformat!(tr("Session stopped (%d min)."), mins);
         app_toast(a, &msg, 4000);
@@ -356,12 +376,124 @@ pub fn badges_paint(a: &mut App, r: Rect) {
     a.screen.clip = clip;
 }
 
-/// Draws the bottom session player bar when open.
+/// Draws the non-destructive replay overlay (when active) and the bottom session player bar.
 pub fn bar_draw(a: &mut App, r: Rect) {
     UI.with(|c| {
         let mut st = c.borrow_mut();
+        if let Some(ov) = st.active.as_ref().and_then(|act| act.replay_ov.as_ref()) {
+            session_blit_canvas(a, &ov.canvas, r);
+        }
         bar_draw_into(&mut st.bar, a, r);
     });
+}
+
+// ---- replay overlay rendering & stepping ----
+
+/// Inverse of `audio_pos_ms`: maps an audio position back to session log time `t`
+/// (`pos_ms - offset_ms - nudge_ms`, clamped to `[0, u32::MAX]`).
+fn log_time_at_audio(pos_ms: u64, offset_ms: i64, nudge_ms: i64) -> u32 {
+    let raw = i128::from(pos_ms) - i128::from(offset_ms) - i128::from(nudge_ms);
+    if raw <= 0 {
+        0
+    } else {
+        raw.min(i128::from(u32::MAX)) as u32
+    }
+}
+
+fn replay_render_full(
+    ov: &mut ReplayOverlay,
+    replay: &Replay,
+    page_id: u32,
+    log_t: u32,
+    audio_ms: u64,
+    dpi: f32,
+) {
+    let page = page_at(replay, page_id, log_t, ov.pgw, ov.pgh, ov.paper);
+    let full = Rect { x: 0, y: 0, w: ov.pgw, h: ov.pgh };
+    page_render(&mut ov.canvas, &page, full, dpi);
+    ov.page_id = page_id;
+    ov.log_t = log_t;
+    ov.last_audio_ms = audio_ms;
+}
+
+/// Draws a single non-erase stroke directly onto the off-screen replay canvas and returns its
+/// page-space dirty bounding box.
+fn replay_draw_stroke(c: &mut Canvas, s: &Stroke, dpi: f32) -> Rect {
+    if (s.tool.0 as u32) >= TOOL_COUNT as u32 {
+        return RECT_EMPTY;
+    }
+    let full = Rect { x: 0, y: 0, w: c.w, h: c.h };
+    let clip = c.clip;
+    canvas_set_clip(c, full);
+    let mut b = BrushState::default();
+    stroke_brush_begin(&mut b, s, dpi, None, 0, 0, 0);
+    let mut dirty = s.bbox;
+    for pt in &s.pts {
+        dirty = rect_union(dirty, brush_add(&mut b, c, pt));
+    }
+    c.clip = clip;
+    rect_intersect(dirty, full)
+}
+
+/// Advances the replay overlay to `audio_ms`.
+///
+/// Ordinary forward ticks on the same page without removals use `steps_between` + `stroke_at` and
+/// paint ONLY the newly added strokes (`RefreshMode::Fast` on their combined bbox). Page turns,
+/// removals, backward jumps, and erase strokes re-render with `page_at` (`RefreshMode::Ui`).
+fn replay_advance(
+    ov: &mut ReplayOverlay,
+    replay: &Replay,
+    offset_ms: i64,
+    nudge_ms: i64,
+    audio_ms: u64,
+    dpi: f32,
+    force: bool,
+) -> (Rect, RefreshMode) {
+    if !force && audio_ms >= ov.last_audio_ms && audio_ms - ov.last_audio_ms < REPLAY_BATCH_MS {
+        return (RECT_EMPTY, RefreshMode::Fast);
+    }
+    let new_t = log_time_at_audio(audio_ms, offset_ms, nudge_ms);
+    let target_pid = view_at(replay, new_t).unwrap_or(ov.page_id);
+    let full = Rect { x: 0, y: 0, w: ov.pgw, h: ov.pgh };
+
+    if target_pid != ov.page_id || new_t < ov.log_t {
+        replay_render_full(ov, replay, target_pid, new_t, audio_ms, dpi);
+        return (full, RefreshMode::Ui);
+    }
+    if new_t == ov.log_t {
+        ov.last_audio_ms = audio_ms;
+        return (RECT_EMPTY, RefreshMode::Fast);
+    }
+
+    let step = steps_between(replay, ov.page_id, ov.log_t, new_t);
+    if step.removed {
+        replay_render_full(ov, replay, ov.page_id, new_t, audio_ms, dpi);
+        return (full, RefreshMode::Ui);
+    }
+    if step.added.is_empty() {
+        ov.log_t = new_t;
+        ov.last_audio_ms = audio_ms;
+        return (RECT_EMPTY, RefreshMode::Fast);
+    }
+
+    let mut strokes: Vec<&Stroke> = Vec::with_capacity(step.added.len());
+    for idx in step.added {
+        if let Some(s) = stroke_at(replay, ov.page_id, new_t, idx) {
+            if stroke_is_erase(s) {
+                replay_render_full(ov, replay, ov.page_id, new_t, audio_ms, dpi);
+                return (full, RefreshMode::Ui);
+            }
+            strokes.push(s);
+        }
+    }
+
+    let mut dirty = RECT_EMPTY;
+    for s in strokes {
+        dirty = rect_union(dirty, replay_draw_stroke(&mut ov.canvas, s, dpi));
+    }
+    ov.log_t = new_t;
+    ov.last_audio_ms = audio_ms;
+    (dirty, RefreshMode::Fast)
 }
 
 // ---- playback & audio helpers ----
@@ -435,12 +567,13 @@ impl ActivePlayback {
         self.asking = false;
     }
 
-    fn poll_events(&mut self, bar: &mut SessionBar, events: Vec<AudioEvent>) -> (Rect, Option<AudioToast>) {
+    fn poll_events(&mut self, bar: &mut SessionBar, events: Vec<AudioEvent>) -> (Rect, Option<AudioToast>, bool) {
         if !self.avail {
-            return (RECT_EMPTY, None);
+            return (RECT_EMPTY, None, false);
         }
         let mut dirty = RECT_EMPTY;
         let mut toast: Option<AudioToast> = None;
+        let mut finished = false;
 
         for ev in events {
             match ev {
@@ -458,6 +591,7 @@ impl ActivePlayback {
                     self.playing_tag = None;
                     bar.playing = false;
                     bar.pos_ms = 0;
+                    finished = true;
                     dirty = rect_union(dirty, bar.rect);
                 }
                 AudioEvent::Failed(_, AudioFail::Output) => {
@@ -515,7 +649,7 @@ impl ActivePlayback {
             }
         }
 
-        (dirty, toast)
+        (dirty, toast, finished)
     }
 }
 
@@ -559,6 +693,7 @@ fn open_bar(a: &mut App, nb_id: String, sid: String, ini_path: PathBuf, ini: Ses
             ini,
             audio_path,
             replay,
+            replay_ov: None,
             avail,
             hp: None,
             asking: false,
@@ -575,21 +710,93 @@ fn open_bar(a: &mut App, nb_id: String, sid: String, ini_path: PathBuf, ini: Ses
 }
 
 fn close_bar(a: &mut App) {
-    let old_rect = UI.with(|c| {
+    let (old_rect, was_replaying) = UI.with(|c| {
         let mut st = c.borrow_mut();
         let rect = if st.bar.open { st.bar.rect } else { RECT_EMPTY };
+        let rep = st.active.as_ref().is_some_and(|act| act.replay_ov.is_some());
         if let Some(mut act) = st.active.take() {
             act.shutdown(&mut st.bar);
         }
         st.bar = SessionBar::default();
-        rect
+        (rect, rep)
     });
-    if !rect_is_empty(old_rect) {
+    if was_replaying {
+        compose_all(a, RefreshMode::Ui);
+    } else if !rect_is_empty(old_rect) {
         session_redraw(a, old_rect, RefreshMode::Ui);
     }
 }
 
+fn enter_or_toggle_replay(a: &mut App) {
+    let already = UI.with(|c| {
+        let mut st = c.borrow_mut();
+        let Some(act) = st.active.as_mut() else { return false };
+        if act.replay_ov.take().is_some() {
+            st.bar.replaying = false;
+            true
+        } else {
+            false
+        }
+    });
+    if already {
+        compose_all(a, RefreshMode::Ui);
+        return;
+    }
+
+    let Some((open_pid, pw, ph, paper)) = session_with_open_page(a, |_, pid, page| (pid, page.w, page.h, page.paper))
+        .or_else(|| session_open_ctx(a).map(|(_, pid, pw, ph, _, _)| (pid, pw, ph, PAPER_BLANK)))
+    else {
+        return;
+    };
+    let (pw, ph) = if pw > 0 && ph > 0 {
+        (pw, ph)
+    } else if let Some((_, _, cw, ch, _, _)) = session_open_ctx(a) {
+        (cw, ch)
+    } else {
+        (a.w, a.h)
+    };
+    let mut canvas = Canvas::default();
+    if canvas_init(&mut canvas, pw, ph) != 0 {
+        qlog!("session_ui: could not allocate replay canvas (%dx%d)", pw, ph);
+        return;
+    }
+
+    let dpi = a.dpi;
+    let entered = UI.with(|c| {
+        let mut st = c.borrow_mut();
+        let UiState { bar, active, .. } = &mut *st;
+        let Some(act) = active.as_mut() else { return false };
+        if bar.dur_ms > 0 && bar.pos_ms >= bar.dur_ms {
+            bar.pos_ms = 0;
+        }
+        let log_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
+        let page_id = view_at(&act.replay, log_t)
+            .or_else(|| replay_pages(&act.replay).into_iter().next())
+            .unwrap_or(open_pid);
+        let mut ov = ReplayOverlay {
+            canvas,
+            page_id,
+            log_t,
+            last_audio_ms: bar.pos_ms,
+            pgw: pw,
+            pgh: ph,
+            paper,
+        };
+        replay_render_full(&mut ov, &act.replay, page_id, log_t, bar.pos_ms, dpi);
+        act.replay_ov = Some(ov);
+        bar.replaying = true;
+        if !bar.playing && act.pending_from_ms.is_none() {
+            act.start_play(bar.pos_ms, bar);
+        }
+        true
+    });
+    if entered {
+        compose_all(a, RefreshMode::Ui);
+    }
+}
+
 fn apply_bar_result(a: &mut App, res: SbResult, dirty: Rect) {
+    let dpi = a.dpi;
     match res {
         SbResult::None => {
             if !rect_is_empty(dirty) {
@@ -600,67 +807,104 @@ fn apply_bar_result(a: &mut App, res: SbResult, dirty: Rect) {
             close_bar(a);
         }
         SbResult::Toggle => {
-            let rect = UI.with(|c| {
+            let (rect, full_redraw) = UI.with(|c| {
                 let mut st = c.borrow_mut();
                 let UiState { bar, active, .. } = &mut *st;
+                let mut full = false;
                 if let Some(act) = active.as_mut() {
                     if bar.playing || act.pending_from_ms.is_some() {
                         act.pause(bar);
                     } else {
-                        let from_ms = if bar.dur_ms > 0 && bar.pos_ms >= bar.dur_ms { 0 } else { bar.pos_ms };
+                        let restarted = bar.dur_ms > 0 && bar.pos_ms >= bar.dur_ms;
+                        let from_ms = if restarted { 0 } else { bar.pos_ms };
                         act.start_play(from_ms, bar);
+                        if let Some(ov) = act.replay_ov.as_mut() {
+                            let new_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
+                            if restarted || new_t != ov.log_t {
+                                let pid = view_at(&act.replay, new_t).unwrap_or(ov.page_id);
+                                replay_render_full(ov, &act.replay, pid, new_t, bar.pos_ms, dpi);
+                                full = true;
+                            }
+                        }
                     }
                 }
-                bar.rect
+                (bar.rect, full)
             });
-            session_redraw(a, rect, RefreshMode::Ui);
+            if full_redraw {
+                compose_all(a, RefreshMode::Ui);
+            } else {
+                session_redraw(a, rect, RefreshMode::Ui);
+            }
         }
         SbResult::Seek(target_ms) => {
-            let rect = UI.with(|c| {
+            let (rect, full_redraw) = UI.with(|c| {
                 let mut st = c.borrow_mut();
                 let UiState { bar, active, .. } = &mut *st;
                 let clamped = if bar.dur_ms > 0 { target_ms.min(bar.dur_ms) } else { target_ms };
                 bar.pos_ms = clamped;
+                let mut full = false;
                 if let Some(act) = active.as_mut() {
                     if bar.playing || act.pending_from_ms.is_some() {
                         act.start_play(clamped, bar);
                     }
+                    if let Some(ov) = act.replay_ov.as_mut() {
+                        let new_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
+                        let pid = view_at(&act.replay, new_t).unwrap_or(ov.page_id);
+                        replay_render_full(ov, &act.replay, pid, new_t, bar.pos_ms, dpi);
+                        full = true;
+                    }
                 }
-                bar.rect
+                (bar.rect, full)
             });
-            session_redraw(a, rect, RefreshMode::Ui);
+            if full_redraw {
+                compose_all(a, RefreshMode::Ui);
+            } else {
+                session_redraw(a, rect, RefreshMode::Ui);
+            }
         }
         SbResult::Nudge(delta_ms) => {
-            let rect = UI.with(|c| {
+            let (rect, full_redraw) = UI.with(|c| {
                 let mut st = c.borrow_mut();
                 let UiState { bar, active, .. } = &mut *st;
+                let mut full = false;
                 if let Some(act) = active.as_mut() {
                     act.ini.nudge_ms = act.ini.nudge_ms.saturating_add(delta_ms);
                     bar.nudge_ms = act.ini.nudge_ms;
                     if session_ini_write(&act.ini_path, &act.ini).is_err() {
                         qlog!("session_ui: failed to save nudge_ms for %s", act.sid.as_str());
                     }
+                    if let Some(ov) = act.replay_ov.as_mut() {
+                        let new_t = log_time_at_audio(bar.pos_ms, act.ini.offset_ms, act.ini.nudge_ms);
+                        let pid = view_at(&act.replay, new_t).unwrap_or(ov.page_id);
+                        replay_render_full(ov, &act.replay, pid, new_t, bar.pos_ms, dpi);
+                        full = true;
+                    }
                 }
-                bar.rect
+                (bar.rect, full)
             });
             invalidate_badge_cache();
-            session_redraw(a, rect, RefreshMode::Ui);
+            if full_redraw {
+                compose_all(a, RefreshMode::Ui);
+            } else {
+                session_redraw(a, rect, RefreshMode::Ui);
+            }
         }
         SbResult::Replay => {
-            // Part B wires the non-destructive replay overlay here.
-            if !rect_is_empty(dirty) {
-                session_redraw(a, dirty, RefreshMode::Ui);
-            }
+            enter_or_toggle_replay(a);
         }
     }
 }
 
 // ---- editor pointer, tap-to-seek, tick, lifecycle hooks ----
 
-/// Takes pointer-down events landing on the open player bar (`editor_event_in`, `ph == 0`).
+/// Takes pointer-down events landing on the open player bar, and while replay is active also
+/// takes (and ignores) every pen and finger contact on the page so no ink lands on the live page.
 pub fn down(a: &mut App, ev: &InEvent) -> bool {
     let (x, y) = (ev.x as i32, ev.y as i32);
-    if session_bar_blocked(a, x, y) {
+    let replaying = UI.with(|c| {
+        c.borrow().active.as_ref().is_some_and(|act| act.replay_ov.is_some())
+    });
+    if !replaying && session_bar_blocked(a, x, y) {
         return false;
     }
     let hit = UI.with(|c| {
@@ -669,12 +913,16 @@ pub fn down(a: &mut App, ev: &InEvent) -> bool {
             return None;
         }
         bar_layout(&mut st.bar, a.w, a.h, a.dpi);
-        if !rect_contains(st.bar.rect, x, y) {
-            return None;
+        if rect_contains(st.bar.rect, x, y) {
+            let mut dirty = RECT_EMPTY;
+            let _ = bar_pointer(&mut st.bar, 0, ev, &mut dirty);
+            return Some(dirty);
         }
-        let mut dirty = RECT_EMPTY;
-        let _ = bar_pointer(&mut st.bar, 0, ev, &mut dirty);
-        Some(dirty)
+        if st.active.as_ref().is_some_and(|act| act.replay_ov.is_some()) {
+            st.bar.has_pressed = false;
+            return Some(RECT_EMPTY);
+        }
+        None
     });
     let Some(dirty) = hit else { return false };
     ed(a).owner = Owner::Session;
@@ -794,19 +1042,165 @@ pub fn tick(a: &mut App) {
 }
 
 fn tick_audio_events(a: &mut App, events: Vec<AudioEvent>) {
-    let (bar_dirty, toast) = UI.with(|c| {
+    let dpi = a.dpi;
+    let (bar_dirty, replay_page_dirty, replay_mode, toast) = UI.with(|c| {
         let mut st = c.borrow_mut();
         let UiState { bar, active, .. } = &mut *st;
         if !bar.open {
-            return (RECT_EMPTY, None);
+            return (RECT_EMPTY, RECT_EMPTY, RefreshMode::Fast, None);
         }
-        let Some(act) = active.as_mut() else { return (RECT_EMPTY, None) };
-        act.poll_events(bar, events)
+        let Some(act) = active.as_mut() else {
+            return (RECT_EMPTY, RECT_EMPTY, RefreshMode::Fast, None);
+        };
+        let (bar_dirty, toast, finished) = act.poll_events(bar, events);
+        let (rep_dirty, rep_mode) = if let Some(ov) = act.replay_ov.as_mut() {
+            if finished {
+                replay_advance(ov, &act.replay, act.ini.offset_ms, act.ini.nudge_ms, bar.dur_ms, dpi, true)
+            } else {
+                replay_advance(ov, &act.replay, act.ini.offset_ms, act.ini.nudge_ms, bar.pos_ms, dpi, false)
+            }
+        } else {
+            (RECT_EMPTY, RefreshMode::Fast)
+        };
+        (bar_dirty, rep_dirty, rep_mode, toast)
     });
+    let replay_screen_dirty = if rect_is_empty(replay_page_dirty) {
+        RECT_EMPTY
+    } else {
+        session_page_to_screen(a, replay_page_dirty)
+    };
+    if !rect_is_empty(replay_screen_dirty) {
+        session_redraw(a, replay_screen_dirty, replay_mode);
+    }
     if !rect_is_empty(bar_dirty) {
         session_redraw(a, bar_dirty, RefreshMode::Ui);
     }
     show_audio_toast(a, toast);
+}
+
+/// Headless-only test hook: when `GRIMOIRE_TEST_SESSION_AUDIO=<path>` is set in the simulator,
+/// stopping a session immediately copies and commits that fixture audio to the just-stopped
+/// session with `offset_ms = 0` so `.qs` scenarios can exercise playback and replay end-to-end.
+#[cfg(feature = "sim")]
+fn maybe_attach_test_audio(a: &mut App, nb_id: &str, sid: &str) {
+    let Ok(raw) = std::env::var("GRIMOIRE_TEST_SESSION_AUDIO") else { return };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    let src = {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            p
+        } else {
+            let alt = PathBuf::from("rust").join(raw);
+            if alt.is_file() { alt } else { p }
+        }
+    };
+    let Ok(head) = fs::read(&src).map(|b| b.into_iter().take(12).collect::<Vec<u8>>()) else {
+        qlog!("session_ui: GRIMOIRE_TEST_SESSION_AUDIO unreadable: %s", src.display().to_string().as_str());
+        return;
+    };
+    let Some(ext) = crate::session_attach::audio_ext(&head) else {
+        qlog!("session_ui: GRIMOIRE_TEST_SESSION_AUDIO unsupported format: %s", src.display().to_string().as_str());
+        return;
+    };
+    let dir = sessions_dir(nb_id);
+    let part = dir.join(format!("{sid}.test-part"));
+    if fs::copy(&src, &part).is_err() {
+        return;
+    }
+    let duration_ms = crate::audio_stream::probe(&part).unwrap_or(60_000);
+    let offer = crate::session_attach::AttachOffer {
+        sid: sid.to_string(),
+        nb_id: nb_id.to_string(),
+        nb_title: String::new(),
+        start_real_ms: 0,
+        stop_real_ms: 0,
+        duration_ms,
+        lineup: crate::session_align::LineUp {
+            offset_ms: 0,
+            approx: false,
+            plausible: true,
+            overlap_ms: duration_ms,
+        },
+        replaces: false,
+        ambiguous: false,
+    };
+    if let Err(e) = crate::session_attach::attach_commit(&part, ext, &offer) {
+        let _ = fs::remove_file(&part);
+        qlog!("session_ui: GRIMOIRE_TEST_SESSION_AUDIO attach failed: %s", e.to_string().as_str());
+        return;
+    }
+    invalidate_badge_cache();
+    if let Some((pr, _, _, _)) = page_badge_rect(a) {
+        let sr = session_page_to_screen(a, pr);
+        session_redraw(a, sr, RefreshMode::Ui);
+    }
+}
+
+/// Named tap targets for headless scenarios (`tap panel session.<name>`).
+pub fn control_point(a: &App, name: &str) -> Option<(f32, f32)> {
+    if name == "badge" {
+        let (pr, _, _, _) = page_badge_rect(a)?;
+        let sr = session_page_to_screen(a, pr);
+        return Some((sr.x as f32 + sr.w as f32 * 0.5, sr.y as f32 + sr.h as f32 * 0.5));
+    }
+    let id = match name {
+        "back10" => SB_BACK10,
+        "play" => SB_TOGGLE,
+        "fwd10" => SB_FWD10,
+        "replay" => SB_REPLAY,
+        "nudge_minus" => SB_NUDGE_MINUS,
+        "nudge_plus" => SB_NUDGE_PLUS,
+        "close" => SB_CLOSE,
+        "track" => SB_TRACK,
+        _ => return None,
+    };
+    UI.with(|c| {
+        let mut st = c.borrow_mut();
+        if !st.bar.open {
+            return None;
+        }
+        bar_layout(&mut st.bar, a.w, a.h, a.dpi);
+        let h = st.bar.hits.h.iter().find(|h| h.id == id)?;
+        Some((h.r.x as f32 + h.r.w as f32 * 0.5, h.r.y as f32 + h.r.h as f32 * 0.5))
+    })
+}
+
+/// State probes for headless scenarios (`expect editor.session.*`).
+pub fn probe(a: &App, key: &str) -> Option<String> {
+    let sub = key.strip_prefix("session.")?;
+    let val = match sub {
+        "active" => if session_active().is_some() { "1" } else { "0" }.to_string(),
+        "badge" => if page_badge_rect(a).is_some() { "1" } else { "0" }.to_string(),
+        "bar" => UI.with(|c| if c.borrow().bar.open { "1" } else { "0" }.to_string()),
+        "playing" => UI.with(|c| {
+            let st = c.borrow();
+            if st.bar.open && st.bar.playing { "1" } else { "0" }.to_string()
+        }),
+        "pos_ms" => UI.with(|c| c.borrow().bar.pos_ms.to_string()),
+        "replay" => UI.with(|c| {
+            let active = c.borrow().active.as_ref().is_some_and(|act| act.replay_ov.is_some());
+            if active { "1" } else { "0" }.to_string()
+        }),
+        "replay.page" => UI.with(|c| {
+            c.borrow()
+                .active
+                .as_ref()
+                .and_then(|act| act.replay_ov.as_ref())
+                .map_or_else(String::new, |ov| ov.page_id.to_string())
+        }),
+        "replay.t" => UI.with(|c| {
+            c.borrow()
+                .active
+                .as_ref()
+                .and_then(|act| act.replay_ov.as_ref())
+                .map_or_else(String::new, |ov| ov.log_t.to_string())
+        }),
+        _ => return None,
+    };
+    Some(val)
 }
 
 /// Called when a notebook opens (`editor_open_notebook`): pre-fills the speaker-badge cache so paint
@@ -878,16 +1272,26 @@ pub(crate) fn bar_hit_center(id: i32) -> Option<(f32, f32)> {
 }
 
 #[cfg(test)]
+pub(crate) fn replay_is_active() -> bool {
+    UI.with(|c| c.borrow().active.as_ref().is_some_and(|act| act.replay_ov.is_some()))
+}
+
+#[cfg(test)]
+pub(crate) fn replay_page_id() -> Option<u32> {
+    UI.with(|c| c.borrow().active.as_ref().and_then(|act| act.replay_ov.as_ref()).map(|ov| ov.page_id))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::editor::{
-        editor_event, editor_free, editor_init, editor_open_notebook, editor_shortcut, session_page_to_screen,
+        editor_event, editor_free, editor_init, editor_open_notebook, editor_save_now, editor_shortcut,
+        session_page_to_screen,
     };
     use crate::session::{
         session_active, session_ini_read, session_ini_write, session_stop, sessions_dir, test_clock_clear,
         test_clock_set, SessionIni,
     };
-    use crate::session_bar::{SB_NUDGE_MINUS, SB_NUDGE_PLUS, SB_TOGGLE};
     use crate::session_log::{rec_encode, stroke_key, Rec, LOG_MAGIC};
     use std::fs;
     use std::path::PathBuf;
@@ -1543,6 +1947,264 @@ mod tests {
         assert!(editor_shortcut(&mut a, SHORTCUT_ADD_LINK));
         assert!(session_bar_blocked(&a, tx as i32, ty as i32));
         assert!(!down(&mut a, &ev));
+
+        editor_free(&mut a);
+    }
+
+    fn pen_stroke(a: &mut App, x0: f32, y0: f32, x1: f32, y1: f32, t0: u32) {
+        let down = InEvent { type_: InType::PenDown, x: x0, y: y0, pressure: 0.6, t_ms: t0, ..Default::default() };
+        let m1 = InEvent {
+            type_: InType::PenMove,
+            x: (x0 + x1) * 0.5,
+            y: (y0 + y1) * 0.5,
+            pressure: 0.6,
+            t_ms: t0 + 15,
+            ..Default::default()
+        };
+        let m2 = InEvent { type_: InType::PenMove, x: x1, y: y1, pressure: 0.6, t_ms: t0 + 30, ..Default::default() };
+        let up = InEvent { type_: InType::PenUp, x: x1, y: y1, pressure: 0.0, t_ms: t0 + 45, ..Default::default() };
+        editor_event(a, &down);
+        editor_event(a, &m1);
+        editor_event(a, &m2);
+        editor_event(a, &up);
+    }
+
+    fn make_long_stroke(x0: f32, y0: f32, seed: u32) -> Stroke {
+        let mut params = ToolParams::default();
+        tool_params_default(TOOL_BALLPOINT, &mut params);
+        let mut s = stroke_new(TOOL_BALLPOINT, &params, seed);
+        for i in 0..8u32 {
+            stroke_append(
+                &mut s,
+                &PenSample {
+                    x: x0 + i as f32 * 10.0,
+                    y: y0 + i as f32 * 4.0,
+                    pressure: 0.7,
+                    t_ms: i * 10,
+                    ..Default::default()
+                },
+                300.0,
+            );
+        }
+        *s
+    }
+
+    #[test]
+    fn replay_never_changes_page_strokes() {
+        let _g = Guard::new("replay_non_destructive");
+        let (mut a, mut nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+        assert!(editor_shortcut(&mut a, SHORTCUT_NEXT_PAGE));
+        assert_eq!(store_load_info(&nb_id, &mut nb), 0);
+        let pid2 = nb.page_ids[1];
+        assert!(editor_shortcut(&mut a, SHORTCUT_PREV_PAGE));
+
+        // Draw 2 live strokes on pid1 and save to disk.
+        pen_stroke(&mut a, 200.0, 400.0, 340.0, 420.0, 10);
+        pen_stroke(&mut a, 200.0, 520.0, 340.0, 540.0, 100);
+        editor_save_now(&mut a);
+
+        let before_seeds: Vec<u32> = session_with_open_page(&a, |_, _, p| {
+            p.strokes.iter().map(|s| s.seed).collect()
+        })
+        .expect("open page");
+        assert_eq!(before_seeds.len(), 2);
+
+        let page1_path = PathBuf::from(store_root())
+            .join("notebooks")
+            .join(&nb_id)
+            .join(format!("p{pid1}.qpg"));
+        let page2_path = PathBuf::from(store_root())
+            .join("notebooks")
+            .join(&nb_id)
+            .join(format!("p{pid2}.qpg"));
+        let page1_bytes_before = fs::read(&page1_path).expect("page1 qpg must exist");
+        let page2_bytes_before = fs::read(&page2_path).ok();
+
+        // Build a session log with adds, a removal, and a page turn to pid2.
+        let s0 = make_long_stroke(600.0, 600.0, 101);
+        let s1 = make_long_stroke(900.0, 900.0, 102);
+        let s2 = make_long_stroke(700.0, 1200.0, 103);
+        let s3 = make_long_stroke(1100.0, 1300.0, 104);
+        let k0 = stroke_key(&s0);
+
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut log_bytes = Vec::new();
+        log_bytes.extend_from_slice(LOG_MAGIC);
+        rec_encode(&Rec::Anchor { t: 0, boot_ms: 1_000, real_ms: 1_766_670_001_000 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::View { t: 0, page: pid1 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 0, page: pid1, key: k0, stroke: Box::new(s0) }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 500, page: pid1, key: stroke_key(&s1), stroke: Box::new(s1) }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Remove { t: 1_000, page: pid1, key: k0 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::View { t: 1_500, page: pid2 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 1_500, page: pid2, key: stroke_key(&s2), stroke: Box::new(s2) }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 1_800, page: pid2, key: stroke_key(&s3), stroke: Box::new(s3) }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Stop { t: 3_000 }, a.w, a.h, &mut log_bytes);
+        fs::write(dir.join("s_rep.log"), &log_bytes).unwrap();
+
+        let ini_path = dir.join("s_rep.ini");
+        let ini = SessionIni {
+            version: 1,
+            notebook: nb_id.clone(),
+            start_boot_ms: 1_000,
+            start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(4_000),
+            stop_real_ms: Some(1_766_670_004_000),
+            boot_id: "b1".to_string(),
+            pages: vec![pid1, pid2],
+            audio: Some("s_rep.m4a".to_string()),
+            audio_ms: 10_000,
+            offset_ms: 0,
+            nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&ini_path, &ini).unwrap();
+        open_bar(&mut a, nb_id.clone(), "s_rep".to_string(), ini_path, ini);
+
+        // Tap Replay ink button.
+        let (rx, ry) = bar_hit_center(SB_REPLAY).expect("replay button");
+        finger_tap(&mut a, rx, ry, 200);
+        assert!(replay_is_active(), "Replay button must activate replay overlay");
+        assert_eq!(replay_page_id(), Some(pid1));
+        assert!(has_dark_pixel(&a.screen, Rect { x: 580, y: 580, w: 120, h: 80 }), "s0 must be visible at t=0");
+        assert!(!has_dark_pixel(&a.screen, Rect { x: 880, y: 880, w: 120, h: 80 }), "s1 must not appear yet at t=0");
+
+        // Drive playback with synthetic AudioEvent::Position events.
+        let tag = 100_901u64;
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.bar.playing = true;
+            let act = st.active.as_mut().unwrap();
+            act.avail = true;
+            act.playing_tag = Some(tag);
+        });
+
+        // Batching: a small advance (< 250 ms) is batched without refreshing.
+        a.dirty = RECT_EMPTY;
+        tick_audio_events(&mut a, vec![AudioEvent::Position(tag, 100)]);
+        assert!(rect_is_empty(a.dirty), "sub-batch advance must not refresh");
+
+        // Step 1: t=500 adds s1 -> Fast refresh on small bbox (no removal, same page).
+        a.dirty = RECT_EMPTY;
+        tick_audio_events(&mut a, vec![AudioEvent::Position(tag, 500)]);
+        assert!(has_dark_pixel(&a.screen, Rect { x: 880, y: 880, w: 120, h: 80 }), "s1 must appear at t=500");
+        assert!(!rect_is_empty(a.dirty));
+        assert_eq!(a.dirty_mode, RefreshMode::Fast, "added ink must use Fast refresh");
+        assert!(a.dirty.w < a.w / 2 && a.dirty.h < a.h / 2, "added ink refresh must be small bbox: {:?}", a.dirty);
+
+        // Step 2: t=1000 removes s0 -> Ui refresh, s0 gone, s1 still present.
+        a.dirty = RECT_EMPTY;
+        tick_audio_events(&mut a, vec![AudioEvent::Position(tag, 1_000)]);
+        assert!(!has_dark_pixel(&a.screen, Rect { x: 580, y: 580, w: 120, h: 80 }), "s0 must be erased at t=1000");
+        assert!(has_dark_pixel(&a.screen, Rect { x: 880, y: 880, w: 120, h: 80 }), "s1 must remain at t=1000");
+        assert_eq!(a.dirty_mode, RefreshMode::Ui, "removal must use Ui refresh");
+
+        // Step 3: t=1500 turns view to pid2 -> overlay shows pid2 while live editor stays on pid1.
+        a.dirty = RECT_EMPTY;
+        tick_audio_events(&mut a, vec![AudioEvent::Position(tag, 1_500)]);
+        assert_eq!(replay_page_id(), Some(pid2), "overlay must follow view_at to pid2");
+        assert_eq!(session_open_ctx(&a).map(|c| c.1), Some(pid1), "live editor page must stay pid1");
+        assert!(has_dark_pixel(&a.screen, Rect { x: 680, y: 1180, w: 120, h: 80 }), "s2 on pid2 must appear");
+        assert_eq!(a.dirty_mode, RefreshMode::Ui, "page turn must use Ui refresh");
+
+        // Step 4: t=1800 adds s3 on pid2 -> Fast refresh on small bbox (within second 1).
+        a.dirty = RECT_EMPTY;
+        tick_audio_events(&mut a, vec![AudioEvent::Position(tag, 1_800)]);
+        assert!(has_dark_pixel(&a.screen, Rect { x: 1080, y: 1280, w: 120, h: 80 }), "s3 on pid2 must appear");
+        assert_eq!(a.dirty_mode, RefreshMode::Fast, "incremental add on pid2 must use Fast refresh");
+
+        // Close bar with X -> exits replay and restores live page with Ui refresh.
+        a.dirty = RECT_EMPTY;
+        let (cx, cy) = bar_hit_center(SB_CLOSE).expect("close button");
+        finger_tap(&mut a, cx, cy, 400);
+        assert!(!replay_is_active());
+        assert!(!bar_is_open());
+        assert_eq!(a.dirty_mode, RefreshMode::Ui);
+        assert!(has_dark_pixel(&a.screen, Rect { x: 190, y: 390, w: 160, h: 50 }), "live stroke must be restored");
+
+        // Live page strokes and on-disk page files must be untouched.
+        let after_seeds: Vec<u32> = session_with_open_page(&a, |_, _, p| {
+            p.strokes.iter().map(|s| s.seed).collect()
+        })
+        .expect("open page");
+        assert_eq!(after_seeds, before_seeds, "live page strokes must be identical after replay");
+        let page1_bytes_after = fs::read(&page1_path).expect("page1 qpg");
+        assert_eq!(page1_bytes_after, page1_bytes_before, "page1 .qpg bytes must be identical");
+        let page2_bytes_after = fs::read(&page2_path).ok();
+        assert_eq!(page2_bytes_after, page2_bytes_before, "page2 .qpg bytes must be identical");
+
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn replay_pen_input_ignored() {
+        let _g = Guard::new("replay_pen_ignored");
+        let (mut a, nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+
+        // One live stroke before replay.
+        pen_stroke(&mut a, 250.0, 450.0, 400.0, 470.0, 10);
+        let count_before = session_with_open_page(&a, |_, _, p| p.strokes.len()).unwrap();
+        assert_eq!(count_before, 1);
+
+        let s0 = make_long_stroke(600.0, 600.0, 201);
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut log_bytes = Vec::new();
+        log_bytes.extend_from_slice(LOG_MAGIC);
+        rec_encode(&Rec::Anchor { t: 0, boot_ms: 1_000, real_ms: 1_766_670_001_000 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::View { t: 0, page: pid1 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Add { t: 5_000, page: pid1, key: stroke_key(&s0), stroke: Box::new(s0) }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Stop { t: 10_000 }, a.w, a.h, &mut log_bytes);
+        fs::write(dir.join("s_ign.log"), &log_bytes).unwrap();
+
+        let ini_path = dir.join("s_ign.ini");
+        let ini = SessionIni {
+            version: 1,
+            notebook: nb_id.clone(),
+            start_boot_ms: 1_000,
+            start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(11_000),
+            stop_real_ms: Some(1_766_670_011_000),
+            boot_id: "b1".to_string(),
+            pages: vec![pid1],
+            audio: Some("s_ign.m4a".to_string()),
+            audio_ms: 30_000,
+            offset_ms: 0,
+            nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&ini_path, &ini).unwrap();
+        open_bar(&mut a, nb_id, "s_ign".to_string(), ini_path, ini);
+
+        // Start replay.
+        let (rx, ry) = bar_hit_center(SB_REPLAY).expect("replay button");
+        finger_tap(&mut a, rx, ry, 200);
+        assert!(replay_is_active());
+
+        // Attempt a pen stroke on the page while replaying -> must be ignored.
+        pen_stroke(&mut a, 500.0, 700.0, 900.0, 750.0, 300);
+        let count_during = session_with_open_page(&a, |_, _, p| p.strokes.len()).unwrap();
+        assert_eq!(count_during, 1, "pen input during replay must not add strokes to live page");
+
+        // Attempt a finger tap directly on logged ink -> must be ignored (no seek).
+        finger_tap(&mut a, 610.0, 604.0, 400);
+        assert_eq!(bar_pos_ms(), Some(0), "finger tap on page during replay must be ignored");
+        assert!(replay_is_active());
+
+        // Bar controls (Close X) must still work while replaying.
+        let (cx, cy) = bar_hit_center(SB_CLOSE).expect("close button");
+        finger_tap(&mut a, cx, cy, 500);
+        assert!(!replay_is_active());
+        assert!(!bar_is_open());
+
+        // After closing replay, normal pen input works again.
+        pen_stroke(&mut a, 500.0, 900.0, 800.0, 920.0, 600);
+        let count_after = session_with_open_page(&a, |_, _, p| p.strokes.len()).unwrap();
+        assert_eq!(count_after, 2, "pen input must work again after closing replay");
 
         editor_free(&mut a);
     }

@@ -1479,30 +1479,30 @@ fn upload_audio_box(b: &mut Buf) { // fork: Sessions
     buf_printf!(b, "<div id=upload-audio></div><script>window.GRIMOIRE_UPLOAD_AUDIO={\"token\":"); // fork: Sessions
     json_str(b, token.as_bytes()); // fork: Sessions
     buf_printf!(b, ",\"max\":%lld,\"words\":{", crate::upload::AUDIO_UPLOAD_MAX as i64); // fork: Sessions
-    // TRANSLATORS: the share index status when the chosen recording exceeds the size cap (%d: 128 MB). Room: one browser status line. // fork: Sessions
+    // TRANSLATORS: the share index status when the chosen recording exceeds the size cap (%d: 128 MB). Room: one browser status line.
     let big = cformat!(tr("Recording too big: over %d MB."), (crate::upload::AUDIO_UPLOAD_MAX >> 20) as i32); // fork: Sessions
     let quiet_s = crate::upload::limit_ms("QUIET", crate::upload::UPLOAD_QUIET_MS).div_ceil(1000) as i32; // fork: Sessions
     let mut n = 0; // fork: Sessions
-    // TRANSLATORS: the share index button in a phone's browser to send a voice recording to the Kindle. // fork: Sessions
+    // TRANSLATORS: the share index button in a phone's browser to send a voice recording to the Kindle.
     live_word(b, &mut n, "send", tr("Send a recording to the Kindle")); // fork: Sessions
-    // TRANSLATORS: the share index progress line while uploading a voice recording ({percent}: "42%"). // fork: Sessions
+    // TRANSLATORS: the share index progress line while uploading a voice recording ({percent}: "42%").
     live_word(b, &mut n, "sending", tr("Sending recording: {percent}")); // fork: Sessions
     live_word(b, &mut n, "confirm", tr("Confirm on the Kindle.")); // fork: Sessions
     live_word(b, &mut n, "code", tr("Code %s")); // fork: Sessions
-    // TRANSLATORS: the share index status after the owner taps Attach on the Kindle. // fork: Sessions
+    // TRANSLATORS: the share index status after the owner taps Attach on the Kindle.
     live_word(b, &mut n, "sent", tr("Attached to the session.")); // fork: Sessions
-    // TRANSLATORS: the share index status when a recording upload was cancelled or failed. // fork: Sessions
+    // TRANSLATORS: the share index status when a recording upload was cancelled or failed.
     live_word(b, &mut n, "no", tr("Not attached.")); // fork: Sessions
-    // TRANSLATORS: the share index status when another upload is already active on the Kindle. // fork: Sessions
+    // TRANSLATORS: the share index status when another upload is already active on the Kindle.
     live_word(b, &mut n, "busy", tr("Another upload is being sent. Try again.")); // fork: Sessions
-    // TRANSLATORS: the share index status when no finished ink session exists to attach the recording to. // fork: Sessions
+    // TRANSLATORS: the share index status when no finished ink session exists to attach the recording to.
     live_word(b, &mut n, "nosess", tr("No finished session on the Kindle.")); // fork: Sessions
     live_word(b, &mut n, "reload", tr("Open Share on the Kindle, then reload this page.")); // fork: Sessions
     live_word(b, &mut n, "wait", &cformat!(tr("Wait %d seconds, then send again."), quiet_s)); // fork: Sessions
     live_word(b, &mut n, "big", &big); // fork: Sessions
-    // TRANSLATORS: the share index status when storage is too full to keep the uploaded recording. // fork: Sessions
+    // TRANSLATORS: the share index status when storage is too full to keep the uploaded recording.
     live_word(b, &mut n, "full", tr("Couldn't attach recording. Is the storage full?")); // fork: Sessions
-    // TRANSLATORS: the share index status when the chosen file is not a valid m4a or mp3 recording. // fork: Sessions
+    // TRANSLATORS: the share index status when the chosen file is not a valid m4a or mp3 recording.
     live_word(b, &mut n, "bad", tr("Not a supported recording (m4a or mp3).")); // fork: Sessions
     buf_printf!(b, "}};</script><script>"); // fork: Sessions
     script_bare(b, WEB_UPLOAD_AUDIO_JS); // fork: Sessions
