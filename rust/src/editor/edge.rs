@@ -43,6 +43,37 @@ fn edge_nothing_over(a: &App) -> bool {
     !s.lb.open
 }
 
+/// A link under (x, y) on the page, one a finger's tap follows: a Zotero badge, the user's link, a document's or a
+/// web link (`link_follow`'s, without following).
+pub(crate) fn edge_link_under(a: &App, x: f32, y: f32) -> bool {
+    let mut l = NavLink::default();
+    (ed_ref(a).sel.state == crate::editor::select::SelState::Off && zotero_badge_under(a, x, y).is_some())
+        || link_under(a, x, y, &mut l)
+        || doc_link_under(a, x, y).is_some()
+        || web_link_under(a, x, y).is_some()
+}
+
+/// The user's link under (x, y) whose card a finger's hold opens (`card_open_link`'s test: in a notebook whose
+/// links can be changed). A corner's hold there is the link's; on anything else the corner's hold still wins.
+pub(crate) fn edge_card_under(a: &App, x: f32, y: f32) -> bool {
+    let mut l = NavLink::default();
+    ed_ref(a).nav.links_writable && link_under(a, x, y, &mut l)
+}
+
+/// A corner's tap at (x, y) on something drawn there that a tap opens (a coach or Ask badge, an Ask prompt box's
+/// tag, a link): it is followed as the page's own tap would, instead of the corner's action. The unmarked top of
+/// an answer or feedback page is not such a thing: the corner keeps it. True when something was followed.
+pub(crate) fn edge_tap_follows(a: &mut App, x: f32, y: f32) -> bool {
+    if feedback::feedback_follow_in(a, x, y, false) || ask::ask_follow_in(a, x, y, false) {
+        return true;
+    }
+    if edge_link_under(a, x, y) {
+        link_follow(a, x, y);
+        return true;
+    }
+    false
+}
+
 /// The Pages view is open (an action that opened it took the whole screen: no toast over it).
 pub(crate) fn edge_pages_open(a: &App) -> bool {
     a.ed.as_deref().is_some_and(|s| s.pv.open)

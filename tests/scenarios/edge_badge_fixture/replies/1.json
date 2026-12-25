@@ -1,0 +1,20 @@
+{
+ "candidates": [
+  {
+   "content": {
+    "role": "model",
+    "parts": [
+     {
+      "text": "{\"items\": [{\"page\": 1, \"box\": [985, 900, 995, 940], \"quote\": \"Spain\", \"question\": \"Where?\", \"answer\": \"Iberia.\", \"source_kind\": \"text\", \"sources\": []}], \"sources\": []}"
+     }
+    ]
+   },
+   "finishReason": "STOP"
+  }
+ ],
+ "usageMetadata": {
+  "promptTokenCount": 6200,
+  "candidatesTokenCount": 900,
+  "thoughtsTokenCount": 1400
+ }
+}

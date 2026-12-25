@@ -5176,7 +5176,11 @@ along it as across. The top corners and side strips start under the status strip
 strip itself, where a sideways move did nothing before. Only a touch that would become "a finger on the page" is
 considered (the panel, widgets, a selection, any sheet, menu or keyboard keep theirs), only with upstream's Gestures
 switch on, the page idle, and the pen not near (the palm rules). A gesture with no action is not recognized at all, so
-with nothing assigned the feature is inert. When one fires, the page's own handling of that contact is cancelled and
+with nothing assigned the feature is inert. A corner gives way to what is drawn under the finger: a corner's tap on a
+badge (Ask's, a coach's, Zotero's), an Ask prompt box's tag or border, or a link opens that as the page's own tap
+would, and a corner's hold on one of the user's links that has a card (links writable) leaves it the card; the unmarked
+top of an answer or feedback page (whose tap goes back) does not count, so the top corners still work there.
+When one fires, the page's own handling of that contact is cancelled and
 the action runs as a two-finger gesture's does (`editor_shortcut_at`, `ActionSrc::Touch`), with a 1.2 s toast naming it
 when it changed something and raised no toast of its own.
 
@@ -5195,6 +5199,9 @@ there, and its neighbours may have moved. Whole new files (`edgegest.rs`, `edgeg
   `es_sleep` in `app_sleep`; the cover and uncover in `app_flush` (the comment line, `edge_covered`, the `Ui` mode line,
   and `es_uncover`; the union with `self_dirty` also lets `quick_cover` repaint over a hiding toast, which is
   intended); the `edge.` and `edgesheet.` probe prefixes.
+- `editor/ask.rs` and `editor/feedback.rs` (fork files, Ask's and Coach's): `ask_follow` and `feedback_follow` are
+  wrappers of `ask_follow_in` / `feedback_follow_in`, whose `back` flag (false for a corner's tap) leaves out the top of
+  an answer or feedback page; the flag is the first test in each `back_to` closure.
 - `quick.rs`: the `quick_tracking` accessor (one line; the edge code asks whether quick settings has a contact).
 - `library.rs`: `H_EDGE_GESTURES` (421); `app_edge_load` where Settings reloads the gesture files; the one row pushed on
   the Gestures sheet; its tap handler arm; the `gestures.edge` probe name arm; `library_shortcut`'s Edge-gestures case;

@@ -642,7 +642,8 @@ pub fn edge_page_tick(a: &mut App, now: u32) -> Option<EdgeHit> {
         return None;
     }
     match edge_tick(&mut a.edge.tr, now) {
-        EdgeVerdict::Fire(h) if edge_page_ok(a) => Some(h),
+        // (a hold on a link with a card is the link's: the page's own hold opens the card)
+        EdgeVerdict::Fire(h) if edge_page_ok(a) && !crate::editor::edge::edge_card_under(a, h.x, h.y) => Some(h),
         _ => None,
     }
 }
@@ -716,6 +717,12 @@ fn edge_top_ok(a: &App, ev: &InEvent) -> bool {
 /// Runs the slot's action as a touch gesture would, at the contact's start. The action's name shows
 /// only when it did something and raised no toast of its own (as a finger shape's does).
 pub fn edge_fire(a: &mut App, hit: EdgeHit) {
+    // (a corner's tap on a badge or a link opens that, as the page's own tap would, and is not the corner's)
+    if matches!(hit.slot, EdgeSlot::TapTL | EdgeSlot::TapTR | EdgeSlot::TapBL | EdgeSlot::TapBR)
+        && crate::editor::edge::edge_tap_follows(a, hit.x, hit.y)
+    {
+        return;
+    }
     a.edge.last = Some(hit.slot);
     a.edge.fired = a.edge.fired.wrapping_add(1);
     let action = edgemap_action(&a.edge.map, hit.slot);

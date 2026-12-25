@@ -114,6 +114,12 @@ const BACK_MM: f32 = 20.0;
 /// A finger's tap at (x, y) on the page: a badge goes to the feedback page it numbers; the top of a feedback page
 /// goes back to the page it is about. True when it did either.
 pub(super) fn feedback_follow(a: &mut App, x: f32, y: f32) -> bool {
+    feedback_follow_in(a, x, y, true)
+}
+
+/// `feedback_follow`, the top of a feedback page going back only when `back` (a corner's tap gives way to a
+/// badge, not to that unmarked band: fork: Edge gestures).
+pub(super) fn feedback_follow_in(a: &mut App, x: f32, y: f32, back: bool) -> bool {
     let s = ed_ref(a);
     let pid = s.open_pid();
     // (a tap while a selection is up belongs to the selection, as it does for an Ask badge)
@@ -141,7 +147,7 @@ pub(super) fn feedback_follow(a: &mut App, x: f32, y: f32) -> bool {
     let (mut px, mut py) = (0.0, 0.0);
     to_page(ed_ref(a), x, y, &mut px, &mut py);
     let back_to = || {
-        if px < 0.0 || px >= pw as f32 || py < 0.0 || py >= mm_to_px(BACK_MM, dpi) {
+        if !back || px < 0.0 || px >= pw as f32 || py < 0.0 || py >= mm_to_px(BACK_MM, dpi) {
             return None;
         }
         with_marks(&id, |states| states.iter().find_map(|st| st.answer_pages.get(&pid).copied())).flatten()
