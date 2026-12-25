@@ -184,8 +184,8 @@ pub fn drawer_body(edge: DrawerEdge, rect: Rect, g: &DrawerGeom) -> Rect {
 
 /// Packs snips of `sizes` (px) into drawer pages of `body`: `(index, picture rect)` per tile, the
 /// name label (`label_h`) under each picture. Side: one column, each as wide as the body; Top / Bottom:
-/// one row, each as tall as the body less its label. A tile's long side is at most half the body's,
-/// never under 1 px. Greedy, whole tiles only, at least one tile a page; no sizes: one empty page.
+/// one row, each as tall as the body less its label. A tile is capped so that two fit a page side by side
+/// (with the gap, and at the side their labels), never under 1 px. Greedy, whole tiles only, at least one tile a page; no sizes: one empty page.
 pub fn drawer_pack(edge: DrawerEdge, body: Rect, sizes: &[(i32, i32)], label_h: i32, gap: i32) -> Vec<Vec<(usize, Rect)>> {
     let mut pages: Vec<Vec<(usize, Rect)>> = vec![Vec::new()];
     let scale = |a: i32, num: i32, den: i32| ((a as i64 * num as i64) / den.max(1) as i64).clamp(1, i32::MAX as i64) as i32;
@@ -194,7 +194,7 @@ pub fn drawer_pack(edge: DrawerEdge, body: Rect, sizes: &[(i32, i32)], label_h: 
         let (w, h) = (w.max(1), h.max(1));
         let r = if edge.is_row() {
             let avail = (body.h - label_h).max(1);
-            let maxw = (body.w / 2).max(1);
+            let maxw = ((body.w - gap) / 2).max(1);
             let (mut tw, mut th) = (scale(w, avail, h), avail);
             if tw > maxw {
                 tw = maxw;
@@ -208,7 +208,7 @@ pub fn drawer_pack(edge: DrawerEdge, body: Rect, sizes: &[(i32, i32)], label_h: 
             cur += tw + gap;
             r
         } else {
-            let maxh = (body.h / 2).max(1);
+            let maxh = ((body.h - gap) / 2 - label_h).max(1);
             let bw = body.w.max(1);
             let (mut tw, mut th) = (bw, scale(h, bw, w));
             if th > maxh {
@@ -721,6 +721,20 @@ mod tests {
         let p = drawer_pack(DrawerEdge::Bottom, row, &[(200, 2000), (5000, 10)], 44, 16);
         for (_, r) in p.iter().flatten() {
             assert!(r.w >= 1 && r.h >= 1 && r.w <= row.w / 2);
+        }
+    }
+
+    #[test]
+    fn two_capped_tiles_share_a_page() {
+        // wide snips (lines of text) in a Top/Bottom drawer, tall ones at the side: each is capped, and two still fit
+        let row = Rect { x: 72, y: 180, w: 1716, h: 620 };
+        let p = drawer_pack(DrawerEdge::Top, row, &[(1470, 350), (1500, 450), (1400, 300)], 44, 16);
+        assert_eq!(p[0].len(), 2, "{p:?}");
+        let side = Rect { x: 140, y: 180, w: 560, h: 2200 };
+        let p = drawer_pack(DrawerEdge::Side, side, &[(200, 9000), (300, 8000), (100, 5000)], 44, 16);
+        assert_eq!(p[0].len(), 2, "{p:?}");
+        for (_, r) in p.iter().flatten() {
+            assert!(r.y + r.h + 44 <= side.y + side.h);
         }
     }
 
