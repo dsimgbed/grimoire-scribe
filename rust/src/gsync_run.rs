@@ -429,26 +429,15 @@ fn format_conflict_nav_title(device: &str) -> String {
     trimmed[..end].trim_end().to_string()
 }
 
-/// Inserts `new_pid` immediately after `orig_pid` in `notebook.ini`'s `pages=` list (or at the
-/// end if `orig_pid` is absent) and ensures `next_page_id > new_pid`.
-fn insert_page_in_notebook_ini(text: &str, orig_pid: u32, new_pid: u32) -> String {
-    let mut pages = parse_ini_pages(text);
-    if !pages.contains(&new_pid) {
-        if let Some(pos) = pages.iter().position(|&id| id == orig_pid) {
-            pages.insert(pos + 1, new_pid);
-        } else {
-            pages.push(new_pid);
-        }
-    }
+fn rewrite_notebook_ini_pages(text: &str, pages: &[u32], min_pid: u32) -> String {
     let min_next = pages
         .iter()
         .copied()
         .max()
         .unwrap_or(0)
-        .max(new_pid)
+        .max(min_pid)
         .saturating_add(1);
-    let cur_next = parse_ini_next_page_id(text);
-    let new_next = cur_next.max(min_next);
+    let new_next = parse_ini_next_page_id(text).max(min_next);
 
     let mut out = String::with_capacity(text.len() + 32);
     let mut wrote_pages = false;
@@ -459,7 +448,7 @@ fn insert_page_in_notebook_ini(text: &str, orig_pid: u32, new_pid: u32) -> Strin
         let eol_out = if eol.is_empty() { "\n" } else { eol };
         if stripped.starts_with("pages=") {
             out.push_str("pages=");
-            out.push_str(&format_pages_csv(&pages));
+            out.push_str(&format_pages_csv(pages));
             out.push_str(eol_out);
             wrote_pages = true;
         } else if stripped.starts_with("next_page_id=") {
@@ -475,13 +464,52 @@ fn insert_page_in_notebook_ini(text: &str, orig_pid: u32, new_pid: u32) -> Strin
     }
     if !wrote_pages {
         out.push_str("pages=");
-        out.push_str(&format_pages_csv(&pages));
+        out.push_str(&format_pages_csv(pages));
         out.push('\n');
     }
     if !wrote_next {
         out.push_str(&format!("next_page_id={new_next}\n"));
     }
     out
+}
+
+/// Inserts `new_pid` immediately after `orig_pid` in `notebook.ini`'s `pages=` list (or at the
+/// end if `orig_pid` is absent) and ensures `next_page_id > new_pid`.
+fn insert_page_in_notebook_ini(text: &str, orig_pid: u32, new_pid: u32) -> String {
+    let mut pages = parse_ini_pages(text);
+    if !pages.contains(&new_pid) {
+        if let Some(pos) = pages.iter().position(|&id| id == orig_pid) {
+            pages.insert(pos + 1, new_pid);
+        } else {
+            pages.push(new_pid);
+        }
+    }
+    rewrite_notebook_ini_pages(text, &pages, new_pid)
+}
+
+/// Re-inserts `pid` after its nearest surviving predecessor from `order_hint` (or at the start if
+/// it had no surviving predecessor, or at the end if absent from `order_hint`), ensuring
+/// `next_page_id > pid`.
+fn reinsert_page_after_predecessor(text: &str, pid: u32, order_hint: &[u32]) -> String {
+    let mut pages = parse_ini_pages(text);
+    if !pages.contains(&pid) {
+        match order_hint.iter().position(|&id| id == pid) {
+            Some(0) => pages.insert(0, pid),
+            Some(idx) => {
+                if let Some(pos) = order_hint[..idx]
+                    .iter()
+                    .rev()
+                    .find_map(|prev| pages.iter().position(|&id| id == *prev))
+                {
+                    pages.insert(pos + 1, pid);
+                } else {
+                    pages.insert(0, pid);
+                }
+            }
+            None => pages.push(pid),
+        }
+    }
+    rewrite_notebook_ini_pages(text, &pages, pid)
 }
 
 fn append_nav_section(existing: &str, pid: u32, title: &str) -> String {
@@ -1625,9 +1653,117 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         Ok(true)
     }
 
+    /// Whole-notebook edit-beats-delete revival (I2): if `notebook.ini` would be trashed (whole
+    /// notebook deleted on one side) while any file of the notebook was edited/added on the other
+    /// side, revive the whole notebook instead of trashing it.
+    fn nb_step_revive_if_edited(&self, nb: &mut NotebookSync) {
+        let has_active_edit = nb.actions.iter().any(|(rel, act)| match act {
+            Action::Download | Action::Merge => true,
+            Action::Upload => !(is_zotero_file(rel) && self.o.device != "kindle"),
+            _ => false,
+        });
+        if !has_active_edit {
+            return;
+        }
+        let ini_act = nb.action_for(&nb.ini_rel);
+        let had_base_ini = self.state.files.contains_key(&nb.ini_rel);
+        let remote_deleted_nb = ini_act == Some(Action::TrashLocal)
+            || (had_base_ini
+                && !self.remote.contains_key(&nb.ini_rel)
+                && nb.local.contains_key(&nb.ini_rel));
+        let local_deleted_nb = ini_act == Some(Action::TrashRemote)
+            || (had_base_ini
+                && !nb.local.contains_key(&nb.ini_rel)
+                && self.remote.contains_key(&nb.ini_rel));
+
+        if remote_deleted_nb {
+            qlog_str(&format!(
+                "gsync: reviving notebook {} (deleted remotely, edited locally)",
+                nb.id
+            ));
+            for (_, act) in &mut nb.actions {
+                if *act == Action::TrashLocal {
+                    *act = Action::Upload;
+                }
+            }
+        } else if local_deleted_nb {
+            qlog_str(&format!(
+                "gsync: reviving notebook {} (deleted locally, edited remotely)",
+                nb.id
+            ));
+            for (_, act) in &mut nb.actions {
+                if *act == Action::TrashRemote {
+                    *act = Action::Download;
+                }
+            }
+        }
+    }
+
+    /// Resolves whether edit-beats-delete on any page file forces `notebook.ini` through
+    /// `Action::Merge` (when a page is Upload/Download/Merge while missing from the other side's
+    /// `pages=`).
+    fn resolve_effective_ini_action(
+        &mut self,
+        nb: &mut NotebookSync,
+        active_page_ids: &BTreeSet<u32>,
+    ) -> Result<Option<Action>, DriveError> {
+        let ini_action = nb.action_for(&nb.ini_rel);
+        if active_page_ids.is_empty() {
+            return Ok(ini_action);
+        }
+        let local_exists = nb.dir.join("notebook.ini").exists();
+        let remote_exists = self.remote.contains_key(&nb.ini_rel);
+        if !local_exists || !remote_exists {
+            return Ok(ini_action);
+        }
+
+        match ini_action {
+            Some(Action::Download) => {
+                let remote_ini = if let Some(cached) = nb.remote_ini_cache.clone() {
+                    Ok(cached)
+                } else {
+                    let res = self.download_remote_notebook_ini(&nb.ini_rel)?;
+                    if let Ok(ref s) = res {
+                        nb.remote_ini_cache = Some(s.clone());
+                    }
+                    res
+                };
+                if let Ok(r_ini) = remote_ini {
+                    let r_pages: HashSet<u32> = parse_ini_pages(&r_ini).into_iter().collect();
+                    if active_page_ids.iter().any(|pid| !r_pages.contains(pid)) {
+                        return Ok(Some(Action::Merge));
+                    }
+                }
+            }
+            Some(Action::Upload) | Some(Action::Noop) => {
+                if let Ok(l_ini) = read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
+                    let l_pages: HashSet<u32> = parse_ini_pages(&l_ini).into_iter().collect();
+                    if active_page_ids.iter().any(|pid| !l_pages.contains(pid)) {
+                        return Ok(Some(Action::Merge));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(ini_action)
+    }
+
     /// Step A: Handle notebook.ini first. Returns `Ok(false)` if the notebook must be skipped.
     fn nb_step_notebook_ini(&mut self, nb: &mut NotebookSync) -> Result<bool, DriveError> {
-        match nb.action_for(&nb.ini_rel) {
+        let active_page_ids: BTreeSet<u32> = nb
+            .actions
+            .iter()
+            .filter_map(|(rel, act)| {
+                if matches!(act, Action::Upload | Action::Download | Action::Merge) {
+                    page_id_of(rel).map(|(_, pid)| pid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let effective_action = self.resolve_effective_ini_action(nb, &active_page_ids)?;
+
+        match effective_action {
             Some(Action::Merge) => {
                 let effective_local_ini =
                     match read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
@@ -1678,7 +1814,32 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 for line in &merged.log {
                     qlog_str(&format!("gsync: {line}"));
                 }
-                if merged.text.len() as u64 > NOTEBOOK_INI_MAX {
+
+                // Edit beats delete: any page with Upload/Download/Merge that existed in either
+                // side's pages= must stay in pages= (re-inserted after its predecessor if removed).
+                let local_pages = parse_ini_pages(&effective_local_ini);
+                let remote_pages = parse_ini_pages(&remote_ini);
+                let mut final_text = merged.text;
+                let mut removed_set: BTreeSet<u32> = merged.removed_pages.into_iter().collect();
+                for &pid in &active_page_ids {
+                    if !parse_ini_pages(&final_text).contains(&pid)
+                        && (local_pages.contains(&pid) || remote_pages.contains(&pid))
+                    {
+                        let hint = if local_pages.contains(&pid) {
+                            &local_pages
+                        } else {
+                            &remote_pages
+                        };
+                        final_text = reinsert_page_after_predecessor(&final_text, pid, hint);
+                        removed_set.remove(&pid);
+                        qlog_str(&format!(
+                            "gsync: preserved edited page p{pid} in {}/notebook.ini (edit beats delete)",
+                            nb.id
+                        ));
+                    }
+                }
+
+                if final_text.len() as u64 > NOTEBOOK_INI_MAX {
                     qlog_str(&format!(
                         "gsync: merged notebook.ini for {} exceeds 1 MiB; keeping local",
                         nb.id
@@ -1686,9 +1847,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     self.res.conflicts += 1;
                     return Ok(false);
                 }
-                write_file_atomic(&nb.dir.join("notebook.ini"), merged.text.as_bytes())
+                write_file_atomic(&nb.dir.join("notebook.ini"), final_text.as_bytes())
                     .map_err(|e| DriveError::Other(format!("write merged notebook.ini: {e}")))?;
-                for pid in merged.removed_pages {
+                for pid in removed_set {
                     nb.removed_pages_by_ini.insert(pid);
                 }
                 nb.ini_needs_upload = true;
@@ -1704,11 +1865,22 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         self.res.conflicts += 1;
                         return Ok(false);
                     }
-                    self.drive.download(&rf.id, &nb.dir.join("notebook.ini"))?;
+                    let ini_abs = nb.dir.join("notebook.ini");
+                    let actual_md5 = if let Some(ref cached) = nb.remote_ini_cache {
+                        write_file_atomic(&ini_abs, cached.as_bytes()).map_err(|e| {
+                            DriveError::Other(format!("write downloaded {}: {e}", nb.ini_rel))
+                        })?;
+                        md5_of(cached.as_bytes())
+                    } else {
+                        self.drive.download(&rf.id, &ini_abs)?;
+                        md5_of(&fs::read(&ini_abs).map_err(|e| {
+                            DriveError::Other(format!("read downloaded {}: {e}", nb.ini_rel))
+                        })?)
+                    };
                     self.state.files.insert(
                         nb.ini_rel.clone(),
                         BaseEntry {
-                            md5: rf.md5,
+                            md5: actual_md5,
                             drive_id: rf.id,
                             page: None,
                         },
@@ -1748,7 +1920,6 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         }
         Ok(true)
     }
-
     /// Step B: Handle nav.ini download/merge before pages (deferring upload until after
     /// conflict copies may append sections).
     fn nb_step_nav_ini(
@@ -1968,6 +2139,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             skipped_all,
         );
 
+        self.nb_step_revive_if_edited(&mut nb);
         if !self.nb_step_renumber_clashes(&mut nb)? {
             return Ok(());
         }

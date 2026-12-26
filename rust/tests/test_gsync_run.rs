@@ -970,3 +970,116 @@ fn conflict_copy_survives_failure_after_creation() {
     let nav_a = fs::read_to_string(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
     assert!(nav_a.contains("name.2=Conflict copy \u{2013} phone"), "nav_a:\n{nav_a}");
 }
+
+#[test]
+fn page_edited_here_deleted_there_survives() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("i2_pg_a");
+    let state_a = TempDir::new("i2_pg_sa");
+    let root_b = TempDir::new("i2_pg_b");
+    let state_b = TempDir::new("i2_pg_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(200.0, 200.0), (250.0, 250.0)]);
+    let s3 = make_stroke(0, 3, 1.0, &[(300.0, 300.0), (350.0, 350.0)]);
+    let s_edit_b = make_stroke(0, 4, 1.0, &[(400.0, 400.0), (450.0, 450.0)]);
+    let s_edit_a = make_stroke(0, 5, 1.0, &[(500.0, 500.0), (550.0, 550.0)]);
+
+    // Set up nb1 (direction 1) and nb2 (direction 2), both synced to A and B.
+    for nb in ["nb1", "nb2"] {
+        write_file(root_a.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(nb, "1,2,3", 4));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p1.qpg"), &build_page(&[s1.clone()]));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p2.qpg"), &build_page(&[s2.clone()]));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p3.qpg"), &build_page(&[s3.clone()]));
+    }
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Direction 1 (nb1): A deletes p2 (file + pages=1,3), B edits p2 locally without touching notebook.ini.
+    fs::remove_file(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("nb1", "1,3", 4));
+    let p2_edited_b = build_page(&[s2.clone(), s_edit_b.clone()]);
+    write_file(root_b.path(), "notebooks/nb1/p2.qpg", &p2_edited_b);
+
+    // Direction 2 (nb2): A edits p2 without touching notebook.ini, B deletes p2 locally (file + pages=1,3).
+    let p2_edited_a = build_page(&[s2.clone(), s_edit_a.clone()]);
+    write_file(root_a.path(), "notebooks/nb2/p2.qpg", &p2_edited_a);
+    fs::remove_file(root_b.path().join("notebooks/nb2/p2.qpg")).unwrap();
+    write_file(root_b.path(), "notebooks/nb2/notebook.ini", &nb_ini("nb2", "1,3", 4));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Direction 1 assertions: nb1 p2 survived with s_edit_b AND stayed in pages=1,2,3 on both devices!
+    let nb1_ini_a = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let nb1_ini_b = fs::read_to_string(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert!(nb1_ini_a.contains("pages=1,2,3"), "nb1 A lost p2 in pages=:\n{nb1_ini_a}");
+    assert!(nb1_ini_b.contains("pages=1,2,3"), "nb1 B lost p2 in pages=:\n{nb1_ini_b}");
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_edited_b);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_edited_b);
+
+    // Direction 2 assertions: nb2 p2 survived with s_edit_a AND stayed in pages=1,2,3 on both devices!
+    let nb2_ini_a = fs::read_to_string(root_a.path().join("notebooks/nb2/notebook.ini")).unwrap();
+    let nb2_ini_b = fs::read_to_string(root_b.path().join("notebooks/nb2/notebook.ini")).unwrap();
+    assert!(nb2_ini_a.contains("pages=1,2,3"), "nb2 A lost p2 in pages=:\n{nb2_ini_a}");
+    assert!(nb2_ini_b.contains("pages=1,2,3"), "nb2 B lost p2 in pages=:\n{nb2_ini_b}");
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb2/p2.qpg")).unwrap(), p2_edited_a);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb2/p2.qpg")).unwrap(), p2_edited_a);
+}
+
+#[test]
+fn notebook_deleted_there_with_page_edited_here_revived() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("i2_nb_a");
+    let state_a = TempDir::new("i2_nb_sa");
+    let root_b = TempDir::new("i2_nb_b");
+    let state_b = TempDir::new("i2_nb_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(200.0, 200.0), (250.0, 250.0)]);
+    let s_edit_b = make_stroke(0, 3, 1.0, &[(300.0, 300.0), (350.0, 350.0)]);
+    let s_edit_a = make_stroke(0, 4, 1.0, &[(400.0, 400.0), (450.0, 450.0)]);
+
+    for nb in ["nb1", "nb2"] {
+        write_file(root_a.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(nb, "1,2", 3));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p1.qpg"), &build_page(&[s1.clone()]));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p2.qpg"), &build_page(&[s2.clone()]));
+        write_file(root_a.path(), &format!("notebooks/{nb}/nav.ini"), b"name.1=Intro\n");
+    }
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Case 1 (nb1): A deletes whole notebook nb1; B edits p2 locally (notebook.ini, p1, nav untouched).
+    fs::remove_dir_all(root_a.path().join("notebooks/nb1")).unwrap();
+    let p2_edited_b = build_page(&[s2.clone(), s_edit_b.clone()]);
+    write_file(root_b.path(), "notebooks/nb1/p2.qpg", &p2_edited_b);
+
+    // Case 2 (nb2): A edits p2 remotely; B deletes whole notebook nb2 locally.
+    let p2_edited_a = build_page(&[s2.clone(), s_edit_a.clone()]);
+    write_file(root_a.path(), "notebooks/nb2/p2.qpg", &p2_edited_a);
+    fs::remove_dir_all(root_b.path().join("notebooks/nb2")).unwrap();
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // nb1 must be completely revived on both devices and on Drive (including notebook.ini, p1, p2, nav.ini).
+    for root in [root_a.path(), root_b.path()] {
+        assert!(root.join("notebooks/nb1/notebook.ini").exists(), "nb1 notebook.ini missing");
+        assert_eq!(fs::read(root.join("notebooks/nb1/p1.qpg")).unwrap(), build_page(&[s1.clone()]));
+        assert_eq!(fs::read(root.join("notebooks/nb1/p2.qpg")).unwrap(), p2_edited_b);
+        assert_eq!(fs::read(root.join("notebooks/nb1/nav.ini")).unwrap(), b"name.1=Intro\n");
+    }
+    assert!(drive.file("notebooks/nb1/notebook.ini").is_some());
+    assert!(drive.file("notebooks/nb1/p1.qpg").is_some());
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg").as_deref(), Some(p2_edited_b.as_slice()));
+
+    // nb2 must also be completely revived on both devices and on Drive!
+    for root in [root_a.path(), root_b.path()] {
+        assert!(root.join("notebooks/nb2/notebook.ini").exists(), "nb2 notebook.ini missing");
+        assert_eq!(fs::read(root.join("notebooks/nb2/p1.qpg")).unwrap(), build_page(&[s1.clone()]));
+        assert_eq!(fs::read(root.join("notebooks/nb2/p2.qpg")).unwrap(), p2_edited_a);
+        assert_eq!(fs::read(root.join("notebooks/nb2/nav.ini")).unwrap(), b"name.1=Intro\n");
+    }
+}
