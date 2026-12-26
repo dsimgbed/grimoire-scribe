@@ -98,6 +98,7 @@ fn is_excluded_segment(seg: &str) -> bool {
         || seg == ".cache"
         || seg.ends_with(".tmp")
         || seg.contains(".damaged-")
+        || seg.contains(".conflict-")
         || seg.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'\\')
 }
 

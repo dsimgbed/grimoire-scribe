@@ -69,6 +69,11 @@ path = "src/bin/mkicon.rs"
 name = "mklogo"
 path = "src/bin/mklogo.rs"
 
+# Host Drive sync CLI (run / seed); fork: Drive sync.
+[[bin]]
+name = "gsync-cli"
+path = "src/bin/gsync-cli.rs"
+
 [[test]]
 name = "test_zotero_unified"
 path = "tests/test_zotero_unified.rs"

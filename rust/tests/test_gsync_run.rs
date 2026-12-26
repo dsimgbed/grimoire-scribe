@@ -1,0 +1,826 @@
+#[path = "support/fake_drive.rs"]
+mod fake_drive;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fake_drive::FakeDrive;
+use grimoire::fsview::{fsview_trash_entries, FsEntry, FsKind, TrashKind};
+use grimoire::gsync_drive::GoogleCreds;
+use grimoire::gsync_page::{raw_parse, RawChunk, RawStroke};
+use grimoire::gsync_run::{sync_run, RunOpts, SYNC_VERSION};
+use grimoire::gsync_state::{in_scope, scan_local, SyncState};
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "grimoire-gsync-run-test-{}-{}-{n}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_creds() -> GoogleCreds {
+    GoogleCreds {
+        client_id: "cid.apps.googleusercontent.com".to_string(),
+        client_secret: "csec-secret".to_string(),
+        refresh_token: "rtok-secret".to_string(),
+    }
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    fs::write(&p, bytes).expect("write file");
+}
+
+fn make_stroke(tool: u8, seed: u32, size_max_mm: f32, pts: &[(f32, f32)]) -> RawStroke {
+    let mut b = Vec::with_capacity(64 + pts.len() * 18);
+    b.push(tool);
+    b.extend_from_slice(&[0u8; 3]); // ext
+    b.extend_from_slice(&seed.to_le_bytes());
+    let mut params = [0.0f32; 13];
+    params[0] = size_max_mm.min(0.5); // size_min_mm
+    params[1] = size_max_mm; // size_max_mm
+    params[2] = 0.8; // opacity_min
+    params[3] = 1.0; // opacity_max
+    params[4] = 0.05; // pressure_floor
+    params[5] = 1.0; // pressure_ceiling
+    params[6] = 1.0; // pressure_gamma
+    params[7] = 0.0; // tilt_min_deg
+    params[8] = 60.0; // tilt_max_deg
+    params[9] = 0.0; // tilt_size
+    params[10] = 0.0; // tilt_opacity
+    params[11] = 0.0; // grain
+    params[12] = 0.2; // smoothing
+    for p in params {
+        b.extend_from_slice(&p.to_le_bytes());
+    }
+    b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&32768u16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.extend_from_slice(&((i as u32) * 10).to_le_bytes());
+    }
+    RawStroke { bytes: b }
+}
+
+fn build_page(strokes: &[RawStroke]) -> Vec<u8> {
+    build_page_with_chunks(strokes, &[])
+}
+
+fn build_page_with_chunks(strokes: &[RawStroke], chunks: &[RawChunk]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"QPG1");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // paper
+    out.extend_from_slice(&1860u32.to_le_bytes());
+    out.extend_from_slice(&2480u32.to_le_bytes());
+    out.extend_from_slice(&(strokes.len() as u32).to_le_bytes());
+    for s in strokes {
+        out.extend_from_slice(&s.bytes);
+    }
+    for c in chunks {
+        out.extend_from_slice(&c.tag);
+        out.extend_from_slice(&(c.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&c.data);
+    }
+    out
+}
+
+fn stroke_hashes(page_bytes: &[u8]) -> Vec<u64> {
+    raw_parse(page_bytes)
+        .expect("valid QPG1")
+        .strokes
+        .iter()
+        .map(RawStroke::hash)
+        .collect()
+}
+
+fn nb_ini(name: &str, pages: &str, next_page_id: u32) -> Vec<u8> {
+    format!(
+        "name={name}\nfolder=\npaper=2\ncreated=1700000000\nmodified=1700000001\nlast_page=0\nnext_page_id={next_page_id}\npages={pages}\npage_w=1860\npage_h=2480\n"
+    )
+    .into_bytes()
+}
+
+fn default_opts<'a>(root: &'a Path, state_dir: &'a Path, device: &'a str) -> RunOpts<'a> {
+    RunOpts {
+        root,
+        state_dir,
+        device,
+        busy: &[],
+        big_files_ok: true,
+        only: None,
+        today: "2026-12-26",
+    }
+}
+
+#[test]
+fn first_run_uploads_everything() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("first_a");
+    let state_a = TempDir::new("first_sa");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 200.0)]);
+    let p1 = build_page(&[s1]);
+    let ini = nb_ini("Notes", "1", 2);
+
+    write_file(root_a.path(), "folders.ini", b"Work\n");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &ini);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &p1);
+    // Out-of-scope files must never be uploaded.
+    write_file(root_a.path(), "settings.ini", b"wifi=1\n");
+    write_file(root_a.path(), "notebooks/nb1/thumb.pgm", b"P5\n1 1\n255\n\x00");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert!(!res.needs_update);
+    assert_eq!(res.uploaded, 3);
+    assert_eq!(res.downloaded, 0);
+    assert_eq!(res.merged, 0);
+    assert_eq!(res.conflicts, 0);
+
+    assert_eq!(drive.file("sync.ini").as_deref(), Some(format!("sync_version={SYNC_VERSION}\n").as_bytes()));
+    assert_eq!(drive.file("folders.ini").as_deref(), Some(&b"Work\n"[..]));
+    assert_eq!(drive.file("notebooks/nb1/notebook.ini").as_deref(), Some(ini.as_slice()));
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg").as_deref(), Some(p1.as_slice()));
+    assert_eq!(drive.file("settings.ini"), None);
+    assert_eq!(drive.file("notebooks/nb1/thumb.pgm"), None);
+
+    // State was persisted with page base for p1.qpg.
+    let st = SyncState::load(state_a.path());
+    assert_eq!(st.device, "kindle");
+    assert!(!st.folder_id.is_empty());
+    assert!(st.files.contains_key("folders.ini"));
+    assert!(st.files.contains_key("notebooks/nb1/notebook.ini"));
+    assert!(st.files["notebooks/nb1/p1.qpg"].page.is_some());
+
+    // Second run with no changes does nothing.
+    let res2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res2.error, None);
+    assert_eq!(res2.uploaded, 0);
+    assert_eq!(res2.downloaded, 0);
+}
+
+#[test]
+fn second_device_downloads_everything() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("dl_a");
+    let state_a = TempDir::new("dl_sa");
+    let root_b = TempDir::new("dl_b");
+    let state_b = TempDir::new("dl_sb");
+
+    let s1 = make_stroke(0, 10, 1.0, &[(50.0, 50.0), (150.0, 150.0)]);
+    let p1 = build_page(&[s1]);
+    let ini = nb_ini("Journal", "1", 2);
+
+    write_file(root_a.path(), "folders.ini", b"Daily\n");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &ini);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &p1);
+    write_file(root_a.path(), "notebooks/nb1/bg/1.png", b"fake-png-bytes");
+
+    let ra = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra.error, None);
+    assert_eq!(ra.uploaded, 4);
+
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.downloaded, 4);
+    assert_eq!(rb.uploaded, 0);
+
+    assert_eq!(fs::read(root_b.path().join("folders.ini")).unwrap(), b"Daily\n");
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap(), ini);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/bg/1.png")).unwrap(), b"fake-png-bytes");
+
+    let stb = SyncState::load(state_b.path());
+    assert!(stb.files["notebooks/nb1/p1.qpg"].page.is_some());
+}
+
+#[test]
+fn offline_edits_on_both_merge() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("merge_a");
+    let state_a = TempDir::new("merge_sa");
+    let root_b = TempDir::new("merge_b");
+    let state_b = TempDir::new("merge_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s_a = make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)]);
+    let s_b = make_stroke(0, 3, 1.0, &[(600.0, 600.0), (700.0, 700.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Sketch", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Offline: A adds s_a, B adds s_b.
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_a.clone()]));
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_b.clone()]));
+
+    let ra1 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra1.error, None);
+    assert_eq!(ra1.uploaded, 1);
+
+    let rb1 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb1.error, None);
+    assert_eq!(rb1.merged, 1);
+    assert_eq!(rb1.conflicts, 0);
+
+    let ra2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra2.error, None);
+    assert_eq!(ra2.downloaded, 1);
+
+    let bytes_a = fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let bytes_b = fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    assert_eq!(bytes_a, bytes_b);
+
+    let hashes: BTreeSet<u64> = stroke_hashes(&bytes_a).into_iter().collect();
+    assert_eq!(hashes.len(), 3);
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_a.hash()));
+    assert!(hashes.contains(&s_b.hash()));
+}
+
+#[test]
+fn conflict_copy_page_inserted() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("conf_a");
+    let state_a = TempDir::new("conf_sa");
+    let root_b = TempDir::new("conf_b");
+    let state_b = TempDir::new("conf_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    // A adds ink in (300..400, 300), B adds an erase stroke (tool 3) overlapping (300..400, 300).
+    let s_a_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_b_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Draft", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    let page_a = build_page(&[s_base.clone(), s_a_ink.clone()]);
+    let page_b = build_page(&[s_base.clone(), s_b_erase.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &page_a);
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &page_b);
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.conflicts, 1);
+
+    // Sync A so both devices converge.
+    let ra2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra2.error, None);
+
+    // Both devices must have identical p1 (remote/A), p2 (B's conflict copy), notebook.ini, nav.ini.
+    let a_p1 = fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let b_p1 = fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let a_p2 = fs::read(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    let b_p2 = fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    assert_eq!(a_p1, page_a);
+    assert_eq!(b_p1, page_a);
+    assert_eq!(a_p2, page_b);
+    assert_eq!(b_p2, page_b);
+
+    let a_ini = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let b_ini = fs::read_to_string(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert_eq!(a_ini, b_ini);
+    assert!(a_ini.lines().any(|l| l == "pages=1,2"), "ini:\n{a_ini}");
+    assert!(a_ini.lines().any(|l| l == "next_page_id=3"), "ini:\n{a_ini}");
+
+    let a_nav = fs::read_to_string(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    let b_nav = fs::read_to_string(root_b.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert_eq!(a_nav, b_nav);
+    assert!(
+        a_nav.lines().any(|l| l == "name.2=Conflict copy \u{2013} phone"),
+        "nav.ini:\n{a_nav}"
+    );
+}
+
+#[test]
+fn page_added_on_both_gets_renumbered() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("renum_a");
+    let state_a = TempDir::new("renum_sa");
+    let root_b = TempDir::new("renum_b");
+    let state_b = TempDir::new("renum_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s_a2 = make_stroke(0, 2, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_b2 = make_stroke(0, 3, 1.0, &[(500.0, 500.0), (600.0, 500.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Book", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Offline: both A and B add page id 2 (clashing!).
+    let p2_a = build_page(&[s_a2]);
+    let p2_b = build_page(&[s_b2]);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Book", "1,2", 3));
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &p2_a);
+    write_file(root_a.path(), "notebooks/nb1/nav.ini", b"name.2=From Kindle\n");
+
+    write_file(root_b.path(), "notebooks/nb1/notebook.ini", &nb_ini("Book", "1,2", 3));
+    write_file(root_b.path(), "notebooks/nb1/p2.qpg", &p2_b);
+    write_file(root_b.path(), "notebooks/nb1/nav.ini", b"name.2=From Phone\n");
+    write_file(root_b.path(), "notebooks/nb1/links.ini", b"link.2=99,p1\n");
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.conflicts, 0);
+
+    // Sync A to pull B's renumbered page.
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    let a_ini = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let b_ini = fs::read_to_string(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert_eq!(a_ini, b_ini);
+    assert!(a_ini.lines().any(|l| l == "pages=1,3,2"), "ini:\n{a_ini}");
+    assert!(a_ini.lines().any(|l| l == "next_page_id=4"), "ini:\n{a_ini}");
+
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_a);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_a);
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p3.qpg")).unwrap(), p2_b);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p3.qpg")).unwrap(), p2_b);
+
+    let nav = fs::read_to_string(root_b.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert!(nav.contains("name.2=From Kindle"), "nav:\n{nav}");
+    assert!(nav.contains("name.3=From Phone"), "nav:\n{nav}");
+
+    let links = fs::read_to_string(root_b.path().join("notebooks/nb1/links.ini")).unwrap();
+    assert!(links.contains("link.3=99,p1"), "links:\n{links}");
+}
+
+#[test]
+fn notebook_deleted_on_a_goes_to_trash_on_b() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("del_a");
+    let state_a = TempDir::new("del_sa");
+    let root_b = TempDir::new("del_b");
+    let state_b = TempDir::new("del_sb");
+
+    let s1 = make_stroke(0, 7, 1.0, &[(10.0, 20.0), (30.0, 40.0)]);
+    let p1 = build_page(&[s1]);
+    write_file(root_a.path(), "notebooks/20261130-143839-5e57/notebook.ini", &nb_ini("Old", "1", 2));
+    write_file(root_a.path(), "notebooks/20261130-143839-5e57/p1.qpg", &p1);
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+    assert!(root_b.path().join("notebooks/20261130-143839-5e57/p1.qpg").exists());
+
+    // Delete notebook on A.
+    fs::remove_dir_all(root_a.path().join("notebooks/20261130-143839-5e57")).unwrap();
+
+    let ra = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra.error, None);
+    assert!(ra.trashed >= 1);
+
+    // Drive has it under trash/<today>/..., NOT under notebooks/...
+    assert_eq!(drive.file("notebooks/20261130-143839-5e57/p1.qpg"), None);
+    assert_eq!(
+        drive.file("trash/2026-12-26/notebooks/20261130-143839-5e57/p1.qpg").as_deref(),
+        Some(p1.as_slice())
+    );
+
+    // Sync B -> B moves it to root_b/trash/ (never unlinks!).
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert!(rb.trashed >= 1);
+    assert!(!root_b.path().join("notebooks/20261130-143839-5e57").exists());
+
+    // Verify B's root/trash/ holds a valid Grimoire notebook trash entry recognized by fsview.
+    let trash_dir = root_b.path().join("trash");
+    let entries: Vec<FsEntry> = fs::read_dir(&trash_dir)
+        .expect("trash dir exists")
+        .map(|e| {
+            let e = e.unwrap();
+            FsEntry {
+                name: e.file_name().as_encoded_bytes().to_vec(),
+                kind: if e.file_type().unwrap().is_dir() { FsKind::Dir } else { FsKind::File },
+                stat: None,
+            }
+        })
+        .collect();
+    let parsed = fsview_trash_entries(&entries);
+    assert_eq!(parsed.len(), 1, "expected 1 trash entry, got {parsed:?}");
+    assert_eq!(parsed[0].kind, TrashKind::Notebook);
+    assert_eq!(parsed[0].id, "20261130-143839-5e57");
+
+    let trashed_dir_name = String::from_utf8(parsed[0].name.clone()).unwrap();
+    assert_eq!(
+        fs::read(trash_dir.join(&trashed_dir_name).join("p1.qpg")).unwrap(),
+        p1
+    );
+}
+
+#[test]
+fn busy_notebook_is_skipped() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("busy_a");
+    let state_a = TempDir::new("busy_sa");
+    let root_b = TempDir::new("busy_b");
+    let state_b = TempDir::new("busy_sb");
+
+    let p1_orig = build_page(&[make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]);
+    let p1_new = build_page(&[make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)])]);
+    let p2_orig = build_page(&[make_stroke(0, 3, 1.0, &[(50.0, 50.0), (60.0, 60.0)])]);
+
+    write_file(root_a.path(), "notebooks/nb_busy/notebook.ini", &nb_ini("Busy", "1", 2));
+    write_file(root_a.path(), "notebooks/nb_busy/p1.qpg", &p1_orig);
+    write_file(root_a.path(), "notebooks/nb_free/notebook.ini", &nb_ini("Free", "1", 2));
+    write_file(root_a.path(), "notebooks/nb_free/p1.qpg", &p2_orig);
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote updates both notebooks (via A).
+    write_file(root_a.path(), "notebooks/nb_busy/p1.qpg", &p1_new);
+    let p2_new = build_page(&[make_stroke(0, 4, 1.0, &[(70.0, 70.0), (80.0, 80.0)])]);
+    write_file(root_a.path(), "notebooks/nb_free/p1.qpg", &p2_new);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // B has nb_busy open in editor!
+    let busy = vec!["nb_busy".to_string()];
+    let mut opts_b = default_opts(root_b.path(), state_b.path(), "phone");
+    opts_b.busy = &busy;
+    let rb = sync_run(&drive, test_creds(), &opts_b);
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.skipped_busy, 1);
+    assert_eq!(rb.downloaded, 1);
+
+    // nb_busy untouched; nb_free updated.
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb_busy/p1.qpg")).unwrap(), p1_orig);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb_free/p1.qpg")).unwrap(), p2_new);
+
+    // Next run with nb_busy closed syncs nb_busy.
+    let rb2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.skipped_busy, 0);
+    assert_eq!(rb2.downloaded, 1);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb_busy/p1.qpg")).unwrap(), p1_new);
+}
+
+#[test]
+fn interrupted_run_resumes_cleanly() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("intr_a");
+    let state_a = TempDir::new("intr_sa");
+
+    for i in 1..=3 {
+        let nb = format!("nb{i}");
+        write_file(root_a.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(&nb, "1", 2));
+        let p = build_page(&[make_stroke(0, i as u32, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]);
+        write_file(root_a.path(), &format!("notebooks/{nb}/p1.qpg"), &p);
+    }
+
+    // Fail mid-run AFTER committing one of the uploads (simulates response lost / Wi-Fi drop).
+    // Call sequence: 1=token, 2=find root, 3=create root, 4=read_small sync.ini list,
+    // 5=write_small sync.ini, 6=list_tree, 7+=mkdirs/uploads/stats.
+    drive.fail_call_after_commit(10, 500);
+
+    let r1 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert!(r1.error.is_some(), "expected injected error on run 1");
+
+    // Resume on run 2.
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(r2.error, None);
+
+    // Every file exists exactly once on Drive (no duplicates!) and state is complete.
+    let st = SyncState::load(state_a.path());
+    let local = scan_local(root_a.path()).unwrap().files;
+    assert_eq!(st.files.len(), local.len());
+    for (rel, sig) in &local {
+        assert_eq!(drive.files_at(rel).len(), 1, "duplicate on Drive for {rel}");
+        assert_eq!(st.files[rel].md5, sig.md5);
+    }
+
+    // Third run is a complete no-op.
+    let r3 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(r3.error, None);
+    assert_eq!(r3.uploaded, 0);
+    assert_eq!(r3.downloaded, 0);
+}
+
+#[test]
+fn racing_upload_is_remerged() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("race_a");
+    let state_a = TempDir::new("race_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s_local = make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)]);
+    let s_racer = make_stroke(0, 3, 1.0, &[(600.0, 600.0), (700.0, 700.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Race", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Local edits p1.qpg, and another device races right after our upload before our stat.
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_local.clone()]));
+    let racer_page = build_page(&[s_base.clone(), s_racer.clone()]);
+    drive.race_after_next_upload("notebooks/nb1/p1.qpg", racer_page);
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 0);
+
+    let local_final = fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let drive_final = drive.file("notebooks/nb1/p1.qpg").unwrap();
+    assert_eq!(local_final, drive_final);
+
+    let hashes: BTreeSet<u64> = stroke_hashes(&local_final).into_iter().collect();
+    assert_eq!(hashes.len(), 3);
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_local.hash()));
+    assert!(hashes.contains(&s_racer.hash()));
+}
+
+#[test]
+fn newer_sync_version_refuses_writes() {
+    let drive = FakeDrive::new();
+    drive.put_file("sync.ini", b"sync_version=2\n");
+
+    let root_a = TempDir::new("ver_a");
+    let state_a = TempDir::new("ver_sa");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("New", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert!(res.needs_update);
+    assert_eq!(res.error, None);
+    assert_eq!(res.uploaded, 0);
+    assert_eq!(res.downloaded, 0);
+
+    // Must not have performed ANY write to Drive (only token POST + GET queries/reads).
+    let reqs = drive.recorded_requests();
+    for r in &reqs {
+        if r.url != "https://oauth2.googleapis.com/token" {
+            assert_eq!(r.method, "GET", "unexpected non-GET call: {} {}", r.method, r.url);
+        }
+    }
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), None);
+}
+
+#[test]
+fn big_files_deferred_unless_allowed_or_opened() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("big_a");
+    let state_a = TempDir::new("big_sa");
+    let root_b = TempDir::new("big_b");
+    let state_b = TempDir::new("big_sb");
+
+    let big_bytes = vec![0xABu8; 5 * 1024 * 1024 + 1024]; // 5 MiB + 1 KiB
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("BigPDF", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_a.path(), "notebooks/nb1/bg/1.png", &big_bytes);
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("Small", "1", 2));
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &build_page(&[]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Phone sync with big_files_ok = false defers bg/1.png, downloads small files.
+    let mut opts_b = default_opts(root_b.path(), state_b.path(), "phone");
+    opts_b.big_files_ok = false;
+    let rb1 = sync_run(&drive, test_creds(), &opts_b);
+    assert_eq!(rb1.error, None);
+    assert_eq!(rb1.deferred_big, 1);
+    assert_eq!(rb1.downloaded, 4);
+    assert!(!root_b.path().join("notebooks/nb1/bg/1.png").exists());
+    assert!(!SyncState::load(state_b.path()).files.contains_key("notebooks/nb1/bg/1.png"));
+
+    // Opening nb1 (`only = Some("nb1")`) forces big_files_ok = true for nb1!
+    let mut opts_only = default_opts(root_b.path(), state_b.path(), "phone");
+    opts_only.big_files_ok = false;
+    opts_only.only = Some("nb1");
+    let rb2 = sync_run(&drive, test_creds(), &opts_only);
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.deferred_big, 0);
+    assert_eq!(rb2.downloaded, 1);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/bg/1.png")).unwrap(), big_bytes);
+    assert!(SyncState::load(state_b.path()).files.contains_key("notebooks/nb1/bg/1.png"));
+}
+
+#[test]
+fn zotero_files_kindle_owned() {
+    let drive = FakeDrive::new();
+    let root_k = TempDir::new("zot_k");
+    let state_k = TempDir::new("zot_sk");
+    let root_p = TempDir::new("zot_p");
+    let state_p = TempDir::new("zot_sp");
+
+    write_file(root_k.path(), "notebooks/nb1/notebook.ini", &nb_ini("Paper", "1", 2));
+    write_file(root_k.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_k.path(), "notebooks/nb1/zotero_source.json", br#"{"v":1}"#);
+
+    // Kindle uploads zotero_source.json.
+    let rk1 = sync_run(&drive, test_creds(), &default_opts(root_k.path(), state_k.path(), "kindle"));
+    assert_eq!(rk1.error, None);
+    assert_eq!(drive.file("notebooks/nb1/zotero_source.json").as_deref(), Some(&br#"{"v":1}"#[..]));
+
+    // Phone downloads it.
+    let rp1 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp1.error, None);
+    assert_eq!(fs::read(root_p.path().join("notebooks/nb1/zotero_source.json")).unwrap(), br#"{"v":1}"#);
+
+    // Phone creates a new zotero_extra.json and modifies zotero_source.json.
+    write_file(root_p.path(), "notebooks/nb1/zotero_extra.json", br#"{"phone":true}"#);
+    write_file(root_p.path(), "notebooks/nb1/zotero_source.json", br#"{"v":"phone"}"#);
+
+    // Phone syncs: must NOT upload zotero_extra.json or zotero_source.json!
+    let rp2 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp2.error, None);
+    assert_eq!(drive.file("notebooks/nb1/zotero_extra.json"), None);
+    assert_eq!(drive.file("notebooks/nb1/zotero_source.json").as_deref(), Some(&br#"{"v":1}"#[..]));
+
+    // Now Kindle updates zotero_source.json -> clash with phone's local edit!
+    write_file(root_k.path(), "notebooks/nb1/zotero_source.json", br#"{"v":2}"#);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_k.path(), state_k.path(), "kindle")).error, None);
+
+    // Phone syncs -> remote (Kindle) wins on clash, no conflict copy, no upload.
+    let rp3 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp3.error, None);
+    assert_eq!(rp3.conflicts, 0);
+    assert_eq!(fs::read(root_p.path().join("notebooks/nb1/zotero_source.json")).unwrap(), br#"{"v":2}"#);
+    assert_eq!(drive.file("notebooks/nb1/zotero_source.json").as_deref(), Some(&br#"{"v":2}"#[..]));
+}
+
+#[test]
+fn drive_trash_pruned_after_30_days() {
+    let drive = FakeDrive::new();
+    drive.put_file("trash/2026-11-20/notebooks/old/p1.qpg", b"old"); // 36 days old
+    drive.put_file("trash/2026-11-26/notebooks/edge/p1.qpg", b"edge"); // exactly 30 days old (kept)
+    drive.put_file("trash/2026-12-20/notebooks/new/p1.qpg", b"new"); // 6 days old (kept)
+
+    let root_a = TempDir::new("prune_a");
+    let state_a = TempDir::new("prune_sa");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+
+    assert!(!drive.folder_exists("trash/2026-11-20"));
+    assert!(drive.folder_exists("trash/2026-11-26"));
+    assert!(drive.folder_exists("trash/2026-12-20"));
+}
+
+#[test]
+fn non_list_non_page_conflict_keeps_local_copy_out_of_scope() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("binconf_a");
+    let state_a = TempDir::new("binconf_sa");
+    let root_b = TempDir::new("binconf_b");
+    let state_b = TempDir::new("binconf_sb");
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Book", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_a.path(), "notebooks/nb1/source.ini", b"book=base\n");
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    write_file(root_a.path(), "notebooks/nb1/source.ini", b"book=kindle\n");
+    write_file(root_b.path(), "notebooks/nb1/source.ini", b"book=phone\n");
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.conflicts, 1);
+
+    // Remote wins on source.ini, local copy kept beside it as source.ini.conflict-phone-...
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/source.ini")).unwrap(), b"book=kindle\n");
+    let conflict_files: Vec<String> = fs::read_dir(root_b.path().join("notebooks/nb1"))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            name.starts_with("source.ini.conflict-phone-").then_some(name)
+        })
+        .collect();
+    assert_eq!(conflict_files.len(), 1, "expected conflict file beside source.ini");
+    assert!(!in_scope(&format!("notebooks/nb1/{}", conflict_files[0])));
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1").join(&conflict_files[0])).unwrap(),
+        b"book=phone\n"
+    );
+
+    // Subsequent sync does NOT upload the conflict file.
+    let rb2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.uploaded, 0);
+    assert_eq!(drive.file(&format!("notebooks/nb1/{}", conflict_files[0])), None);
+}
+
+#[test]
+fn duplicate_drive_files_moved_to_trash() {
+    let drive = FakeDrive::new();
+    let old_id = drive.put_duplicate("notebooks/nb1/notebook.ini", &nb_ini("Old", "1", 2), "2026-12-25T10:00:00Z");
+    let new_id = drive.put_duplicate("notebooks/nb1/notebook.ini", &nb_ini("New", "1", 2), "2026-12-26T10:00:00Z");
+    drive.put_file("notebooks/nb1/p1.qpg", &build_page(&[]));
+
+    let root_a = TempDir::new("dup_a");
+    let state_a = TempDir::new("dup_sa");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+
+    assert_eq!(drive.files_at("notebooks/nb1/notebook.ini"), vec![new_id]);
+    assert_eq!(drive.is_google_trashed(&old_id), Some(false));
+    assert!(drive.file("trash/2026-12-26/notebooks/nb1/notebook.ini").is_some());
+    assert_eq!(
+        fs::read(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap(),
+        nb_ini("New", "1", 2)
+    );
+}
+
+#[test]
+fn racing_upload_falls_back_to_conflict_copy_after_two_rounds() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("race2_a");
+    let state_a = TempDir::new("race2_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s_local = make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)]);
+    let s_r1 = make_stroke(0, 3, 1.0, &[(500.0, 500.0), (550.0, 550.0)]);
+    let s_r2 = make_stroke(0, 4, 1.0, &[(600.0, 600.0), (650.0, 650.0)]);
+    let s_r3 = make_stroke(0, 5, 1.0, &[(700.0, 700.0), (750.0, 750.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Hot", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // 3 consecutive races exceed max 2 re-merge rounds -> falls back to conflict copy!
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_local.clone()]));
+    drive.race_after_next_upload("notebooks/nb1/p1.qpg", build_page(&[s_base.clone(), s_r1]));
+    drive.race_after_next_upload("notebooks/nb1/p1.qpg", build_page(&[s_base.clone(), s_r2]));
+    let final_racer = build_page(&[s_base.clone(), s_r3.clone()]);
+    drive.race_after_next_upload("notebooks/nb1/p1.qpg", final_racer.clone());
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 1);
+
+    // p1 = latest remote (final_racer), p2 = conflict copy containing s_local!
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap(), final_racer);
+    let p2 = fs::read(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    assert!(stroke_hashes(&p2).contains(&s_local.hash()));
+    let nav = fs::read_to_string(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert!(nav.contains("name.2=Conflict copy \u{2013} kindle"), "nav:\n{nav}");
+}
+
+#[test]
+fn corrupt_notebook_ini_skips_notebook_and_keeps_local() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("badini_a");
+    let state_a = TempDir::new("badini_sa");
+    let root_b = TempDir::new("badini_b");
+    let state_b = TempDir::new("badini_sb");
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Good", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote has a notebook.ini missing `pages=`, local modified its notebook.ini too.
+    drive.put_file("notebooks/nb1/notebook.ini", b"name=Corrupt\n");
+    let local_ini = nb_ini("LocalEdit", "1", 2);
+    write_file(root_b.path(), "notebooks/nb1/notebook.ini", &local_ini);
+
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.conflicts, 1);
+    // Local notebook.ini must be preserved untouched.
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap(), local_ini);
+}

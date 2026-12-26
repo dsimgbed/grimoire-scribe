@@ -1237,3 +1237,14 @@ fn state_roundtrip_empty_drive_id_and_root_non_notebook_entries() {
     let loaded = SyncState::load(&state_dir);
     assert_eq!(loaded, state);
 }
+
+#[test]
+fn conflict_copy_files_are_out_of_scope() {
+    assert!(!in_scope(
+        "notebooks/nb1/source.ini.conflict-phone-20261226-120000"
+    ));
+    assert!(!in_scope(
+        "notebooks/nb1/bg/1.png.conflict-kindle-20261226-120000"
+    ));
+    assert!(!in_scope("folders.ini.conflict-phone-20261226-120000"));
+}

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::sync::Mutex;
 
@@ -75,6 +75,7 @@ struct State {
     failures: BTreeMap<usize, InjectedFailure>,
     after_commit_failures: BTreeMap<usize, u16>,
     resumable_hooks: BTreeMap<usize, ResumableHook>,
+    race_after_upload: BTreeMap<String, VecDeque<Vec<u8>>>,
 }
 
 impl State {
@@ -110,6 +111,7 @@ impl State {
             failures: BTreeMap::new(),
             after_commit_failures: BTreeMap::new(),
             resumable_hooks: BTreeMap::new(),
+            race_after_upload: BTreeMap::new(),
         }
     }
 
@@ -200,6 +202,33 @@ impl State {
             cur = self.ensure_folder(&cur, seg);
         }
         cur
+    }
+
+    fn rel_path_of(&self, id: &str) -> Option<String> {
+        let sync_root = self
+            .nodes
+            .values()
+            .find(|n| {
+                !n.trashed
+                    && n.mime_type == FOLDER_MIME
+                    && n.name == self.root_name
+                    && n.parents.iter().any(|p| p == "root")
+            })?
+            .id
+            .clone();
+        let mut segs = Vec::new();
+        let mut cur = id;
+        for _ in 0..64 {
+            let node = self.nodes.get(cur)?;
+            segs.push(node.name.clone());
+            let parent = node.parents.first()?;
+            if parent == &sync_root {
+                segs.reverse();
+                return Some(segs.join("/"));
+            }
+            cur = parent.as_str();
+        }
+        None
     }
 
     fn delete_recursive(&mut self, id: &str) {
@@ -444,6 +473,19 @@ impl FakeDrive {
 
     pub fn set_token_ttl(&self, secs: u64) {
         self.state.lock().unwrap().token_ttl = secs;
+    }
+
+    /// Queues a simulated racing write to `rel`: immediately after the next upload to `rel`
+    /// commits (and returns the uploader's response), the server node's content is replaced by
+    /// `racer_bytes` so a subsequent `stat` / `download` sees the racer's version.
+    pub fn race_after_next_upload(&self, rel: &str, racer_bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .race_after_upload
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(racer_bytes);
     }
 
     pub fn last_issued_token(&self) -> Option<String> {
@@ -1100,7 +1142,9 @@ fn upsert_file_node(
         node.data = data;
         node.md5 = md5;
         node.modified_time = mtime;
-        return Ok(node_to_json(node));
+        let json = node_to_json(node);
+        apply_race_hook(s, id);
+        return Ok(json);
     }
     let id = s.alloc_id();
     let node = Node {
@@ -1118,8 +1162,27 @@ fn upsert_file_node(
         trashed: false,
     };
     let json = node_to_json(&node);
-    s.nodes.insert(id, node);
+    s.nodes.insert(id.clone(), node);
+    apply_race_hook(s, &id);
     Ok(json)
+}
+
+fn apply_race_hook(s: &mut State, id: &str) {
+    let Some(rel) = s.rel_path_of(id) else {
+        return;
+    };
+    let racer = s
+        .race_after_upload
+        .get_mut(&rel)
+        .and_then(|q| q.pop_front());
+    if let Some(racer_bytes) = racer {
+        let mtime = s.next_mtime();
+        if let Some(node) = s.nodes.get_mut(id) {
+            node.md5 = md5_of(&racer_bytes);
+            node.data = racer_bytes;
+            node.modified_time = mtime;
+        }
+    }
 }
 
 fn node_to_json(n: &Node) -> String {

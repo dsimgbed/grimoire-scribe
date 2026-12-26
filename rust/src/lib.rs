@@ -156,6 +156,7 @@ pub mod gsync_ini; // Drive sync: notebook.ini/list-file merges and page id renu
 pub mod gsync_state; // Drive sync: scope, local scan, state store and per-file plan // fork: Drive sync
 pub mod gsync_http; // Drive sync: HTTP trait and curl_run-backed implementation // fork: Drive sync
 pub mod gsync_drive; // Drive sync: Google Drive v3 client over Http // fork: Drive sync
+pub mod gsync_run; // Drive sync: one end-to-end sync run // fork: Drive sync
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
