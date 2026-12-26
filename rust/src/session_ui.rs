@@ -18,7 +18,7 @@ use crate::audio::{
 };
 use crate::editor::{
     compose_all, ed, session_bar_blocked, session_blit_canvas, session_coach_top_right,
-    session_open_ctx, session_page_to_screen, session_redraw, session_screen_to_page,
+    session_drag_paint, session_open_ctx, session_page_to_screen, session_redraw, session_screen_to_page,
     session_with_open_page, Owner,
 };
 use crate::prelude::*;
@@ -29,7 +29,7 @@ use crate::session::{
 };
 use crate::session_align::audio_pos_ms;
 pub use crate::session_bar::{
-    bar_draw_into, bar_layout, bar_pointer, bar_progress_rect, track_ms_at_x, SbResult, SessionBar,
+    bar_draw_into, bar_layout, bar_pointer, bar_progress_rect, bar_top_10k, track_ms_at_x, SbResult, SessionBar,
     JUMP_STEP_MS, NUDGE_STEP_MS,
 };
 use crate::session_bar::{
@@ -123,6 +123,28 @@ struct UiState {
     active: Option<ActivePlayback>,
     /// When the first Stop tap asked "Stop the session?"; a second tap within STOP_CONFIRM_MS stops it.
     stop_armed: Option<std::time::Instant>,
+    /// Where the owner last put the player bar (`SESSION_BAR_FILE`), read once: None until read.
+    bar_top: Option<Option<u16>>,
+}
+
+/// The player bar's place, as the owner last dragged it: `top_10k=N` (ten-thousandths of the screen height).
+pub const SESSION_BAR_FILE: &str = "session-bar.txt";
+
+fn bar_top_load() -> Option<u16> {
+    let text = fs::read_to_string(format!("{}/{}", store_root(), SESSION_BAR_FILE)).ok()?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("top_10k="))
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&v| v <= 10_000)
+}
+
+fn bar_top_save(p: u16) {
+    let path = format!("{}/{}", store_root(), SESSION_BAR_FILE);
+    let tmp = format!("{path}.tmp");
+    let ok = fs::write(&tmp, format!("top_10k={p}\n")).is_ok() && fs::rename(&tmp, &path).is_ok();
+    if !ok {
+        qlog!("session_ui: could not save the player bar's place");
+    }
 }
 
 /// How long the "Stop the session?" question waits for the second Session tap.
@@ -725,6 +747,8 @@ fn open_bar(a: &mut App, nb_id: String, sid: String, ini_path: PathBuf, ini: Ses
             nudge_ms: ini.nudge_ms,
             ..Default::default()
         };
+        let top = *st.bar_top.get_or_insert_with(bar_top_load);
+        st.bar.top_10k = top;
         bar_layout(&mut st.bar, a.w, a.h, a.dpi);
         st.active = Some(ActivePlayback {
             sid,
@@ -951,6 +975,42 @@ fn apply_bar_result(a: &mut App, res: SbResult, dirty: Rect) {
         }
         SbResult::Replay => {
             enter_or_toggle_replay(a);
+        }
+        SbResult::Moving => {
+            let (aw, ah) = (a.w, a.h);
+            let (old, new) = UI.with(|c| {
+                let mut st = c.borrow_mut();
+                let bar = &mut st.bar;
+                let old = bar.rect;
+                bar.top_10k = Some(bar_top_10k(bar.press.y - bar.grab_dy, ah));
+                bar_layout(bar, aw, ah, dpi);
+                bar.move_trail = rect_union(bar.move_trail, bar.rect);
+                (old, bar.rect)
+            });
+            if old != new {
+                session_drag_paint(a, rect_union(old, new), new);
+            }
+        }
+        SbResult::Moved => {
+            let (aw, ah) = (a.w, a.h);
+            let (trail, area, top) = UI.with(|c| {
+                let mut st = c.borrow_mut();
+                let bar = &mut st.bar;
+                bar.top_10k = Some(bar_top_10k(bar.press.y - bar.grab_dy, ah));
+                bar_layout(bar, aw, ah, dpi);
+                let trail = rect_union(bar.move_trail, bar.rect);
+                bar.move_trail = RECT_EMPTY;
+                let (top, area) = (bar.top_10k, bar.rect.w as i64 * bar.rect.h as i64);
+                st.bar_top = Some(top);
+                (trail, area, top)
+            });
+            if let Some(p) = top {
+                bar_top_save(p);
+            }
+            // In grays wherever it passed, without a flash; the faint traces count toward a later clean
+            // (as the panel's drag does).
+            session_redraw(a, trail, RefreshMode::Ui);
+            du_wear_add(&mut a.du_wear, trail, area, now_ms());
         }
     }
 }
@@ -1720,6 +1780,124 @@ mod tests {
         assert!(follow_ink(&mut a, early_sr.x as f32 + early_sr.w as f32 * 0.5, early_sr.y as f32 + early_sr.h as f32 * 0.5));
         assert_eq!(bar_pos_ms(), Some(0));
 
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn bar_buttons_and_track_seek_through_editor_events() {
+        let _g = Guard::new("bar_seek_events");
+        let (mut a, nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut log_bytes = Vec::new();
+        log_bytes.extend_from_slice(LOG_MAGIC);
+        rec_encode(&Rec::Anchor { t: 0, boot_ms: 1_000, real_ms: 1_766_670_001_000 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::View { t: 0, page: pid1 }, a.w, a.h, &mut log_bytes);
+        rec_encode(&Rec::Stop { t: 60_000 }, a.w, a.h, &mut log_bytes);
+        fs::write(dir.join("s_bs.log"), &log_bytes).unwrap();
+        let ini = SessionIni {
+            version: 1, notebook: nb_id.clone(), start_boot_ms: 1_000, start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(61_000), stop_real_ms: Some(1_766_670_061_000), boot_id: "b1".to_string(),
+            pages: vec![pid1], audio: Some("s_bs.m4a".to_string()), audio_ms: 120_000, offset_ms: 0, nudge_ms: 0,
+            approx: false,
+        };
+        session_ini_write(&dir.join("s_bs.ini"), &ini).unwrap();
+        let br = badge_rect_for_open_page(&a).expect("badge present");
+        let sr = session_page_to_screen(&a, br);
+        assert!(follow(&mut a, sr.x as f32 + sr.w as f32 * 0.5, sr.y as f32 + sr.h as f32 * 0.5));
+        assert!(bar_is_open());
+        UI.with(|c| {
+            let mut st = c.borrow_mut();
+            st.bar.pos_ms = 5_000;
+            st.bar.playing = true;
+            let act = st.active.as_mut().unwrap();
+            act.avail = true;
+            act.hp = Some(true);
+            act.playing_tag = Some(1);
+        });
+        let (fx, fy) = bar_hit_center(SB_FWD10).unwrap();
+        finger_tap(&mut a, fx, fy, 1_000);
+        assert_eq!(bar_pos_ms(), Some(15_000), "+10 s while playing");
+        let tag_after_fwd = UI.with(|c| c.borrow().active.as_ref().unwrap().playing_tag);
+        assert_ne!(tag_after_fwd, Some(1), "+10 s must restart the stream");
+        let (tx, ty) = bar_hit_center(SB_TRACK).unwrap();
+        finger_tap(&mut a, tx, ty, 2_000);
+        let mid = bar_pos_ms().unwrap();
+        assert!((50_000..=70_000).contains(&mid), "tap mid track -> about 60 s, got {mid}");
+        // Drag along the track from its middle to the right.
+        let tr = UI.with(|c| c.borrow().bar.track_rect);
+        let x1 = (tr.x + tr.w * 9 / 10) as f32;
+        editor_event(&mut a, &InEvent { type_: InType::TouchDown, x: tx, y: ty, t_ms: 3_000, ..Default::default() });
+        for i in 1..=10 {
+            let x = tx + (x1 - tx) * i as f32 / 10.0;
+            editor_event(&mut a, &InEvent { type_: InType::TouchMove, x, y: ty, t_ms: 3_000 + i * 30, ..Default::default() });
+        }
+        editor_event(&mut a, &InEvent { type_: InType::TouchUp, x: x1, y: ty, t_ms: 3_400, ..Default::default() });
+        let dragged = bar_pos_ms().unwrap();
+        assert!(dragged > 95_000, "drag to 90% -> about 108 s, got {dragged}");
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn holding_the_bar_drags_it_and_its_place_is_kept() {
+        let _g = Guard::new("bar_move");
+        let (mut a, nb) = make_app();
+        let nb_id = nb.id.as_str().to_string();
+        let pid1 = nb.page_ids[0];
+        let dir = sessions_dir(&nb_id);
+        fs::create_dir_all(&dir).unwrap();
+        let ini = SessionIni {
+            version: 1, notebook: nb_id.clone(), start_boot_ms: 1_000, start_real_ms: 1_766_670_001_000,
+            stop_boot_ms: Some(61_000), stop_real_ms: Some(1_766_670_061_000), boot_id: "b1".to_string(),
+            pages: vec![pid1], audio: Some("s_mv.m4a".to_string()), audio_ms: 120_000, offset_ms: 0, nudge_ms: 0,
+            approx: false,
+        };
+        let ini_path = dir.join("s_mv.ini");
+        session_ini_write(&ini_path, &ini).unwrap();
+        open_bar(&mut a, nb_id.clone(), "s_mv".to_string(), ini_path.clone(), ini.clone());
+        let r0 = UI.with(|c| c.borrow().bar.rect);
+        assert!(r0.y + r0.h > a.h * 9 / 10, "the bar starts at the bottom");
+        let ev = |ty: InType, x: f32, y: f32, t: u32| InEvent { type_: ty, x, y, t_ms: t, ..Default::default() };
+        let (tx, ty) = bar_hit_center(SB_TOGGLE).unwrap();
+
+        // A quick drag (no hold) leaves the bar where it is and plays nothing.
+        editor_event(&mut a, &ev(InType::TouchDown, tx, ty, 1_000));
+        editor_event(&mut a, &ev(InType::TouchMove, tx, ty - 300.0, 1_050));
+        editor_event(&mut a, &ev(InType::TouchUp, tx, ty - 300.0, 1_100));
+        assert_eq!(UI.with(|c| c.borrow().bar.rect), r0, "a quick drag must not move the bar");
+        assert!(!UI.with(|c| c.borrow().bar.playing));
+
+        // Held, then dragged up: the bar follows, drawn in black and white while it moves.
+        editor_event(&mut a, &ev(InType::TouchDown, tx, ty, 2_000));
+        editor_event(&mut a, &ev(InType::TouchMove, tx, ty - 600.0, 2_000 + crate::session_bar::BAR_HOLD_MS + 50));
+        let mid = UI.with(|c| c.borrow().bar.rect);
+        assert_eq!(mid.y, r0.y - 600, "the bar follows the held finger");
+        assert!(UI.with(|c| c.borrow().bar.moving));
+        let px: Vec<u8> = (mid.y..mid.y + mid.h)
+            .flat_map(|y| a.screen.px[(y * a.screen.stride + mid.x) as usize..][..mid.w as usize].to_vec())
+            .collect();
+        assert!(px.iter().all(|&v| v == 0 || v == 255), "black and white while it moves");
+        editor_event(&mut a, &ev(InType::TouchMove, tx, ty - 1_000.0, 2_000 + crate::session_bar::BAR_HOLD_MS + 200));
+        editor_event(&mut a, &ev(InType::TouchUp, tx, ty - 1_000.0, 2_000 + crate::session_bar::BAR_HOLD_MS + 260));
+        let r1 = UI.with(|c| c.borrow().bar.rect);
+        assert!((r1.y - (r0.y - 1_000)).abs() <= 3, "lands where the finger let go: {r1:?}");
+        assert!(!UI.with(|c| c.borrow().bar.moving));
+        assert!(!UI.with(|c| c.borrow().bar.playing), "the drag must not press Play");
+        let saved = fs::read_to_string(format!("{}/{}", store_root(), SESSION_BAR_FILE)).unwrap();
+        assert!(saved.starts_with("top_10k="), "{saved:?}");
+
+        // Its buttons work at the new place.
+        let (tx2, ty2) = bar_hit_center(SB_TOGGLE).unwrap();
+        assert!((ty2 - (ty - 1_000.0)).abs() <= 4.0);
+
+        // Closed and opened again (and read again from the file), it comes back where it was left.
+        close_bar(&mut a);
+        UI.with(|c| c.borrow_mut().bar_top = None);
+        open_bar(&mut a, nb_id, "s_mv".to_string(), ini_path, ini);
+        assert_eq!(UI.with(|c| c.borrow().bar.rect).y, r1.y);
+        let _ = tx2;
         editor_free(&mut a);
     }
 

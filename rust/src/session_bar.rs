@@ -27,7 +27,16 @@ pub enum SbResult {
     Toggle,
     Replay,
     Nudge(i64),
+    /// A held finger drags the bar: draw it at its new place (fast, black and white).
+    Moving,
+    /// The drag ended: draw the bar where it landed (grays) and remember the place.
+    Moved,
 }
+
+/// How long a finger rests on the bar before a drag moves the bar itself (as the Pages view's drag).
+pub const BAR_HOLD_MS: u32 = HOLD_MS / 2;
+/// The shortest time between two drawings of a moving bar (as the panel's drag).
+pub const BAR_MOVE_STEP_MS: u32 = 50;
 
 /// Pure layout and pointer state of the bottom audio player bar.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +56,21 @@ pub struct SessionBar {
     pub press: Press,
     pub pressed: Hit,
     pub has_pressed: bool,
+    /// The bar's top in ten-thousandths of the screen height, when the owner moved it; None: at the bottom.
+    pub top_10k: Option<u16>,
+    /// A held finger is moving the bar.
+    pub moving: bool,
+    /// Where the finger took hold, below the bar's top (px).
+    pub grab_dy: f32,
+    /// Where the bar was when the drag began, and every place a fast frame drew it since.
+    pub move_trail: Rect,
+    pub last_move_paint: u32,
+}
+
+/// The `top_10k` that puts the bar's top at `top` px on a screen `h` px tall (rounded, so a place
+/// read back lands on the same pixel).
+pub fn bar_top_10k(top: f32, h: i32) -> u16 {
+    ((top.max(0.0) as f64 * 10_000.0 / h.max(1) as f64).round() as i64).clamp(0, 10_000) as u16
 }
 
 fn format_mm_ss(ms: u64) -> String {
@@ -110,9 +134,11 @@ pub fn bar_layout(bar: &mut SessionBar, w: i32, h: i32, dpi: f32) {
     let bar_h = pad + track_h + gap + btn_h + pad;
     let margin = mm_to_px(2.0, dpi).round() as i32;
 
+    let lowest = (h - bar_h - margin).max(0);
+    let top = bar.top_10k.map_or(lowest, |p| ((h as f64 * p as f64 / 10_000.0).round() as i32).clamp(margin.min(lowest), lowest));
     bar.rect = Rect {
         x: margin,
-        y: (h - bar_h - margin).max(0),
+        y: top,
         w: (w - 2 * margin).max(100),
         h: bar_h,
     };
@@ -312,6 +338,9 @@ pub fn bar_pointer(bar: &mut SessionBar, ph: i32, ev: &InEvent, dirty: &mut Rect
     match ph {
         0 => {
             press_begin(&mut bar.press, ev.x, ev.y, ev.t_ms);
+            bar.moving = false;
+            bar.grab_dy = ev.y - bar.rect.y as f32;
+            bar.move_trail = bar.rect;
             if let Some(hit) = hits_find(&bar.hits, ev.x, ev.y).copied() {
                 bar.pressed = hit;
                 bar.has_pressed = true;
@@ -324,10 +353,33 @@ pub fn bar_pointer(bar: &mut SessionBar, ph: i32, ev: &InEvent, dirty: &mut Rect
             SbResult::None
         }
         1 => {
+            let was_moved = bar.press.moved;
             press_move(&mut bar.press, ev.x, ev.y);
+            // A finger that rested BAR_HOLD_MS before it left its spot takes the bar along; one that
+            // moved at once is a tap gone astray, as before.
+            if !bar.moving && bar.press.down && !was_moved && bar.press.moved
+                && ev.t_ms.wrapping_sub(bar.press.t0) >= BAR_HOLD_MS && !touch_cancelled(ev)
+            {
+                bar.moving = true;
+                bar.has_pressed = false;
+                bar.last_move_paint = 0;
+            }
+            if bar.moving && ev.t_ms.wrapping_sub(bar.last_move_paint) > BAR_MOVE_STEP_MS {
+                bar.last_move_paint = ev.t_ms;
+                return SbResult::Moving;
+            }
             SbResult::None
         }
         2 => {
+            if bar.moving {
+                bar.moving = false;
+                bar.press.down = false;
+                // (a cancel's place is off the screen: the bar stays where it was last drawn)
+                if !touch_cancelled(ev) {
+                    bar.press.y = ev.y;
+                }
+                return SbResult::Moved;
+            }
             if !bar.has_pressed {
                 return SbResult::None;
             }
