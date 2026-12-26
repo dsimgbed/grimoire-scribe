@@ -16383,9 +16383,9 @@ mod tests {
             assert!((0..N_GROUPS).all(|g| binding_row_index(BUTTONS, g, id).is_none()));
         }
         // Zoom and scrolling are Pages rows; Index owns links and naming.
-        assert_eq!(group_row_count(GROUP_PAGES), 11);
-        assert_eq!(binding_row_count(BUTTONS, GROUP_PAGES), 9);
-        assert_eq!(binding_row_count(GESTURES, GROUP_PAGES), 11);
+        assert_eq!(group_row_count(GROUP_PAGES), 12); // fork: Sessions (12th row)
+        assert_eq!(binding_row_count(BUTTONS, GROUP_PAGES), 10); // fork: Sessions
+        assert_eq!(binding_row_count(GESTURES, GROUP_PAGES), 12); // fork: Sessions
         assert_eq!(learn_row_at(GROUP_PAGES, 2).unwrap().act, [SHORTCUT_ZOOM_OUT, SHORTCUT_ZOOM_IN]);
         assert_eq!(learn_row_at(GROUP_PAGES, 7).unwrap().act, [SHORTCUT_LANDSCAPE_FIT, 0]);
         assert_eq!(learn_row_at(GROUP_PAGES, 8).unwrap().act, [SHORTCUT_GESTURE_NEW_PAGE, 0]);
