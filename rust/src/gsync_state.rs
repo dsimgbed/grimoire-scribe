@@ -1,0 +1,858 @@
+//! Drive sync scope, local filesystem scanner, per-notebook state store, and three-way file plan.
+//!
+//! Sync scope matches the Global Constraints allowlist (`notebooks/<id>/**`, `folders.ini`,
+//! `folder-looks.ini`) while excluding regenerated caches, previews, temp files, damaged files,
+//! and thumbnails. All sync decisions are purely content-hash and base-state driven (no mtimes).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use crate::gsync_page::PageBase;
+use crate::md5::{md5_hex, Md5};
+use crate::util::qlog_str;
+
+const STATE_HEADER: &str = "# Grimoire Drive sync state v1";
+
+/// Local file signature produced by `scan_local`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSig {
+    pub md5: String,
+    pub size: u64,
+}
+
+/// Last-synced base state for one tracked relative path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseEntry {
+    pub md5: String,
+    pub drive_id: String,
+    pub page: Option<PageBase>,
+}
+
+/// Persisted Drive sync state stored across `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncState {
+    pub device: String,
+    pub folder_id: String,
+    pub changes_token: String,
+    pub files: BTreeMap<String, BaseEntry>,
+}
+
+/// Remote file signature observed on Google Drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFile {
+    pub id: String,
+    pub md5: String,
+    pub size: u64,
+}
+
+/// Per-file action planned from `(local, base, remote)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Upload,
+    Download,
+    Merge,
+    TrashLocal,
+    TrashRemote,
+    ForgetBase,
+    Noop,
+}
+
+fn is_valid_nb_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_excluded_segment(seg: &str) -> bool {
+    seg == ".page-previews"
+        || seg == ".cache"
+        || seg.ends_with(".tmp")
+        || seg.contains(".damaged-")
+        || seg.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'\\')
+}
+
+fn notebook_id_of(rel: &str) -> Option<&str> {
+    let rest = rel.strip_prefix("notebooks/")?;
+    let (id, tail) = rest.split_once('/')?;
+    if !tail.is_empty() && is_valid_nb_id(id) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `rel` (using `/` separators, relative to the Grimoire root) is in Drive sync
+/// scope per Global Constraints.
+pub fn in_scope(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {
+        return false;
+    }
+    if rel
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'\\')
+    {
+        return false;
+    }
+    if rel == "folders.ini" || rel == "folder-looks.ini" {
+        return true;
+    }
+    let mut segs = rel.split('/');
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    if first != "notebooks" {
+        return false;
+    }
+    let Some(nb_id) = segs.next() else {
+        return false;
+    };
+    if !is_valid_nb_id(nb_id) {
+        return false;
+    }
+    let mut last: Option<&str> = None;
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." || is_excluded_segment(seg) {
+            return false;
+        }
+        last = Some(seg);
+    }
+    let Some(filename) = last else {
+        return false;
+    };
+    filename != "thumb.pgm"
+}
+
+fn hash_file_nofollow(path: &Path) -> io::Result<FileSig> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut md5 = Md5::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                md5.update(&buf[..n]);
+                size = size.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(FileSig {
+        md5: md5_hex(&md5.finish()),
+        size,
+    })
+}
+
+fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, FileSig>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: scan_local skip unreadable dir {}: {}",
+                dir.display(),
+                e
+            ));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip bad dir entry in {}: {}",
+                    dir.display(),
+                    e
+                ));
+                continue;
+            }
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip entry {:?} in {}: {}",
+                    entry.file_name(),
+                    dir.display(),
+                    e
+                ));
+                continue;
+            }
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            qlog_str(&format!(
+                "gsync: scan_local skip non-utf8 entry in {}",
+                dir.display()
+            ));
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if is_excluded_segment(name) {
+                continue;
+            }
+            let sub_rel = format!("{rel_prefix}/{name}");
+            walk_notebook_dir(&path, &sub_rel, out);
+        } else if ft.is_file() {
+            let rel = format!("{rel_prefix}/{name}");
+            if !in_scope(&rel) {
+                continue;
+            }
+            match hash_file_nofollow(&path) {
+                Ok(sig) => {
+                    out.insert(rel, sig);
+                }
+                Err(e) => {
+                    qlog_str(&format!(
+                        "gsync: scan_local skip unreadable file {}: {}",
+                        path.display(),
+                        e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Scans only in-scope paths under `root`, never following symlinks, skipping unreadable files
+/// (with a log message), and returning `/` relative keys mapped to their MD5 and byte size.
+pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
+    let root_meta = fs::metadata(root)?;
+    if !root_meta.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("sync root is not a directory: {}", root.display()),
+        ));
+    }
+
+    let mut out = BTreeMap::new();
+
+    for top_rel in ["folders.ini", "folder-looks.ini"] {
+        let p = root.join(top_rel);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_file() => match hash_file_nofollow(&p) {
+                Ok(sig) => {
+                    out.insert(top_rel.to_string(), sig);
+                }
+                Err(e) => {
+                    qlog_str(&format!(
+                        "gsync: scan_local skip unreadable file {}: {}",
+                        p.display(),
+                        e
+                    ));
+                }
+            },
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip {}: {}",
+                    p.display(),
+                    e
+                ));
+            }
+        }
+    }
+
+    let nb_root = root.join("notebooks");
+    match fs::symlink_metadata(&nb_root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            qlog_str(&format!(
+                "gsync: scan_local refusing to follow symlink {}",
+                nb_root.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            for entry in fs::read_dir(&nb_root)? {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        qlog_str(&format!(
+                            "gsync: scan_local skip bad entry in notebooks/: {}",
+                            e
+                        ));
+                        continue;
+                    }
+                };
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(e) => {
+                        qlog_str(&format!(
+                            "gsync: scan_local skip entry {:?} in notebooks/: {}",
+                            entry.file_name(),
+                            e
+                        ));
+                        continue;
+                    }
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(nb_id) = file_name.to_str() else {
+                    qlog_str("gsync: scan_local skip non-utf8 entry in notebooks/");
+                    continue;
+                };
+                if !is_valid_nb_id(nb_id) {
+                    continue;
+                }
+                let rel_prefix = format!("notebooks/{nb_id}");
+                walk_notebook_dir(&entry.path(), &rel_prefix, &mut out);
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    Ok(out)
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn parse_f_line(line: &str) -> Option<(String, String, String)> {
+    let mut parts = line.splitn(4, ' ');
+    let tag = parts.next()?;
+    if tag != "f" {
+        return None;
+    }
+    let md5 = parts.next()?;
+    let drive_id = parts.next()?;
+    let rel = parts.next()?;
+    if md5.is_empty() || rel.is_empty() {
+        return None;
+    }
+    Some((md5.to_string(), drive_id.to_string(), rel.to_string()))
+}
+
+fn parse_s_line(line: &str) -> Option<(String, PageBase)> {
+    let mut parts = line.splitn(6, ' ');
+    let tag = parts.next()?;
+    if tag != "s" {
+        return None;
+    }
+    let header = parse_hex_u64(parts.next()?)?;
+    let critical = parse_hex_u64(parts.next()?)?;
+    let safe = parse_hex_u64(parts.next()?)?;
+    let strokes_tok = parts.next()?;
+    let rel = parts.next()?;
+    if rel.is_empty() {
+        return None;
+    }
+    let strokes = if strokes_tok == "-" {
+        Vec::new()
+    } else {
+        let mut out = Vec::new();
+        for tok in strokes_tok.split(',') {
+            out.push(parse_hex_u64(tok)?);
+        }
+        out
+    };
+    Some((
+        rel.to_string(),
+        PageBase {
+            header,
+            critical,
+            safe,
+            strokes,
+        },
+    ))
+}
+
+fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            qlog_str(&format!(
+                "gsync: state skip non-regular file {}",
+                path.display()
+            ));
+            return;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: state cannot stat {}: {}",
+                path.display(),
+                e
+            ));
+            return;
+        }
+    }
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: state cannot read {}: {}",
+                path.display(),
+                e
+            ));
+            return;
+        }
+    };
+
+    let mut pending_pages: BTreeMap<String, PageBase> = BTreeMap::new();
+    for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line_no = idx + 1;
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            qlog_str(&format!(
+                "gsync: state skip non-utf8 line {}:{}",
+                path.display(),
+                line_no
+            ));
+            continue;
+        };
+        if line.is_empty() || line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if allow_meta {
+            if line == "device" {
+                state.device.clear();
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("device ") {
+                state.device = val.to_string();
+                continue;
+            }
+            if line == "folder_id" {
+                state.folder_id.clear();
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("folder_id ") {
+                state.folder_id = val.to_string();
+                continue;
+            }
+            if line == "changes_token" {
+                state.changes_token.clear();
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("changes_token ") {
+                state.changes_token = val.to_string();
+                continue;
+            }
+        }
+        if line.starts_with("f ") {
+            if let Some((md5, drive_id, rel)) = parse_f_line(line) {
+                let page = pending_pages.remove(&rel);
+                state.files.insert(
+                    rel,
+                    BaseEntry {
+                        md5,
+                        drive_id,
+                        page,
+                    },
+                );
+            } else {
+                qlog_str(&format!(
+                    "gsync: state skip garbled f line {}:{}",
+                    path.display(),
+                    line_no
+                ));
+            }
+        } else if line.starts_with("s ") {
+            if let Some((rel, pb)) = parse_s_line(line) {
+                if let Some(entry) = state.files.get_mut(&rel) {
+                    entry.page = Some(pb);
+                } else {
+                    pending_pages.insert(rel, pb);
+                }
+            } else {
+                qlog_str(&format!(
+                    "gsync: state skip garbled s line {}:{}",
+                    path.display(),
+                    line_no
+                ));
+            }
+        } else {
+            qlog_str(&format!(
+                "gsync: state skip unknown line {}:{}",
+                path.display(),
+                line_no
+            ));
+        }
+    }
+
+    for rel in pending_pages.keys() {
+        qlog_str(&format!(
+            "gsync: state skip orphaned s line for {} in {}",
+            rel,
+            path.display()
+        ));
+    }
+}
+
+fn validate_no_newline(label: &str, value: &str) -> io::Result<()> {
+    if value.contains('\n') || value.contains('\r') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("state field {label} contains newline"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_token_field(label: &str, value: &str, allow_empty: bool) -> io::Result<()> {
+    if (!allow_empty && value.is_empty())
+        || value.contains(' ')
+        || value.contains('\n')
+        || value.contains('\r')
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("state field {label} is invalid: {value:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn append_entries(out: &mut String, entries: &[(&str, &BaseEntry)]) -> io::Result<()> {
+    for &(rel, entry) in entries {
+        if rel.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "state entry has empty rel path",
+            ));
+        }
+        validate_no_newline("rel", rel)?;
+        validate_token_field("md5", &entry.md5, false)?;
+        validate_token_field("drive_id", &entry.drive_id, true)?;
+        let _ = writeln!(out, "f {} {} {}", entry.md5, entry.drive_id, rel);
+        if let Some(page) = &entry.page {
+            let _ = write!(
+                out,
+                "s {:016x} {:016x} {:016x} ",
+                page.header, page.critical, page.safe
+            );
+            if page.strokes.is_empty() {
+                out.push('-');
+            } else {
+                for (i, stroke) in page.strokes.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{stroke:016x}");
+                }
+            }
+            let _ = writeln!(out, " {rel}");
+        }
+    }
+    Ok(())
+}
+
+fn format_root_state(state: &SyncState, entries: &[(&str, &BaseEntry)]) -> io::Result<String> {
+    validate_no_newline("device", &state.device)?;
+    validate_no_newline("folder_id", &state.folder_id)?;
+    validate_no_newline("changes_token", &state.changes_token)?;
+
+    let mut out = String::new();
+    out.push_str(STATE_HEADER);
+    out.push('\n');
+    if !state.device.is_empty() {
+        let _ = writeln!(out, "device {}", state.device);
+    }
+    if !state.folder_id.is_empty() {
+        let _ = writeln!(out, "folder_id {}", state.folder_id);
+    }
+    if !state.changes_token.is_empty() {
+        let _ = writeln!(out, "changes_token {}", state.changes_token);
+    }
+    append_entries(&mut out, entries)?;
+    Ok(out)
+}
+
+fn format_notebook_state(entries: &[(&str, &BaseEntry)]) -> io::Result<String> {
+    let mut out = String::new();
+    out.push_str(STATE_HEADER);
+    out.push('\n');
+    append_entries(&mut out, entries)?;
+    Ok(out)
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    {
+        let mut f = fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn write_if_changed_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let is_regular = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if is_regular {
+        if let Ok(existing) = fs::read(path) {
+            if existing == bytes {
+                return Ok(());
+            }
+        }
+    }
+    write_file_atomic(path, bytes)
+}
+
+impl SyncState {
+    /// Loads sync state from `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
+    /// Missing files/directories yield defaults; unknown or garbled lines are logged and skipped.
+    pub fn load(state_dir: &Path) -> SyncState {
+        let mut state = SyncState::default();
+        load_state_file(&state_dir.join("root.txt"), true, &mut state);
+
+        let nb_dir = state_dir.join("nb");
+        match fs::symlink_metadata(&nb_dir) {
+            Ok(meta) if meta.file_type().is_dir() => match fs::read_dir(&nb_dir) {
+                Ok(rd) => {
+                    let mut paths = Vec::new();
+                    for entry in rd {
+                        let Ok(entry) = entry else {
+                            continue;
+                        };
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        if name_str.ends_with(".txt") {
+                            paths.push(entry.path());
+                        }
+                    }
+                    paths.sort();
+                    for path in paths {
+                        load_state_file(&path, false, &mut state);
+                    }
+                }
+                Err(e) => {
+                    qlog_str(&format!(
+                        "gsync: state cannot read {}: {}",
+                        nb_dir.display(),
+                        e
+                    ));
+                }
+            },
+            Ok(_) => {
+                qlog_str(&format!(
+                    "gsync: state skip non-directory {}",
+                    nb_dir.display()
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: state cannot stat {}: {}",
+                    nb_dir.display(),
+                    e
+                ));
+            }
+        }
+
+        state
+    }
+
+    /// Saves `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`, rewriting only files whose
+    /// serialized bytes changed (each atomically via `.tmp`, `fsync`, `rename`), and removing
+    /// stale notebook state files that no longer have entries.
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let mut root_entries: Vec<(&str, &BaseEntry)> = Vec::new();
+        let mut nb_entries: BTreeMap<&str, Vec<(&str, &BaseEntry)>> = BTreeMap::new();
+        for (rel, entry) in &self.files {
+            if let Some(nb_id) = notebook_id_of(rel) {
+                nb_entries.entry(nb_id).or_default().push((rel, entry));
+            } else {
+                root_entries.push((rel, entry));
+            }
+        }
+
+        let root_text = format_root_state(self, &root_entries)?;
+        let mut nb_texts: Vec<(&str, String)> = Vec::with_capacity(nb_entries.len());
+        for (&nb_id, entries) in &nb_entries {
+            nb_texts.push((nb_id, format_notebook_state(entries)?));
+        }
+
+        let nb_dir = state_dir.join("nb");
+        fs::create_dir_all(&nb_dir)?;
+        write_if_changed_atomic(&state_dir.join("root.txt"), root_text.as_bytes())?;
+        for (nb_id, text) in &nb_texts {
+            write_if_changed_atomic(&nb_dir.join(format!("{nb_id}.txt")), text.as_bytes())?;
+        }
+
+        let mut removed_any = false;
+        if let Ok(rd) = fs::read_dir(&nb_dir) {
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(stem) = name_str.strip_suffix(".txt") else {
+                    continue;
+                };
+                if !nb_entries.contains_key(stem) {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => removed_any = true,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        if removed_any {
+            if let Ok(dir) = fs::File::open(&nb_dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves only `<state_dir>/nb/<nb_id>.txt` (atomically if changed, or removes it if no
+    /// entries remain for `nb_id`), leaving `root.txt` and all other notebook files untouched.
+    pub fn save_notebook(&self, state_dir: &Path, nb_id: &str) -> io::Result<()> {
+        if !is_valid_nb_id(nb_id) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid notebook id: {nb_id:?}"),
+            ));
+        }
+        let entries: Vec<(&str, &BaseEntry)> = self
+            .files
+            .iter()
+            .filter(|(rel, _)| notebook_id_of(rel) == Some(nb_id))
+            .map(|(rel, entry)| (rel.as_str(), entry))
+            .collect();
+
+        let nb_dir = state_dir.join("nb");
+        let nb_path = nb_dir.join(format!("{nb_id}.txt"));
+        if entries.is_empty() {
+            match fs::remove_file(&nb_path) {
+                Ok(()) => {
+                    if let Ok(dir) = fs::File::open(&nb_dir) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(());
+        }
+
+        let text = format_notebook_state(&entries)?;
+        fs::create_dir_all(&nb_dir)?;
+        write_if_changed_atomic(&nb_path, text.as_bytes())
+    }
+}
+
+/// Computes the deterministic per-file sync plan from `(local, base, remote)` using only content
+/// hashes and base state (never mtimes). Edit beats delete in both directions.
+pub fn plan(
+    local: &BTreeMap<String, FileSig>,
+    base: &SyncState,
+    remote: &BTreeMap<String, RemoteFile>,
+) -> Vec<(String, Action)> {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in local.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in base.files.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in remote.keys() {
+        keys.insert(k.as_str());
+    }
+
+    let mut actions = Vec::with_capacity(keys.len());
+    for rel in keys {
+        let action = match (local.get(rel), base.files.get(rel), remote.get(rel)) {
+            (Some(l), Some(b), Some(r)) => {
+                let l_changed = !l.md5.eq_ignore_ascii_case(&b.md5);
+                let r_changed = !r.md5.eq_ignore_ascii_case(&b.md5);
+                match (l_changed, r_changed) {
+                    (false, false) => Action::Noop,
+                    (true, false) => Action::Upload,
+                    (false, true) => Action::Download,
+                    (true, true) => {
+                        if l.md5.eq_ignore_ascii_case(&r.md5) {
+                            Action::Noop
+                        } else {
+                            Action::Merge
+                        }
+                    }
+                }
+            }
+            (Some(l), None, Some(r)) => {
+                if l.md5.eq_ignore_ascii_case(&r.md5) {
+                    Action::Noop
+                } else {
+                    Action::Merge
+                }
+            }
+            (Some(_), None, None) => Action::Upload,
+            (None, None, Some(_)) => Action::Download,
+            (None, Some(b), Some(r)) => {
+                if r.md5.eq_ignore_ascii_case(&b.md5) {
+                    Action::TrashRemote
+                } else {
+                    Action::Download
+                }
+            }
+            (Some(l), Some(b), None) => {
+                if l.md5.eq_ignore_ascii_case(&b.md5) {
+                    Action::TrashLocal
+                } else {
+                    Action::Upload
+                }
+            }
+            (None, Some(_), None) => Action::ForgetBase,
+            (None, None, None) => continue,
+        };
+        actions.push((rel.to_string(), action));
+    }
+    actions
+}
