@@ -152,6 +152,7 @@ pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, tran
 pub mod github_fetch; // Two-way GitHub: fetch PDFs from a destination's fetch folder into import/ // fork: Two-way GitHub
 pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks that come back onto a notebook) // fork: Coach
 pub mod gsync_page; // Drive sync: raw QPG1 page codec and three-way stroke merge // fork: Drive sync
+pub mod gsync_ini; // Drive sync: notebook.ini/list-file merges and page id renumbering // fork: Drive sync
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
