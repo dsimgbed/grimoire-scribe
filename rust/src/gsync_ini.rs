@@ -423,34 +423,70 @@ fn split_header_and_body(text: &str) -> (Vec<&str>, Vec<&str>) {
     (headers, body)
 }
 
-fn line_key(line: &str) -> Option<&str> {
-    let (key, _) = line.split_once('=')?;
-    if !key.is_empty() && !line.starts_with('#') {
-        Some(key)
-    } else {
-        None
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LineId<'a> {
+    Key(&'a str),
+    Seeded(&'a str, &'a str),
 }
 
-fn index_keyed_lines<'a>(body: &[&'a str]) -> (HashMap<&'a str, &'a str>, HashMap<&'a str, usize>) {
-    let mut kv = HashMap::new();
-    let mut counts = HashMap::new();
-    for &line in body {
-        if let Some(key) = line_key(line) {
-            *counts.entry(key).or_insert(0) += 1;
-            kv.insert(key, line);
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Identifies lines that represent the same logical record across `base`/`local`/`remote`:
+/// - `link.<digits>=<seed>,...`, `area.<digits>=<seed>,...`, `outline.<digits>=<seed>,...`,
+///   and `web.<digits>=<seed>,...` are identified by `(text before '=', seed)`
+///   (`docs/FORMAT.md`: Links, Web links, Document links).
+/// - `name.<digits>=...` and `p<digits>=...` are identified by text before '='.
+/// - Every other line (bare folder names, comments, seedless/unknown lines) has no identity
+///   and is merged by plain 3-way line union.
+fn line_identity(line: &str) -> Option<LineId<'_>> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let (key, val) = line.split_once('=')?;
+    for prefix in ["link.", "area.", "outline.", "web."] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            if is_ascii_digits(rest) {
+                if let Some((seed, _)) = val.split_once(',') {
+                    if !seed.is_empty() {
+                        return Some(LineId::Seeded(key, seed));
+                    }
+                }
+            }
+            return None;
         }
     }
-    (kv, counts)
+    if let Some(rest) = key.strip_prefix("name.") {
+        return is_ascii_digits(rest).then_some(LineId::Key(key));
+    }
+    if let Some(rest) = key.strip_prefix('p') {
+        return is_ascii_digits(rest).then_some(LineId::Key(key));
+    }
+    None
+}
+
+fn index_identified_lines<'a>(body: &[&'a str]) -> HashMap<LineId<'a>, &'a str> {
+    let mut map = HashMap::new();
+    for &line in body {
+        if let Some(id) = line_identity(line) {
+            map.insert(id, line);
+        }
+    }
+    map
 }
 
 /// Three-way line-level merge for independent-line files (`nav.ini`, `links.ini`,
-/// `doclinks.ini`, `bg/pages.ini`, `folders.ini`): remote lines in order, minus lines
-/// local removed since `base`, plus lines local added since `base`. For single-valued
-/// keyed lines (same text before the first `=`, e.g. `name.1=`, `p3=`), when both sides
-/// changed the same key, only remote's line is kept (consistent with `notebook.ini`
-/// scalars). Leading `#` comment header lines are kept once from remote (or from local
-/// when remote is empty).
+/// `weblinks.ini`, `doclinks.ini`, `bg/pages.ini`, `folders.ini`): remote lines in order,
+/// minus lines local removed since `base`, plus lines local added since `base`.
+///
+/// Lines with a structural identity (`link.`/`area.`/`outline.`/`web.` keyed by
+/// `(key, seed)`, and `name.<digits>=`/`p<digits>=` keyed by `key`) are 3-way merged by
+/// identity: if one side changed, the changed side wins; if both sides changed since
+/// `base`, only remote's line is kept; distinct identities are all kept. Every other line
+/// (including `folders.ini` bare names and comments) is merged by plain 3-way union.
+/// Leading `#` comment header lines are kept once from remote (or from local when remote
+/// is empty).
 pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     let (_, base_body) = split_header_and_body(base);
     let (local_headers, local_body) = split_header_and_body(local);
@@ -459,15 +495,9 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     let base_set: HashSet<&str> = base_body.iter().copied().collect();
     let local_set: HashSet<&str> = local_body.iter().copied().collect();
 
-    let (base_kv, base_counts) = index_keyed_lines(&base_body);
-    let (local_kv, local_counts) = index_keyed_lines(&local_body);
-    let (remote_kv, remote_counts) = index_keyed_lines(&remote_body);
-
-    let is_single_key = |key: &str| -> bool {
-        base_counts.get(key).copied().unwrap_or(0) <= 1
-            && local_counts.get(key).copied().unwrap_or(0) <= 1
-            && remote_counts.get(key).copied().unwrap_or(0) <= 1
-    };
+    let base_id = index_identified_lines(&base_body);
+    let local_id = index_identified_lines(&local_body);
+    let remote_id = index_identified_lines(&remote_body);
 
     let mut out: Vec<&str> = Vec::new();
 
@@ -484,12 +514,12 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     }
 
     let mut seen_body = HashSet::new();
-    let mut emitted_keys = HashSet::new();
+    let mut emitted_ids = HashSet::new();
 
-    let choose_single_key = |key: &str| {
-        let bk = base_kv.get(key).copied();
-        let lk = local_kv.get(key).copied();
-        let rk = remote_kv.get(key).copied();
+    let choose_identified = |id: LineId<'_>| {
+        let bk = base_id.get(&id).copied();
+        let lk = local_id.get(&id).copied();
+        let rk = remote_id.get(&id).copied();
         if lk == rk || lk == bk {
             rk
         } else if rk == bk {
@@ -500,17 +530,15 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     };
 
     for &line in &remote_body {
-        if let Some(key) = line_key(line) {
-            if is_single_key(key) {
-                if emitted_keys.insert(key) {
-                    if let Some(chosen) = choose_single_key(key) {
-                        if seen_body.insert(chosen) {
-                            out.push(chosen);
-                        }
+        if let Some(id) = line_identity(line) {
+            if emitted_ids.insert(id) {
+                if let Some(chosen) = choose_identified(id) {
+                    if seen_body.insert(chosen) {
+                        out.push(chosen);
                     }
                 }
-                continue;
             }
+            continue;
         }
         if base_set.contains(line) && !local_set.contains(line) {
             continue;
@@ -520,17 +548,15 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
         }
     }
     for &line in &local_body {
-        if let Some(key) = line_key(line) {
-            if is_single_key(key) {
-                if emitted_keys.insert(key) {
-                    if let Some(chosen) = choose_single_key(key) {
-                        if seen_body.insert(chosen) {
-                            out.push(chosen);
-                        }
+        if let Some(id) = line_identity(line) {
+            if emitted_ids.insert(id) {
+                if let Some(chosen) = choose_identified(id) {
+                    if seen_body.insert(chosen) {
+                        out.push(chosen);
                     }
                 }
-                continue;
             }
+            continue;
         }
         if !base_set.contains(line) && seen_body.insert(line) {
             out.push(line);

@@ -673,3 +673,119 @@ fn missing_pages_key_is_error() {
     assert_eq!(ini_value(&first_sync.text, "pages"), Some("1,2,3"));
     assert!(first_sync.removed_pages.is_empty());
 }
+
+#[test]
+fn different_first_links_on_same_page_both_kept() {
+    // Base has no links on page 1; local and remote each add their first link/area/outline
+    // on page 1 with different seeds -> both sides' entries must be kept.
+    let base = "# Grimoire links\n";
+    let local = concat!(
+        "# Grimoire links\n",
+        "link.1=aaaa0001,p2\n",
+        "area.1=aaaa0001,10,20,30,40\n",
+        "outline.1=aaaa0001,c,10:20,40:20,40:60\n",
+    );
+    let remote = concat!(
+        "# Grimoire links\n",
+        "link.1=bbbb0002,p3\n",
+        "area.1=bbbb0002,50,60,70,80\n",
+        "outline.1=bbbb0002,o,50:60,120:140\n",
+    );
+    let merged = merge_lines(base, local, remote);
+    assert_eq!(
+        merged,
+        concat!(
+            "# Grimoire links\n",
+            "link.1=bbbb0002,p3\n",
+            "area.1=bbbb0002,50,60,70,80\n",
+            "outline.1=bbbb0002,o,50:60,120:140\n",
+            "link.1=aaaa0001,p2\n",
+            "area.1=aaaa0001,10,20,30,40\n",
+            "outline.1=aaaa0001,c,10:20,40:20,40:60\n",
+        )
+    );
+
+    // Same for weblinks.ini with empty base.
+    let web_local = "# Grimoire weblinks\nweb.1=aaaa0001,10,20,30,40,https://local.example\n";
+    let web_remote = "# Grimoire weblinks\nweb.1=bbbb0002,50,60,70,80,https://remote.example\n";
+    assert_eq!(
+        merge_lines("", web_local, web_remote),
+        concat!(
+            "# Grimoire weblinks\n",
+            "web.1=bbbb0002,50,60,70,80,https://remote.example\n",
+            "web.1=aaaa0001,10,20,30,40,https://local.example\n",
+        )
+    );
+}
+
+#[test]
+fn same_link_seed_edited_both_sides_remote_wins() {
+    let base = concat!(
+        "# Grimoire links\n",
+        "link.1=aaaa0001,p2\n",
+        "area.1=aaaa0001,10,20,30,40\n",
+        "outline.1=aaaa0001,c,10:20,40:20,40:60\n",
+        "link.1=bbbb0002,p5\n",
+    );
+    let local = concat!(
+        "# Grimoire links\n",
+        "link.1=aaaa0001,p3\n",
+        "area.1=aaaa0001,11,22,33,44\n",
+        "outline.1=aaaa0001,c,11:22,44:22,44:66\n",
+        "link.1=bbbb0002,p6\n",
+    );
+    let remote = concat!(
+        "# Grimoire links\n",
+        "link.1=aaaa0001,p4\n",
+        "area.1=aaaa0001,15,25,35,45\n",
+        "outline.1=aaaa0001,o,15:25,50:70\n",
+        "link.1=bbbb0002,p5\n",
+    );
+    let merged = merge_lines(base, local, remote);
+    assert_eq!(
+        merged,
+        concat!(
+            "# Grimoire links\n",
+            "link.1=aaaa0001,p4\n",
+            "area.1=aaaa0001,15,25,35,45\n",
+            "outline.1=aaaa0001,o,15:25,50:70\n",
+            "link.1=bbbb0002,p6\n",
+        )
+    );
+
+    // Same for web.<page id>=<seed>,... edited on both sides.
+    let web_base = "# Grimoire weblinks\nweb.2=cccc0003,1,2,3,4,https://base.example\n";
+    let web_local = "# Grimoire weblinks\nweb.2=cccc0003,1,2,3,4,https://local.example\n";
+    let web_remote = "# Grimoire weblinks\nweb.2=cccc0003,1,2,3,4,https://remote.example\n";
+    assert_eq!(
+        merge_lines(web_base, web_local, web_remote),
+        "# Grimoire weblinks\nweb.2=cccc0003,1,2,3,4,https://remote.example\n"
+    );
+}
+
+#[test]
+fn folders_bare_names_union() {
+    // Folder names containing '=' have no line identity -> plain union keeps both.
+    let base = "# Grimoire folders\nWork\n";
+    let local = "# Grimoire folders\nWork\nA=1\n";
+    let remote = "# Grimoire folders\nWork\nA=2\n";
+    assert_eq!(
+        merge_lines(base, local, remote),
+        "# Grimoire folders\nWork\nA=2\nA=1\n"
+    );
+
+    // Non-digit name./p keys and seedless link. lines also have no identity -> plain union.
+    let edge_local = "name.foo=1\npfoo=1\nlink.1=noseed_local\n";
+    let edge_remote = "name.foo=2\npfoo=2\nlink.1=noseed_remote\n";
+    assert_eq!(
+        merge_lines("", edge_local, edge_remote),
+        concat!(
+            "name.foo=2\n",
+            "pfoo=2\n",
+            "link.1=noseed_remote\n",
+            "name.foo=1\n",
+            "pfoo=1\n",
+            "link.1=noseed_local\n",
+        )
+    );
+}
