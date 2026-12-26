@@ -154,6 +154,8 @@ pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks 
 pub mod gsync_page; // Drive sync: raw QPG1 page codec and three-way stroke merge // fork: Drive sync
 pub mod gsync_ini; // Drive sync: notebook.ini/list-file merges and page id renumbering // fork: Drive sync
 pub mod gsync_state; // Drive sync: scope, local scan, state store and per-file plan // fork: Drive sync
+pub mod gsync_http; // Drive sync: HTTP trait and curl_run-backed implementation // fork: Drive sync
+pub mod gsync_drive; // Drive sync: Google Drive v3 client over Http // fork: Drive sync
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;
