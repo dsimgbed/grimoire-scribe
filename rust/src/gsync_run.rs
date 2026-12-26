@@ -599,10 +599,6 @@ fn trash_local_notebook(root: &Path, nb_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Moves a single local file `root/<rel>` into `root/trash/` without unlinking:
-/// - Pages (`notebooks/<nb>/p<pid>.qpg`) use `<nb>-p<pid>-<time>` (`TrashKind::Page`).
-/// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
-///   (`FORMAT.md` "The trash").
 /// Derives `root`'s path relative to Grimoire's storage root (mirroring `fsview::fsview_root`
 /// and `FsStorage::open`): checks `GRIMOIRE_STORAGE` off-Kindle, then `/mnt/us`, and falls back
 /// to `root` relative to its parent directory when outside any storage root.
@@ -643,6 +639,10 @@ fn storage_prefix_for_root(root: &Path) -> String {
         .to_string()
 }
 
+/// Moves a single local file `root/<rel>` into `root/trash/` without unlinking:
+/// - Pages (`notebooks/<nb>/p<pid>.qpg`) use `<nb>-p<pid>-<time>` (`TrashKind::Page`).
+/// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
+///   (`FORMAT.md` "The trash").
 fn trash_local_file(root: &Path, rel: &str, today: &str) -> io::Result<()> {
     let src = root.join(rel);
     if !src.exists() {
