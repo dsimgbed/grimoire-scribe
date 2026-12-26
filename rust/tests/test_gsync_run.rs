@@ -1502,3 +1502,164 @@ fn page_trashed_after_listing_edit_survives() {
     assert!(pages_b.contains(&4) && pages_b.contains(&3), "ini_b missing p3/p4:\n{ini_b}");
     assert_eq!(pages_a, pages_b, "devices did not converge on pages=");
 }
+
+#[test]
+fn duplicate_same_path_pages_are_merged_not_trashed() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("o2_dup_a");
+    let state_a = TempDir::new("o2_dup_sa");
+    let root_b = TempDir::new("o2_dup_b");
+    let state_b = TempDir::new("o2_dup_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_dup = make_stroke(0, 2, 1.5, &[(200.0, 200.0), (260.0, 200.0)]);
+    let s_chosen = make_stroke(0, 3, 1.5, &[(400.0, 400.0), (460.0, 400.0)]);
+    let s_ink = make_stroke(0, 4, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_erase = make_stroke(3, 5, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    // nb1: two mergeable p5.qpg on Drive + duplicate notebook.ini + duplicate nav.ini + duplicate bg/bg.pdf
+    drive.put_duplicate(
+        "notebooks/nb1/notebook.ini",
+        &nb_ini("OldName", "1,2,3,4,5,7", 8),
+        "2026-12-25T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/notebook.ini",
+        &nb_ini("NewName", "1,2,3,4,5", 6),
+        "2026-12-26T10:00:00Z",
+    );
+    for pid in [1u32, 2, 3, 4, 7] {
+        drive.put_file(&format!("notebooks/nb1/p{pid}.qpg"), &build_page(&[s_base.clone()]));
+    }
+    let dup_p5_id = drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_base.clone(), s_dup.clone()]),
+        "2026-12-25T10:00:00Z",
+    );
+    let chosen_p5_id = drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_base.clone(), s_chosen.clone()]),
+        "2026-12-26T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/nav.ini",
+        b"name.1=FromDup\nname.2=DupOnly\n",
+        "2026-12-25T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/nav.ini",
+        b"name.1=FromChosen\nname.3=ChosenOnly\n",
+        "2026-12-26T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/bg/bg.pdf",
+        b"%PDF-dup-bytes",
+        "2026-12-25T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/bg/bg.pdf",
+        b"%PDF-chosen-bytes",
+        "2026-12-26T10:00:00Z",
+    );
+
+    // nb2: two CONFLICTING p5.qpg on Drive (overlapping ink + erase) AND an orphan p9.qpg on Drive
+    // with notebook.ini next_page_id=8 -> conflict copy pid must be > 9 (i.e. >= 10)!
+    drive.put_file("notebooks/nb2/notebook.ini", &nb_ini("ConflictDup", "1,5", 8));
+    drive.put_file("notebooks/nb2/p1.qpg", &build_page(&[s_base.clone()]));
+    drive.put_file("notebooks/nb2/p9.qpg", &build_page(&[s_base.clone()]));
+    let nb2_dup_p5 = drive.put_duplicate(
+        "notebooks/nb2/p5.qpg",
+        &build_page(&[s_ink.clone()]),
+        "2026-12-25T10:00:00Z",
+    );
+    let nb2_chosen_p5 = drive.put_duplicate(
+        "notebooks/nb2/p5.qpg",
+        &build_page(&[s_erase.clone()]),
+        "2026-12-26T10:00:00Z",
+    );
+
+    let ra = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra.error, None);
+
+    // nb1: single live p5.qpg on Drive (chosen id) holding BOTH s_dup and s_chosen; older dup in Drive trash.
+    assert_eq!(drive.files_at("notebooks/nb1/p5.qpg"), vec![chosen_p5_id]);
+    assert_eq!(drive.is_google_trashed(&dup_p5_id), Some(false));
+    assert!(drive.file("trash/2026-12-26/notebooks/nb1/p5.qpg").is_some());
+
+    let drive_p5 = drive.file("notebooks/nb1/p5.qpg").expect("live nb1 p5");
+    let local_p5 = fs::read(root_a.path().join("notebooks/nb1/p5.qpg")).expect("local nb1 p5");
+    for bytes in [&drive_p5, &local_p5] {
+        let hashes = stroke_hashes(bytes);
+        assert!(hashes.contains(&s_base.hash()), "missing s_base");
+        assert!(hashes.contains(&s_dup.hash()), "missing s_dup (lost into Drive trash!)");
+        assert!(hashes.contains(&s_chosen.hash()), "missing s_chosen");
+    }
+
+    // nb1 notebook.ini merged: keeps NewName (chosen scalar) AND preserves page 7 from dup!
+    let nb1_ini = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert!(nb1_ini.lines().any(|l| l == "name=NewName"), "nb1_ini:\n{nb1_ini}");
+    let nb1_pages: Vec<u32> = nb1_ini
+        .lines()
+        .find_map(|l| l.strip_prefix("pages="))
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    assert!(nb1_pages.contains(&5) && nb1_pages.contains(&7), "nb1_ini lost page 7:\n{nb1_ini}");
+
+    // nb1 nav.ini merged: keeps both DupOnly and ChosenOnly (and FromChosen on key clash).
+    let nb1_nav = fs::read_to_string(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert!(nb1_nav.contains("name.2=DupOnly"), "nav lost DupOnly:\n{nb1_nav}");
+    assert!(nb1_nav.contains("name.3=ChosenOnly"), "nav lost ChosenOnly:\n{nb1_nav}");
+
+    // nb1 bg/bg.pdf: chosen kept live; dup saved locally as .conflict-kindle-*!
+    assert_eq!(drive.files_at("notebooks/nb1/bg/bg.pdf").len(), 1);
+    assert_eq!(
+        fs::read(root_a.path().join("notebooks/nb1/bg/bg.pdf")).unwrap(),
+        b"%PDF-chosen-bytes"
+    );
+    let bg_conflicts: Vec<_> = fs::read_dir(root_a.path().join("notebooks/nb1/bg"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("bg.pdf.conflict-kindle-"))
+        .collect();
+    assert_eq!(bg_conflicts.len(), 1, "expected local conflict copy for duplicate bg/bg.pdf");
+    assert_eq!(fs::read(bg_conflicts[0].path()).unwrap(), b"%PDF-dup-bytes");
+
+    // nb2: conflicting duplicate p5.qpg -> single live p5.qpg + conflict copy page (pid >= 10, above p9 & next_page_id=8).
+    assert_eq!(drive.files_at("notebooks/nb2/p5.qpg"), vec![nb2_chosen_p5]);
+    assert_eq!(drive.is_google_trashed(&nb2_dup_p5), Some(false));
+    assert!(drive.file("trash/2026-12-26/notebooks/nb2/p5.qpg").is_some());
+
+    let nb2_ini = fs::read_to_string(root_a.path().join("notebooks/nb2/notebook.ini")).unwrap();
+    let nb2_pages: Vec<u32> = nb2_ini
+        .lines()
+        .find_map(|l| l.strip_prefix("pages="))
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let conflict_pids: Vec<u32> = nb2_pages.iter().copied().filter(|&p| p != 1 && p != 5).collect();
+    assert_eq!(conflict_pids.len(), 1, "expected 1 conflict copy pid in nb2 pages=:\n{nb2_ini}");
+    let cpid = conflict_pids[0];
+    assert!(cpid > 9, "conflict copy pid {cpid} must exceed Drive listing pid 9 and next_page_id=8");
+
+    let nb2_p5 = fs::read(root_a.path().join("notebooks/nb2/p5.qpg")).unwrap();
+    let nb2_cp = fs::read(root_a.path().join(format!("notebooks/nb2/p{cpid}.qpg"))).unwrap();
+    assert!(stroke_hashes(&nb2_p5).contains(&s_erase.hash()));
+    assert!(stroke_hashes(&nb2_cp).contains(&s_ink.hash()));
+    let nb2_nav = fs::read_to_string(root_a.path().join("notebooks/nb2/nav.ini")).unwrap();
+    assert!(
+        nb2_nav.contains(&format!("name.{cpid}=Conflict copy \u{2013} kindle")),
+        "nb2_nav missing conflict entry:\n{nb2_nav}"
+    );
+
+    // Second device syncs and gets both sets of strokes for nb1 and both p5 + conflict copy for nb2!
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+    let b_nb1_p5 = fs::read(root_b.path().join("notebooks/nb1/p5.qpg")).unwrap();
+    assert!(stroke_hashes(&b_nb1_p5).contains(&s_dup.hash()));
+    assert!(stroke_hashes(&b_nb1_p5).contains(&s_chosen.hash()));
+    let b_nb2_cp = fs::read(root_b.path().join(format!("notebooks/nb2/p{cpid}.qpg"))).unwrap();
+    assert!(stroke_hashes(&b_nb2_cp).contains(&s_ink.hash()));
+}

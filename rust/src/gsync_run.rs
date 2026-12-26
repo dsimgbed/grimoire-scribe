@@ -793,6 +793,25 @@ fn max_page_id_in_notebook(
     max_id
 }
 
+fn local_notebook_max_page_id(root: &Path, nb_id: &str) -> u32 {
+    let nb_dir = root.join("notebooks").join(nb_id);
+    let Ok(rd) = fs::read_dir(&nb_dir) else {
+        return 0;
+    };
+    let mut max_id = 0u32;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let rel = format!("notebooks/{nb_id}/{name_str}");
+        if let Some((_, pid)) = page_id_of(&rel) {
+            max_id = max_id.max(pid);
+        }
+    }
+    max_id
+}
+
 enum UploadOutcome {
     Clean(RemoteFile),
     Remerged(RemoteFile),
@@ -821,6 +840,322 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         fs::read(&tmp.0).map_err(|e| DriveError::Other(format!("read downloaded temp: {e}")))
     }
 
+    /// Computes a clash-resistant minimum conflict-copy page id using local `next_page_id`,
+    /// remote `next_page_id`, local notebook page files, state, and every pid present in the
+    /// current Drive listing for `nb_id`.
+    fn conflict_page_id_floor(
+        &mut self,
+        nb_id: &str,
+        cached_remote_ini: Option<&str>,
+    ) -> Result<u32, DriveError> {
+        let ini_rel = format!("notebooks/{nb_id}/notebook.ini");
+        let local_ini = fs::read_to_string(self.o.root.join(&ini_rel)).ok();
+        let fetched_remote_ini = if cached_remote_ini.is_some() {
+            None
+        } else if self.remote.contains_key(&ini_rel) {
+            self.download_remote_notebook_ini(&ini_rel)?.ok()
+        } else {
+            None
+        };
+        let remote_ini = cached_remote_ini.or(fetched_remote_ini.as_deref());
+        let mut max_used = max_page_id_in_notebook(
+            nb_id,
+            local_ini.as_deref(),
+            remote_ini,
+            &BTreeMap::new(),
+            self.remote,
+            self.state,
+        );
+        max_used = max_used.max(local_notebook_max_page_id(self.o.root, nb_id));
+        Ok(max_used.saturating_add(1).max(1))
+    }
+
+    /// Uploads in-memory `bytes` to `rel` on Drive (used when resolving Drive duplicates before
+    /// local sync runs), checking parent/trashed before updating an existing file id.
+    fn upload_bytes_to_drive_target(
+        &mut self,
+        rel: &str,
+        bytes: &[u8],
+        existing_id: Option<&str>,
+    ) -> Result<RemoteFile, DriveError> {
+        let tmp = unique_state_tmp(self.o.state_dir, "dupm")
+            .map_err(|e| DriveError::Other(format!("temp file for {rel}: {e}")))?;
+        write_file_atomic(&tmp.0, bytes)
+            .map_err(|e| DriveError::Other(format!("write temp for {rel}: {e}")))?;
+        let mut target_id = existing_id.map(str::to_string);
+        if let Some(ref ex_id) = target_id {
+            let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
+            match self.drive.stat_meta(ex_id) {
+                Ok(pre) => {
+                    let parent_ok = expected_parent
+                        .as_deref()
+                        .is_none_or(|exp| pre.parents.iter().any(|p| p == exp));
+                    if pre.trashed || !parent_ok {
+                        self.drive.forget_file(rel);
+                        target_id = None;
+                    }
+                }
+                Err(DriveError::Http(404, _)) => {
+                    self.drive.forget_file(rel);
+                    target_id = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let rf = self.drive.upload(rel, &tmp.0, target_id.as_deref())?;
+        let st = self.drive.stat(&rf.id)?;
+        self.remote.insert(rel.to_string(), st.clone());
+        Ok(st)
+    }
+
+    fn create_duplicate_page_conflict_copy(
+        &mut self,
+        nb_id: &str,
+        orig_pid: u32,
+        dup_bytes: &[u8],
+    ) -> Result<u32, DriveError> {
+        let new_pid = self.conflict_page_id_floor(nb_id, None)?;
+        let new_rel = format!("notebooks/{nb_id}/p{new_pid}.qpg");
+        let _ = self.upload_bytes_to_drive_target(&new_rel, dup_bytes, None)?;
+
+        // Register conflict copy in notebook.ini (Drive copy if present, else local fallback).
+        let ini_rel = format!("notebooks/{nb_id}/notebook.ini");
+        if let Some(ini_rf) = self.remote.get(&ini_rel).cloned() {
+            match self.download_remote_notebook_ini(&ini_rel)? {
+                Ok(r_ini) => {
+                    let updated_ini = insert_page_in_notebook_ini(&r_ini, orig_pid, new_pid);
+                    if updated_ini.len() as u64 <= NOTEBOOK_INI_MAX {
+                        let _ = self.upload_bytes_to_drive_target(
+                            &ini_rel,
+                            updated_ini.as_bytes(),
+                            Some(&ini_rf.id),
+                        )?;
+                    }
+                }
+                Err(msg) => {
+                    qlog_str(&format!(
+                        "gsync: cannot read remote notebook.ini for duplicate conflict copy in {nb_id}: {msg}"
+                    ));
+                }
+            }
+        } else {
+            let ini_abs = self.o.root.join(&ini_rel);
+            if ini_abs.exists() {
+                if let Ok(l_ini) = read_notebook_ini_checked(&ini_abs) {
+                    let updated_ini = insert_page_in_notebook_ini(&l_ini, orig_pid, new_pid);
+                    write_file_atomic(&ini_abs, updated_ini.as_bytes()).map_err(|e| {
+                        DriveError::Other(format!("write conflict notebook.ini: {e}"))
+                    })?;
+                }
+            }
+        }
+
+        // Register conflict copy section in nav.ini on Drive.
+        let nav_rel = format!("notebooks/{nb_id}/nav.ini");
+        let title = format_conflict_nav_title(self.o.device);
+        if let Some(nav_rf) = self.remote.get(&nav_rel).cloned() {
+            let nav_bytes = self.download_to_vec(&nav_rf.id)?;
+            if let Ok(nav_text) = std::str::from_utf8(&nav_bytes) {
+                let updated_nav = append_nav_section(nav_text, new_pid, &title);
+                let _ = self.upload_bytes_to_drive_target(
+                    &nav_rel,
+                    updated_nav.as_bytes(),
+                    Some(&nav_rf.id),
+                )?;
+            }
+        } else {
+            let updated_nav = append_nav_section("", new_pid, &title);
+            let _ = self.upload_bytes_to_drive_target(&nav_rel, updated_nav.as_bytes(), None)?;
+        }
+
+        Ok(new_pid)
+    }
+
+    /// Merges or preserves every non-chosen duplicate Drive file before moving it to Drive trash.
+    fn resolve_drive_duplicates(
+        &mut self,
+        mut duplicates: Vec<(String, String)>,
+    ) -> Result<(), DriveError> {
+        duplicates.sort_by_key(|(rel, _)| {
+            if rel.ends_with("/notebook.ini") {
+                0u8
+            } else if is_list_file(rel) || rel.ends_with(".ini") {
+                1u8
+            } else if page_id_of(rel).is_some() {
+                2u8
+            } else {
+                3u8
+            }
+        });
+
+        for (rel, dup_id) in duplicates {
+            let dup_nb = notebook_id_of(&rel);
+            if let Some(only_id) = self.o.only {
+                if dup_nb != Some(only_id) {
+                    continue;
+                }
+            }
+            if let Some(nb) = dup_nb {
+                if self.o.busy.iter().any(|b| b == nb) {
+                    continue;
+                }
+            }
+            if is_zotero_file(&rel) && self.o.device != "kindle" {
+                continue;
+            }
+
+            let Some(chosen_rf) = self.remote.get(&rel).cloned() else {
+                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+                continue;
+            };
+            if rel == SYNC_INI_REL {
+                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+                continue;
+            }
+
+            let dup_bytes = self.download_to_vec(&dup_id)?;
+
+            if let Some((nb_id, orig_pid)) = page_id_of(&rel) {
+                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+                if dup_bytes != chosen_bytes {
+                    let merged = match page_base(&chosen_bytes) {
+                        Some(mut empty_base) => {
+                            empty_base.strokes.clear();
+                            merge_page(&empty_base, &dup_bytes, &chosen_bytes)
+                        }
+                        None => PageMerge::Conflict,
+                    };
+                    match merged {
+                        PageMerge::Merged(m_bytes) => {
+                            if m_bytes != chosen_bytes {
+                                let _ = self.upload_bytes_to_drive_target(
+                                    &rel,
+                                    &m_bytes,
+                                    Some(&chosen_rf.id),
+                                )?;
+                                self.res.merged += 1;
+                            }
+                        }
+                        PageMerge::Conflict => {
+                            let _ = self.create_duplicate_page_conflict_copy(
+                                nb_id,
+                                orig_pid,
+                                &dup_bytes,
+                            )?;
+                            self.res.conflicts += 1;
+                        }
+                    }
+                }
+                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+                continue;
+            }
+
+            if rel.ends_with("/notebook.ini") {
+                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+                if dup_bytes != chosen_bytes {
+                    let merged_ok = if chosen_bytes.len() as u64 <= NOTEBOOK_INI_MAX
+                        && dup_bytes.len() as u64 <= NOTEBOOK_INI_MAX
+                    {
+                        match (
+                            std::str::from_utf8(&chosen_bytes),
+                            std::str::from_utf8(&dup_bytes),
+                        ) {
+                            (Ok(ct), Ok(dt)) => match merge_notebook_ini("", dt, ct) {
+                                Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
+                                    for line in &im.log {
+                                        qlog_str(&format!("gsync: {line}"));
+                                    }
+                                    Some(im.text.into_bytes())
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(m_bytes) = merged_ok {
+                        if m_bytes != chosen_bytes {
+                            let _ = self.upload_bytes_to_drive_target(
+                                &rel,
+                                &m_bytes,
+                                Some(&chosen_rf.id),
+                            )?;
+                            self.res.merged += 1;
+                        }
+                    } else {
+                        write_non_page_conflict_copy(
+                            &self.o.root.join(&rel),
+                            &dup_bytes,
+                            self.o.device,
+                            self.o.today,
+                        )
+                        .map_err(|e| {
+                            DriveError::Other(format!("write duplicate conflict {rel}: {e}"))
+                        })?;
+                        self.res.conflicts += 1;
+                    }
+                }
+                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+                continue;
+            }
+
+            if is_list_file(&rel) || rel.ends_with(".ini") {
+                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+                if dup_bytes != chosen_bytes {
+                    if let (Ok(ct), Ok(dt)) = (
+                        std::str::from_utf8(&chosen_bytes),
+                        std::str::from_utf8(&dup_bytes),
+                    ) {
+                        let merged = merge_lines("", dt, ct);
+                        if merged.as_bytes() != chosen_bytes.as_slice() {
+                            let _ = self.upload_bytes_to_drive_target(
+                                &rel,
+                                merged.as_bytes(),
+                                Some(&chosen_rf.id),
+                            )?;
+                            self.res.merged += 1;
+                        }
+                    } else {
+                        write_non_page_conflict_copy(
+                            &self.o.root.join(&rel),
+                            &dup_bytes,
+                            self.o.device,
+                            self.o.today,
+                        )
+                        .map_err(|e| {
+                            DriveError::Other(format!("write duplicate conflict {rel}: {e}"))
+                        })?;
+                        self.res.conflicts += 1;
+                    }
+                }
+                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+                continue;
+            }
+
+            // Other files: keep chosen on Drive, preserve differing duplicate locally before trashing.
+            let identical = if !chosen_rf.md5.is_empty() {
+                md5_of(&dup_bytes).eq_ignore_ascii_case(&chosen_rf.md5)
+            } else {
+                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+                dup_bytes == chosen_bytes
+            };
+            if !identical {
+                write_non_page_conflict_copy(
+                    &self.o.root.join(&rel),
+                    &dup_bytes,
+                    self.o.device,
+                    self.o.today,
+                )
+                .map_err(|e| DriveError::Other(format!("write duplicate conflict {rel}: {e}")))?;
+                self.res.conflicts += 1;
+            }
+            self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+        }
+
+        Ok(())
+    }
+
     fn create_page_conflict_copy(
         &mut self,
         nb_id: &str,
@@ -830,8 +1165,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         remote_rf: &RemoteFile,
         next_conflict_pid: &mut u32,
     ) -> Result<u32, DriveError> {
-        let new_pid = *next_conflict_pid;
-        *next_conflict_pid = next_conflict_pid.saturating_add(1);
+        let floor = self.conflict_page_id_floor(nb_id, None)?;
+        let new_pid = (*next_conflict_pid).max(floor);
+        *next_conflict_pid = new_pid.saturating_add(1);
 
         let nb_dir = self.o.root.join("notebooks").join(nb_id);
         let orig_rel = format!("notebooks/{nb_id}/p{orig_pid}.qpg");
@@ -2448,7 +2784,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     }
 
-    // 3. List remote tree and move any duplicate Drive files to Drive trash (never delete).
+    // 3. List remote tree and merge/preserve any duplicate Drive files before moving them to Drive trash.
     let mut remote = match drive.list_tree(&root_id) {
         Ok(tree) => tree,
         Err(e) => {
@@ -2457,20 +2793,16 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     };
     let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
-    for (rel, dup_id) in duplicates {
-        let dup_nb = notebook_id_of(&rel);
-        if let Some(only_id) = o.only {
-            if dup_nb != Some(only_id) {
-                continue;
-            }
-        }
-        if let Some(nb) = dup_nb {
-            if o.busy.iter().any(|b| b == nb) {
-                continue;
-            }
-        }
-        if let Err(e) = drive.move_to_trash(&rel, &dup_id, o.today) {
-            res.error = Some(e);
+    if !duplicates.is_empty() {
+        let mut ctx = SyncCtx {
+            drive: &mut drive,
+            state: &mut state,
+            remote: &mut remote,
+            o,
+            res: &mut res,
+        };
+        if let Err(e) = ctx.resolve_drive_duplicates(duplicates) {
+            ctx.res.error = Some(e);
             return res;
         }
     }
