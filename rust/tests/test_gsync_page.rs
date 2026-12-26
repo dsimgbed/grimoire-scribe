@@ -512,6 +512,338 @@ fn stroke_reach_px_and_bbox_clamping() {
     assert!((s_high.reach_px() - expected_high).abs() < 1e-4);
     assert_eq!(s_high.bbox(), Some((-10000.0, 100.0, 0.0, 30000.0)));
 
+    // make_stroke sets size_min_mm = size_max_mm.min(0.5) = 0.5 for NaN; with brush_max_radius
+    // included in reach_px(), size_min_mm = 0.5mm produces radius 0.5 * 300/25.4 * 0.5 + 8.
     let s_nan = make_stroke(0, 3, f32::NAN, &[(1.0, 2.0)]);
-    assert!((s_nan.reach_px() - expected_low).abs() < 1e-4);
+    let expected_min_half = 0.5f32 * (300.0 / 25.4) * 0.5 + 8.0;
+    assert!((s_nan.reach_px() - expected_min_half).abs() < 1e-4);
+
+    // When both size_min_mm and size_max_mm are NaN, both clamp to 0.10mm.
+    let s_both_nan = make_stroke_ex(0, [0, 0, 0], 4, f32::NAN, 0.0, 0.0, &[(1.0, 2.0)]);
+    assert!((s_both_nan.reach_px() - expected_low).abs() < 1e-4);
+}
+
+fn make_stroke_ex(
+    tool: u8,
+    ext: [u8; 3],
+    seed: u32,
+    size_max_mm: f32,
+    tilt_size: f32,
+    grain: f32,
+    pts: &[(f32, f32)],
+) -> RawStroke {
+    let mut b = Vec::with_capacity(64 + pts.len() * 18);
+    b.push(tool);
+    b.extend_from_slice(&ext);
+    b.extend_from_slice(&seed.to_le_bytes());
+    let mut params = [0.0f32; 13];
+    params[0] = if size_max_mm.is_finite() {
+        size_max_mm.min(0.5)
+    } else {
+        size_max_mm
+    };
+    params[1] = size_max_mm;
+    params[2] = 0.8;
+    params[3] = 1.0;
+    params[4] = 0.05;
+    params[5] = 1.0;
+    params[6] = 1.0;
+    params[7] = 0.0;
+    params[8] = 60.0;
+    params[9] = tilt_size;
+    params[10] = 0.0;
+    params[11] = grain;
+    params[12] = 0.2;
+    for v in params {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&32768u16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.extend_from_slice(&0i16.to_le_bytes());
+        b.extend_from_slice(&((i as u32) * 10).to_le_bytes());
+    }
+    RawStroke { bytes: b }
+}
+
+#[test]
+fn tilted_wide_erase_near_other_ink_conflicts() {
+    let a = make_stroke(0, 1, 1.0, &[(10.0, 10.0)]);
+    // White-ink pencil-texture erase: tool 3, texture = 0 (pencil) -> seed top byte = 1.
+    // size_max_mm = 2.0, tilt_size = 4.0 -> real brush max radius ~59.1px (+8 = 67.1px),
+    // while old formula was 2.0 * 300/25.4 + 8 = 31.6px.
+    let erase = make_stroke_ex(
+        3,
+        [0, 0, 0],
+        (1u32 << 24) | 7,
+        2.0,
+        4.0,
+        0.0,
+        &[(100.0, 100.0), (140.0, 100.0)],
+    );
+    // Ink 50px away from erase points (reach ~13.9px): old sum 45.5 < 50, real sum 81.0 >= 50.
+    let ink = make_stroke(0, 8, 0.5, &[(120.0, 150.0)]);
+
+    let base = page_base(&v2_page(&[a.clone()])).expect("base");
+    let local = v2_page(&[a.clone(), erase]);
+    let remote = v2_page(&[a.clone(), ink]);
+    assert_eq!(merge_page(&base, &local, &remote), PageMerge::Conflict);
+    assert_eq!(merge_page(&base, &remote, &local), PageMerge::Conflict);
+
+    // Cell white-ink erase uses texture tool=ballpoint (seed top byte 3) and tip=1 from ext[2].
+    // size_max_mm = 1.875 (3 cells, pitch ~22.15px): brush_max_radius = 1.5*pitch = 33.22px (+8 = 41.22px),
+    // while old formula is 30.15px. Ink (size 0.1mm, reach 9.18px) at 45px away conflicts only with real bound.
+    let cell_erase = make_stroke_ex(
+        3,
+        [0, 0, 1],
+        (3u32 << 24) | 9,
+        1.875,
+        0.0,
+        0.0,
+        &[(200.0, 200.0)],
+    );
+    let near_cell_ink = make_stroke(0, 10, 0.1, &[(245.0, 200.0)]);
+    let local_cell = v2_page(&[a.clone(), cell_erase]);
+    let remote_cell = v2_page(&[a, near_cell_ink]);
+    assert_eq!(
+        merge_page(&base, &local_cell, &remote_cell),
+        PageMerge::Conflict
+    );
+}
+
+#[test]
+fn local_mid_insert_with_erase_conflicts() {
+    let s = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let e = make_stroke(3, 2, 2.0, &[(150.0, 80.0), (150.0, 120.0)]);
+    let s1 = make_stroke(0, 3, 1.0, &[(100.0, 100.0), (130.0, 100.0)]);
+    let s2 = make_stroke(0, 4, 1.0, &[(170.0, 100.0), (200.0, 100.0)]);
+    let r_far = make_stroke(0, 5, 1.0, &[(900.0, 900.0)]);
+
+    let base = page_base(&v2_page(&[s.clone(), e.clone()])).expect("base");
+    let local = v2_page(&[s1, e.clone(), s2]);
+    let remote = v2_page(&[s, e, r_far]);
+
+    assert_eq!(merge_page(&base, &local, &remote), PageMerge::Conflict);
+}
+
+#[test]
+fn remote_unchanged_takes_local_verbatim() {
+    let s = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let e = make_stroke(3, 2, 2.0, &[(150.0, 80.0), (150.0, 120.0)]);
+    let s1 = make_stroke(0, 3, 1.0, &[(100.0, 100.0), (130.0, 100.0)]);
+    let s2 = make_stroke(0, 4, 1.0, &[(170.0, 100.0), (200.0, 100.0)]);
+
+    let base_bytes = v2_page(&[s, e.clone()]);
+    let base = page_base(&base_bytes).expect("base");
+    let local = v2_page(&[s1, e, s2]);
+
+    assert_eq!(
+        merge_page(&base, &local, &base_bytes),
+        PageMerge::Merged(local)
+    );
+}
+
+#[test]
+fn one_sided_safe_chunk_change_kept() {
+    let a = make_stroke(0, 1, 1.0, &[(10.0, 10.0)]);
+    let r1 = make_stroke(0, 2, 1.0, &[(50.0, 50.0)]);
+    let l1 = make_stroke(0, 3, 1.0, &[(90.0, 90.0)]);
+    let layr_old = RawChunk {
+        tag: *b"layr",
+        data: vec![1, 0, 1],
+    };
+    let layr_new = RawChunk {
+        tag: *b"layr",
+        data: vec![1, 0, 2],
+    };
+
+    let base = page_base(&build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone()],
+        &[layr_old.clone()],
+    ))
+    .expect("base");
+
+    let base_empty = page_base(&build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone()],
+        &[],
+    ))
+    .expect("base_empty");
+    assert_ne!(base.safe, base_empty.safe);
+
+    // Local changes layr, remote only adds strokes -> merged has local's chunk only, once.
+    let local = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone()],
+        &[layr_new.clone()],
+    );
+    let remote = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone(), r1.clone()],
+        &[layr_old.clone()],
+    );
+    match merge_page(&base, &local, &remote) {
+        PageMerge::Merged(out) => {
+            let p = raw_parse(&out).expect("merged parse");
+            assert_eq!(p.strokes, vec![a.clone(), r1.clone()]);
+            assert_eq!(p.chunks, vec![layr_new.clone()]);
+        }
+        PageMerge::Conflict => panic!("expected Merged"),
+    }
+
+    // Symmetric: remote changes layr, local only adds strokes -> remote's chunk only, once.
+    let local2 = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone(), l1.clone()],
+        &[layr_old],
+    );
+    let remote2 = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone()],
+        &[layr_new.clone()],
+    );
+    match merge_page(&base, &local2, &remote2) {
+        PageMerge::Merged(out) => {
+            let p = raw_parse(&out).expect("merged parse");
+            assert_eq!(p.strokes, vec![a, l1]);
+            assert_eq!(p.chunks, vec![layr_new]);
+        }
+        PageMerge::Conflict => panic!("expected Merged"),
+    }
+}
+
+#[test]
+fn same_addition_on_both_sides_not_duplicated() {
+    let a = make_stroke(0, 1, 1.0, &[(10.0, 10.0)]);
+    let shared = make_stroke(0, 2, 1.0, &[(30.0, 30.0)]);
+    let r0 = make_stroke(0, 3, 1.0, &[(50.0, 50.0)]);
+    let r1 = make_stroke(0, 4, 1.0, &[(70.0, 70.0)]);
+    let l1 = make_stroke(0, 5, 1.0, &[(90.0, 90.0)]);
+
+    let base = page_base(&v2_page(&[a.clone()])).expect("base");
+    let local = v2_page(&[a.clone(), shared.clone(), l1.clone()]);
+    let remote = v2_page(&[a.clone(), r0.clone(), shared.clone(), r1.clone()]);
+
+    match merge_page(&base, &local, &remote) {
+        PageMerge::Merged(out) => {
+            let p = raw_parse(&out).expect("merged parse");
+            assert_eq!(p.strokes, vec![a.clone(), r0, shared.clone(), r1.clone(), l1.clone()]);
+        }
+        PageMerge::Conflict => panic!("expected Merged"),
+    }
+
+    // Multiset intersection: local adds shared twice, remote adds shared once -> kept twice total.
+    let local_dup = v2_page(&[a.clone(), shared.clone(), shared.clone(), l1.clone()]);
+    let remote_one = v2_page(&[a.clone(), shared.clone(), r1.clone()]);
+    match merge_page(&base, &local_dup, &remote_one) {
+        PageMerge::Merged(out) => {
+            let p = raw_parse(&out).expect("merged parse");
+            assert_eq!(p.strokes, vec![a, shared.clone(), r1, shared, l1]);
+        }
+        PageMerge::Conflict => panic!("expected Merged"),
+    }
+}
+
+#[test]
+fn size_change_with_other_side_strokes_conflicts() {
+    let a = make_stroke(0, 1, 1.0, &[(10.0, 10.0)]);
+    let r1 = make_stroke(0, 2, 1.0, &[(50.0, 50.0)]);
+    let l1 = make_stroke(0, 3, 1.0, &[(90.0, 90.0)]);
+
+    let base = page_base(&build_v1_page(4, 1860, 2480, &[a.clone()], &[])).expect("base");
+
+    // Local changes width & height, remote adds stroke -> Conflict.
+    let local_resized = build_v1_page(4, 1986, 2648, &[a.clone()], &[]);
+    let remote_stroked = build_v1_page(4, 1860, 2480, &[a.clone(), r1.clone()], &[]);
+    assert_eq!(
+        merge_page(&base, &local_resized, &remote_stroked),
+        PageMerge::Conflict
+    );
+
+    // Symmetric: remote changes height, local adds stroke -> Conflict.
+    let local_stroked = build_v1_page(4, 1860, 2480, &[a.clone(), l1], &[]);
+    let remote_resized = build_v1_page(4, 1860, 2648, &[a], &[]);
+    assert_eq!(
+        merge_page(&base, &local_stroked, &remote_resized),
+        PageMerge::Conflict
+    );
+}
+
+#[test]
+fn critical_chunk_present_both_changed_conflicts() {
+    let a = make_stroke(0, 1, 1.0, &[(10.0, 10.0)]);
+    let l1 = make_stroke(0, 2, 1.0, &[(50.0, 50.0)]);
+    let r1 = make_stroke(0, 3, 1.0, &[(90.0, 90.0)]);
+    let crit = RawChunk {
+        tag: *b"EXTA",
+        data: vec![1, 2, 3],
+    };
+
+    // Unchanged critical chunk present on both pages + both sides changed strokes -> Conflict.
+    let base_with_crit = page_base(&build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone()],
+        &[crit.clone()],
+    ))
+    .expect("base");
+    let local_with_crit = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone(), l1.clone()],
+        &[crit.clone()],
+    );
+    let remote_with_crit = build_v2_page(
+        4,
+        0x5000_0001,
+        1860,
+        2480,
+        &[a.clone(), r1.clone()],
+        &[crit.clone()],
+    );
+    assert_eq!(
+        merge_page(&base_with_crit, &local_with_crit, &remote_with_crit),
+        PageMerge::Conflict
+    );
+
+    // Critical chunk added on only one side + both sides changed strokes -> Conflict.
+    let base_no_crit =
+        page_base(&build_v2_page(4, 0x5000_0001, 1860, 2480, &[a.clone()], &[])).expect("base");
+    let remote_no_crit =
+        build_v2_page(4, 0x5000_0001, 1860, 2480, &[a.clone(), r1], &[]);
+    assert_eq!(
+        merge_page(&base_no_crit, &local_with_crit, &remote_no_crit),
+        PageMerge::Conflict
+    );
+    let local_no_crit = build_v2_page(4, 0x5000_0001, 1860, 2480, &[a, l1], &[]);
+    assert_eq!(
+        merge_page(&base_no_crit, &local_no_crit, &remote_with_crit),
+        PageMerge::Conflict
+    );
 }

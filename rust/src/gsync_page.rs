@@ -2,11 +2,18 @@
 //!
 //! Operates directly on the on-disk byte layout so unknown tool ids, ext bytes, paper values and
 //! chunks survive round-trips and merges byte for byte. Any unreadable page, conflicting header
-//! or critical chunk edit, or concurrent erase overlapping the other side's added strokes yields
-//! `PageMerge::Conflict` so sync keeps a conflict copy rather than risking lost ink.
+//! or critical chunk edit, unsafe draw-order edit around erase strokes, size change with concurrent
+//! strokes, critical chunk present with concurrent strokes, or concurrent erase overlapping the
+//! other side's added strokes yields `PageMerge::Conflict` so sync keeps a conflict copy rather
+//! than risking lost ink.
 
 use std::collections::HashMap;
 
+use crate::brush::{
+    brush_max_radius, ToolKind, ToolParams, PAGE_TOOLS, SPRAY_PATTERNS, TIP_FINELINER_INK,
+    TIP_FINELINER_INK_WET, TIP_HIGHLIGHTER_SHADER, TIP_INK_PEN_WET, TIP_MARKER_SPRAY, TOOL_ERASER,
+    TOOL_FINELINER, TOOL_HIGHLIGHTER, TOOL_INK_PEN, TOOL_MARKER, TOOL_SHADER, TOOL_SPRAY,
+};
 use crate::sha256::{sha256, Sha256};
 
 const MAGIC: &[u8; 4] = b"QPG1";
@@ -46,6 +53,7 @@ pub struct RawChunk {
 pub struct PageBase {
     pub header: u64,
     pub critical: u64,
+    pub safe: u64,
     pub strokes: Vec<u64>,
 }
 
@@ -110,7 +118,51 @@ impl RawStroke {
             0.0
         };
         let size_max_mm = raw.clamp(0.10, 12.0);
-        size_max_mm * (DPI / MM_PER_INCH) + 8.0
+        let base_reach = size_max_mm * (DPI / MM_PER_INCH) + 8.0;
+        let Some((tool, tip, params)) = self.render_brush_info() else {
+            return base_reach;
+        };
+        let real_reach = brush_max_radius(tool, tip, &params, DPI) + 8.0;
+        base_reach.max(real_reach)
+    }
+
+    fn render_brush_info(&self) -> Option<(ToolKind, u8, ToolParams)> {
+        if self.bytes.len() < STROKE_HEADER_BYTES {
+            return None;
+        }
+        let raw_tool = self.bytes[0];
+        let raw_tip = self.bytes[3] & 0x0F;
+        let (tool, tip) = if raw_tool == TOOL_ERASE {
+            let seed = u32::from_le_bytes([
+                self.bytes[4],
+                self.bytes[5],
+                self.bytes[6],
+                self.bytes[7],
+            ]);
+            let tex = (seed >> 24) as i32;
+            let t = if tex >= 1 && tex <= PAGE_TOOLS as i32 && tex - 1 != TOOL_ERASER.0 {
+                ToolKind(tex - 1)
+            } else {
+                TOOL_ERASER
+            };
+            (t, raw_tip)
+        } else {
+            let t = ToolKind(raw_tool as i32);
+            if t == TOOL_FINELINER && raw_tip == TIP_FINELINER_INK {
+                (TOOL_INK_PEN, 0)
+            } else if t == TOOL_FINELINER && raw_tip == TIP_FINELINER_INK_WET {
+                (TOOL_INK_PEN, TIP_INK_PEN_WET)
+            } else if t == TOOL_MARKER
+                && (TIP_MARKER_SPRAY..TIP_MARKER_SPRAY + SPRAY_PATTERNS).contains(&raw_tip)
+            {
+                (TOOL_SPRAY, raw_tip - TIP_MARKER_SPRAY)
+            } else if t == TOOL_HIGHLIGHTER && raw_tip == TIP_HIGHLIGHTER_SHADER {
+                (TOOL_SHADER, 0)
+            } else {
+                (t, raw_tip)
+            }
+        };
+        Some((tool, tip, read_tool_params(&self.bytes)))
     }
 }
 
@@ -248,7 +300,8 @@ pub fn page_base(buf: &[u8]) -> Option<PageBase> {
     }
     Some(PageBase {
         header: header_hash(&page),
-        critical: critical_hash(&page),
+        critical: chunks_hash(&page, true),
+        safe: chunks_hash(&page, false),
         strokes: page.strokes.iter().map(RawStroke::hash).collect(),
     })
 }
@@ -274,8 +327,8 @@ pub fn merge_page(base: &PageBase, local: &[u8], remote: &[u8]) -> PageMerge {
         return PageMerge::Conflict;
     };
 
-    let l_crit = critical_hash(&lp);
-    let r_crit = critical_hash(&rp);
+    let l_crit = chunks_hash(&lp, true);
+    let r_crit = chunks_hash(&rp, true);
     let critical_from_local = if l_crit == r_crit || l_crit == base.critical {
         false
     } else if r_crit == base.critical {
@@ -284,88 +337,187 @@ pub fn merge_page(base: &PageBase, local: &[u8], remote: &[u8]) -> PageMerge {
         return PageMerge::Conflict;
     };
 
-    let mut base_counts: HashMap<u64, usize> = HashMap::with_capacity(base.strokes.len());
-    for &h in &base.strokes {
-        *base_counts.entry(h).or_insert(0) += 1;
-    }
+    let l_safe = chunks_hash(&lp, false);
+    let r_safe = chunks_hash(&rp, false);
 
     let local_hashes: Vec<u64> = lp.strokes.iter().map(RawStroke::hash).collect();
-    let mut local_counts: HashMap<u64, usize> = HashMap::with_capacity(local_hashes.len());
-    for &h in &local_hashes {
-        *local_counts.entry(h).or_insert(0) += 1;
-    }
-
-    let mut removed_local: HashMap<u64, usize> = HashMap::new();
-    for (&h, &bc) in &base_counts {
-        let lc = local_counts.get(&h).copied().unwrap_or(0);
-        if bc > lc {
-            removed_local.insert(h, bc - lc);
-        }
-    }
-
-    let mut rem_base_local = base_counts.clone();
-    let mut added_local: Vec<&RawStroke> = Vec::new();
-    for (s, &h) in lp.strokes.iter().zip(local_hashes.iter()) {
-        if let Some(c) = rem_base_local.get_mut(&h) {
-            if *c > 0 {
-                *c -= 1;
-                continue;
-            }
-        }
-        added_local.push(s);
-    }
-
     let remote_hashes: Vec<u64> = rp.strokes.iter().map(RawStroke::hash).collect();
-    let mut rem_base_remote = base_counts;
-    let mut added_remote: Vec<&RawStroke> = Vec::new();
-    for (s, &h) in rp.strokes.iter().zip(remote_hashes.iter()) {
-        if let Some(c) = rem_base_remote.get_mut(&h) {
-            if *c > 0 {
-                *c -= 1;
-                continue;
-            }
-        }
-        added_remote.push(s);
-    }
+    let local_strokes_unchanged = local_hashes == base.strokes;
+    let remote_strokes_unchanged = remote_hashes == base.strokes;
 
-    if erase_conflicts(&added_local, &added_remote) || erase_conflicts(&added_remote, &added_local)
+    // If w or h differs from base on one side and the other side changed strokes -> Conflict.
+    if (lp.w != rp.w || lp.h != rp.h)
+        && ((header_from_local && !remote_strokes_unchanged)
+            || (!header_from_local && !local_strokes_unchanged))
     {
         return PageMerge::Conflict;
     }
 
-    let mut merged_strokes = Vec::with_capacity(rp.strokes.len() + added_local.len());
-    for (s, &h) in rp.strokes.iter().zip(remote_hashes.iter()) {
-        if let Some(c) = removed_local.get_mut(&h) {
-            if *c > 0 {
-                *c -= 1;
-                continue;
-            }
-        }
-        merged_strokes.push(s.clone());
-    }
-    for s in added_local {
-        merged_strokes.push(s.clone());
+    // If either page carries any critical (uppercase) chunk and both sides changed strokes -> Conflict.
+    let has_critical =
+        lp.chunks.iter().any(RawChunk::critical) || rp.chunks.iter().any(RawChunk::critical);
+    if has_critical && !local_strokes_unchanged && !remote_strokes_unchanged {
+        return PageMerge::Conflict;
     }
 
-    let mut merged_chunks = Vec::new();
-    if !critical_from_local {
-        merged_chunks.extend(rp.chunks.iter().cloned());
-        for c in &lp.chunks {
-            if !c.critical() && !rp.chunks.contains(c) {
-                merged_chunks.push(c.clone());
-            }
-        }
+    // If one side is completely unchanged relative to base, take the other side verbatim.
+    if r_hdr == base.header
+        && r_crit == base.critical
+        && r_safe == base.safe
+        && remote_strokes_unchanged
+    {
+        return PageMerge::Merged(local.to_vec());
+    }
+    if l_hdr == base.header
+        && l_crit == base.critical
+        && l_safe == base.safe
+        && local_strokes_unchanged
+    {
+        return PageMerge::Merged(remote.to_vec());
+    }
+
+    let merged_strokes = if remote_strokes_unchanged {
+        lp.strokes.clone()
+    } else if local_strokes_unchanged {
+        rp.strokes.clone()
     } else {
-        for c in &lp.chunks {
-            if c.critical() {
-                merged_chunks.push(c.clone());
+        let mut base_counts: HashMap<u64, usize> = HashMap::with_capacity(base.strokes.len());
+        for &h in &base.strokes {
+            *base_counts.entry(h).or_insert(0) += 1;
+        }
+
+        let mut local_counts: HashMap<u64, usize> = HashMap::with_capacity(local_hashes.len());
+        for &h in &local_hashes {
+            *local_counts.entry(h).or_insert(0) += 1;
+        }
+
+        // If any locally added stroke is not at local's tail (i.e. local is not "base strokes it
+        // kept, in order, followed by its added strokes") and either side contains an erase stroke
+        // -> Conflict.
+        let kept_from_base: usize = base_counts
+            .iter()
+            .map(|(&h, &bc)| bc.min(local_counts.get(&h).copied().unwrap_or(0)))
+            .sum();
+        let local_preserves_base_prefix =
+            is_subsequence(&local_hashes[..kept_from_base], &base.strokes);
+        let either_has_erase = lp.strokes.iter().any(|s| s.tool() == TOOL_ERASE)
+            || rp.strokes.iter().any(|s| s.tool() == TOOL_ERASE);
+        if !local_preserves_base_prefix && either_has_erase {
+            return PageMerge::Conflict;
+        }
+
+        let mut removed_local: HashMap<u64, usize> = HashMap::new();
+        for (&h, &bc) in &base_counts {
+            let lc = local_counts.get(&h).copied().unwrap_or(0);
+            if bc > lc {
+                removed_local.insert(h, bc - lc);
             }
         }
-        for c in &rp.chunks {
-            if !c.critical() {
-                merged_chunks.push(c.clone());
+
+        let mut rem_base_local = base_counts.clone();
+        let mut added_local: Vec<(&RawStroke, u64)> = Vec::new();
+        for (s, &h) in lp.strokes.iter().zip(local_hashes.iter()) {
+            if let Some(c) = rem_base_local.get_mut(&h) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
             }
+            added_local.push((s, h));
         }
+
+        let mut rem_base_remote = base_counts;
+        let mut added_remote: Vec<(&RawStroke, u64)> = Vec::new();
+        for (s, &h) in rp.strokes.iter().zip(remote_hashes.iter()) {
+            if let Some(c) = rem_base_remote.get_mut(&h) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            added_remote.push((s, h));
+        }
+
+        // Strokes added identically on both sides are kept once, at their remote position.
+        let mut added_remote_counts: HashMap<u64, usize> =
+            HashMap::with_capacity(added_remote.len());
+        for &(_, h) in &added_remote {
+            *added_remote_counts.entry(h).or_insert(0) += 1;
+        }
+        let mut added_local_counts: HashMap<u64, usize> = HashMap::with_capacity(added_local.len());
+        for &(_, h) in &added_local {
+            *added_local_counts.entry(h).or_insert(0) += 1;
+        }
+
+        let mut only_added_local: Vec<&RawStroke> = Vec::with_capacity(added_local.len());
+        for &(s, h) in &added_local {
+            if let Some(c) = added_remote_counts.get_mut(&h) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            only_added_local.push(s);
+        }
+
+        let mut only_added_remote: Vec<&RawStroke> = Vec::with_capacity(added_remote.len());
+        for &(s, h) in &added_remote {
+            if let Some(c) = added_local_counts.get_mut(&h) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            only_added_remote.push(s);
+        }
+
+        if erase_conflicts(&only_added_local, &only_added_remote)
+            || erase_conflicts(&only_added_remote, &only_added_local)
+        {
+            return PageMerge::Conflict;
+        }
+
+        let mut out = Vec::with_capacity(rp.strokes.len() + only_added_local.len());
+        for (s, &h) in rp.strokes.iter().zip(remote_hashes.iter()) {
+            if let Some(c) = removed_local.get_mut(&h) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            out.push(s.clone());
+        }
+        for s in only_added_local {
+            out.push(s.clone());
+        }
+        out
+    };
+
+    // Choose critical source first, then append safe chunks once (three-way on `base.safe`).
+    let mut merged_chunks = Vec::new();
+    let crit_src = if critical_from_local {
+        &lp.chunks
+    } else {
+        &rp.chunks
+    };
+    for c in crit_src {
+        if c.critical() {
+            merged_chunks.push(c.clone());
+        }
+    }
+    let safe_only_local = r_safe == base.safe && l_safe != base.safe && l_safe != r_safe;
+    let safe_both_changed = l_safe != r_safe && l_safe != base.safe && r_safe != base.safe;
+    let safe_src = if safe_only_local {
+        &lp.chunks
+    } else {
+        &rp.chunks
+    };
+    for c in safe_src {
+        if !c.critical() {
+            merged_chunks.push(c.clone());
+        }
+    }
+    if safe_both_changed {
         for c in &lp.chunks {
             if !c.critical() && !rp.chunks.contains(c) {
                 merged_chunks.push(c.clone());
@@ -387,6 +539,19 @@ pub fn merge_page(base: &PageBase, local: &[u8], remote: &[u8]) -> PageMerge {
     PageMerge::Merged(raw_serialize(&merged))
 }
 
+fn is_subsequence(needle: &[u64], haystack: &[u64]) -> bool {
+    let mut i = 0;
+    for &h in haystack {
+        if i == needle.len() {
+            return true;
+        }
+        if h == needle[i] {
+            i += 1;
+        }
+    }
+    i == needle.len()
+}
+
 fn digest_u64(d: [u8; 32]) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
@@ -394,6 +559,25 @@ fn digest_u64(d: [u8; 32]) -> u64 {
 fn read_f32_finite(b: &[u8]) -> f32 {
     let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     if v.is_finite() { v } else { 0.0 }
+}
+
+fn read_tool_params(b: &[u8]) -> ToolParams {
+    let f = |i: usize| read_f32_finite(&b[8 + i * 4..12 + i * 4]);
+    ToolParams {
+        size_min_mm: f(0),
+        size_max_mm: f(1),
+        opacity_min: f(2),
+        opacity_max: f(3),
+        pressure_floor: f(4),
+        pressure_ceiling: f(5),
+        pressure_gamma: f(6),
+        tilt_min_deg: f(7),
+        tilt_max_deg: f(8),
+        tilt_size: f(9),
+        tilt_opacity: f(10),
+        grain: f(11),
+        smoothing: f(12),
+    }
 }
 
 fn read_coord(b: &[u8]) -> f32 {
@@ -420,10 +604,10 @@ fn header_hash(p: &RawPage) -> u64 {
     digest_u64(h.finish())
 }
 
-fn critical_hash(p: &RawPage) -> u64 {
+fn chunks_hash(p: &RawPage, critical: bool) -> u64 {
     let mut h = Sha256::new();
     for c in &p.chunks {
-        if c.critical() {
+        if c.critical() == critical {
             h.update(&c.tag);
             h.update(&(c.data.len() as u32).to_le_bytes());
             h.update(&c.data);
