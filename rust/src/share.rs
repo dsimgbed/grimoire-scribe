@@ -21,6 +21,7 @@ const H_WIFI_DONE: i32 = 9;
 /// the question a PDF sent from the Share page asks (issue #175): its two rows
 const H_ASK_IMPORT: i32 = 120;
 const H_ASK_CANCEL: i32 = 121;
+const H_ASK_OTHER: i32 = 122; // fork: Sessions
 /// addresses listed: the first in big type, each other one on a small line
 const MAX_SHOWN: usize = 3;
 /// the code or the icon, the text, the counter, Done, Retry
@@ -80,6 +81,7 @@ struct Ask {
     swallow: bool,
     /// the row the contact under way came down on
     down: Option<i32>,
+    audio: bool, // fork: Sessions
 }
 
 /// The screen's state, which share_init has made (the C's `S`, a->share).
@@ -889,6 +891,102 @@ fn code_line(code: &str) -> String {
     cformat!(tr("Code %s"), code)
 }
 
+fn draw_ask_audio(a: &mut App, name: &str, code_raw: &str, offer: &crate::session_attach::AttachOffer, total: usize) { // fork: Sessions
+    let (aw, ah, twelve) = (a.w, a.h, a.settings.clock_12h); // fork: Sessions
+    let Some(was) = s(a).ask.as_ref().map(|k| k.rect) else { return }; // fork: Sessions
+    let (rh, gap, ch) = (ui_px(140.0), ui_px(20.0), ui_px(150.0)); // fork: Sessions
+    // TRANSLATORS: primary button on the Share screen confirmation to attach an uploaded recording to the shown session.
+    let mut rows: Vec<(i32, IconKind, &str)> = vec![(H_ASK_IMPORT, IconKind::Music, tr("Attach"))]; // fork: Sessions
+    if total >= 2 { // fork: Sessions
+        // TRANSLATORS: button on the Share screen confirmation to cycle to another candidate ink session.
+        rows.push((H_ASK_OTHER, IconKind::Next, tr("Other session"))); // fork: Sessions
+    } // fork: Sessions
+    rows.push((H_ASK_CANCEL, IconKind::Close, tr("Cancel"))); // fork: Sessions
+    let qtext = crate::session_attach::format_offer_question(name, offer, twelve); // fork: Sessions
+    let notes = crate::session_attach::format_offer_notes(offer); // fork: Sessions
+    let probe_rect = crate::library::sheet_rect(aw, ah, ui_px(400.0)); // fork: Sessions
+    let inner_w = ui_sheet_inner(probe_rect, false).w; // fork: Sessions
+    let q_px = ui_text_size(); // fork: Sessions
+    let q_lh = (q_px * 1.35) as i32; // fork: Sessions
+    let q_lines = font_wrap_lines(FontFace::Bold, q_px, &qtext, inner_w, None).clamp(1, 3); // fork: Sessions
+    let q_h = q_lines * q_lh + ui_px(16.0); // fork: Sessions
+    let n_px = ui_small_size(); // fork: Sessions
+    let n_lh = (n_px * 1.35) as i32; // fork: Sessions
+    let mut n_h = 0; // fork: Sessions
+    for note in &notes { // fork: Sessions
+        let nl = font_wrap_lines(FontFace::Regular, n_px, note, inner_w, None).clamp(1, 2); // fork: Sessions
+        n_h += nl * n_lh + ui_px(10.0); // fork: Sessions
+    } // fork: Sessions
+    let content_h = ui_px(88.0) + q_h + n_h + ch + rows.len() as i32 * (rh + gap); // fork: Sessions
+    let rect = crate::library::sheet_rect(aw, ah, content_h); // fork: Sessions
+    if rect != was { app_ask(a); } // fork: Sessions
+    let code = code_line(code_raw); // fork: Sessions
+    let c = &mut a.screen; // fork: Sessions
+    let inner = ui_sheet(c, rect, ""); // fork: Sessions
+    let mut y = inner.y; // fork: Sessions
+    font_draw_wrapped(c, FontFace::Bold, q_px, Rect::new(inner.x, y, inner.w, q_h), &qtext, 3, q_lh, true, 0); // fork: Sessions
+    y += q_h; // fork: Sessions
+    for note in &notes { // fork: Sessions
+        let nl = font_wrap_lines(FontFace::Regular, n_px, note, inner.w, None).clamp(1, 2); // fork: Sessions
+        let h = nl * n_lh + ui_px(10.0); // fork: Sessions
+        font_draw_wrapped(c, FontFace::Regular, n_px, Rect::new(inner.x, y, inner.w, h), note, 2, n_lh, true, 0); // fork: Sessions
+        y += h; // fork: Sessions
+    } // fork: Sessions
+    font_draw_centered(c, FontFace::Bold, ui_title_size() * 1.5, Rect::new(inner.x, y, inner.w, ch - gap), &code, 0); // fork: Sessions
+    y += ch; // fork: Sessions
+    let mut hits = HitList::default(); // fork: Sessions
+    for (i, (id, icon, label)) in rows.iter().enumerate() { // fork: Sessions
+        let r = Rect::new(inner.x, y + i as i32 * (rh + gap), inner.w, rh); // fork: Sessions
+        ui_frame(c, r, ui_px(16.0), 255, true, 0); // fork: Sessions
+        ui_frame(c, r, ui_px(16.0), 0, false, if *id == H_ASK_IMPORT { ui_px(6.0) } else { ui_px(3.0) }); // fork: Sessions
+        ui_icon(c, *icon, Rect::new(r.x + ui_px(20.0), r.y + ui_px(15.0), rh - ui_px(30.0), rh - ui_px(30.0)), 0); // fork: Sessions
+        font_draw_left(c, FontFace::Bold, ui_text_size(), Rect::new(r.x + rh + ui_px(10.0), r.y, r.w - rh - ui_px(30.0), r.h), label, 0); // fork: Sessions
+        hits_add(&mut hits, r, *id, 0); // fork: Sessions
+    } // fork: Sessions
+    if let Some(k) = s(a).ask.as_mut() { // fork: Sessions
+        k.audio = true; // fork: Sessions
+        k.rect = rect; // fork: Sessions
+        k.hits = hits; // fork: Sessions
+    } // fork: Sessions
+} // fork: Sessions
+
+fn ask_other(a: &mut App) { // fork: Sessions
+    let Some((serial, old)) = s(a).ask.as_ref().map(|k| (k.serial, k.rect)) else { return }; // fork: Sessions
+    if !httpd_upload_audio_cycle(serial) { return; } // fork: Sessions
+    draw(a); // fork: Sessions
+    let cur = s(a).ask.as_ref().map_or(old, |k| k.rect); // fork: Sessions
+    app_invalidate(a, rect_union(old, cur), RefreshMode::Ui); // fork: Sessions
+} // fork: Sessions
+
+fn ask_audio_toast(a: &mut App, attach: bool, r: Option<Result<String, i32>>) { // fork: Sessions
+    match r { // fork: Sessions
+        // TRANSLATORS: toast on the Kindle after attaching a recording to a session.
+        Some(Ok(_)) => app_toast(a, tr("Attached to the session."), 3000), // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when storage is full while attaching a recording.
+        Some(Err(libc::ENOSPC)) => app_toast(a, tr("Couldn't attach recording. Is the storage full?"), 4000), // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when attaching a recording failed for another reason (%s: grimoire.log).
+        Some(Err(_)) => app_toast(a, &cformat!(tr("Couldn't attach recording (see %s)."), "grimoire.log"), 4000), // fork: Sessions
+        // TRANSLATORS: toast on the Kindle when a recording was not attached (timed out or ended before Attach). Room: one toast line.
+        None if attach => app_toast(a, tr("Not attached."), 3000), // fork: Sessions
+        None => {} // fork: Sessions
+    } // fork: Sessions
+} // fork: Sessions
+
+fn ask_audio_sync(a: &mut App) -> bool { // fork: Sessions
+    let Some((serial, old)) = s(a).ask.as_ref().filter(|k| k.audio).map(|k| (k.serial, k.rect)) else { return false }; // fork: Sessions
+    if httpd_upload_is_audio(serial) { return false; } // fork: Sessions
+    s(a).ask = None; // fork: Sessions
+    draw(a); // fork: Sessions
+    app_invalidate(a, old, RefreshMode::Ui); // fork: Sessions
+    // TRANSLATORS: toast on the Kindle when a recording confirmation timed out or ended without attaching. Room: one toast line.
+    app_toast(a, tr("Not attached."), 3000); // fork: Sessions
+    true // fork: Sessions
+} // fork: Sessions
+
+fn ask_audio_mark(a: &mut App) { // fork: Sessions
+    if let Some(k) = s(a).ask.as_mut() { if httpd_upload_is_audio(k.serial) { k.audio = true; } } // fork: Sessions
+} // fork: Sessions
+
 /// The question over the screen, when one is asked: the Library's question sheet (its title, the send's code in big
 /// type, a Primary row and a plain one), drawn as Files draws its Delete question. Drawn for the first time or at a
 /// new place (the screen turned), it has not been shown yet (app_ask): every draw of it is invalidated with the
@@ -896,6 +994,7 @@ fn code_line(code: &str) -> String {
 fn draw_ask(a: &mut App) {
     let (aw, ah) = (a.w, a.h);
     let Some(k) = s(a).ask.as_ref() else { return };
+    if let Some((_, aname, acode, offer, total)) = httpd_upload_audio_question().filter(|q| q.0 == k.serial) { return draw_ask_audio(a, &aname, &acode, &offer, total); } // fork: Sessions
     let (name, size, code, was) = (k.name.clone(), k.size, code_line(&k.code), k.rect);
     let (rh, gap, ch) = (ui_px(140.0), ui_px(20.0), ui_px(150.0));
     let rows = [(H_ASK_IMPORT, IconKind::Pdf, tr("Import")), (H_ASK_CANCEL, IconKind::Close, tr("Cancel"))];
@@ -957,6 +1056,7 @@ fn ask_answer(a: &mut App, import: bool) {
     let r = httpd_upload_answer(k.serial, import);
     draw(a);
     app_invalidate(a, k.rect, RefreshMode::Ui);
+    if k.audio { return ask_audio_toast(a, import, r); } // fork: Sessions
     match r {
         Some(Ok(_)) => app_toast(a, &cformat!(tr("Copied to %s."), crate::pdfimport::own_folder_shown("import").as_str()), 3000),
         Some(Err(libc::ENOSPC)) => app_toast(a, tr("Couldn't import PDF. Is the storage full?"), 4000),
@@ -997,6 +1097,7 @@ fn ask_event(a: &mut App, ev: &InEvent) {
     if swallow || at.is_none() || at != down {
         return;
     }
+    if at == Some(H_ASK_OTHER) { return ask_other(a); } // fork: Sessions
     ask_answer(a, at == Some(H_ASK_IMPORT));
 }
 
@@ -1309,7 +1410,7 @@ pub fn share_back(a: &mut App) -> bool {
 
 pub fn share_tick(a: &mut App, now: u32) {
     httpd_poll();
-    ask_sync(a);
+    if !ask_audio_sync(a) { ask_sync(a); ask_audio_mark(a); } // fork: Sessions
     if s(a).wifi_open {
         if !wifi_busy()
             && !wifi_failed()
@@ -1397,6 +1498,8 @@ pub fn share_control_point(a: &App, name: &str) -> Option<(f32, f32)> {
     if let Some(k) = a.share.as_ref()?.ask.as_ref().filter(|_| name != "done") {
         let id = match name {
             "ask.import" => H_ASK_IMPORT,
+            "ask.attach" => H_ASK_IMPORT, // fork: Sessions
+            "ask.other" => H_ASK_OTHER, // fork: Sessions
             "ask.cancel" => H_ASK_CANCEL,
             _ => return None,
         };
@@ -1432,7 +1535,7 @@ pub fn share_wifi_open(a: &App) -> bool {
 pub fn share_probe(a: &App, key: &str, out: &mut String, cap: usize) -> i32 {
     match key {
         "ask" => {
-            let t = a.share.as_ref().and_then(|st| st.ask.as_ref()).map_or(String::new(), |k| ask_title(&k.name, k.size, k.rect.w - ui_px(160.0)));
+            let t = a.share.as_ref().and_then(|st| st.ask.as_ref()).map_or(String::new(), |k| httpd_upload_audio_question().filter(|q| q.0 == k.serial).map_or_else(|| ask_title(&k.name, k.size, k.rect.w - ui_px(160.0)), |(_, n, _, o, _)| crate::session_attach::format_offer_question(&n, &o, a.settings.clock_12h))); // fork: Sessions
             csnprintf!(out, cap, "%s", &t);
         }
         "code" => {

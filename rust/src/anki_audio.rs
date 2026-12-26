@@ -223,7 +223,7 @@ impl ReviewAudio {
                 AudioEvent::Failed(_, AudioFail::Output) => note.join(self.failed()),
                 AudioEvent::Failed(t, why) => crate::qlog!("anki audio: sound %s skipped: %s", t.to_string().as_str(), format!("{why:?}").as_str()),
                 AudioEvent::Closed => self.armed = false,
-                AudioEvent::Started(_) | AudioEvent::Finished(_) => {}
+                AudioEvent::Started(_) | AudioEvent::Finished(_) | AudioEvent::Position(_, _) => {}
             }
         }
         if self.asking {

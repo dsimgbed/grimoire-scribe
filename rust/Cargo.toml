@@ -142,6 +142,13 @@ zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] 
 # the owner's media never is), both MIT OR Apache-2.0; no crate appears in a second version, so deny.toml needs no
 # new skip.
 nanomp3 = { version = "=0.2.0", default-features = false, features = ["std"] }
+# Notebook audio sessions (fork, audio_stream.rs): streaming m4a (AAC in ISO MP4) and mp3 decoder with seek.
+# symphonia is pure Rust (no C, so it follows the app to armv7), MPL-2.0, published 2026-08-13 (over two weeks),
+# pinned exactly. Anki keeps nanomp3 unchanged. With default features off and only `isomp4`, `aac`, `mp3`, it adds
+# the seven symphonia 0.6.1 crates (MPL-2.0, explicitly allowed in deny.toml via [[licenses.exceptions]] for
+# symphonia crates only) plus lazy_static, num-complex and regex-lite (all MIT OR Apache-2.0); no crate appears in
+# a second version, so deny.toml needs no new ban skip.
+symphonia = { version = "=0.6.1", default-features = false, features = ["isomp4", "aac", "mp3"] }
 
 [build-dependencies]
 cc = "1"

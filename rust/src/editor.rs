@@ -184,14 +184,16 @@ pub(crate) enum Owner {
     Snip = 30, // fork: Snip
     /// a contact that began on Anki review's header or control band (editor/anki.rs)
     Anki = 31, // fork: Anki
+    /// a contact that began on the session audio player bar (session_ui.rs) // fork: Sessions
+    Session = 32, // fork: Sessions
 }
 
 /// The owner's name in grimoire.log and the `editor.owner` probe.
 fn owner_name(o: Owner) -> &'static str {
-    const K: [&str; 32] = [ // fork: Zotero, Ask, Snip, Anki
+    const K: [&str; 33] = [ // fork: Zotero, Ask, Snip, Anki, Sessions
         "none", "draw", "erase", "panel", "modal", "display", "pages", "tools", "build", "templates", "link", "bar",
         "outside", "find", "lasso", "card", "linkto", "strip", "map", "pen-drag", "select", "add-pad", "quick-size",
-        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", "anki", // fork: Zotero, Ask, Snip, Anki
+        "widgets", "widget", "saved-name", "stickers", "zotero", "zotero-bar", "ask", "snip", "anki", "session", // fork: Zotero, Ask, Snip, Anki, Sessions
     ];
     K[o as usize]
 }
@@ -895,6 +897,15 @@ pub(crate) fn ed(a: &mut App) -> &mut EditorState {
 pub(crate) fn ed_ref(a: &App) -> &EditorState {
     a.ed.as_deref().unwrap()
 }
+pub(crate) fn session_open_ctx(a: &App) -> Option<(String, u32, i32, i32, f32, bool)> { let s = ed_ref(a); let pid = s.open_pid(); (s.open && pid != 0).then(|| (s.nb.id.as_str().to_string(), pid, s.pgw, s.pgh, s.zoom, s.sel.state == crate::editor::select::SelState::Off)) } // fork: Sessions
+pub(crate) fn session_with_open_page<R>(a: &App, f: impl FnOnce(&str, u32, &Page) -> R) -> Option<R> { let s = ed_ref(a); let pid = s.open_pid(); (s.open && pid != 0).then(|| s.open_page().map(|p| f(s.nb.id.as_str(), pid, p))).flatten() } // fork: Sessions
+pub(crate) fn session_page_to_screen(a: &App, p: Rect) -> Rect { page_to_screen(a, p) } // fork: Sessions
+pub(crate) fn session_screen_to_page(a: &App, sx: f32, sy: f32) -> (f32, f32) { let (mut px, mut py) = (0.0, 0.0); to_page(ed_ref(a), sx, sy, &mut px, &mut py); (px, py) } // fork: Sessions
+pub(crate) fn session_redraw(a: &mut App, r: Rect, m: RefreshMode) { if !rect_is_empty(r) { compose(a, r); app_invalidate(a, r, m); } } // fork: Sessions
+pub(crate) fn session_drag_paint(a: &mut App, r: Rect, bar: Rect) { compose(a, r); black_and_white(&mut a.screen, bar); app_invalidate(a, r, RefreshMode::Fast); } // fork: Sessions (the player bar's drag, as the panel's)
+pub(crate) fn session_bar_blocked(a: &App, x: i32, y: i32) -> bool { let s = ed_ref(a); !s.open || rect_contains(s.panel, x, y) || s.pv.open || s.tools_open || s.widgets_open || s.mb.open || s.dm.open || s.paper_open || s.ts.open || s.stk.open || s.find.open || s.zsheet.open || s.asheet.open || s.lt.open || s.card.open || s.qs.open || s.lb.open || s.lm.state != LmState::Off } // fork: Sessions
+pub(crate) fn session_coach_top_right(a: &App, pid: u32, band_bottom: i32) -> i32 { feedback::feedback_top_right(a, pid, band_bottom) } // fork: Sessions
+pub(crate) fn session_blit_canvas(a: &mut App, pc: &Canvas, r: Rect) { let top = status_reserved(a); let r = rect_intersect(r, Rect { x: 0, y: top, w: a.w, h: a.h - top }); let (z, ox, oy) = { let s = ed_ref(a); (s.zoom, s.ox, s.oy) }; blit_canvas(&mut a.screen, pc, z, ox, oy, r); } // fork: Sessions
 
 /// A page's identity while it is boxed in the session cache: its address, as the C compares Page
 /// pointers (canvas_page). Compared, never dereferenced.
@@ -3506,6 +3517,7 @@ pub fn editor_panel_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
     }
     // The picture pick over the page (#146): files.* as the Library's; the sheet's From a file... tile and Back
     if let Some(n) = name.strip_prefix("anki.") { return anki::anki_point(&*a, n); } // fork: Anki
+    if let Some(n) = name.strip_prefix("session.") { return crate::session_ui::control_point(a, n); } // fork: Sessions
     if let Some(n)=name.strip_prefix("files.") {return s.files.open.then(||s.files.point(n)).flatten();}
     if let Some(n)=name.strip_prefix("templates.") {return (s.ts.open && !s.files.open).then(||tplsheet_point(&s.ts,n)).flatten();}
     // The Stickers sheet (issue #403): stickers.tile.N, stickers.prev, stickers.next, stickers.cancel, stickers.edit,
@@ -6455,6 +6467,8 @@ fn draw_menus(a: &mut App, r: Rect) {
     zotero_badges_draw(a, r);
     ask::ai_badges_paint(a, r); // fork: Ask
     feedback::feedback_badges_paint(a, r); // fork: Coach
+    crate::session_ui::badges_paint(a, r); // fork: Sessions
+    crate::session_ui::pill_paint(a, r); // fork: Sessions
     // Floating Back-to-essay / 1-tap Cite bar on Zotero-bound PDF notebooks.
     zotero_bar_draw(a, r);
     // The Find sheet's card of rows and keyboard, where r meets them.
@@ -6488,6 +6502,7 @@ fn draw_menus(a: &mut App, r: Rect) {
         with_modal(a, |s| &mut s.asheet, |z, a| { crate::ai_sheet::ask_sheet_draw(z, a, r); }); // fork: Ask
     }
     snip::snip_draw_over(a, r); // fork: Snip
+    crate::session_ui::bar_draw(a, r); // fork: Sessions
     // The link-making strip, where the bar draws (the bar is never up with it).
     let st = ed_ref(a).lm.state;
     if st == LmState::Armed || st == LmState::Lasso {
@@ -7504,6 +7519,7 @@ fn go_to_page(a: &mut App, index: i32) -> bool {
     // as before. The 30th UI refresh flashes anyway (app_invalidate_all), so ghosts still clear.
     compose_all(a, if view_identity(a) { RefreshMode::Ui } else { RefreshMode::Full });
     crate::digest_job::digest_note_page(&ed_ref(a).nb, index); // fork: Digest
+    crate::session::session_note_open_view(ed_ref(a).nb.id.as_str(), &ed_ref(a).nb.page_ids, index, ed_ref(a).open_page()); // fork: Sessions
     arrive_readonly(a);
     true
 }
@@ -7584,6 +7600,8 @@ fn closed_record(a: &mut App) {
 fn closed_record(_a: &mut App) {}
 
 fn close_notebook(a: &mut App) {
+    let nb_id = ed_ref(a).nb.id; // fork: Sessions
+    crate::session_ui::on_notebook_close(a, nb_id.as_str()); // fork: Sessions
     nav_note_here(a);
     anki::anki_close(a); // fork: Anki (after the place is noted: a review's own is never noted)
     files_drop(a); // (the picture pick goes with its notebook)
@@ -7780,6 +7798,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     ask::ask_on_open(a); // fork: Ask
     snip::card_relayout(a); // fork: Snip
     feedback::feedback_on_open(a); // fork: Coach
+    crate::session_ui::on_open(a); // fork: Sessions
     nav_jumped(a);
 }
 
@@ -7884,6 +7903,7 @@ fn mark_changed(s: &mut EditorState) {
     s.page_dirty = true;
     s.changed = true;
     s.last_up = now_ms();
+    crate::session::session_note_open_page(s.nb.id.as_str(), &s.nb.page_ids, s.index, s.open_page()); // fork: Sessions
 }
 
 fn sample_of(s: &EditorState, ev: &InEvent) -> PenSample {
@@ -11943,6 +11963,7 @@ fn web_link_under(a: &App, x: f32, y: f32) -> Option<(WebLink, bool)> {
 // growth to a finger's 7 mm too), then a document link (a planner's tab, its growth too), then a web link (2.2: its
 // card): Grimoire's own links to pages win over a web link's area wherever they reach.
 fn link_follow(a: &mut App, x: f32, y: f32) {
+    if crate::session_ui::follow(a, x, y) { return; } // fork: Sessions
     // (feedback badges are the top layer: painted over Ask's, so their taps come first) // fork: Coach
     if feedback::feedback_follow(a, x, y) { // fork: Coach
         return; // fork: Coach
@@ -11962,7 +11983,7 @@ fn link_follow(a: &mut App, x: f32, y: f32) {
             follow_target(a, &format!("p{}", d.target));
         } else if let Some((w, _)) = web_link_under(a, x, y) {
             card_show_web(a, &w);
-        }
+        } else { crate::session_ui::follow_ink(a, x, y); } // fork: Sessions
         return;
     }
     if ed_ref(a).nav.links_writable && nav_target_state(l.target.as_str()).is_some_and(|t| nav_target_broken(&t)) {
@@ -15087,6 +15108,7 @@ fn editor_shortcut_in(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) 
         return nav_go(a, crate::navhistory::Dir::Forward);
     } else if action == SHORTCUT_SNIP { snip::snip_mode_enter(a); // fork: Snip
     } else if action == SHORTCUT_SNIPS_DRAWER { snip::drawer_toggle(a); // fork: Snip
+    } else if action == SHORTCUT_SESSION { crate::session_ui::session_action(a); // fork: Sessions
     } else if action == SHORTCUT_GESTURE_NEW_PAGE {
         // (no toast: the owner, 2026-11-04; one left up from before goes)
         a.settings.gesture_new_page = !a.settings.gesture_new_page;
@@ -16929,6 +16951,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
         }
         if snip::snip_down(a, ev, pen) { return; } // fork: Snip
         if anki::anki_down(a, ev, pen) { return; } // fork: Anki
+        if crate::session_ui::down(a, ev) { return; } // fork: Sessions
         let s = ed(a); // fork: Anki
         // The Zotero sheet takes every contact while it is up, like Find: a contact outside it closes it
         // (a finger at the lift, a pen at its down).
@@ -17412,6 +17435,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::Ask => ask::ask_move(a, ph, ev), // fork: Ask
         Owner::Snip => snip::snip_pointer(a, ph, ev), // fork: Snip
         Owner::Anki => anki::anki_pointer(a, ph, ev), // fork: Anki
+        Owner::Session => crate::session_ui::pointer(a, ph, ev), // fork: Sessions
         Owner::Zotero => {
             let mut d = RECT_EMPTY;
             let r = with_modal(a, |s| &mut s.zsheet, |z, a| zotero_sheet_pointer(z, a, ph, ev, &mut d));
@@ -18034,6 +18058,8 @@ pub fn editor_tick(a: &mut App, now: u32) {
     }
     snip::snip_tick(a, now); // fork: Snip
     anki::anki_tick(a, now); // fork: Anki
+    crate::session::session_tick(); // fork: Sessions
+    crate::session_ui::tick(a); // fork: Sessions
     // (and its Rename's keyboard: a held delete's repeats, its grayscale refresh once typing pauses)
     let s = ed(a);
     if s.open && s.stk.open && s.stk.kb.open {
@@ -18316,6 +18342,7 @@ fn cache_matches_render(s: &EditorState, key: &str, dpi: f32) -> Option<bool> {
 /// "templates.*" keys reach it whole (docs/SIM.md).
 pub fn editor_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i32 {
     if let Some(v) = anki::anki_probe(a, key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Anki
+    if let Some(v) = crate::session_ui::probe(a, key) { csnprintf!(out, cap, "%s", v.as_str()); return 0; } // fork: Sessions
     if let Some(k) = key.strip_prefix("ask.") { // fork: Ask
         return ask::ask_probe(a, k, out, cap); // fork: Ask
     }

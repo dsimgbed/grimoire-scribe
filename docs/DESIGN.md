@@ -5276,6 +5276,110 @@ hook) and the Book rows of `ai_sheet.rs`; the editor's side is in `editor/ask.rs
 - **Probes** for scripts (tests/scenarios/zz_digest.qs): `editor.ask.book` (shown|hidden), `editor.ask.rows.build`, `editor.ask.rows.auto`, `editor.ask.book.auto` (on|off|all-off),
   `editor.ask.digest.pages|recap|outline|split` (counts of tagged pages), `editor.ask.page.name`.
 
+## Ink + audio sessions (fork: Sessions, design in docs/superpowers/specs/2026-12-25-ink-audio-sessions-design.md)
+
+The Kindle Scribe has no microphone, and `.qpg` page files keep relative stroke timestamps only (with erased and
+moved strokes discarded). Ink + audio sessions let the owner explain a concept out loud on a notebook page while
+recording voice on a phone, attach that recording afterwards over the Share page, and later re-live the explanation
+on the Kindle over Bluetooth earbuds: watching the ink rebuild (erasing, lasso moves, shape snaps, undo/redo, and
+page turns included) in step with their voice, tapping any piece of ink to hear what was being said when it was
+drawn, and nudging the sync in ±0.5 s steps. Sessions and replay never modify `.qpg` page files: a missing or
+damaged session leaves the notebook untouched.
+
+**User flow.** Panel ▸ `Session` (`SHORTCUT_SESSION`, id 205, Tools group, `IconKind::Clock`) starts or stops a
+session on the open notebook (at most one session runs at a time across notebooks). While running, a small top-left
+`● Session N min` pill paints in the status area (updated once a minute with `RefreshMode::Ui`, no flash). The
+session stops when the owner triggers `Session` again, closes the notebook, reaches 2 h, or hits the 64 MiB log cap.
+Afterwards, with the Share screen open, the phone's Share page offers "Send a recording to the Kindle"
+(`web/upload_audio.js` → `POST /upload-audio`); the Kindle shows a 4-digit code and asks which finished session to
+attach it to (`Attach`, `Other session` when multiple sessions exist, or `Cancel`; re-attaching notes that it will
+replace the existing recording). On every page touched by a session with attached audio, a 9 mm speaker badge sits in
+the top band (to the right of any Coach feedback badge, backed by an in-memory per-notebook cache invalidated by
+`session_cache_gen()` so paint paths never scan the disk). Tapping the badge opens the bottom player bar
+(`session_bar.rs`): `◀10`, `Play`/`Pause`, `10▶`, seek track, `MM:SS / MM:SS` clock (plus `approximate` when needed),
+`Replay ink`, `Nudge -`/`+` (±500 ms, persisted immediately to `<sid>.ini`), and `×`. While the bar is open, a finger
+tap on ink (3 mm radius, never editing ink; pen still writes when replay is off) seeks audio to `audio_pos − 3 s`
+(`SEEK_LEAD_MS`) using the logged strokes of that page.
+
+**Modules and hooks in upstream files.** Every fork hook carries `// fork: Sessions` (`grep -rn "fork: Sessions" rust web`).
+New fork files are `session_log.rs` (binary framing, `StrokeKey`, multiset `page_diff`), `session.rs` (active session
+state, buffered disk appends, `.ini` persistence, clocks), `session_align.rs` (pure line-up maths), `audio_stream.rs`
+(streaming symphonia `isomp4`/`aac`/`mp3` decoder with seek and duration `probe`, using a pinned per-crate MPL-2.0
+exception in `rust/deny.toml`, feeding `audio.rs`'s single `mixersink` stream and `AudioEvent::Position` every
+250 ms), `session_replay.rs` (pure timeline rebuild, `steps_between`, `ink_time_at`), `session_attach.rs` (magic
+check, probing, candidate ranking, atomic commit), `session_bar.rs` (pure bar layout/draw/pointer), `session_ui.rs`
+(pill, badge cache, player bar state, tap-to-seek, replay overlay), and `web/upload_audio.js`. Thin hooks in upstream
+files:
+- `lib.rs` (module declarations), `assets.rs` (`WEB_UPLOAD_AUDIO_JS`), `actions.rs` (`SHORTCUT_SESSION = 205`),
+  `anki_audio.rs` (ignore `AudioEvent::Position`).
+- `editor.rs`: `Owner::Session`; `mark_changed` → `session_note_open_page` (covers drawing, erasing, lasso, shape
+  snaps, undo/redo, and external changes such as Zotero ink erase); `go_to_page` → `session_note_open_view`;
+  `close_notebook` → `session_stop_if` + `session_ui::on_close`; `editor_open_notebook` → `session_ui::on_open`;
+  `editor_tick` → `session_tick` + `session_ui::tick`; `draw_menus`, `link_follow`, `editor_event_in`,
+  `owner_pointer`, `editor_shortcut_in`, `editor_panel_point`, `editor_probe`. `editor/feedback.rs` adds
+  `feedback_top_right` so the speaker badge clears Coach badges.
+- `upload.rs` (`Part::create_audio`, `audio_part_path`, `upload_sweep` cleanup), `httpd.rs` (`POST /upload-audio`
+  and `httpd_upload_audio_*`), `share.rs` (audio attach confirmation card and `Other session` cycling).
+
+Logging never writes to disk on the pen path: `mark_changed` diffs `page.strokes` in memory (with a matching-prefix
+fast path) into an in-memory buffer, and `session_tick()` flushes appends every 2 s (`FLUSH_INTERVAL_MS`) or 256 KiB
+(`FLUSH_BYTES_THRESHOLD`).
+
+**The line-up rule (`session_align.rs`).** On upload, `web/upload_audio.js` sends `X-Grimoire-Phone-Now`
+(`Date.now()`), `X-Grimoire-Last-Modified` (`file.lastModified`), and `X-Grimoire-Phone-Tz`
+(`Date.getTimezoneOffset()`), and the Kindle samples its own `CLOCK_BOOTTIME`, `CLOCK_REALTIME`, and kernel
+`boot_id`. On Android (verified 2026-12-25 on the owner's Samsung Voice Recorder), `lastModified` reflects the save
+step and varies by 0.7–3.0 s after Stop, whereas the default filename (`Voice YYMMDD_HHMMSS.m4a`) encodes start time
+in the phone's local timezone with a consistent 1.2 s lag. Therefore:
+- If the filename contains `YYMMDD_HHMMSS` or `YYYYMMDD_HHMMSS` (not inside a longer digit run), `phone_start` is
+  that local timestamp converted to UTC via `X-Grimoire-Phone-Tz` plus `NAME_LAG_MS` (`1200` ms). Otherwise (a
+  renamed file), `phone_start` falls back to `lastModified − duration_ms` and sets `approx = true`.
+- Subtracting on the phone's own clock (`ago = phone_now_ms − phone_start`) cancels any constant skew between phone
+  and Kindle clocks.
+- When `boot_id` matches the session's `boot_id` (no Kindle reboot since the session), `ago` is mapped onto
+  `CLOCK_BOOTTIME` (`rec_start = kindle_boot_ms − ago`), making alignment immune to Kindle sleep and NTP wall-clock
+  jumps. If the Kindle rebooted between the session and the upload, alignment falls back to `CLOCK_REALTIME` and
+  marks `approx = true` so the owner sees the indicator on the player bar and can nudge.
+- Overlap is plausible when `overlap_ms > 0` and `overlap_ms >= min(30_000, min(rec_dur, sess_dur) / 2)`. The
+  candidate with the largest plausible overlap is offered first (`ambiguous = true` if the runner-up reaches ≥ 80% of
+  the best). If no session is plausible, the recording is still offered against recent sessions with `offset_ms = 0`
+  and `approx = true` (lined up to session start, still nudgeable).
+
+**Share upload and deliberate gate relaxation (`httpd.rs`, `session_attach.rs`, `share.rs`).** `POST /upload-audio`
+reuses the Share upload defenses of "Send a PDF from the Share page": Share open, `Host`/same-origin check,
+`X-Grimoire-Token`, explicit `Content-Length` (no chunked encoding), single active upload slot, quiet period,
+100 MiB free-space floor (`fsview_room_for`), 4-digit code shown on both sides, and leading magic-byte validation
+(`AUDIO_MAGIC_LEN = 12`: m4a `ftyp` at bytes 4..8, or mp3 `ID3` / frame sync) before writing to
+`.cache/share-audio.part`. (The browser file input intentionally omits `accept` because Android's `audio/*` opens
+the photo/video picker only.) **Deliberate gate relaxation:** unlike Send a PDF (which inspects only the first five
+bytes `%PDF-` before asking the owner), attaching a recording requires its duration to compute overlap, pick the
+matching session, and display the right question on the Kindle. Once the upload body finishes arriving in
+`.cache/share-audio.part`, the Kindle therefore parses the container header (`audio_stream::probe`, bounded by
+`AUDIO_UPLOAD_MAX`, verifying a supported audio decoder exists) before showing the confirmation sheet. Still,
+nothing is kept or written into any notebook without the owner tapping `Attach` on the Kindle; a declined, timed-out,
+superseded, or failed upload unlinks `.cache/share-audio.part` immediately (`Part::drop`, plus `upload_sweep()` on
+startup) and leaves nothing behind.
+
+**Replay rules (`session_replay.rs`, `session_ui.rs`).** Replay draws onto its own off-screen `Canvas`
+(`ReplayOverlay`) blitted over the page area; it never alters the live `Page` or `.qpg` file, ignores pen input
+while active, and restores the live page canvas on exit. During ordinary forward playback on the same page with no
+removals or erase strokes, ticks batch at `REPLAY_BATCH_MS` (`250` ms, matching `audio::POSITION_STEP_MS`, ≤ 300 ms)
+and use `steps_between` + `stroke_at` to draw only the newly added strokes onto the overlay canvas, invalidating
+their combined bounding box with `RefreshMode::Fast` so e-ink never flashes per stroke. A full `page_at` +
+`page_render` rebuild with `RefreshMode::Ui` runs only on replay start, seek or backward jump (`new_t < ov.log_t`),
+any stroke removal (`step.removed`) or erase stroke added, or a page change (`view_at(replay, new_t) != ov.page_id`).
+
+**Limits.**
+- Session duration: **2 h** (`SESSION_MAX_MS = 7_200_000` ms) — auto-stops.
+- Session log size: **64 MiB** (`SESSION_LOG_MAX_BYTES`) — refuses further records and auto-stops.
+- Audio file size: **128 MiB** (`AUDIO_UPLOAD_MAX` / `MAX_STREAM_BYTES = 134_217_728` bytes), checked before
+  accepting an upload or opening a stream; streaming decode bounds memory to chunk buffers (`CHUNK_FRAMES = 1764`).
+- Audio upload body time limit: **20 min** (`AUDIO_BODY_MS = 1_200_000` ms), with the same 100 MiB free-space floor.
+
+**Probes and scenario.** Editor probes `editor.session.{active,badge,bar,playing,pos_ms,replay,replay.page,replay.t}`;
+panel tap targets `session.{badge,back10,play,fwd10,replay,nudge_minus,nudge_plus,close,track}`; Share targets
+`ask.attach` and `ask.other`. Scenario: `tests/scenarios/zz_session_1.qs`.
+
 ## Link to Napture (grimoire-link/2)
 
 A computer running Napture pairs with the Kindle once and then reads its notebooks with no screen open on the

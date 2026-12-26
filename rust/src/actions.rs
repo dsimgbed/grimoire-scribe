@@ -110,6 +110,7 @@ pub const SHORTCUT_SNIPS: i32 = 202; // fork: Snip
 pub const SHORTCUT_EDGE_GESTURES: i32 = 204; // fork: Edge gestures
 /// (fork: Snip) the Snips drawer beside the page, shown or hidden (unbound by default).
 pub const SHORTCUT_SNIPS_DRAWER: i32 = 203; // fork: Snip
+pub const SHORTCUT_SESSION: i32 = 205; // fork: Sessions
 
 pub const SRC_KEY: u8 = 1;
 pub const SRC_PAD: u8 = 2;
@@ -365,7 +366,7 @@ static K_TOOLS: [LearnRow; 12] = [
     ),
 ];
 
-static K_PAGES: [LearnRow; 11] = [
+static K_PAGES: [LearnRow; 12] = [ // fork: Sessions
     lr(
         Some(n_("Previous / next page")),
         [SHORTCUT_PREV_PAGE, SHORTCUT_NEXT_PAGE],
@@ -393,6 +394,7 @@ static K_PAGES: [LearnRow; 11] = [
     lr(None, [SHORTCUT_GESTURE_NEW_PAGE, 0], IconKind::Plus),
     lr(None, [SHORTCUT_PEN_PAN, 0], IconKind::Next),
     lr(None, [SHORTCUT_PEN_ZOOM, 0], IconKind::Expand),
+    lr(None, [SHORTCUT_SESSION, 0], IconKind::Clock), // fork: Sessions
 ];
 
 static K_INDEX: [LearnRow; 8] = [
@@ -542,7 +544,7 @@ pub const ACTION_GROUPS: [ActionGroup; N_GROUPS] = K_GROUPS;
 // ---- action names and metadata ----
 
 /// The old names stay in their original lookup order; new phase 3 names follow the old set.
-pub static K_ACTIONS: [(&str, i32); 103] = [ // fork: Snip, Edge gestures
+pub static K_ACTIONS: [(&str, i32); 104] = [ // fork: Snip, Edge gestures, Sessions
     ("undo", SHORTCUT_UNDO),
     ("redo", SHORTCUT_REDO),
     ("previous-page", SHORTCUT_PREV_PAGE),
@@ -643,6 +645,7 @@ pub static K_ACTIONS: [(&str, i32); 103] = [ // fork: Snip, Edge gestures
     ("snips", SHORTCUT_SNIPS), // fork: Snip
     ("edge-gestures", SHORTCUT_EDGE_GESTURES), // fork: Edge gestures
     ("snips-drawer", SHORTCUT_SNIPS_DRAWER), // fork: Snip
+    ("session", SHORTCUT_SESSION), // fork: Sessions
 ];
 
 /// The tools offered, by their action names: TOOL_PICKER's and the Shader's, the Highlighter's tip (2.4, #400:
@@ -662,7 +665,7 @@ const TOOL_NAMES: [(&str, i32); TOOL_PICKER + 1] = [
     ("tool:shader", SHORTCUT_TOOL_BASE + 12),
 ];
 
-static ACTIONS: [ActionInfo; 114] = [ // fork: Snip, Edge gestures
+static ACTIONS: [ActionInfo; 115] = [ // fork: Snip, Edge gestures, Sessions
     // Tools are action ids too, even though the tool-specific labels retain msgctxt "tool".
     ai(
         SHORTCUT_TOOL_BASE,
@@ -1504,6 +1507,12 @@ static ACTIONS: [ActionInfo; 114] = [ // fork: Snip, Edge gestures
         SHORTCUT_SNIP, "snip", n_("Snip"), None, IconKind::Image,
         GROUP_SELECTION, 0, ActionKind::OneShot, SRC_ALL,
     ), // fork: Snip
+    ai( // fork: Sessions
+        // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold)
+        // on a page: starts or stops an ink + audio session for this notebook.
+        SHORTCUT_SESSION, "session", n_("Session"), None, IconKind::Clock, // fork: Sessions
+        GROUP_PAGES, 0, ActionKind::OneShot, SRC_ALL, // fork: Sessions
+    ), // fork: Sessions
     ai(
         // TRANSLATORS: (Buttons, Gestures and shortcuts lists, about 1100 px at 44 px in bold, the tool picker's word)
         // on a page: the tool picker with the keyboard that names the pen in use, to save it.
@@ -1677,6 +1686,7 @@ static K_PLACES: &[(i32, u8)] = &[
     (SHORTCUT_SNIPS, PL_PAGE), // fork: Snip
     (SHORTCUT_EDGE_GESTURES, PL_ALL), // fork: Edge gestures
     (SHORTCUT_SNIPS_DRAWER, PL_PAGE), // fork: Snip
+    (SHORTCUT_SESSION, PL_PAGE), // fork: Sessions
 ];
 
 /// The places an action acts in (PL_* bits): K_PLACES's, else a notebook page alone.
@@ -1748,6 +1758,15 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Buttons and Gestures sheets (and the corner gestures, from the same rows) offer Session (fork: Sessions).
+    #[test]
+    fn session_is_offered_on_the_sheets() {
+        let found = (0..N_GROUPS)
+            .any(|g| (0..group_row_count(g)).any(|r| learn_row_at(g, r).is_some_and(|row| row.act.contains(&SHORTCUT_SESSION))));
+        assert!(found, "Session must sit in a Buttons/Gestures group");
+        assert_eq!(action_places(SHORTCUT_SESSION), PL_PAGE);
+    }
 
     /// Every action label from the keyboard scheme of 2.0.0-beta.2 on (ids from 87) has a TRANSLATORS comment
     /// above it in ACTIONS: the label's width budget in the keyboard shortcuts lists, and what it does.
