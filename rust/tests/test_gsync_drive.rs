@@ -1198,3 +1198,50 @@ fn urlencoded_secret_scrubbed() {
     assert!(!msg2.contains(enc_refresh), "URL-encoded refresh_token leaked: {msg2}");
     assert!(msg2.contains("***"));
 }
+
+#[test]
+fn stat_meta_reports_parents_and_trashed_and_forget_file_creates_new() {
+    let tmp = TempDir::new("stat_meta");
+    let fd = FakeDrive::new();
+    let id = fd.put_file("notebooks/nb1/p1.qpg", b"v1");
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("root");
+    let tree = drive.list_tree(&root).expect("list_tree");
+    assert_eq!(tree.get("notebooks/nb1/p1.qpg").map(|f| f.id.as_str()), Some(id.as_str()));
+
+    let listed_parent = drive
+        .listed_parent("notebooks/nb1/p1.qpg")
+        .expect("listed_parent")
+        .to_string();
+    let meta = drive.stat_meta(&id).expect("stat_meta live");
+    assert!(!meta.trashed);
+    assert!(meta.parents.iter().any(|p| p == &listed_parent));
+
+    // Move into Drive trash after listing -> stat_meta sees a different parent.
+    fd.move_to_trash_after_next_list("notebooks/nb1/p1.qpg", "2026-12-26");
+    let _ = drive.list_tree(&root).expect("relist");
+    let moved_meta = drive.stat_meta(&id).expect("stat_meta moved");
+    assert!(!moved_meta.trashed);
+    assert!(!moved_meta.parents.iter().any(|p| p == &listed_parent));
+
+    // After forget_file, upload(rel, _, None) creates a new live file instead of updating old id.
+    drive.forget_file("notebooks/nb1/p1.qpg");
+    assert_eq!(drive.listed_parent("notebooks/nb1/p1.qpg"), None);
+    let src_file = tmp.path().join("p1.qpg");
+    fs::write(&src_file, b"v2").unwrap();
+    let new_rf = drive
+        .upload("notebooks/nb1/p1.qpg", &src_file, None)
+        .expect("upload new");
+    assert_ne!(new_rf.id, id);
+    assert_eq!(fd.file("notebooks/nb1/p1.qpg").as_deref(), Some(&b"v2"[..]));
+    assert_eq!(
+        fd.file("trash/2026-12-26/notebooks/nb1/p1.qpg").as_deref(),
+        Some(&b"v1"[..])
+    );
+
+    // Google-trashed file reports trashed=true via stat_meta.
+    fd.google_trash_after_next_list("notebooks/nb1/p1.qpg");
+    let _ = drive.list_tree(&root).expect("relist2");
+    let trashed_meta = drive.stat_meta(&new_rf.id).expect("stat_meta trashed");
+    assert!(trashed_meta.trashed);
+}

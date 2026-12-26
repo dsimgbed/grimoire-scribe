@@ -77,8 +77,14 @@ struct State {
     resumable_hooks: BTreeMap<usize, ResumableHook>,
     race_after_upload: BTreeMap<String, VecDeque<Vec<u8>>>,
     mutate_after_list: BTreeMap<String, VecDeque<Vec<u8>>>,
+    trash_after_list: BTreeMap<String, VecDeque<TrashAfterList>>,
     fail_after_upload: BTreeMap<String, VecDeque<u16>>,
     fail_next_call: Option<u16>,
+}
+
+enum TrashAfterList {
+    MoveToDriveTrash(String),
+    GoogleTrash,
 }
 
 impl State {
@@ -116,6 +122,7 @@ impl State {
             resumable_hooks: BTreeMap::new(),
             race_after_upload: BTreeMap::new(),
             mutate_after_list: BTreeMap::new(),
+            trash_after_list: BTreeMap::new(),
             fail_after_upload: BTreeMap::new(),
             fail_next_call: None,
         }
@@ -506,6 +513,28 @@ impl FakeDrive {
             .push_back(new_bytes);
     }
 
+    /// Moves the file at `rel` into `trash/<day>/<rel's dir>` right after `list_tree` returns it.
+    pub fn move_to_trash_after_next_list(&self, rel: &str, day: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .trash_after_list
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(TrashAfterList::MoveToDriveTrash(day.to_string()));
+    }
+
+    /// Marks the file at `rel` as Google-trashed (`trashed=true`) right after `list_tree` returns it.
+    pub fn google_trash_after_next_list(&self, rel: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .trash_after_list
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(TrashAfterList::GoogleTrash);
+    }
+
     /// Replaces the existing file at `rel` with a brand-new Drive file (new `id`) holding `bytes`.
     pub fn replace_file_with_new_id(&self, rel: &str, bytes: &[u8]) -> String {
         let mut s = self.state.lock().unwrap();
@@ -806,6 +835,37 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
                     node.modified_time = mtime;
                 }
             }
+            let pending_trash = s
+                .trash_after_list
+                .get_mut(&rel)
+                .and_then(|q| q.pop_front());
+            if let Some(action) = pending_trash {
+                let mtime = s.next_mtime();
+                match action {
+                    TrashAfterList::MoveToDriveTrash(day) => {
+                        let rel_dir = match rel.rsplit_once('/') {
+                            Some((d, _)) => d,
+                            None => "",
+                        };
+                        let trash_dir = if rel_dir.is_empty() {
+                            format!("trash/{day}")
+                        } else {
+                            format!("trash/{day}/{rel_dir}")
+                        };
+                        let dst_parent = s.ensure_folder_path(&trash_dir);
+                        if let Some(node) = s.nodes.get_mut(&lid) {
+                            node.parents = vec![dst_parent];
+                            node.modified_time = mtime;
+                        }
+                    }
+                    TrashAfterList::GoogleTrash => {
+                        if let Some(node) = s.nodes.get_mut(&lid) {
+                            node.trashed = true;
+                            node.modified_time = mtime;
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(nt) = next_tok {
@@ -881,7 +941,7 @@ fn handle_download(
 }
 
 fn handle_stat(s: &State, id: &str) -> Result<HttpResp, NetError> {
-    let Some(node) = s.nodes.get(id).filter(|n| !n.trashed) else {
+    let Some(node) = s.nodes.get(id) else {
         return Ok(HttpResp {
             status: 404,
             body: br#"{"error":{"code":404,"message":"File not found"}}"#.to_vec(),
@@ -1280,6 +1340,7 @@ fn node_to_json(n: &Node) -> String {
         format!("\"mimeType\":{}", json_quote(&n.mime_type)),
         format!("\"modifiedTime\":{}", json_quote(&n.modified_time)),
         format!("\"parents\":[{}]", parents.join(",")),
+        format!("\"trashed\":{}", n.trashed),
     ];
     if n.mime_type != FOLDER_MIME {
         parts.push(format!("\"md5Checksum\":{}", json_quote(&n.md5)));

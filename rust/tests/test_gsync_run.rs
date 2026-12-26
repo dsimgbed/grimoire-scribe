@@ -1413,3 +1413,92 @@ fn download_records_md5_of_actual_downloaded_bytes() {
     assert_eq!(rb2.error, None);
     assert_eq!((rb2.uploaded, rb2.downloaded, rb2.merged, rb2.conflicts), (0, 0, 0, 0));
 }
+
+#[test]
+fn page_trashed_after_listing_edit_survives() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("o1_trash_a");
+    let state_a = TempDir::new("o1_trash_sa");
+    let root_b = TempDir::new("o1_trash_b");
+    let state_b = TempDir::new("o1_trash_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_edit_p4 = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_edit_p3 = make_stroke(0, 3, 1.5, &[(500.0, 500.0), (600.0, 500.0)]);
+    let base_page = build_page(&[s_base.clone()]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("O1", "1,2,3,4", 5));
+    for pid in 1..=4 {
+        write_file(root_a.path(), &format!("notebooks/nb1/p{pid}.qpg"), &base_page);
+    }
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    let old_p4_id = drive.files_at("notebooks/nb1/p4.qpg")[0].clone();
+    let old_p3_id = drive.files_at("notebooks/nb1/p3.qpg")[0].clone();
+
+    // Device A edits p4 (moved to Drive trash/<day>/ after list_tree) and p3 (Google trashed=true after list_tree).
+    let edited_p4 = build_page(&[s_base.clone(), s_edit_p4.clone()]);
+    let edited_p3 = build_page(&[s_base.clone(), s_edit_p3.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p4.qpg", &edited_p4);
+    write_file(root_a.path(), "notebooks/nb1/p3.qpg", &edited_p3);
+
+    drive.move_to_trash_after_next_list("notebooks/nb1/p4.qpg", "2026-12-26");
+    drive.google_trash_after_next_list("notebooks/nb1/p3.qpg");
+
+    let ra = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra.error, None);
+
+    // Live p4.qpg on Drive must be a NEW file holding the edited bytes; trashed old id must stay untouched.
+    let live_p4_ids = drive.files_at("notebooks/nb1/p4.qpg");
+    assert_eq!(live_p4_ids.len(), 1, "expected a live p4.qpg on Drive");
+    assert_ne!(live_p4_ids[0], old_p4_id, "must upload as new file, not overwrite trashed id");
+    let drive_p4 = drive.file("notebooks/nb1/p4.qpg").expect("live p4 bytes");
+    assert!(stroke_hashes(&drive_p4).contains(&s_edit_p4.hash()));
+    assert_eq!(
+        drive.file("trash/2026-12-26/notebooks/nb1/p4.qpg").as_deref(),
+        Some(base_page.as_slice()),
+        "trashed old p4 must not be overwritten with new edit"
+    );
+
+    // Live p3.qpg (Google-trashed after listing) must also be uploaded as a new live file.
+    let live_p3_ids = drive.files_at("notebooks/nb1/p3.qpg");
+    assert_eq!(live_p3_ids.len(), 1, "expected a live p3.qpg on Drive");
+    assert_ne!(live_p3_ids[0], old_p3_id);
+    assert!(stroke_hashes(&drive.file("notebooks/nb1/p3.qpg").unwrap()).contains(&s_edit_p3.hash()));
+
+    // State on A must record the new Drive ids.
+    let st_a = SyncState::load(state_a.path());
+    assert_eq!(st_a.files.get("notebooks/nb1/p4.qpg").map(|e| e.drive_id.as_str()), Some(live_p4_ids[0].as_str()));
+    assert_eq!(st_a.files.get("notebooks/nb1/p3.qpg").map(|e| e.drive_id.as_str()), Some(live_p3_ids[0].as_str()));
+
+    // Sync Device B -> both devices have edited p4 and p3, and both notebook.ini include 4 in pages=.
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb.error, None);
+
+    let b_p4 = fs::read(root_b.path().join("notebooks/nb1/p4.qpg")).unwrap();
+    let b_p3 = fs::read(root_b.path().join("notebooks/nb1/p3.qpg")).unwrap();
+    assert!(stroke_hashes(&b_p4).contains(&s_edit_p4.hash()));
+    assert!(stroke_hashes(&b_p3).contains(&s_edit_p3.hash()));
+
+    // Sync A once more so both devices converge if C1 drive_id mismatch added conflict copies on B.
+    let ra2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra2.error, None);
+
+    let parse_pages = |ini: &str| -> Vec<u32> {
+        ini.lines()
+            .find_map(|l| l.strip_prefix("pages="))
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect()
+    };
+    let ini_a = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let ini_b = fs::read_to_string(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let pages_a = parse_pages(&ini_a);
+    let pages_b = parse_pages(&ini_b);
+    assert!(pages_a.contains(&4) && pages_a.contains(&3), "ini_a missing p3/p4:\n{ini_a}");
+    assert!(pages_b.contains(&4) && pages_b.contains(&3), "ini_b missing p3/p4:\n{ini_b}");
+    assert_eq!(pages_a, pages_b, "devices did not converge on pages=");
+}

@@ -912,10 +912,18 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         Ok(new_pid)
     }
-    /// Uploads `abs` to `rel` with pre-upload and post-upload `stat` verification.
-    /// Before updating any existing Drive file (`existing.is_some()`), `stat`s it and compares
-    /// against `expected_remote_md5`; if remote changed after listing (or races after our upload),
-    /// downloads + re-merges up to `MAX_RACE_ROUNDS` (2) times, else falls back to a conflict copy.
+    /// Uploads `abs` to `rel` with pre-upload and post-upload `stat_meta` verification.
+    /// Before updating any existing Drive file (`existing.is_some()`), `stat_meta`s it and checks:
+    /// 1. Parent folder matches the parent seen during `list_tree` and `trashed == false` (if the
+    ///    file moved, was trashed, or returned 404, treat it as remote-deleted-after-listing: do
+    ///    NOT update that id; forget it and upload our content as a new file at `rel`).
+    /// 2. `md5` matches `expected_remote_md5`; if remote changed after listing (or races after our
+    ///    upload), downloads + re-merges up to `MAX_RACE_ROUNDS` (2) times, else falls back to a
+    ///    conflict copy.
+    ///
+    /// Note (design limit): Google Drive has no conditional media upload (`If-Match`), so a narrow
+    /// race window remains between the pre-upload `stat` check and the upload request itself; the
+    /// post-upload `stat` + re-merge loop mitigates but cannot eliminate that window.
     #[allow(clippy::too_many_arguments)]
     fn upload_verified(
         &mut self,
@@ -941,15 +949,38 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         loop {
             let mut pre_race_st: Option<RemoteFile> = None;
             if let Some(ref ex_id) = cur_existing {
-                let pre = self.drive.stat(ex_id)?;
-                let matches_expected = cur_expected_md5
-                    .as_deref()
-                    .is_some_and(|exp| pre.md5.eq_ignore_ascii_case(exp));
-                if !matches_expected {
-                    qlog_str(&format!(
-                        "gsync: remote changed before upload on {rel} (round {race_round})"
-                    ));
-                    pre_race_st = Some(pre);
+                let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
+                match self.drive.stat_meta(ex_id) {
+                    Ok(pre) => {
+                        let parent_ok = expected_parent
+                            .as_deref()
+                            .is_none_or(|exp| pre.parents.iter().any(|p| p == exp));
+                        if pre.trashed || !parent_ok {
+                            qlog_str(&format!(
+                                "gsync: remote moved or trashed before upload on {rel} (round {race_round}); uploading as new file"
+                            ));
+                            self.drive.forget_file(rel);
+                            cur_existing = None;
+                        } else {
+                            let matches_expected = cur_expected_md5
+                                .as_deref()
+                                .is_some_and(|exp| pre.file.md5.eq_ignore_ascii_case(exp));
+                            if !matches_expected {
+                                qlog_str(&format!(
+                                    "gsync: remote changed before upload on {rel} (round {race_round})"
+                                ));
+                                pre_race_st = Some(pre.file);
+                            }
+                        }
+                    }
+                    Err(DriveError::Http(404, _)) => {
+                        qlog_str(&format!(
+                            "gsync: remote deleted before upload on {rel} (round {race_round}); uploading as new file"
+                        ));
+                        self.drive.forget_file(rel);
+                        cur_existing = None;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
 
@@ -959,7 +990,32 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 let rf = self
                     .drive
                     .upload(rel, abs, cur_existing.as_deref())?;
-                let st = self.drive.stat(&rf.id)?;
+                let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
+                let st_meta = match self.drive.stat_meta(&rf.id) {
+                    Ok(meta) => meta,
+                    Err(DriveError::Http(404, _)) if race_round < MAX_RACE_ROUNDS => {
+                        race_round += 1;
+                        self.drive.forget_file(rel);
+                        cur_existing = None;
+                        cur_expected_md5 = None;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let parent_ok = expected_parent
+                    .as_deref()
+                    .is_none_or(|exp| st_meta.parents.iter().any(|p| p == exp));
+                if (st_meta.trashed || !parent_ok) && race_round < MAX_RACE_ROUNDS {
+                    qlog_str(&format!(
+                        "gsync: remote moved or trashed right after upload on {rel} (round {race_round}); re-uploading as new file"
+                    ));
+                    race_round += 1;
+                    self.drive.forget_file(rel);
+                    cur_existing = None;
+                    cur_expected_md5 = None;
+                    continue;
+                }
+                let st = st_meta.file;
 
                 if rf.md5.eq_ignore_ascii_case(&sent_md5) && st.md5.eq_ignore_ascii_case(&sent_md5)
                 {

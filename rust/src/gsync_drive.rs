@@ -146,6 +146,13 @@ impl Drop for DownloadTmpGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStat {
+    pub file: RemoteFile,
+    pub parents: Vec<String>,
+    pub trashed: bool,
+}
+
 pub struct Drive<'h> {
     http: &'h dyn Http,
     creds: GoogleCreds,
@@ -157,6 +164,7 @@ pub struct Drive<'h> {
     folder_ids: BTreeMap<String, String>,
     file_ids: BTreeMap<String, String>,
     file_parents: BTreeMap<String, String>,
+    listed_parents: BTreeMap<String, String>,
     duplicates: Vec<(String, String)>,
 }
 
@@ -176,6 +184,7 @@ impl<'h> Drive<'h> {
             folder_ids: BTreeMap::new(),
             file_ids: BTreeMap::new(),
             file_parents: BTreeMap::new(),
+            listed_parents: BTreeMap::new(),
             duplicates: Vec::new(),
         }
     }
@@ -183,6 +192,18 @@ impl<'h> Drive<'h> {
     /// Older duplicate `(rel, drive_id)` pairs found during the most recent `list_tree`.
     pub fn duplicates(&self) -> &[(String, String)] {
         &self.duplicates
+    }
+
+    /// Returns the parent folder id where `list_tree` (or a subsequent create-upload) placed `rel`.
+    pub fn listed_parent(&self, rel: &str) -> Option<&str> {
+        self.listed_parents.get(rel).map(String::as_str)
+    }
+
+    /// Evicts any cached file id and listed parent for `rel` so the next `upload(rel, _, None)`
+    /// creates a new Drive file instead of updating a stale id.
+    pub fn forget_file(&mut self, rel: &str) {
+        self.file_ids.remove(rel);
+        self.listed_parents.remove(rel);
     }
 
     /// Finds or creates the named sync root folder directly under Google Drive's `'root'`.
@@ -210,6 +231,7 @@ impl<'h> Drive<'h> {
         self.folder_ids.clear();
         self.file_ids.clear();
         self.file_parents.clear();
+        self.listed_parents.clear();
         self.duplicates.clear();
         self.folder_ids.insert(String::new(), root.to_string());
 
@@ -220,7 +242,7 @@ impl<'h> Drive<'h> {
         visited.insert(root.to_string());
 
         let mut folder_best: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut file_best: BTreeMap<String, (RemoteFile, String)> = BTreeMap::new();
+        let mut file_best: BTreeMap<String, (RemoteFile, String, String)> = BTreeMap::new();
 
         while let Some((prefix, folder_id)) = queue.pop_front() {
             let q = format!("'{}' in parents and trashed=false", drive_q_escape(&folder_id));
@@ -270,16 +292,16 @@ impl<'h> Drive<'h> {
                     };
                     match file_best.get(&rel) {
                         None => {
-                            file_best.insert(rel, (rf, entry.modified_time));
+                            file_best.insert(rel, (rf, entry.modified_time, folder_id.clone()));
                         }
-                        Some((cur_rf, cur_mt)) => {
+                        Some((cur_rf, cur_mt, _)) => {
                             let newer = cmp_rfc3339(&entry.modified_time, cur_mt)
                                 .then_with(|| rf.id.cmp(&cur_rf.id))
                                 == Ordering::Greater;
                             if newer {
                                 let old_id = cur_rf.id.clone();
                                 self.duplicates.push((rel.clone(), old_id));
-                                file_best.insert(rel, (rf, entry.modified_time));
+                                file_best.insert(rel, (rf, entry.modified_time, folder_id.clone()));
                             } else {
                                 self.duplicates.push((rel, rf.id));
                             }
@@ -294,8 +316,9 @@ impl<'h> Drive<'h> {
         }
 
         let mut result = BTreeMap::new();
-        for (rel, (rf, _)) in file_best {
+        for (rel, (rf, _, parent_folder_id)) in file_best {
             self.file_ids.insert(rel.clone(), rf.id.clone());
+            self.listed_parents.insert(rel.clone(), parent_folder_id);
             result.insert(rel, rf);
         }
         self.tree_listed = true;
@@ -400,7 +423,8 @@ impl<'h> Drive<'h> {
 
         self.file_ids.insert(rel.to_string(), rf.id.clone());
         if let Some(pid) = parent_id {
-            self.file_parents.insert(rf.id.clone(), pid);
+            self.file_parents.insert(rf.id.clone(), pid.clone());
+            self.listed_parents.insert(rel.to_string(), pid);
         }
         Ok(rf)
     }
@@ -444,6 +468,7 @@ impl<'h> Drive<'h> {
 
         if self.file_ids.get(rel).map(String::as_str) == Some(id) {
             self.file_ids.remove(rel);
+            self.listed_parents.remove(rel);
         }
         self.file_parents.insert(id.to_string(), dst_parent);
         Ok(())
@@ -486,7 +511,8 @@ impl<'h> Drive<'h> {
         let rf = self.upload_multipart(name, parent_id.as_deref(), existing_id.as_deref(), data)?;
         self.file_ids.insert(rel.to_string(), rf.id.clone());
         if let Some(pid) = parent_id {
-            self.file_parents.insert(rf.id, pid);
+            self.file_parents.insert(rf.id, pid.clone());
+            self.listed_parents.insert(rel.to_string(), pid);
         }
         Ok(())
     }
@@ -518,24 +544,31 @@ impl<'h> Drive<'h> {
                     .retain(|k, _| k != &prefix && !k.starts_with(&prefix_slash));
                 self.file_ids
                     .retain(|k, _| !k.starts_with(&prefix_slash));
+                self.listed_parents
+                    .retain(|k, _| !k.starts_with(&prefix_slash));
             }
         }
         Ok(())
     }
 
-    /// Fetches metadata (`id`, `md5`, `size`) for a single Drive file id.
-    pub fn stat(&mut self, id: &str) -> Result<RemoteFile, DriveError> {
+    /// Fetches metadata (`id`, `md5`, `size`, `parents`, `trashed`) for a single Drive file id.
+    pub fn stat_meta(&mut self, id: &str) -> Result<FileStat, DriveError> {
         let url = format!(
             "{DRIVE_API}/files/{}?fields={}",
             url_encode(id),
-            url_encode("id,md5Checksum,size,parents")
+            url_encode("id,md5Checksum,size,parents,trashed")
         );
         let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
-        let (rf, parents) = parse_remote_file(&resp.body)?;
-        if let Some(p) = parents.into_iter().next() {
-            self.file_parents.insert(rf.id.clone(), p);
+        let st = parse_file_stat(&resp.body)?;
+        if let Some(p) = st.parents.first() {
+            self.file_parents.insert(st.file.id.clone(), p.clone());
         }
-        Ok(rf)
+        Ok(st)
+    }
+
+    /// Fetches metadata (`id`, `md5`, `size`) for a single Drive file id.
+    pub fn stat(&mut self, id: &str) -> Result<RemoteFile, DriveError> {
+        self.stat_meta(id).map(|s| s.file)
     }
 
     // ---- Internal auth & HTTP helpers ----
@@ -547,6 +580,7 @@ impl<'h> Drive<'h> {
             self.folder_ids.clear();
             self.file_ids.clear();
             self.file_parents.clear();
+            self.listed_parents.clear();
             self.duplicates.clear();
         }
         self.folder_ids.insert(String::new(), id.to_string());
@@ -1459,7 +1493,19 @@ fn parse_file_list(body: &[u8]) -> Result<(Vec<DriveEntry>, Option<String>), Dri
     Ok((out, next_page))
 }
 
-fn parse_remote_file(body: &[u8]) -> Result<(RemoteFile, Vec<String>), DriveError> {
+fn jbool(text: &[u8], toks: &[JsonTok], obj: i32, key: &str) -> Option<bool> {
+    let idx = json_get(text, toks, obj, key);
+    if idx < 0 {
+        return None;
+    }
+    match toks[idx as usize].type_ {
+        JsonType::True => Some(true),
+        JsonType::False => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_file_stat(body: &[u8]) -> Result<FileStat, DriveError> {
     let (toks, n) = parse_json(body)
         .ok_or_else(|| DriveError::Other("Drive file response is not valid JSON".into()))?;
     let toks = &toks[..n as usize];
@@ -1469,7 +1515,17 @@ fn parse_remote_file(body: &[u8]) -> Result<(RemoteFile, Vec<String>), DriveErro
     let md5 = jstr(body, toks, 0, "md5Checksum", 128).unwrap_or_default();
     let size = ju64(body, toks, 0, "size").unwrap_or(0);
     let parents = jstr_array(body, toks, 0, "parents");
-    Ok((RemoteFile { id, md5, size }, parents))
+    let trashed = jbool(body, toks, 0, "trashed").unwrap_or(false);
+    Ok(FileStat {
+        file: RemoteFile { id, md5, size },
+        parents,
+        trashed,
+    })
+}
+
+fn parse_remote_file(body: &[u8]) -> Result<(RemoteFile, Vec<String>), DriveError> {
+    let st = parse_file_stat(body)?;
+    Ok((st.file, st.parents))
 }
 
 fn parse_parents_field(body: &[u8]) -> Vec<String> {
