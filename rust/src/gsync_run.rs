@@ -319,6 +319,7 @@ fn reconstruct_base_notebook_ini(
     local_files: &BTreeMap<String, FileSig>,
     remote_files: &BTreeMap<String, RemoteFile>,
     state: &SyncState,
+    newly_created_pages: &BTreeSet<u32>,
 ) -> String {
     let ini_rel = format!("notebooks/{nb_id}/notebook.ini");
     let Some(base_entry) = state.files.get(&ini_rel) else {
@@ -347,6 +348,7 @@ fn reconstruct_base_notebook_ini(
         .filter_map(|k| page_id_of(k))
         .filter(|(id, _)| *id == nb_id)
         .map(|(_, pid)| pid)
+        .filter(|pid| !newly_created_pages.contains(pid))
         .collect();
 
     let mut base_pages: Vec<u32> = Vec::new();
@@ -676,10 +678,7 @@ fn max_page_id_in_notebook(
 enum UploadOutcome {
     Clean(RemoteFile),
     Remerged(RemoteFile),
-    ConflictCopy {
-        orig_pid: u32,
-        new_pid: u32,
-    },
+    ConflictCopy(u32),
     NonPageConflict(RemoteFile),
 }
 
@@ -716,19 +715,70 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         let new_pid = *next_conflict_pid;
         *next_conflict_pid = next_conflict_pid.saturating_add(1);
 
+        let nb_dir = self.o.root.join("notebooks").join(nb_id);
         let orig_rel = format!("notebooks/{nb_id}/p{orig_pid}.qpg");
         let new_rel = format!("notebooks/{nb_id}/p{new_pid}.qpg");
         let orig_abs = self.o.root.join(&orig_rel);
         let new_abs = self.o.root.join(&new_rel);
 
-        // Write local version as new page first (never lose local ink on crash).
+        // 1. Write local version as new page first (never lose local ink on crash).
         write_file_atomic(&new_abs, local_bytes)
             .map_err(|e| DriveError::Other(format!("write conflict page {new_rel}: {e}")))?;
-        // Write remote version to the original page slot.
+
+        // 2. Atomically register the conflict copy in local notebook.ini BEFORE overwriting p<orig>.
+        let ini_abs = nb_dir.join("notebook.ini");
+        let ini_text = match read_notebook_ini_checked(&ini_abs) {
+            Ok(text) => text,
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: cannot read notebook.ini for conflict copy in {nb_id}: {e}"
+                ));
+                return Err(DriveError::Other(format!(
+                    "read notebook.ini for conflict copy in {nb_id}: {e}"
+                )));
+            }
+        };
+        let updated_ini = insert_page_in_notebook_ini(&ini_text, orig_pid, new_pid);
+        write_file_atomic(&ini_abs, updated_ini.as_bytes())
+            .map_err(|e| DriveError::Other(format!("write conflict notebook.ini: {e}")))?;
+
+        // 3. Atomically register the conflict copy section in local nav.ini BEFORE overwriting p<orig>.
+        let nav_abs = nb_dir.join("nav.ini");
+        let nav_text = match fs::read_to_string(&nav_abs) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: cannot read nav.ini for conflict copy in {nb_id}: {e}"
+                ));
+                return Err(DriveError::Other(format!(
+                    "read nav.ini for conflict copy in {nb_id}: {e}"
+                )));
+            }
+        };
+        let title = format_conflict_nav_title(self.o.device);
+        let updated_nav = append_nav_section(&nav_text, new_pid, &title);
+        write_file_atomic(&nav_abs, updated_nav.as_bytes())
+            .map_err(|e| DriveError::Other(format!("write conflict nav.ini: {e}")))?;
+
+        // 4. Only now write the remote bytes over p<orig> and advance orig_rel state.
         write_file_atomic(&orig_abs, remote_bytes)
             .map_err(|e| DriveError::Other(format!("write remote page {orig_rel}: {e}")))?;
+        let orig_md5 = md5_of(remote_bytes);
+        let orig_pb = page_base(remote_bytes);
+        let mut orig_rf = remote_rf.clone();
+        orig_rf.md5 = orig_md5.clone();
+        self.remote.insert(orig_rel.clone(), orig_rf);
+        self.state.files.insert(
+            orig_rel,
+            BaseEntry {
+                md5: orig_md5,
+                drive_id: remote_rf.id.clone(),
+                page: orig_pb,
+            },
+        );
 
-        // Upload the new conflict-copy page.
+        // 5. Upload the new conflict-copy page; record new_rel state only after upload + stat succeed.
         let new_rf = self.drive.upload(&new_rel, &new_abs, None)?;
         let new_st = self.drive.stat(&new_rf.id)?;
         let new_pb = page_base(local_bytes);
@@ -742,20 +792,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             },
         );
 
-        let orig_pb = page_base(remote_bytes);
-        self.remote.insert(orig_rel.clone(), remote_rf.clone());
-        self.state.files.insert(
-            orig_rel,
-            BaseEntry {
-                md5: remote_rf.md5.clone(),
-                drive_id: remote_rf.id.clone(),
-                page: orig_pb,
-            },
-        );
-
         Ok(new_pid)
     }
-
     /// Uploads `abs` to `rel` with pre-upload and post-upload `stat` verification.
     /// Before updating any existing Drive file (`existing.is_some()`), `stat`s it and compares
     /// against `expected_remote_md5`; if remote changed after listing (or races after our upload),
@@ -770,6 +808,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         base_page: Option<&PageBase>,
         nb_id_for_ini: Option<&str>,
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
+        newly_created_pages: Option<&BTreeSet<u32>>,
         next_conflict_pid: Option<&mut u32>,
     ) -> Result<UploadOutcome, DriveError> {
         let mut our_bytes = fs::read(abs)
@@ -855,6 +894,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 base_page,
                 nb_id_for_ini,
                 local_files_for_ini,
+                newly_created_pages,
                 next_pid_opt.as_deref_mut(),
             )? {
                 RaceMergeStep::Retry(new_bytes) => {
@@ -877,6 +917,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         base_page: Option<&PageBase>,
         nb_id_for_ini: Option<&str>,
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
+        newly_created_pages: Option<&BTreeSet<u32>>,
         next_conflict_pid: Option<&mut u32>,
     ) -> Result<RaceMergeStep, DriveError> {
         if let Some((nb_id, orig_pid)) = page_id_of(rel) {
@@ -901,10 +942,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     let new_pid = self.create_page_conflict_copy(
                         nb_id, orig_pid, our_bytes, r_bytes, st, np,
                     )?;
-                    Ok(RaceMergeStep::Done(UploadOutcome::ConflictCopy {
-                        orig_pid,
-                        new_pid,
-                    }))
+                    Ok(RaceMergeStep::Done(UploadOutcome::ConflictCopy(new_pid)))
                 }
             };
         }
@@ -927,8 +965,16 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
                     .map(RaceMergeStep::Done);
             };
-            let base_ini =
-                reconstruct_base_notebook_ini(nb_id, our_text, r_text, lf, self.remote, self.state);
+            let empty_set = BTreeSet::new();
+            let base_ini = reconstruct_base_notebook_ini(
+                nb_id,
+                our_text,
+                r_text,
+                lf,
+                self.remote,
+                self.state,
+                newly_created_pages.unwrap_or(&empty_set),
+            );
             return match merge_notebook_ini(&base_ini, our_text, r_text) {
                 Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
                     for line in &im.log {
@@ -997,10 +1043,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 remote_rf,
                 np,
             )?;
-            return Ok(UploadOutcome::ConflictCopy {
-                orig_pid,
-                new_pid,
-            });
+            return Ok(UploadOutcome::ConflictCopy(new_pid));
         }
 
         write_non_page_conflict_copy(abs, our_bytes, self.o.device, self.o.today)
@@ -1051,7 +1094,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         abs: &Path,
         outcome: UploadOutcome,
         was_merged: bool,
-        conflict_copies: Option<&mut Vec<(u32, u32)>>,
+        created_conflicts: Option<&mut BTreeSet<u32>>,
     ) {
         match outcome {
             UploadOutcome::Clean(rf) => {
@@ -1082,9 +1125,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 );
                 self.res.merged += 1;
             }
-            UploadOutcome::ConflictCopy { orig_pid, new_pid } => {
-                if let Some(copies) = conflict_copies {
-                    copies.push((orig_pid, new_pid));
+            UploadOutcome::ConflictCopy(new_pid) => {
+                if let Some(copies) = created_conflicts {
+                    copies.insert(new_pid);
                 }
                 self.res.conflicts += 1;
             }
@@ -1109,6 +1152,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         was_merged: bool,
         nb_id_for_ini: Option<&str>,
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
+        newly_created_pages: Option<&BTreeSet<u32>>,
     ) -> Result<(), DriveError> {
         let cur_bytes = fs::read(abs)
             .map_err(|e| DriveError::Other(format!("read {rel}: {e}")))?;
@@ -1140,6 +1184,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             None,
             nb_id_for_ini,
             local_files_for_ini,
+            newly_created_pages,
             None,
         )?;
         self.record_upload_outcome(rel, abs, outcome, was_merged, None);
@@ -1155,7 +1200,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         skipped: &[String],
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
-        conflict_copies: &mut Vec<(u32, u32)>,
+        created_conflicts: &mut BTreeSet<u32>,
     ) -> Result<(), DriveError> {
         let abs = self.o.root.join(rel);
         let zotero_non_kindle = is_zotero_file(rel) && self.o.device != "kindle";
@@ -1183,9 +1228,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     base_pb.as_ref(),
                     None,
                     None,
+                    None,
                     next_conflict_pid.as_deref_mut(),
                 )?;
-                self.record_upload_outcome(rel, &abs, outcome, false, Some(conflict_copies));
+                self.record_upload_outcome(rel, &abs, outcome, false, Some(created_conflicts));
             }
             Action::Download => {
                 let Some(rf) = self.remote.get(rel).cloned() else {
@@ -1232,7 +1278,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     skipped,
                     big_files_ok,
                     next_conflict_pid,
-                    conflict_copies,
+                    created_conflicts,
                 )?;
             }
         }
@@ -1248,7 +1294,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         skipped: &[String],
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
-        conflict_copies: &mut Vec<(u32, u32)>,
+        created_conflicts: &mut BTreeSet<u32>,
     ) -> Result<(), DriveError> {
         let Some(rf) = self.remote.get(rel).cloned() else {
             return Ok(());
@@ -1281,7 +1327,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     skipped,
                     big_files_ok,
                     next_conflict_pid,
-                    conflict_copies,
+                    created_conflicts,
                 );
             }
         }
@@ -1346,9 +1392,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         base_pb.as_ref(),
                         None,
                         None,
+                        None,
                         next_conflict_pid.as_deref_mut(),
                     )?;
-                    self.record_upload_outcome(rel, abs, outcome, true, Some(conflict_copies));
+                    self.record_upload_outcome(rel, abs, outcome, true, Some(created_conflicts));
                 }
                 PageMerge::Conflict => {
                     let np = next_conflict_pid.ok_or_else(|| {
@@ -1362,7 +1409,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         &rf,
                         np,
                     )?;
-                    conflict_copies.push((orig_pid, new_pid));
+                    created_conflicts.insert(new_pid);
                     self.res.conflicts += 1;
                 }
             }
@@ -1398,6 +1445,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     abs,
                     Some(&rf.id),
                     Some(&r_md5),
+                    None,
                     None,
                     None,
                     None,
@@ -1507,6 +1555,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 &nb.local,
                 self.remote,
                 self.state,
+                &nb.created_conflicts,
             );
             for pid in clashing_pages(&base_ini, l_ini, r_ini) {
                 let p_rel = format!("notebooks/{}/p{pid}.qpg", nb.id);
@@ -1612,6 +1661,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     &nb.local,
                     self.remote,
                     self.state,
+                    &nb.created_conflicts,
                 );
                 let merged = match merge_notebook_ini(&base_ini, &effective_local_ini, &remote_ini)
                 {
@@ -1785,12 +1835,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     }
 
     /// Step C: Process all other files in this notebook and trash unedited pages removed by
-    /// `merge_notebook_ini`.
+    /// `merge_notebook_ini`. Conflict copies register themselves in `notebook.ini` and `nav.ini`
+    /// atomically inside `create_page_conflict_copy` before overwriting `p<orig>`.
     fn nb_step_other_files(
         &mut self,
         nb: &mut NotebookSync,
         big_files_ok: bool,
-    ) -> Result<Vec<(u32, u32)>, DriveError> {
+    ) -> Result<(), DriveError> {
         let local_ini_now = fs::read_to_string(nb.dir.join("notebook.ini")).ok();
         let mut next_conflict_pid = max_page_id_in_notebook(
             &nb.id,
@@ -1803,8 +1854,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         .saturating_add(1)
         .max(1);
 
-        let mut conflict_copies: Vec<(u32, u32)> = Vec::new();
-        for (rel, action) in &nb.actions {
+        let actions = nb.actions.clone();
+        for (rel, action) in &actions {
             if rel == &nb.ini_rel || rel == &nb.nav_rel {
                 continue;
             }
@@ -1815,8 +1866,33 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 &nb.skipped,
                 big_files_ok,
                 Some(&mut next_conflict_pid),
-                &mut conflict_copies,
+                &mut nb.created_conflicts,
             )?;
+        }
+
+        if !nb.created_conflicts.is_empty() {
+            nb.ini_needs_upload = true;
+            nb.nav_needs_upload = true;
+        } else {
+            // No conflict copies added to nav.ini; apply deferred nav.ini TrashLocal / TrashRemote.
+            match nb.action_for(&nb.nav_rel) {
+                Some(Action::TrashLocal) => {
+                    trash_local_file(self.o.root, &nb.nav_rel, self.o.today).map_err(|e| {
+                        DriveError::Other(format!("trash local {}: {e}", nb.nav_rel))
+                    })?;
+                    self.state.files.remove(&nb.nav_rel);
+                    self.res.trashed += 1;
+                }
+                Some(Action::TrashRemote) => {
+                    if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                        self.drive.move_to_trash(&nb.nav_rel, &rf.id, self.o.today)?;
+                        self.remote.remove(&nb.nav_rel);
+                    }
+                    self.state.files.remove(&nb.nav_rel);
+                    self.res.trashed += 1;
+                }
+                _ => {}
+            }
         }
 
         for &pid in &nb.removed_pages_by_ini {
@@ -1837,55 +1913,6 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
         }
 
-        Ok(conflict_copies)
-    }
-
-    /// Step D: Apply conflict-copy updates to `notebook.ini`/`nav.ini`, or run deferred `nav.ini`
-    /// trash when no conflict copies were created.
-    fn nb_step_conflict_meta(
-        &mut self,
-        nb: &mut NotebookSync,
-        conflict_copies: &[(u32, u32)],
-    ) -> Result<(), DriveError> {
-        if !conflict_copies.is_empty() {
-            let ini_abs = nb.dir.join("notebook.ini");
-            if let Ok(mut ini_text) = read_notebook_ini_checked(&ini_abs) {
-                for &(orig_pid, new_pid) in conflict_copies {
-                    ini_text = insert_page_in_notebook_ini(&ini_text, orig_pid, new_pid);
-                }
-                write_file_atomic(&ini_abs, ini_text.as_bytes())
-                    .map_err(|e| DriveError::Other(format!("write conflict notebook.ini: {e}")))?;
-                nb.ini_needs_upload = true;
-            }
-            let nav_abs = nb.dir.join("nav.ini");
-            let mut nav_text = fs::read_to_string(&nav_abs).unwrap_or_default();
-            let title = format_conflict_nav_title(self.o.device);
-            for &(_, new_pid) in conflict_copies {
-                nav_text = append_nav_section(&nav_text, new_pid, &title);
-            }
-            write_file_atomic(&nav_abs, nav_text.as_bytes())
-                .map_err(|e| DriveError::Other(format!("write conflict nav.ini: {e}")))?;
-            nb.nav_needs_upload = true;
-        } else {
-            match nb.action_for(&nb.nav_rel) {
-                Some(Action::TrashLocal) => {
-                    trash_local_file(self.o.root, &nb.nav_rel, self.o.today).map_err(|e| {
-                        DriveError::Other(format!("trash local {}: {e}", nb.nav_rel))
-                    })?;
-                    self.state.files.remove(&nb.nav_rel);
-                    self.res.trashed += 1;
-                }
-                Some(Action::TrashRemote) => {
-                    if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
-                        self.drive.move_to_trash(&nb.nav_rel, &rf.id, self.o.today)?;
-                        self.remote.remove(&nb.nav_rel);
-                    }
-                    self.state.files.remove(&nb.nav_rel);
-                    self.res.trashed += 1;
-                }
-                _ => {}
-            }
-        }
         Ok(())
     }
 
@@ -1893,7 +1920,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     fn nb_step_upload_meta(&mut self, nb: &NotebookSync) -> Result<(), DriveError> {
         if nb.nav_needs_upload {
             let nav_abs = nb.dir.join("nav.ini");
-            self.upload_meta_file(&nb.nav_rel, &nav_abs, nb.nav_was_merged, None, None)?;
+            self.upload_meta_file(&nb.nav_rel, &nav_abs, nb.nav_was_merged, None, None, None)?;
         }
         if nb.ini_needs_upload {
             let ini_abs = nb.dir.join("notebook.ini");
@@ -1903,6 +1930,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 nb.ini_was_merged,
                 Some(&nb.id),
                 Some(&nb.local),
+                Some(&nb.created_conflicts),
             )?;
         }
         Ok(())
@@ -1947,8 +1975,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             return Ok(());
         }
         self.nb_step_nav_ini(&mut nb, big_files_ok)?;
-        let conflict_copies = self.nb_step_other_files(&mut nb, big_files_ok)?;
-        self.nb_step_conflict_meta(&mut nb, &conflict_copies)?;
+        self.nb_step_other_files(&mut nb, big_files_ok)?;
         self.nb_step_upload_meta(&nb)?;
         Ok(())
     }
@@ -1968,6 +1995,7 @@ struct NotebookSync {
     nav_needs_upload: bool,
     nav_was_merged: bool,
     removed_pages_by_ini: BTreeSet<u32>,
+    created_conflicts: BTreeSet<u32>,
     remote_ini_cache: Option<String>,
 }
 
@@ -2004,6 +2032,7 @@ impl NotebookSync {
             nav_needs_upload: false,
             nav_was_merged: false,
             removed_pages_by_ini: BTreeSet::new(),
+            created_conflicts: BTreeSet::new(),
             remote_ini_cache: None,
         }
     }
@@ -2122,7 +2151,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         };
 
         if o.only.is_none() {
-            let mut unused_conflicts = Vec::new();
+            let mut unused_conflicts = BTreeSet::new();
             for (rel, action) in root_actions {
                 if let Err(e) = ctx.apply_generic_action(
                     &rel,

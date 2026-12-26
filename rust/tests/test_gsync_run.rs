@@ -912,3 +912,61 @@ fn drive_id_changed_same_path_merges_not_downloads() {
     assert!(all_strokes.contains(&s_local.hash()), "s_local was lost on drive_id change!");
     assert!(all_strokes.contains(&s_other.hash()), "s_other was lost on drive_id change!");
 }
+
+#[test]
+fn conflict_copy_survives_failure_after_creation() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("i1_conf_a");
+    let state_a = TempDir::new("i1_conf_sa");
+    let root_b = TempDir::new("i1_conf_b");
+    let state_b = TempDir::new("i1_conf_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_a_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_b_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Draft", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    let page_a = build_page(&[s_base.clone(), s_a_ink.clone()]);
+    let page_b = build_page(&[s_base.clone(), s_b_erase.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &page_a);
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &page_b);
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Fail the very next Drive call immediately after the conflict copy p2.qpg is uploaded!
+    drive.fail_next_call_after_upload("notebooks/nb1/p2.qpg", 500);
+
+    let rb1 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert!(rb1.error.is_some(), "expected injected error right after conflict copy creation");
+
+    // Even after the mid-conflict failure, state must not have recorded the failed p2.qpg/notebook.ini/nav.ini.
+    let st_mid = SyncState::load(state_b.path());
+    assert!(
+        !st_mid.files.contains_key("notebooks/nb1/p2.qpg"),
+        "failed p2.qpg stat must not advance state"
+    );
+
+    // Rerun B, then sync A -> conflict copy p2 MUST be listed in pages= on BOTH devices!
+    let rb2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb2.error, None);
+
+    let ra2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(ra2.error, None);
+
+    let ini_a = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let ini_b = fs::read_to_string(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert!(ini_a.contains("pages=1,2"), "device A missing conflict copy in pages=:\n{ini_a}");
+    assert!(ini_b.contains("pages=1,2"), "device B missing conflict copy in pages=:\n{ini_b}");
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap(), page_b);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), page_b);
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap(), page_a);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), page_a);
+
+    let nav_a = fs::read_to_string(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert!(nav_a.contains("name.2=Conflict copy \u{2013} phone"), "nav_a:\n{nav_a}");
+}
