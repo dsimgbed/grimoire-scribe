@@ -824,3 +824,91 @@ fn corrupt_notebook_ini_skips_notebook_and_keeps_local() {
     // Local notebook.ini must be preserved untouched.
     assert_eq!(fs::read(root_b.path().join("notebooks/nb1/notebook.ini")).unwrap(), local_ini);
 }
+
+#[test]
+fn remote_changed_between_list_and_upload_is_merged() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("c1_list_a");
+    let state_a = TempDir::new("c1_list_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 150.0)]);
+    let s_local = make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)]);
+    let s_remote = make_stroke(0, 3, 1.0, &[(600.0, 600.0), (700.0, 700.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("PreStat", "1,2,3", 4));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &build_page(&[]));
+    write_file(root_a.path(), "notebooks/nb1/p3.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(
+        sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error,
+        None
+    );
+
+    // Local edits p3.qpg; Drive mutates p3.qpg AFTER list_tree returns, BEFORE our upload!
+    write_file(
+        root_a.path(),
+        "notebooks/nb1/p3.qpg",
+        &build_page(&[s_base.clone(), s_local.clone()]),
+    );
+    drive.mutate_after_next_list(
+        "notebooks/nb1/p3.qpg",
+        build_page(&[s_base.clone(), s_remote.clone()]),
+    );
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 0);
+
+    let local_final = fs::read(root_a.path().join("notebooks/nb1/p3.qpg")).unwrap();
+    let drive_final = drive.file("notebooks/nb1/p3.qpg").unwrap();
+    assert_eq!(local_final, drive_final);
+
+    let hashes: BTreeSet<u64> = stroke_hashes(&local_final).into_iter().collect();
+    assert_eq!(hashes.len(), 3, "expected base + local + remote strokes");
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_local.hash()));
+    assert!(hashes.contains(&s_remote.hash()));
+}
+
+#[test]
+fn drive_id_changed_same_path_merges_not_downloads() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("c1_id_a");
+    let state_a = TempDir::new("c1_id_sa");
+
+    let s_local = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 200.0)]);
+    let s_other = make_stroke(0, 2, 1.0, &[(500.0, 500.0), (600.0, 600.0)]);
+
+    write_file(root_a.path(), "folders.ini", b"LocalFolder\n");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("IdSwap", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_local.clone()]));
+    assert_eq!(
+        sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error,
+        None
+    );
+
+    // A different Drive file (new drive_id) now holds p1.qpg and folders.ini, while local is
+    // unchanged relative to its old base! Must merge (no lost strokes / lines), NOT blindly download.
+    drive.replace_file_with_new_id("notebooks/nb1/p1.qpg", &build_page(&[s_other.clone()]));
+    drive.replace_file_with_new_id("folders.ini", b"OtherFolder\n");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+
+    // folders.ini must have been merged (both lines present), not overwritten.
+    let folders = fs::read_to_string(root_a.path().join("folders.ini")).unwrap();
+    assert!(folders.contains("LocalFolder"), "folders.ini lost LocalFolder:\n{folders}");
+    assert!(folders.contains("OtherFolder"), "folders.ini lost OtherFolder:\n{folders}");
+
+    // p1.qpg local strokes (s_local) must NOT be lost — must survive either merged or in conflict copy!
+    let mut all_strokes = BTreeSet::new();
+    for entry in fs::read_dir(root_a.path().join("notebooks/nb1")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("qpg") {
+            let bytes = fs::read(&path).unwrap();
+            all_strokes.extend(stroke_hashes(&bytes));
+        }
+    }
+    assert!(all_strokes.contains(&s_local.hash()), "s_local was lost on drive_id change!");
+    assert!(all_strokes.contains(&s_other.hash()), "s_other was lost on drive_id change!");
+}

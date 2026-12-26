@@ -324,6 +324,11 @@ fn reconstruct_base_notebook_ini(
     let Some(base_entry) = state.files.get(&ini_rel) else {
         return String::new();
     };
+    if let Some(rf) = remote_files.get(&ini_rel) {
+        if !base_entry.drive_id.is_empty() && base_entry.drive_id != rf.id {
+            return String::new();
+        }
+    }
     if md5_of(local_ini.as_bytes()).eq_ignore_ascii_case(&base_entry.md5) {
         return local_ini.to_string();
     }
@@ -678,6 +683,11 @@ enum UploadOutcome {
     NonPageConflict(RemoteFile),
 }
 
+enum RaceMergeStep {
+    Retry(Vec<u8>),
+    Done(UploadOutcome),
+}
+
 struct SyncCtx<'a, 'h> {
     drive: &'a mut Drive<'h>,
     state: &'a mut SyncState,
@@ -746,15 +756,17 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         Ok(new_pid)
     }
 
-    /// Uploads `abs` to `rel` and verifies the remote md5 via `stat`. If another device raced
-    /// and modified the remote file before our `stat`, downloads + re-merges up to
-    /// `MAX_RACE_ROUNDS` (2) times; if still racing or unmergeable, creates a conflict copy.
+    /// Uploads `abs` to `rel` with pre-upload and post-upload `stat` verification.
+    /// Before updating any existing Drive file (`existing.is_some()`), `stat`s it and compares
+    /// against `expected_remote_md5`; if remote changed after listing (or races after our upload),
+    /// downloads + re-merges up to `MAX_RACE_ROUNDS` (2) times, else falls back to a conflict copy.
     #[allow(clippy::too_many_arguments)]
     fn upload_verified(
         &mut self,
         rel: &str,
         abs: &Path,
         existing: Option<&str>,
+        expected_remote_md5: Option<&str>,
         base_page: Option<&PageBase>,
         nb_id_for_ini: Option<&str>,
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
@@ -764,177 +776,206 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             .map_err(|e| DriveError::Other(format!("read {rel} for upload: {e}")))?;
         let mut sent_md5 = md5_of(&our_bytes);
         let mut cur_existing = existing.map(str::to_string);
+        let mut cur_expected_md5 = expected_remote_md5.map(str::to_string);
         let mut next_pid_opt = next_conflict_pid;
+        let mut did_remerge = false;
+        let mut race_round: u32 = 0;
 
-        for round in 0..=MAX_RACE_ROUNDS {
-            let rf = self
-                .drive
-                .upload(rel, abs, cur_existing.as_deref())?;
-            let st = self.drive.stat(&rf.id)?;
-            cur_existing = Some(st.id.clone());
-
-            if rf.md5.eq_ignore_ascii_case(&sent_md5) && st.md5.eq_ignore_ascii_case(&sent_md5) {
-                self.remote.insert(rel.to_string(), st.clone());
-                return Ok(if round == 0 {
-                    UploadOutcome::Clean(st)
-                } else {
-                    UploadOutcome::Remerged(st)
-                });
+        loop {
+            let mut pre_race_st: Option<RemoteFile> = None;
+            if let Some(ref ex_id) = cur_existing {
+                let pre = self.drive.stat(ex_id)?;
+                let matches_expected = cur_expected_md5
+                    .as_deref()
+                    .is_some_and(|exp| pre.md5.eq_ignore_ascii_case(exp));
+                if !matches_expected {
+                    qlog_str(&format!(
+                        "gsync: remote changed before upload on {rel} (round {race_round})"
+                    ));
+                    pre_race_st = Some(pre);
+                }
             }
 
-            // Racing write detected!
-            qlog_str(&format!(
-                "gsync: racing upload detected on {rel} (round {round})"
-            ));
-            let r_bytes = self.download_to_vec(&st.id)?;
-
-            if round == MAX_RACE_ROUNDS {
-                return self.finish_race_conflict(
-                    rel,
-                    abs,
-                    &our_bytes,
-                    &r_bytes,
-                    &st,
-                    next_pid_opt.as_deref_mut(),
-                );
-            }
-
-            // Attempt re-merge by file kind.
-            if let Some((nb_id, orig_pid)) = page_id_of(rel) {
-                let merged = base_page
-                    .map(|bp| merge_page(bp, &our_bytes, &r_bytes))
-                    .unwrap_or(PageMerge::Conflict);
-                match merged {
-                    PageMerge::Merged(m_bytes) => {
-                        write_file_atomic(abs, &m_bytes)
-                            .map_err(|e| DriveError::Other(format!("write remerged {rel}: {e}")))?;
-                        our_bytes = m_bytes;
-                        sent_md5 = md5_of(&our_bytes);
-                        if sent_md5.eq_ignore_ascii_case(&st.md5) {
-                            self.remote.insert(rel.to_string(), st.clone());
-                            return Ok(UploadOutcome::Remerged(st));
-                        }
-                    }
-                    PageMerge::Conflict => {
-                        let np = next_pid_opt.as_deref_mut().ok_or_else(|| {
-                            DriveError::Other(format!("missing page allocator for {nb_id}"))
-                        })?;
-                        let new_pid = self.create_page_conflict_copy(
-                            nb_id, orig_pid, &our_bytes, &r_bytes, &st, np,
-                        )?;
-                        return Ok(UploadOutcome::ConflictCopy {
-                            orig_pid,
-                            new_pid,
-                        });
-                    }
-                }
-            } else if rel.ends_with("/notebook.ini") {
-                let (Some(nb_id), Some(lf)) = (nb_id_for_ini, local_files_for_ini) else {
-                    return self.finish_race_conflict(
-                        rel,
-                        abs,
-                        &our_bytes,
-                        &r_bytes,
-                        &st,
-                        next_pid_opt.as_deref_mut(),
-                    );
-                };
-                if r_bytes.len() as u64 > NOTEBOOK_INI_MAX {
-                    return self.finish_race_conflict(
-                        rel,
-                        abs,
-                        &our_bytes,
-                        &r_bytes,
-                        &st,
-                        next_pid_opt.as_deref_mut(),
-                    );
-                }
-                let (Ok(our_text), Ok(r_text)) =
-                    (std::str::from_utf8(&our_bytes), std::str::from_utf8(&r_bytes))
-                else {
-                    return self.finish_race_conflict(
-                        rel,
-                        abs,
-                        &our_bytes,
-                        &r_bytes,
-                        &st,
-                        next_pid_opt.as_deref_mut(),
-                    );
-                };
-                let base_ini = reconstruct_base_notebook_ini(
-                    nb_id,
-                    our_text,
-                    r_text,
-                    lf,
-                    self.remote,
-                    self.state,
-                );
-                match merge_notebook_ini(&base_ini, our_text, r_text) {
-                    Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
-                        for line in &im.log {
-                            qlog_str(&format!("gsync: {line}"));
-                        }
-                        write_file_atomic(abs, im.text.as_bytes()).map_err(|e| {
-                            DriveError::Other(format!("write remerged {rel}: {e}"))
-                        })?;
-                        our_bytes = im.text.into_bytes();
-                        sent_md5 = md5_of(&our_bytes);
-                        if sent_md5.eq_ignore_ascii_case(&st.md5) {
-                            self.remote.insert(rel.to_string(), st.clone());
-                            return Ok(UploadOutcome::Remerged(st));
-                        }
-                    }
-                    _ => {
-                        return self.finish_race_conflict(
-                            rel,
-                            abs,
-                            &our_bytes,
-                            &r_bytes,
-                            &st,
-                            next_pid_opt.as_deref_mut(),
-                        );
-                    }
-                }
-            } else if is_list_file(rel) {
-                let (Ok(our_text), Ok(r_text)) =
-                    (std::str::from_utf8(&our_bytes), std::str::from_utf8(&r_bytes))
-                else {
-                    return self.finish_race_conflict(
-                        rel,
-                        abs,
-                        &our_bytes,
-                        &r_bytes,
-                        &st,
-                        next_pid_opt.as_deref_mut(),
-                    );
-                };
-                let merged = merge_lines("", our_text, r_text);
-                write_file_atomic(abs, merged.as_bytes())
-                    .map_err(|e| DriveError::Other(format!("write remerged {rel}: {e}")))?;
-                our_bytes = merged.into_bytes();
-                sent_md5 = md5_of(&our_bytes);
-                if sent_md5.eq_ignore_ascii_case(&st.md5) {
-                    self.remote.insert(rel.to_string(), st.clone());
-                    return Ok(UploadOutcome::Remerged(st));
-                }
-            } else if is_zotero_file(rel) && self.o.device == "kindle" {
-                // Kindle owns zotero_* files; retry upload as-is.
-                continue;
+            let st = if let Some(pre) = pre_race_st {
+                pre
             } else {
+                let rf = self
+                    .drive
+                    .upload(rel, abs, cur_existing.as_deref())?;
+                let st = self.drive.stat(&rf.id)?;
+
+                if rf.md5.eq_ignore_ascii_case(&sent_md5) && st.md5.eq_ignore_ascii_case(&sent_md5)
+                {
+                    self.remote.insert(rel.to_string(), st.clone());
+                    return Ok(if !did_remerge {
+                        UploadOutcome::Clean(st)
+                    } else {
+                        UploadOutcome::Remerged(st)
+                    });
+                }
+
+                qlog_str(&format!(
+                    "gsync: racing upload detected on {rel} (round {race_round})"
+                ));
+                st
+            };
+
+            let r_bytes = self.download_to_vec(&st.id)?;
+            let r_md5 = md5_of(&r_bytes);
+            let mut st_actual = st;
+            st_actual.md5 = r_md5.clone();
+            cur_expected_md5 = Some(r_md5.clone());
+            cur_existing = Some(st_actual.id.clone());
+
+            if sent_md5.eq_ignore_ascii_case(&r_md5) {
+                self.remote.insert(rel.to_string(), st_actual.clone());
+                return Ok(UploadOutcome::Remerged(st_actual));
+            }
+
+            if race_round >= MAX_RACE_ROUNDS {
                 return self.finish_race_conflict(
                     rel,
                     abs,
                     &our_bytes,
                     &r_bytes,
-                    &st,
+                    &st_actual,
                     next_pid_opt.as_deref_mut(),
                 );
+            }
+
+            race_round += 1;
+            did_remerge = true;
+
+            match self.remerge_race_bytes(
+                rel,
+                abs,
+                &our_bytes,
+                &r_bytes,
+                &st_actual,
+                base_page,
+                nb_id_for_ini,
+                local_files_for_ini,
+                next_pid_opt.as_deref_mut(),
+            )? {
+                RaceMergeStep::Retry(new_bytes) => {
+                    our_bytes = new_bytes;
+                    sent_md5 = md5_of(&our_bytes);
+                }
+                RaceMergeStep::Done(outcome) => return Ok(outcome),
             }
         }
-
-        unreachable!("race loop exits on round == MAX_RACE_ROUNDS")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn remerge_race_bytes(
+        &mut self,
+        rel: &str,
+        abs: &Path,
+        our_bytes: &[u8],
+        r_bytes: &[u8],
+        st: &RemoteFile,
+        base_page: Option<&PageBase>,
+        nb_id_for_ini: Option<&str>,
+        local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
+        next_conflict_pid: Option<&mut u32>,
+    ) -> Result<RaceMergeStep, DriveError> {
+        if let Some((nb_id, orig_pid)) = page_id_of(rel) {
+            let merged = base_page
+                .map(|bp| merge_page(bp, our_bytes, r_bytes))
+                .unwrap_or(PageMerge::Conflict);
+            return match merged {
+                PageMerge::Merged(m_bytes) => {
+                    write_file_atomic(abs, &m_bytes)
+                        .map_err(|e| DriveError::Other(format!("write remerged {rel}: {e}")))?;
+                    if md5_of(&m_bytes).eq_ignore_ascii_case(&st.md5) {
+                        self.remote.insert(rel.to_string(), st.clone());
+                        Ok(RaceMergeStep::Done(UploadOutcome::Remerged(st.clone())))
+                    } else {
+                        Ok(RaceMergeStep::Retry(m_bytes))
+                    }
+                }
+                PageMerge::Conflict => {
+                    let np = next_conflict_pid.ok_or_else(|| {
+                        DriveError::Other(format!("missing page allocator for {nb_id}"))
+                    })?;
+                    let new_pid = self.create_page_conflict_copy(
+                        nb_id, orig_pid, our_bytes, r_bytes, st, np,
+                    )?;
+                    Ok(RaceMergeStep::Done(UploadOutcome::ConflictCopy {
+                        orig_pid,
+                        new_pid,
+                    }))
+                }
+            };
+        }
+
+        if rel.ends_with("/notebook.ini") {
+            let (Some(nb_id), Some(lf)) = (nb_id_for_ini, local_files_for_ini) else {
+                return self
+                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .map(RaceMergeStep::Done);
+            };
+            if r_bytes.len() as u64 > NOTEBOOK_INI_MAX {
+                return self
+                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .map(RaceMergeStep::Done);
+            }
+            let (Ok(our_text), Ok(r_text)) =
+                (std::str::from_utf8(our_bytes), std::str::from_utf8(r_bytes))
+            else {
+                return self
+                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .map(RaceMergeStep::Done);
+            };
+            let base_ini =
+                reconstruct_base_notebook_ini(nb_id, our_text, r_text, lf, self.remote, self.state);
+            return match merge_notebook_ini(&base_ini, our_text, r_text) {
+                Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
+                    for line in &im.log {
+                        qlog_str(&format!("gsync: {line}"));
+                    }
+                    write_file_atomic(abs, im.text.as_bytes())
+                        .map_err(|e| DriveError::Other(format!("write remerged {rel}: {e}")))?;
+                    let m_bytes = im.text.into_bytes();
+                    if md5_of(&m_bytes).eq_ignore_ascii_case(&st.md5) {
+                        self.remote.insert(rel.to_string(), st.clone());
+                        Ok(RaceMergeStep::Done(UploadOutcome::Remerged(st.clone())))
+                    } else {
+                        Ok(RaceMergeStep::Retry(m_bytes))
+                    }
+                }
+                _ => self
+                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .map(RaceMergeStep::Done),
+            };
+        }
+
+        if is_list_file(rel) {
+            let (Ok(our_text), Ok(r_text)) =
+                (std::str::from_utf8(our_bytes), std::str::from_utf8(r_bytes))
+            else {
+                return self
+                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .map(RaceMergeStep::Done);
+            };
+            let merged = merge_lines("", our_text, r_text);
+            write_file_atomic(abs, merged.as_bytes())
+                .map_err(|e| DriveError::Other(format!("write remerged {rel}: {e}")))?;
+            let m_bytes = merged.into_bytes();
+            if md5_of(&m_bytes).eq_ignore_ascii_case(&st.md5) {
+                self.remote.insert(rel.to_string(), st.clone());
+                return Ok(RaceMergeStep::Done(UploadOutcome::Remerged(st.clone())));
+            }
+            return Ok(RaceMergeStep::Retry(m_bytes));
+        }
+
+        if is_zotero_file(rel) && self.o.device == "kindle" {
+            return Ok(RaceMergeStep::Retry(our_bytes.to_vec()));
+        }
+
+        self.finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+            .map(RaceMergeStep::Done)
+    }
     fn finish_race_conflict(
         &mut self,
         rel: &str,
@@ -1089,14 +1130,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             self.res.merged += 1;
             return Ok(());
         }
-        let existing = remote_rf
-            .map(|r| r.id)
-            .or_else(|| self.state.files.get(rel).map(|b| b.drive_id.clone()))
-            .filter(|s| !s.is_empty());
+        let existing = remote_rf.as_ref().map(|r| r.id.as_str());
+        let expected_md5 = remote_rf.as_ref().map(|r| r.md5.as_str());
         let outcome = self.upload_verified(
             rel,
             abs,
-            existing.as_deref(),
+            existing,
+            expected_md5,
             None,
             nb_id_for_ini,
             local_files_for_ini,
@@ -1131,17 +1171,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 if zotero_non_kindle {
                     return Ok(());
                 }
-                let existing = self
-                    .remote
-                    .get(rel)
-                    .map(|r| r.id.clone())
-                    .or_else(|| self.state.files.get(rel).map(|b| b.drive_id.clone()))
-                    .filter(|s| !s.is_empty());
+                let remote_rf = self.remote.get(rel).cloned();
+                let existing = remote_rf.as_ref().map(|r| r.id.as_str());
+                let expected_md5 = remote_rf.as_ref().map(|r| r.md5.as_str());
                 let base_pb = self.state.files.get(rel).and_then(|b| b.page.clone());
                 let outcome = self.upload_verified(
                     rel,
                     &abs,
-                    existing.as_deref(),
+                    existing,
+                    expected_md5,
                     base_pb.as_ref(),
                     None,
                     None,
@@ -1270,7 +1308,14 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 );
                 return Ok(());
             }
-            let base_pb = self.state.files.get(rel).and_then(|b| b.page.clone());
+            let r_md5 = md5_of(&remote_bytes);
+            let base_pb = self.state.files.get(rel).and_then(|b| {
+                if !b.drive_id.is_empty() && b.drive_id != rf.id {
+                    None
+                } else {
+                    b.page.clone()
+                }
+            });
             let merged = base_pb
                 .as_ref()
                 .map(|bp| merge_page(bp, &local_bytes, &remote_bytes))
@@ -1280,12 +1325,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     write_file_atomic(abs, &m_bytes)
                         .map_err(|e| DriveError::Other(format!("write merged {rel}: {e}")))?;
                     let m_md5 = md5_of(&m_bytes);
-                    if m_md5.eq_ignore_ascii_case(&rf.md5) {
+                    if m_md5.eq_ignore_ascii_case(&r_md5) {
                         let pb = page_base(&m_bytes);
                         self.state.files.insert(
                             rel.to_string(),
                             BaseEntry {
-                                md5: rf.md5,
+                                md5: r_md5,
                                 drive_id: rf.id,
                                 page: pb,
                             },
@@ -1297,6 +1342,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         rel,
                         abs,
                         Some(&rf.id),
+                        Some(&r_md5),
                         base_pb.as_ref(),
                         None,
                         None,
@@ -1331,14 +1377,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             if let (Ok(lt), Ok(rt)) =
                 (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
             {
+                let r_md5 = md5_of(&remote_bytes);
                 let merged = merge_lines("", lt, rt);
                 write_file_atomic(abs, merged.as_bytes())
                     .map_err(|e| DriveError::Other(format!("write merged list {rel}: {e}")))?;
-                if md5_of(merged.as_bytes()).eq_ignore_ascii_case(&rf.md5) {
+                if md5_of(merged.as_bytes()).eq_ignore_ascii_case(&r_md5) {
                     self.state.files.insert(
                         rel.to_string(),
                         BaseEntry {
-                            md5: rf.md5,
+                            md5: r_md5,
                             drive_id: rf.id,
                             page: None,
                         },
@@ -1350,6 +1397,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     rel,
                     abs,
                     Some(&rf.id),
+                    Some(&r_md5),
                     None,
                     None,
                     None,
@@ -1395,6 +1443,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             )));
         }
         let r_bytes = self.download_to_vec(&rf.id)?;
+        let r_md5 = md5_of(&r_bytes);
+        if let Some(entry) = self.remote.get_mut(ini_rel) {
+            entry.md5 = r_md5;
+        }
         if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
             return Ok(Err("remote notebook.ini invalid or > 1 MiB".to_string()));
         }
@@ -1680,6 +1732,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         DriveError::Other(format!("read local {}: {e}", nb.nav_rel))
                     })?;
                     let remote_bytes = self.download_to_vec(&rf.id)?;
+                    let r_md5 = md5_of(&remote_bytes);
+                    if let Some(entry) = self.remote.get_mut(&nb.nav_rel) {
+                        entry.md5 = r_md5;
+                    }
                     if let (Ok(lt), Ok(rt)) =
                         (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
                     {

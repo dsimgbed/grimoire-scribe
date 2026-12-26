@@ -941,10 +941,17 @@ pub fn plan(
             (Some(l), Some(b), Some(r)) => {
                 let l_changed = !l.md5.eq_ignore_ascii_case(&b.md5);
                 let r_changed = !r.md5.eq_ignore_ascii_case(&b.md5);
+                let id_changed = !b.drive_id.is_empty() && b.drive_id != r.id;
                 match (l_changed, r_changed) {
                     (false, false) => Action::Noop,
                     (true, false) => Action::Upload,
-                    (false, true) => Action::Download,
+                    (false, true) => {
+                        if id_changed {
+                            Action::Merge
+                        } else {
+                            Action::Download
+                        }
+                    }
                     (true, true) => {
                         if l.md5.eq_ignore_ascii_case(&r.md5) {
                             Action::Noop

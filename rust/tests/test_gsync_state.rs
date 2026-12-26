@@ -1248,3 +1248,17 @@ fn conflict_copy_files_are_out_of_scope() {
     ));
     assert!(!in_scope("folders.ini.conflict-phone-20261226-120000"));
 }
+
+#[test]
+fn plan_drive_id_changed_with_unchanged_local_merges() {
+    let mut local = BTreeMap::new();
+    local.insert("notebooks/nb1/p1.qpg".to_string(), sig("m_base"));
+    let base = base_with(&[("notebooks/nb1/p1.qpg", "m_base", "id1")]);
+    let mut remote = BTreeMap::new();
+    remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id2", "m_remote"));
+
+    assert_eq!(
+        plan(&local, &[], &base, &remote),
+        vec![("notebooks/nb1/p1.qpg".to_string(), Action::Merge)]
+    );
+}

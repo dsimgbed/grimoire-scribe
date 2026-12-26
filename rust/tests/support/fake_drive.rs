@@ -76,6 +76,9 @@ struct State {
     after_commit_failures: BTreeMap<usize, u16>,
     resumable_hooks: BTreeMap<usize, ResumableHook>,
     race_after_upload: BTreeMap<String, VecDeque<Vec<u8>>>,
+    mutate_after_list: BTreeMap<String, VecDeque<Vec<u8>>>,
+    fail_after_upload: BTreeMap<String, VecDeque<u16>>,
+    fail_next_call: Option<u16>,
 }
 
 impl State {
@@ -112,6 +115,9 @@ impl State {
             after_commit_failures: BTreeMap::new(),
             resumable_hooks: BTreeMap::new(),
             race_after_upload: BTreeMap::new(),
+            mutate_after_list: BTreeMap::new(),
+            fail_after_upload: BTreeMap::new(),
+            fail_next_call: None,
         }
     }
 
@@ -488,6 +494,55 @@ impl FakeDrive {
             .push_back(racer_bytes);
     }
 
+    /// Queues a simulated remote mutation to `rel` right after `rel` is returned by `list_tree`,
+    /// before any subsequent `stat`, `download`, or `upload` runs.
+    pub fn mutate_after_next_list(&self, rel: &str, new_bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .mutate_after_list
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(new_bytes);
+    }
+
+    /// Replaces the existing file at `rel` with a brand-new Drive file (new `id`) holding `bytes`.
+    pub fn replace_file_with_new_id(&self, rel: &str, bytes: &[u8]) -> String {
+        let mut s = self.state.lock().unwrap();
+        let (dir, name) = match rel.rsplit_once('/') {
+            Some((d, n)) => (d, n),
+            None => ("", rel),
+        };
+        let parent_id = s.ensure_folder_path(dir);
+        let old_ids: Vec<String> = s
+            .nodes
+            .values()
+            .filter(|n| {
+                !n.trashed
+                    && n.mime_type != FOLDER_MIME
+                    && n.name == name
+                    && n.parents.iter().any(|p| p == &parent_id)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        for oid in old_ids {
+            s.nodes.remove(&oid);
+        }
+        let mtime = s.next_mtime();
+        Self::put_file_inner(&mut s, rel, bytes, &mtime, true)
+    }
+
+    /// After the next upload to `rel` commits, fails the very next HTTP call with `status`.
+    pub fn fail_next_call_after_upload(&self, rel: &str, status: u16) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_after_upload
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(status);
+    }
+
     pub fn last_issued_token(&self) -> Option<String> {
         self.state.lock().unwrap().last_token.clone()
     }
@@ -521,6 +576,14 @@ impl Http for FakeDrive {
             body_len: body_bytes.len(),
             timeout_s: r.timeout_s,
         });
+
+        if let Some(status) = s.fail_next_call.take() {
+            return Ok(HttpResp {
+                status,
+                body: format!("{{\"error\":{{\"code\":{status}}}}}").into_bytes(),
+                headers: Vec::new(),
+            });
+        }
 
         if let Some(fail) = s.failures.remove(&call_no) {
             return match fail {
@@ -685,7 +748,7 @@ fn dispatch_request(
         })
 }
 
-fn handle_list(s: &State, params: &BTreeMap<String, String>) -> Result<HttpResp, NetError> {
+fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpResp, NetError> {
     let q = params.get("q").map(String::as_str).unwrap_or("");
     let preds = match parse_q(q) {
         Ok(p) => p,
@@ -726,8 +789,25 @@ fn handle_list(s: &State, params: &BTreeMap<String, String>) -> Result<HttpResp,
         None
     };
 
+    let listed_ids: Vec<String> = slice.iter().map(|n| n.id.clone()).collect();
     let items: Vec<String> = slice.iter().map(|n| node_to_json(n)).collect();
     let mut body = format!("{{\"files\":[{}]", items.join(","));
+    for lid in listed_ids {
+        if let Some(rel) = s.rel_path_of(&lid) {
+            let pending = s
+                .mutate_after_list
+                .get_mut(&rel)
+                .and_then(|q| q.pop_front());
+            if let Some(new_bytes) = pending {
+                let mtime = s.next_mtime();
+                if let Some(node) = s.nodes.get_mut(&lid) {
+                    node.md5 = md5_of(&new_bytes);
+                    node.data = new_bytes;
+                    node.modified_time = mtime;
+                }
+            }
+        }
+    }
     if let Some(nt) = next_tok {
         body.push_str(&format!(",\"nextPageToken\":\"{nt}\""));
     }
@@ -1182,6 +1262,13 @@ fn apply_race_hook(s: &mut State, id: &str) {
             node.data = racer_bytes;
             node.modified_time = mtime;
         }
+    }
+    let fail_status = s
+        .fail_after_upload
+        .get_mut(&rel)
+        .and_then(|q| q.pop_front());
+    if let Some(status) = fail_status {
+        s.fail_next_call = Some(status);
     }
 }
 
