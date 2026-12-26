@@ -25,6 +25,17 @@ pub struct FileSig {
     pub size: u64,
 }
 
+/// Result of scanning in-scope local files under a Grimoire root.
+///
+/// `skipped` records relative paths that could not be scanned (unreadable files or
+/// directories, bad directory entries, or a symlinked `notebooks/` root). Directory
+/// entries in `skipped` end with `/` so `plan` can treat them as prefixes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanResult {
+    pub files: BTreeMap<String, FileSig>,
+    pub skipped: Vec<String>,
+}
+
 /// Last-synced base state for one tracked relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseEntry {
@@ -34,13 +45,26 @@ pub struct BaseEntry {
 }
 
 /// Persisted Drive sync state stored across `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct SyncState {
     pub device: String,
     pub folder_id: String,
     pub changes_token: String,
     pub files: BTreeMap<String, BaseEntry>,
+    unloadable_nbs: BTreeSet<String>,
+    nb_dir_unloadable: bool,
 }
+
+impl PartialEq for SyncState {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.folder_id == other.folder_id
+            && self.changes_token == other.changes_token
+            && self.files == other.files
+    }
+}
+
+impl Eq for SyncState {}
 
 /// Remote file signature observed on Google Drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +181,12 @@ fn hash_file_nofollow(path: &Path) -> io::Result<FileSig> {
     })
 }
 
-fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, FileSig>) {
+fn walk_notebook_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeMap<String, FileSig>,
+    skipped: &mut Vec<String>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -166,6 +195,7 @@ fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, Fi
                 dir.display(),
                 e
             ));
+            skipped.push(format!("{rel_prefix}/"));
             return;
         }
     };
@@ -178,6 +208,7 @@ fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, Fi
                     dir.display(),
                     e
                 ));
+                skipped.push(format!("{rel_prefix}/"));
                 continue;
             }
         };
@@ -190,6 +221,18 @@ fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, Fi
                     dir.display(),
                     e
                 ));
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str() {
+                    if !is_excluded_segment(name) {
+                        let rel = format!("{rel_prefix}/{name}");
+                        if in_scope(&rel) {
+                            skipped.push(rel);
+                        }
+                        skipped.push(format!("{rel_prefix}/{name}/"));
+                    }
+                } else {
+                    skipped.push(format!("{rel_prefix}/"));
+                }
                 continue;
             }
         };
@@ -210,7 +253,7 @@ fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, Fi
                 continue;
             }
             let sub_rel = format!("{rel_prefix}/{name}");
-            walk_notebook_dir(&path, &sub_rel, out);
+            walk_notebook_dir(&path, &sub_rel, out, skipped);
         } else if ft.is_file() {
             let rel = format!("{rel_prefix}/{name}");
             if !in_scope(&rel) {
@@ -226,15 +269,17 @@ fn walk_notebook_dir(dir: &Path, rel_prefix: &str, out: &mut BTreeMap<String, Fi
                         path.display(),
                         e
                     ));
+                    skipped.push(rel);
                 }
             }
         }
     }
 }
 
-/// Scans only in-scope paths under `root`, never following symlinks, skipping unreadable files
-/// (with a log message), and returning `/` relative keys mapped to their MD5 and byte size.
-pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
+/// Scans only in-scope paths under `root`, never following symlinks, recording any skipped files
+/// or directories (ending with `/`) in `ScanResult::skipped`, and returning `/` relative keys
+/// mapped to their MD5 and byte size.
+pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
     let root_meta = fs::metadata(root)?;
     if !root_meta.is_dir() {
         return Err(io::Error::new(
@@ -244,6 +289,7 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
     }
 
     let mut out = BTreeMap::new();
+    let mut skipped = Vec::new();
 
     for top_rel in ["folders.ini", "folder-looks.ini"] {
         let p = root.join(top_rel);
@@ -258,8 +304,16 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                         p.display(),
                         e
                     ));
+                    skipped.push(top_rel.to_string());
                 }
             },
+            Ok(meta) if meta.file_type().is_symlink() => {
+                qlog_str(&format!(
+                    "gsync: scan_local refusing to follow symlink {}",
+                    p.display()
+                ));
+                skipped.push(top_rel.to_string());
+            }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -268,6 +322,7 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                     p.display(),
                     e
                 ));
+                skipped.push(top_rel.to_string());
             }
         }
     }
@@ -279,6 +334,7 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                 "gsync: scan_local refusing to follow symlink {}",
                 nb_root.display()
             ));
+            skipped.push("notebooks/".to_string());
         }
         Ok(meta) if meta.file_type().is_dir() => {
             for entry in fs::read_dir(&nb_root)? {
@@ -289,6 +345,7 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                             "gsync: scan_local skip bad entry in notebooks/: {}",
                             e
                         ));
+                        skipped.push("notebooks/".to_string());
                         continue;
                     }
                 };
@@ -300,6 +357,14 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                             entry.file_name(),
                             e
                         ));
+                        let file_name = entry.file_name();
+                        if let Some(nb_id) = file_name.to_str() {
+                            if is_valid_nb_id(nb_id) {
+                                skipped.push(format!("notebooks/{nb_id}/"));
+                            }
+                        } else {
+                            skipped.push("notebooks/".to_string());
+                        }
                         continue;
                     }
                 };
@@ -315,7 +380,7 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
                     continue;
                 }
                 let rel_prefix = format!("notebooks/{nb_id}");
-                walk_notebook_dir(&entry.path(), &rel_prefix, &mut out);
+                walk_notebook_dir(&entry.path(), &rel_prefix, &mut out, &mut skipped);
             }
         }
         Ok(_) => {}
@@ -323,7 +388,12 @@ pub fn scan_local(root: &Path) -> io::Result<BTreeMap<String, FileSig>> {
         Err(e) => return Err(e),
     }
 
-    Ok(out)
+    skipped.sort();
+    skipped.dedup();
+    Ok(ScanResult {
+        files: out,
+        skipped,
+    })
 }
 
 fn parse_hex_u64(s: &str) -> Option<u64> {
@@ -382,7 +452,7 @@ fn parse_s_line(line: &str) -> Option<(String, PageBase)> {
     ))
 }
 
-fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
+fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => {
@@ -390,16 +460,16 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                 "gsync: state skip non-regular file {}",
                 path.display()
             ));
-            return;
+            return false;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) if e.kind() == ErrorKind::NotFound => return true,
         Err(e) => {
             qlog_str(&format!(
                 "gsync: state cannot stat {}: {}",
                 path.display(),
                 e
             ));
-            return;
+            return false;
         }
     }
 
@@ -411,11 +481,13 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                 path.display(),
                 e
             ));
-            return;
+            return false;
         }
     };
 
     let mut pending_pages: BTreeMap<String, PageBase> = BTreeMap::new();
+    let mut loaded_entries: usize = 0;
+    let mut had_errors = false;
     for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
         let line_no = idx + 1;
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -425,6 +497,7 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                 path.display(),
                 line_no
             ));
+            had_errors = true;
             continue;
         };
         if line.is_empty() || line.starts_with('#') || line.trim().is_empty() {
@@ -467,12 +540,14 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                         page,
                     },
                 );
+                loaded_entries += 1;
             } else {
                 qlog_str(&format!(
                     "gsync: state skip garbled f line {}:{}",
                     path.display(),
                     line_no
                 ));
+                had_errors = true;
             }
         } else if line.starts_with("s ") {
             if let Some((rel, pb)) = parse_s_line(line) {
@@ -487,6 +562,7 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                     path.display(),
                     line_no
                 ));
+                had_errors = true;
             }
         } else {
             qlog_str(&format!(
@@ -494,6 +570,7 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
                 path.display(),
                 line_no
             ));
+            had_errors = true;
         }
     }
 
@@ -504,6 +581,8 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) {
             path.display()
         ));
     }
+
+    allow_meta || loaded_entries > 0 || !had_errors
 }
 
 fn validate_no_newline(label: &str, value: &str) -> io::Result<()> {
@@ -633,36 +712,51 @@ fn write_if_changed_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 impl SyncState {
     /// Loads sync state from `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
     /// Missing files/directories yield defaults; unknown or garbled lines are logged and skipped.
+    /// Any `nb/<id>.txt` file that failed to load is tracked so a subsequent `save` does not
+    /// delete it as stale.
     pub fn load(state_dir: &Path) -> SyncState {
         let mut state = SyncState::default();
-        load_state_file(&state_dir.join("root.txt"), true, &mut state);
+        let _ = load_state_file(&state_dir.join("root.txt"), true, &mut state);
 
         let nb_dir = state_dir.join("nb");
         match fs::symlink_metadata(&nb_dir) {
             Ok(meta) if meta.file_type().is_dir() => match fs::read_dir(&nb_dir) {
                 Ok(rd) => {
-                    let mut paths = Vec::new();
+                    let mut entries_to_load: Vec<(String, PathBuf)> = Vec::new();
                     for entry in rd {
                         let Ok(entry) = entry else {
+                            state.nb_dir_unloadable = true;
                             continue;
                         };
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
+                        let name = entry.file_name();
+                        let ft = match entry.file_type() {
+                            Ok(ft) => ft,
+                            Err(_) => {
+                                if let Some(stem) =
+                                    name.to_str().and_then(|s| s.strip_suffix(".txt"))
+                                {
+                                    state.unloadable_nbs.insert(stem.to_string());
+                                } else {
+                                    state.nb_dir_unloadable = true;
+                                }
+                                continue;
+                            }
                         };
                         if !ft.is_file() {
                             continue;
                         }
-                        let name = entry.file_name();
                         let Some(name_str) = name.to_str() else {
                             continue;
                         };
-                        if name_str.ends_with(".txt") {
-                            paths.push(entry.path());
+                        if let Some(stem) = name_str.strip_suffix(".txt") {
+                            entries_to_load.push((stem.to_string(), entry.path()));
                         }
                     }
-                    paths.sort();
-                    for path in paths {
-                        load_state_file(&path, false, &mut state);
+                    entries_to_load.sort_by(|a, b| a.1.cmp(&b.1));
+                    for (stem, path) in entries_to_load {
+                        if !load_state_file(&path, false, &mut state) {
+                            state.unloadable_nbs.insert(stem);
+                        }
                     }
                 }
                 Err(e) => {
@@ -671,6 +765,7 @@ impl SyncState {
                         nb_dir.display(),
                         e
                     ));
+                    state.nb_dir_unloadable = true;
                 }
             },
             Ok(_) => {
@@ -686,15 +781,17 @@ impl SyncState {
                     nb_dir.display(),
                     e
                 ));
+                state.nb_dir_unloadable = true;
             }
         }
 
         state
     }
 
-    /// Saves `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`, rewriting only files whose
-    /// serialized bytes changed (each atomically via `.tmp`, `fsync`, `rename`), and removing
-    /// stale notebook state files that no longer have entries.
+    /// Saves `<state_dir>/nb/<id>.txt` files first, cleans up stale notebook state files
+    /// (preserving any `nb/<id>.txt` that failed to load), and writes `<state_dir>/root.txt`
+    /// (carrying `changes_token`) last. Rewrites only files whose serialized bytes changed,
+    /// each atomically via `.tmp`, `fsync`, and `rename`.
     pub fn save(&self, state_dir: &Path) -> io::Result<()> {
         let mut root_entries: Vec<(&str, &BaseEntry)> = Vec::new();
         let mut nb_entries: BTreeMap<&str, Vec<(&str, &BaseEntry)>> = BTreeMap::new();
@@ -714,46 +811,50 @@ impl SyncState {
 
         let nb_dir = state_dir.join("nb");
         fs::create_dir_all(&nb_dir)?;
-        write_if_changed_atomic(&state_dir.join("root.txt"), root_text.as_bytes())?;
         for (nb_id, text) in &nb_texts {
             write_if_changed_atomic(&nb_dir.join(format!("{nb_id}.txt")), text.as_bytes())?;
         }
 
-        let mut removed_any = false;
-        if let Ok(rd) = fs::read_dir(&nb_dir) {
-            for entry in rd.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if !ft.is_file() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                let Some(stem) = name_str.strip_suffix(".txt") else {
-                    continue;
-                };
-                if !nb_entries.contains_key(stem) {
-                    match fs::remove_file(entry.path()) {
-                        Ok(()) => removed_any = true,
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
+        if !self.nb_dir_unloadable {
+            let mut removed_any = false;
+            if let Ok(rd) = fs::read_dir(&nb_dir) {
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    let Some(stem) = name_str.strip_suffix(".txt") else {
+                        continue;
+                    };
+                    if !nb_entries.contains_key(stem) && !self.unloadable_nbs.contains(stem) {
+                        match fs::remove_file(entry.path()) {
+                            Ok(()) => removed_any = true,
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }
-        }
-        if removed_any {
-            if let Ok(dir) = fs::File::open(&nb_dir) {
-                let _ = dir.sync_all();
+            if removed_any {
+                if let Ok(dir) = fs::File::open(&nb_dir) {
+                    let _ = dir.sync_all();
+                }
             }
         }
+
+        write_if_changed_atomic(&state_dir.join("root.txt"), root_text.as_bytes())?;
         Ok(())
     }
 
     /// Saves only `<state_dir>/nb/<nb_id>.txt` (atomically if changed, or removes it if no
-    /// entries remain for `nb_id`), leaving `root.txt` and all other notebook files untouched.
+    /// entries remain for `nb_id` and it was not tracked as unloadable), leaving `root.txt` and
+    /// all other notebook files untouched.
     pub fn save_notebook(&self, state_dir: &Path, nb_id: &str) -> io::Result<()> {
         if !is_valid_nb_id(nb_id) {
             return Err(io::Error::new(
@@ -771,6 +872,9 @@ impl SyncState {
         let nb_dir = state_dir.join("nb");
         let nb_path = nb_dir.join(format!("{nb_id}.txt"));
         if entries.is_empty() {
+            if self.nb_dir_unloadable || self.unloadable_nbs.contains(nb_id) {
+                return Ok(());
+            }
             match fs::remove_file(&nb_path) {
                 Ok(()) => {
                     if let Ok(dir) = fs::File::open(&nb_dir) {
@@ -789,26 +893,49 @@ impl SyncState {
     }
 }
 
-/// Computes the deterministic per-file sync plan from `(local, base, remote)` using only content
-/// hashes and base state (never mtimes). Edit beats delete in both directions.
+fn is_skipped(rel: &str, skipped: &[String]) -> bool {
+    skipped.iter().any(|s| {
+        if s.ends_with('/') {
+            rel.starts_with(s.as_str())
+        } else {
+            rel == s
+        }
+    })
+}
+
+/// Computes the deterministic per-file sync plan from `(local, skipped, base, remote)` using only
+/// content hashes and base state (never mtimes). Any key for which `in_scope(rel)` is false is
+/// ignored entirely. Any key equal to a skipped file or under a skipped `.../` prefix gets
+/// `Action::Noop`. Edit beats delete in both directions.
 pub fn plan(
     local: &BTreeMap<String, FileSig>,
+    skipped: &[String],
     base: &SyncState,
     remote: &BTreeMap<String, RemoteFile>,
 ) -> Vec<(String, Action)> {
     let mut keys: BTreeSet<&str> = BTreeSet::new();
     for k in local.keys() {
-        keys.insert(k.as_str());
+        if in_scope(k) {
+            keys.insert(k.as_str());
+        }
     }
     for k in base.files.keys() {
-        keys.insert(k.as_str());
+        if in_scope(k) {
+            keys.insert(k.as_str());
+        }
     }
     for k in remote.keys() {
-        keys.insert(k.as_str());
+        if in_scope(k) {
+            keys.insert(k.as_str());
+        }
     }
 
     let mut actions = Vec::with_capacity(keys.len());
     for rel in keys {
+        if is_skipped(rel, skipped) {
+            actions.push((rel.to_string(), Action::Noop));
+            continue;
+        }
         let action = match (local.get(rel), base.files.get(rel), remote.get(rel)) {
             (Some(l), Some(b), Some(r)) => {
                 let l_changed = !l.md5.eq_ignore_ascii_case(&b.md5);

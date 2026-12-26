@@ -8,13 +8,13 @@ use std::time::{Duration, SystemTime};
 
 use grimoire::gsync_page::{page_base, raw_serialize, PageBase, RawPage, RawStroke};
 use grimoire::gsync_state::{
-    in_scope, plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
+    in_scope, plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, ScanResult, SyncState,
 };
 use grimoire::md5::md5_of;
 
 struct TempDir {
     path: PathBuf,
-    chmod_restore: Vec<PathBuf>,
+    chmod_restore: Vec<(PathBuf, u32)>,
 }
 
 impl TempDir {
@@ -48,8 +48,8 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         #[cfg(unix)]
-        for p in &self.chmod_restore {
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+        for (p, mode) in self.chmod_restore.iter().rev() {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
         }
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -230,7 +230,7 @@ fn scan_local_walks_in_scope_only_skips_symlinks_and_unreadable() {
             let unreadable = tmp.write_file("notebooks/nb1/unreadable.qpg", b"nope");
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
                 .expect("chmod 000");
-            tmp.chmod_restore.push(unreadable);
+            tmp.chmod_restore.push((unreadable, 0o644));
         }
     }
 
@@ -273,7 +273,15 @@ fn scan_local_walks_in_scope_only_skips_symlinks_and_unreadable() {
         },
     );
 
-    assert_eq!(got, expected);
+    assert_eq!(got.files, expected);
+    if check_unreadable {
+        assert_eq!(
+            got.skipped,
+            vec!["notebooks/nb1/unreadable.qpg".to_string()]
+        );
+    } else {
+        assert!(got.skipped.is_empty());
+    }
 }
 
 #[test]
@@ -287,12 +295,10 @@ fn state_roundtrip() {
     let p2_base = page_base(&p2_bytes).expect("page_base p2 empty strokes");
     assert!(p2_base.strokes.is_empty());
 
-    let mut state = SyncState {
-        device: "Kindle Scribe 1".to_string(),
-        folder_id: "drv-root-folder-123".to_string(),
-        changes_token: "987654321".to_string(),
-        files: BTreeMap::new(),
-    };
+    let mut state = SyncState::default();
+    state.device = "Kindle Scribe 1".to_string();
+    state.folder_id = "drv-root-folder-123".to_string();
+    state.changes_token = "987654321".to_string();
     state.files.insert(
         "folders.ini".to_string(),
         BaseEntry {
@@ -381,12 +387,10 @@ fn state_save_only_rewrites_changed_files_and_save_notebook() {
     let tmp = TempDir::new("incremental");
     let state_dir = tmp.path().join("state");
 
-    let mut state = SyncState {
-        device: "dev1".to_string(),
-        folder_id: "fld1".to_string(),
-        changes_token: "10".to_string(),
-        files: BTreeMap::new(),
-    };
+    let mut state = SyncState::default();
+    state.device = "dev1".to_string();
+    state.folder_id = "fld1".to_string();
+    state.changes_token = "10".to_string();
     state.files.insert(
         "folders.ini".to_string(),
         BaseEntry {
@@ -441,8 +445,11 @@ fn state_save_only_rewrites_changed_files_and_save_notebook() {
             ino_nb2,
             "unchanged nb2.txt should not be rewritten"
         );
-        // nb1.txt was atomically replaced (content changed)
-        let _ = ino_nb1;
+        assert_ne!(
+            fs::metadata(state_dir.join("nb/nb1.txt")).unwrap().ino(),
+            ino_nb1,
+            "changed nb1.txt should be atomically replaced"
+        );
     }
     assert_eq!(SyncState::load(&state_dir), state);
 
@@ -584,7 +591,7 @@ fn plan_local_only_changed_uploads() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_base"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Upload)]
     );
 }
@@ -598,7 +605,7 @@ fn plan_remote_only_changed_downloads() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_remote"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Download)]
     );
 }
@@ -612,7 +619,7 @@ fn plan_both_changed_merges() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_remote"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Merge)]
     );
 }
@@ -626,7 +633,7 @@ fn plan_both_changed_identically_is_noop() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_same"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Noop)]
     );
 }
@@ -639,7 +646,7 @@ fn plan_new_local_uploads() {
     let remote = BTreeMap::new();
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p2.qpg".to_string(), Action::Upload)]
     );
 }
@@ -652,7 +659,7 @@ fn plan_new_remote_downloads() {
     remote.insert("notebooks/nb1/p2.qpg".to_string(), rem("id2", "m_new"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p2.qpg".to_string(), Action::Download)]
     );
 }
@@ -668,7 +675,7 @@ fn plan_new_both_sides_merges_when_different_and_noop_when_same() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id_p", "m_remote"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![
             ("folders.ini".to_string(), Action::Noop),
             ("notebooks/nb1/p1.qpg".to_string(), Action::Merge),
@@ -684,7 +691,7 @@ fn plan_gone_locally_unchanged_remote_trashes_remote() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_base"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::TrashRemote)]
     );
 }
@@ -698,7 +705,7 @@ fn plan_gone_locally_changed_remote_downloads() {
     remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_remote"));
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Download)]
     );
 }
@@ -711,7 +718,7 @@ fn plan_gone_remotely_unchanged_local_trashes_local() {
     let remote = BTreeMap::new();
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::TrashLocal)]
     );
 }
@@ -725,7 +732,7 @@ fn plan_gone_remotely_changed_local_uploads() {
     let remote = BTreeMap::new();
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Upload)]
     );
 }
@@ -737,7 +744,7 @@ fn plan_gone_both_forgets_base() {
     let remote = BTreeMap::new();
 
     assert_eq!(
-        plan(&local, &base, &remote),
+        plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::ForgetBase)]
     );
 }
@@ -749,7 +756,7 @@ fn plan_ignores_mtimes() {
     let path = tmp.write_file("notebooks/nb1/notebook.ini", content);
 
     let first_scan = scan_local(tmp.path()).expect("first scan");
-    let md5 = first_scan["notebooks/nb1/notebook.ini"].md5.clone();
+    let md5 = first_scan.files["notebooks/nb1/notebook.ini"].md5.clone();
 
     // Shift file mtime far into the past (simulate device clocks disagreeing by years)
     let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -772,7 +779,7 @@ fn plan_ignores_mtimes() {
     );
 
     assert_eq!(
-        plan(&second_scan, &base, &remote),
+        plan(&second_scan.files, &second_scan.skipped, &base, &remote),
         vec![("notebooks/nb1/notebook.ini".to_string(), Action::Noop)]
     );
 }
@@ -780,7 +787,10 @@ fn plan_ignores_mtimes() {
 #[test]
 fn scan_local_empty_root_and_missing_root_and_top_symlink() {
     let tmp = TempDir::new("scan_edge");
-    assert_eq!(scan_local(tmp.path()).expect("empty root"), BTreeMap::new());
+    assert_eq!(
+        scan_local(tmp.path()).expect("empty root"),
+        ScanResult::default()
+    );
 
     let missing = tmp.path().join("no-such-dir");
     assert_eq!(
@@ -790,13 +800,10 @@ fn scan_local_empty_root_and_missing_root_and_top_symlink() {
 
     #[cfg(unix)]
     {
-        let target = tmp.write_file("settings.ini", b"secret
-");
+        let target = tmp.write_file("settings.ini", b"secret\n");
         symlink(&target, tmp.path().join("folders.ini")).expect("symlink folders.ini");
-        assert_eq!(
-            scan_local(tmp.path()).expect("symlinked folders.ini ignored"),
-            BTreeMap::new()
-        );
+        let scan = scan_local(tmp.path()).expect("symlinked folders.ini ignored");
+        assert!(scan.files.is_empty());
     }
 }
 
@@ -855,4 +862,378 @@ fn state_save_removes_stale_notebook_file_and_load_survives_non_utf8_line() {
             }),
         }
     );
+}
+
+
+#[test]
+fn unreadable_local_file_is_not_trashed_remotely() {
+    // Direct plan check: skipped exact file path gets Noop instead of TrashRemote
+    let local = BTreeMap::new();
+    let skipped = vec!["notebooks/nb1/p1.qpg".to_string()];
+    let base = base_with(&[
+        ("notebooks/nb1/p1.qpg", "m_base", "id1"),
+        ("notebooks/nb1/p2.qpg", "m_base2", "id2"),
+    ]);
+    let mut remote = BTreeMap::new();
+    remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id1", "m_base"));
+    remote.insert("notebooks/nb1/p2.qpg".to_string(), rem("id2", "m_base2"));
+
+    assert_eq!(
+        plan(&local, &skipped, &base, &remote),
+        vec![
+            ("notebooks/nb1/p1.qpg".to_string(), Action::Noop),
+            ("notebooks/nb1/p2.qpg".to_string(), Action::TrashRemote),
+        ]
+    );
+
+    // End-to-end with scan_local on an unreadable file (when not running as root)
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() != 0 } {
+        let mut tmp = TempDir::new("unreadable_file_plan");
+        let p1 = tmp.write_file("notebooks/nb1/p1.qpg", b"page1");
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        tmp.chmod_restore.push((p1, 0o644));
+
+        let scan = scan_local(tmp.path()).expect("scan_local");
+        assert!(!scan.files.contains_key("notebooks/nb1/p1.qpg"));
+        assert!(scan.skipped.contains(&"notebooks/nb1/p1.qpg".to_string()));
+        assert_eq!(
+            plan(&scan.files, &scan.skipped, &base, &remote),
+            vec![
+                ("notebooks/nb1/p1.qpg".to_string(), Action::Noop),
+                ("notebooks/nb1/p2.qpg".to_string(), Action::TrashRemote),
+            ]
+        );
+    }
+}
+
+#[test]
+fn unreadable_notebook_dir_is_not_trashed() {
+    // Direct plan check: skipped `notebooks/nb1/` prefix protects every file under nb1/
+    // without affecting sibling prefix `notebooks/nb10/`.
+    let local = BTreeMap::new();
+    let skipped = vec!["notebooks/nb1/".to_string()];
+    let base = base_with(&[
+        ("notebooks/nb1/notebook.ini", "m_ini", "id_ini"),
+        ("notebooks/nb1/p1.qpg", "m_p1", "id_p1"),
+        ("notebooks/nb1/bg/000001.png", "m_bg", "id_bg"),
+        ("notebooks/nb10/p1.qpg", "m_other", "id_other"),
+    ]);
+    let mut remote = BTreeMap::new();
+    remote.insert("notebooks/nb1/notebook.ini".to_string(), rem("id_ini", "m_ini"));
+    remote.insert("notebooks/nb1/p1.qpg".to_string(), rem("id_p1", "m_p1"));
+    remote.insert(
+        "notebooks/nb1/bg/000001.png".to_string(),
+        rem("id_bg", "m_bg"),
+    );
+    remote.insert(
+        "notebooks/nb10/p1.qpg".to_string(),
+        rem("id_other", "m_other"),
+    );
+
+    assert_eq!(
+        plan(&local, &skipped, &base, &remote),
+        vec![
+            ("notebooks/nb1/bg/000001.png".to_string(), Action::Noop),
+            ("notebooks/nb1/notebook.ini".to_string(), Action::Noop),
+            ("notebooks/nb1/p1.qpg".to_string(), Action::Noop),
+            ("notebooks/nb10/p1.qpg".to_string(), Action::TrashRemote),
+        ]
+    );
+
+    // End-to-end with scan_local on an unreadable notebook directory (when not root)
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() != 0 } {
+        let mut tmp = TempDir::new("unreadable_nb_dir");
+        tmp.write_file("notebooks/nb1/notebook.ini", b"name=Locked\n");
+        tmp.write_file("notebooks/nb1/p1.qpg", b"page1");
+        tmp.write_file("notebooks/nb1/bg/000001.png", b"png");
+        let nb1_dir = tmp.path().join("notebooks/nb1");
+        fs::set_permissions(&nb1_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000 dir");
+        tmp.chmod_restore.push((nb1_dir, 0o755));
+
+        let scan = scan_local(tmp.path()).expect("scan_local");
+        assert!(scan.skipped.contains(&"notebooks/nb1/".to_string()));
+        assert_eq!(
+            plan(&scan.files, &scan.skipped, &base, &remote),
+            vec![
+                ("notebooks/nb1/bg/000001.png".to_string(), Action::Noop),
+                ("notebooks/nb1/notebook.ini".to_string(), Action::Noop),
+                ("notebooks/nb1/p1.qpg".to_string(), Action::Noop),
+                ("notebooks/nb10/p1.qpg".to_string(), Action::TrashRemote),
+            ]
+        );
+    }
+
+    // Symlinked notebooks/ directory skips the whole `notebooks/` prefix
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new("symlinked_notebooks_root");
+        let external = tmp.path().join("external_notebooks");
+        fs::create_dir_all(external.join("nb1")).unwrap();
+        fs::write(external.join("nb1/p1.qpg"), b"page1").unwrap();
+        symlink(&external, tmp.path().join("notebooks")).expect("symlink notebooks/");
+
+        let scan = scan_local(tmp.path()).expect("scan_local symlinked notebooks");
+        assert!(scan.files.is_empty());
+        assert!(scan.skipped.contains(&"notebooks/".to_string()));
+        assert_eq!(
+            plan(&scan.files, &scan.skipped, &base, &remote),
+            vec![
+                ("notebooks/nb1/bg/000001.png".to_string(), Action::Noop),
+                ("notebooks/nb1/notebook.ini".to_string(), Action::Noop),
+                ("notebooks/nb1/p1.qpg".to_string(), Action::Noop),
+                ("notebooks/nb10/p1.qpg".to_string(), Action::Noop),
+            ]
+        );
+    }
+}
+
+#[test]
+fn out_of_scope_remote_keys_ignored() {
+    let mut local = BTreeMap::new();
+    local.insert("settings.ini".to_string(), sig("m_local_settings"));
+    local.insert("notebooks/nb1/thumb.pgm".to_string(), sig("m_thumb"));
+
+    let base = base_with(&[
+        ("sync/state/root.txt", "m_state", "id_state"),
+        ("notebooks/nb1/p1.qpg.tmp", "m_tmp", "id_tmp"),
+    ]);
+
+    let mut remote = BTreeMap::new();
+    remote.insert("sync/google.ini".to_string(), rem("id_g", "m_g"));
+    remote.insert("settings.ini".to_string(), rem("id_s", "m_s"));
+    remote.insert(
+        "notebooks/nb1/.page-previews/p1.pgm".to_string(),
+        rem("id_prev", "m_prev"),
+    );
+    remote.insert("folders.ini".to_string(), rem("id_f", "m_f"));
+
+    assert_eq!(
+        plan(&local, &[], &base, &remote),
+        vec![("folders.ini".to_string(), Action::Download)]
+    );
+}
+
+#[test]
+fn state_save_writes_nb_files_before_root() {
+    let tmp = TempDir::new("save_order");
+    let state_dir = tmp.path().join("state");
+
+    let mut state = SyncState::default();
+    state.device = "dev1".to_string();
+    state.folder_id = "fld1".to_string();
+    state.changes_token = "10".to_string();
+    state.files.insert(
+        "notebooks/nb1/notebook.ini".to_string(),
+        BaseEntry {
+            md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            drive_id: "d-nb1".to_string(),
+            page: None,
+        },
+    );
+    state.save(&state_dir).expect("initial save");
+
+    // Block nb2.txt with a directory so writing nb/nb2.txt fails mid-save.
+    // Because nb/<id>.txt files must be written BEFORE root.txt, root.txt must
+    // still contain the old changes_token ("10") after the failed save.
+    fs::create_dir_all(state_dir.join("nb/nb2.txt")).unwrap();
+
+    state.changes_token = "20".to_string();
+    state
+        .files
+        .get_mut("notebooks/nb1/notebook.ini")
+        .unwrap()
+        .md5 = "11111111111111111111111111111111".to_string();
+    state.files.insert(
+        "notebooks/nb2/notebook.ini".to_string(),
+        BaseEntry {
+            md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            drive_id: "d-nb2".to_string(),
+            page: None,
+        },
+    );
+
+    assert!(
+        state.save(&state_dir).is_err(),
+        "save should fail when nb/nb2.txt is blocked by a directory"
+    );
+
+    let root_txt = fs::read_to_string(state_dir.join("root.txt")).unwrap();
+    assert!(
+        root_txt.contains("changes_token 10\n"),
+        "root.txt must not be updated before nb/*.txt succeed:\n{root_txt}"
+    );
+    assert!(
+        !root_txt.contains("changes_token 20"),
+        "root.txt prematurely wrote new changes_token:\n{root_txt}"
+    );
+    let nb1_txt = fs::read_to_string(state_dir.join("nb/nb1.txt")).unwrap();
+    assert!(
+        nb1_txt.contains("11111111111111111111111111111111"),
+        "nb1.txt should have been written before nb2.txt failed:\n{nb1_txt}"
+    );
+}
+
+#[test]
+fn unloadable_nb_file_not_deleted_on_save() {
+    let mut tmp = TempDir::new("unloadable_nb");
+    let state_dir = tmp.path().join("state");
+
+    let mut initial = SyncState::default();
+    initial.device = "dev1".to_string();
+    initial.folder_id = "fld1".to_string();
+    initial.changes_token = "1".to_string();
+    initial.files.insert(
+        "folders.ini".to_string(),
+        BaseEntry {
+            md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            drive_id: "d-f".to_string(),
+            page: None,
+        },
+    );
+    initial.files.insert(
+        "notebooks/nb1/p1.qpg".to_string(),
+        BaseEntry {
+            md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            drive_id: "d-nb1".to_string(),
+            page: None,
+        },
+    );
+    initial.files.insert(
+        "notebooks/nb_removed/p1.qpg".to_string(),
+        BaseEntry {
+            md5: "cccccccccccccccccccccccccccccccc".to_string(),
+            drive_id: "d-rm".to_string(),
+            page: None,
+        },
+    );
+    initial.save(&state_dir).expect("initial save");
+
+    // Corrupt nb file (no valid entries, only invalid bytes)
+    let corrupt_path = state_dir.join("nb/nb_corrupt.txt");
+    let corrupt_bytes = b"\xff\xfe\x00corrupt state file\n";
+    fs::write(&corrupt_path, corrupt_bytes).unwrap();
+
+    // Unreadable nb file (when not running as root)
+    let unreadable_path = state_dir.join("nb/nb_unreadable.txt");
+    let unreadable_bytes = b"# Grimoire Drive sync state v1\nf dddddddddddddddddddddddddddddddd d-u notebooks/nb_unreadable/p1.qpg\n";
+    fs::write(&unreadable_path, unreadable_bytes).unwrap();
+
+    #[cfg(unix)]
+    let check_unreadable = unsafe { libc::geteuid() != 0 };
+    #[cfg(not(unix))]
+    let check_unreadable = false;
+
+    if check_unreadable {
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            tmp.chmod_restore.push((unreadable_path.clone(), 0o644));
+        }
+    }
+
+    let mut loaded = SyncState::load(&state_dir);
+    assert!(!loaded.files.contains_key("notebooks/nb_corrupt/p1.qpg"));
+    if check_unreadable {
+        assert!(!loaded.files.contains_key("notebooks/nb_unreadable/p1.qpg"));
+    }
+
+    // Remove nb_removed cleanly and save
+    loaded.files.remove("notebooks/nb_removed/p1.qpg");
+    loaded.changes_token = "2".to_string();
+    loaded.save(&state_dir).expect("save after load");
+
+    // Cleanly-loaded then removed notebook IS deleted as stale
+    assert!(!state_dir.join("nb/nb_removed.txt").exists());
+    // Unloadable files are kept untouched
+    assert!(corrupt_path.exists(), "corrupt nb file must not be deleted");
+    assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+    if check_unreadable {
+        assert!(
+            unreadable_path.exists(),
+            "unreadable nb file must not be deleted on save"
+        );
+        // Even if permissions recover before another save of the same loaded state,
+        // the tracked unloadable nb file still must not be deleted.
+        #[cfg(unix)]
+        fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644))
+            .expect("restore perms");
+        loaded.changes_token = "3".to_string();
+        loaded.save(&state_dir).expect("second save");
+        assert!(
+            unreadable_path.exists(),
+            "tracked unloadable nb file must remain on subsequent save"
+        );
+        assert_eq!(fs::read(&unreadable_path).unwrap(), unreadable_bytes);
+    }
+}
+
+#[test]
+fn state_roundtrip_empty_drive_id_and_root_non_notebook_entries() {
+    let tmp = TempDir::new("roundtrip_edge");
+    let state_dir = tmp.path().join("state");
+
+    let p1_bytes = sample_page_bytes(&[7, 9]);
+    let p1_base = page_base(&p1_bytes).expect("page_base");
+
+    let mut state = SyncState::default();
+    state.device = "dev-edge".to_string();
+    state.folder_id = "fld-edge".to_string();
+    state.changes_token = "42".to_string();
+    // Empty drive_id on a root entry
+    state.files.insert(
+        "folders.ini".to_string(),
+        BaseEntry {
+            md5: md5_of(b"# folders\n"),
+            drive_id: String::new(),
+            page: None,
+        },
+    );
+    // Empty drive_id on a notebook entry with spaces in rel and a PageBase
+    state.files.insert(
+        "notebooks/nb1/my page.qpg".to_string(),
+        BaseEntry {
+            md5: md5_of(&p1_bytes),
+            drive_id: String::new(),
+            page: Some(p1_base),
+        },
+    );
+    // Non-notebook rel stored in root.txt
+    state.files.insert(
+        "custom/extra file.ini".to_string(),
+        BaseEntry {
+            md5: md5_of(b"extra"),
+            drive_id: "drv-extra".to_string(),
+            page: None,
+        },
+    );
+    // Invalid notebook id rel stored in root.txt (never under nb/)
+    state.files.insert(
+        "notebooks/bad.id/p1.qpg".to_string(),
+        BaseEntry {
+            md5: md5_of(b"bad-id"),
+            drive_id: String::new(),
+            page: None,
+        },
+    );
+
+    state.save(&state_dir).expect("save edge state");
+
+    let root_txt = fs::read_to_string(state_dir.join("root.txt")).expect("read root.txt");
+    assert!(root_txt.contains("custom/extra file.ini"));
+    assert!(root_txt.contains("notebooks/bad.id/p1.qpg"));
+    assert!(!state_dir.join("nb/bad.id.txt").exists());
+
+    let nb1_txt = fs::read_to_string(state_dir.join("nb/nb1.txt")).expect("read nb1.txt");
+    let expected_empty_id_line = format!("f {}  notebooks/nb1/my page.qpg", md5_of(&p1_bytes));
+    assert!(
+        nb1_txt.lines().any(|l| l == expected_empty_id_line),
+        "expected empty drive_id line in nb1.txt:\n{nb1_txt}"
+    );
+
+    let loaded = SyncState::load(&state_dir);
+    assert_eq!(loaded, state);
 }
