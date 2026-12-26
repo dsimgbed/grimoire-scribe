@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::Mutex;
@@ -19,6 +20,7 @@ pub struct RecordedReq {
     pub bearer: Option<String>,
     pub headers: Vec<String>,
     pub body_len: usize,
+    pub timeout_s: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,12 @@ enum InjectedFailure {
     Status { status: u16, body: Vec<u8> },
     Net(NetError),
     PartialOut { partial: Vec<u8>, err: NetError },
+}
+
+#[derive(Debug, Clone)]
+enum ResumableHook {
+    PartialCommit(usize),
+    NoRange,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +61,7 @@ struct UploadSession {
 struct State {
     root_name: String,
     next_id: u64,
-    next_tick: u64,
+    clock_secs: i64,
     next_token: u64,
     token_ttl: u64,
     active_tokens: BTreeSet<String>,
@@ -65,6 +73,8 @@ struct State {
     calls: Vec<String>,
     recorded: Vec<RecordedReq>,
     failures: BTreeMap<usize, InjectedFailure>,
+    after_commit_failures: BTreeMap<usize, u16>,
+    resumable_hooks: BTreeMap<usize, ResumableHook>,
 }
 
 impl State {
@@ -86,7 +96,7 @@ impl State {
         Self {
             root_name: DEFAULT_ROOT_NAME.to_string(),
             next_id: 1,
-            next_tick: 1,
+            clock_secs: parse_rfc3339("2026-12-26T00:00:00Z").map(|(s, _)| s).unwrap_or(1_798_243_200),
             next_token: 1,
             token_ttl: 3600,
             active_tokens: BTreeSet::new(),
@@ -98,6 +108,8 @@ impl State {
             calls: Vec::new(),
             recorded: Vec::new(),
             failures: BTreeMap::new(),
+            after_commit_failures: BTreeMap::new(),
+            resumable_hooks: BTreeMap::new(),
         }
     }
 
@@ -107,13 +119,17 @@ impl State {
         id
     }
 
+    fn observe_mtime(&mut self, mtime: &str) {
+        if let Some((secs, _nanos)) = parse_rfc3339(mtime) {
+            if secs > self.clock_secs {
+                self.clock_secs = secs;
+            }
+        }
+    }
+
     fn next_mtime(&mut self) -> String {
-        let t = self.next_tick;
-        self.next_tick += 1;
-        let sec = t % 60;
-        let min = (t / 60) % 60;
-        let hour = (t / 3600) % 24;
-        format!("2026-12-26T{hour:02}:{min:02}:{sec:02}Z")
+        self.clock_secs += 1;
+        format_rfc3339_utc(self.clock_secs)
     }
 
     fn ensure_folder(&mut self, parent_id: &str, name: &str) -> String {
@@ -241,6 +257,7 @@ impl FakeDrive {
         mtime: &str,
         allow_duplicate: bool,
     ) -> String {
+        s.observe_mtime(mtime);
         let (dir, name) = match rel.rsplit_once('/') {
             Some((d, n)) => (d, n),
             None => ("", rel),
@@ -298,7 +315,7 @@ impl FakeDrive {
                     && n.name == name
                     && n.parents.iter().any(|p| p == &parent_id)
             })
-            .max_by(|a, b| a.modified_time.cmp(&b.modified_time).then(a.id.cmp(&b.id)))
+            .max_by(|a, b| cmp_rfc3339(&a.modified_time, &b.modified_time).then(a.id.cmp(&b.id)))
             .map(|n| n.data.clone())
     }
 
@@ -382,6 +399,36 @@ impl FakeDrive {
         );
     }
 
+    /// Applies the 1-based Nth call's state change, then returns `status` (simulates "server
+    /// committed, response lost").
+    pub fn fail_call_after_commit(&self, n: usize, status: u16) {
+        self.state
+            .lock()
+            .unwrap()
+            .after_commit_failures
+            .insert(n, status);
+    }
+
+    /// On the 1-based Nth call (a resumable chunk PUT), commits only the first `keep_bytes` of
+    /// the chunk and answers 308 with `Range: bytes=0-<committed-1>` (or no Range if 0 total).
+    pub fn set_resumable_partial_commit(&self, n: usize, keep_bytes: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .resumable_hooks
+            .insert(n, ResumableHook::PartialCommit(keep_bytes));
+    }
+
+    /// On the 1-based Nth call (a resumable chunk PUT), commits nothing (resets session buffer)
+    /// and answers 308 without a `Range` header.
+    pub fn set_resumable_no_range(&self, n: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .resumable_hooks
+            .insert(n, ResumableHook::NoRange);
+    }
+
     /// Forces the OAuth token endpoint to fail with `(status, body)`.
     pub fn set_token_error(&self, status: u16, body: impl Into<Vec<u8>>) {
         self.state.lock().unwrap().token_error = Some((status, body.into()));
@@ -430,6 +477,7 @@ impl Http for FakeDrive {
             bearer: r.bearer.map(str::to_string),
             headers: r.headers.clone(),
             body_len: body_bytes.len(),
+            timeout_s: r.timeout_s,
         });
 
         if let Some(fail) = s.failures.remove(&call_no) {
@@ -449,6 +497,26 @@ impl Http for FakeDrive {
             };
         }
 
+        let res = dispatch_request(&mut s, call_no, r, &body_bytes);
+
+        if let Some(status) = s.after_commit_failures.remove(&call_no) {
+            return Ok(HttpResp {
+                status,
+                body: format!("{{\"error\":{{\"code\":{status}}}}}").into_bytes(),
+                headers: Vec::new(),
+            });
+        }
+
+        res
+    }
+}
+
+fn dispatch_request(
+    s: &mut State,
+    call_no: usize,
+    r: &HttpReq,
+    body_bytes: &[u8],
+) -> Result<HttpResp, NetError> {
         // Token endpoint.
         if r.url == "https://oauth2.googleapis.com/token" && r.method == "POST" {
             if let Some((status, body)) = &s.token_error {
@@ -458,7 +526,7 @@ impl Http for FakeDrive {
                     headers: Vec::new(),
                 });
             }
-            let form = parse_form(&body_bytes);
+            let form = parse_form(body_bytes);
             if form.get("grant_type").map(String::as_str) != Some("refresh_token")
                 || form.get("client_id").map(String::as_str).unwrap_or("").is_empty()
                 || form.get("client_secret").map(String::as_str).unwrap_or("").is_empty()
@@ -507,7 +575,8 @@ impl Http for FakeDrive {
         // Resumable session PUT.
         if r.method == "PUT" {
             if let Some(sess_id) = params.get("upload_id") {
-                return handle_resumable_put(&mut s, sess_id, &r.headers, &body_bytes);
+                let hook = s.resumable_hooks.remove(&call_no);
+                return handle_resumable_put(s, sess_id, &r.headers, body_bytes, hook);
             }
         }
 
@@ -519,18 +588,18 @@ impl Http for FakeDrive {
             match (r.method, upload_type) {
                 ("POST", "multipart") | ("PATCH", "multipart") => {
                     return handle_multipart_upload(
-                        &mut s,
+                        s,
                         target_id.as_deref(),
                         &r.headers,
-                        &body_bytes,
+                        body_bytes,
                     );
                 }
                 ("POST", "resumable") | ("PATCH", "resumable") => {
                     return handle_resumable_init(
-                        &mut s,
+                        s,
                         target_id.as_deref(),
                         &r.headers,
-                        &body_bytes,
+                        body_bytes,
                     );
                 }
                 _ => {
@@ -547,8 +616,8 @@ impl Http for FakeDrive {
         if let Some(rest) = base_url.strip_prefix("https://www.googleapis.com/drive/v3/files") {
             if rest.is_empty() {
                 match r.method {
-                    "GET" => return handle_list(&s, &params),
-                    "POST" => return handle_create_metadata(&mut s, &body_bytes),
+                    "GET" => return handle_list(s, &params),
+                    "POST" => return handle_create_metadata(s, body_bytes),
                     _ => {}
                 }
             } else if let Some(raw_id) = rest.strip_prefix('/') {
@@ -556,12 +625,12 @@ impl Http for FakeDrive {
                 match r.method {
                     "GET" => {
                         if params.get("alt").map(String::as_str) == Some("media") {
-                            return handle_download(&s, &id, r.out);
+                            return handle_download(s, &id, r.out);
                         }
-                        return handle_stat(&s, &id);
+                        return handle_stat(s, &id);
                     }
-                    "PATCH" => return handle_patch(&mut s, &id, &params, &body_bytes),
-                    "DELETE" => return handle_delete(&mut s, &id),
+                    "PATCH" => return handle_patch(s, &id, &params, body_bytes),
+                    "DELETE" => return handle_delete(s, &id),
                     _ => {}
                 }
             }
@@ -572,7 +641,6 @@ impl Http for FakeDrive {
             body: format!("unmatched fake_drive route: {} {}", r.method, r.url).into_bytes(),
             headers: Vec::new(),
         })
-    }
 }
 
 fn handle_list(s: &State, params: &BTreeMap<String, String>) -> Result<HttpResp, NetError> {
@@ -873,6 +941,7 @@ fn handle_resumable_put(
     sess_id: &str,
     headers: &[String],
     chunk: &[u8],
+    hook: Option<ResumableHook>,
 ) -> Result<HttpResp, NetError> {
     let Some(sess) = s.sessions.get(sess_id).cloned() else {
         return Ok(HttpResp {
@@ -955,8 +1024,22 @@ fn handle_resumable_put(
             headers: resp_hdrs,
         });
     }
+    if matches!(hook, Some(ResumableHook::NoRange)) {
+        sess.buf.clear();
+        s.sessions.insert(sess_id.to_string(), sess);
+        return Ok(HttpResp {
+            status: 308,
+            body: Vec::new(),
+            headers: Vec::new(),
+        });
+    }
+
+    let take = match hook {
+        Some(ResumableHook::PartialCommit(k)) => k.min(chunk.len()),
+        _ => chunk.len(),
+    };
     sess.buf.truncate(start);
-    sess.buf.extend_from_slice(chunk);
+    sess.buf.extend_from_slice(&chunk[..take]);
     sess.total_len = Some(total);
 
     if sess.buf.len() == total {
@@ -981,12 +1064,17 @@ fn handle_resumable_put(
             headers: vec![("Content-Type".into(), "application/json".into())],
         })
     } else {
-        let last = sess.buf.len() - 1;
+        let resp_hdrs = if sess.buf.is_empty() {
+            Vec::new()
+        } else {
+            let last = sess.buf.len() - 1;
+            vec![("Range".into(), format!("bytes=0-{last}"))]
+        };
         s.sessions.insert(sess_id.to_string(), sess);
         Ok(HttpResp {
             status: 308,
             body: Vec::new(),
-            headers: vec![("Range".into(), format!("bytes=0-{last}"))],
+            headers: resp_hdrs,
         })
     }
 }
@@ -1335,4 +1423,113 @@ fn jstr_array(text: &[u8], toks: &[JsonTok], obj: i32, key: &str) -> Vec<String>
         }
     }
     out
+}
+
+
+fn cmp_rfc3339(a: &str, b: &str) -> Ordering {
+    match (parse_rfc3339(a), parse_rfc3339(b)) {
+        (Some(pa), Some(pb)) => pa.cmp(&pb),
+        _ => a.cmp(b),
+    }
+}
+
+fn parse_rfc3339(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    if b.len() < 20 || (b[10] != b'T' && b[10] != b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let days = parse_ymd(&s[0..10])?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    if !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..=60).contains(&ss) {
+        return None;
+    }
+    let mut pos = 19usize;
+    let mut nanos: u32 = 0;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let start = pos;
+        let mut scale = 100_000_000u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                nanos += ((b[pos] - b'0') as u32) * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+    }
+    let tz_offset_secs: i64 = if pos + 1 == b.len() && (b[pos] == b'Z' || b[pos] == b'z') {
+        0
+    } else if pos + 6 == b.len() && (b[pos] == b'+' || b[pos] == b'-') && b[pos + 3] == b':' {
+        let sign = if b[pos] == b'+' { 1i64 } else { -1i64 };
+        let th: i64 = s[pos + 1..pos + 3].parse().ok()?;
+        let tm: i64 = s[pos + 4..pos + 6].parse().ok()?;
+        if !(0..24).contains(&th) || !(0..60).contains(&tm) {
+            return None;
+        }
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss - tz_offset_secs;
+    Some((secs, nanos))
+}
+
+fn parse_ymd(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+fn format_rfc3339_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }

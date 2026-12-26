@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
+pub use crate::gsync_http::sweep_temp;
 use crate::gsync_http::{Http, HttpBody, HttpReq, HttpResp};
 use crate::gsync_state::RemoteFile;
 use crate::json_min::{json_get, json_item, json_parse, json_string, JsonTok, JsonType};
@@ -29,6 +30,8 @@ const RESUMABLE_CHUNK: usize = 8 * 1024 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 const ERR_BODY_CUT: usize = 300;
 const MAX_RESUMABLE_RETRIES: u32 = 3;
+const API_TIMEOUT_S: u32 = 120;
+const TRANSFER_TIMEOUT_S: u32 = 600;
 
 static DL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -159,6 +162,9 @@ pub struct Drive<'h> {
 
 impl<'h> Drive<'h> {
     pub fn new(http: &'h dyn Http, creds: GoogleCreds) -> Self {
+        if let Some(dir) = http.work_dir() {
+            sweep_temp(dir);
+        }
         Self {
             http,
             creds,
@@ -245,7 +251,9 @@ impl<'h> Drive<'h> {
                     if replace {
                         folder_best.insert(rel.clone(), (entry.id.clone(), entry.modified_time.clone()));
                     }
-                    if visited.insert(entry.id.clone()) {
+                    if !(prefix.is_empty() && entry.name == "trash")
+                        && visited.insert(entry.id.clone())
+                    {
                         queue.push_back((rel, entry.id));
                     }
                 } else {
@@ -313,7 +321,14 @@ impl<'h> Drive<'h> {
         let mut guard = DownloadTmpGuard::new(tmp.clone());
 
         let url = format!("{DRIVE_API}/files/{}?alt=media", url_encode(id));
-        let resp = self.call_api("GET", &url, &[], HttpBody::None, Some(&tmp))?;
+        let resp = self.call_api_with_timeout(
+            "GET",
+            &url,
+            &[],
+            HttpBody::None,
+            Some(&tmp),
+            TRANSFER_TIMEOUT_S,
+        )?;
 
         if !resp.body.is_empty() || !tmp.exists() {
             let mut f = OpenOptions::new()
@@ -441,7 +456,7 @@ impl<'h> Drive<'h> {
             None => return Ok(None),
         };
         let url = format!("{DRIVE_API}/files/{}?alt=media", url_encode(&id));
-        let resp = self.call_api_raw("GET", &url, &[], HttpBody::None, None)?;
+        let resp = self.call_api_raw("GET", &url, &[], HttpBody::None, None, API_TIMEOUT_S)?;
         if resp.status == 404 {
             self.file_ids.remove(rel);
             return Ok(None);
@@ -544,13 +559,13 @@ impl<'h> Drive<'h> {
     }
 
     fn scrub_and_cut(&self, text: &str) -> String {
-        let mut s = scrub(text, &self.creds.client_secret);
-        s = scrub(&s, &self.creds.refresh_token);
+        let mut s = scrub_secret(text.to_string(), &self.creds.client_secret);
+        s = scrub_secret(s, &self.creds.refresh_token);
         if let Some(tok) = &self.access_token {
-            s = scrub(&s, tok);
+            s = scrub_secret(s, tok);
         }
         for tok in &self.seen_tokens {
-            s = scrub(&s, tok);
+            s = scrub_secret(s, tok);
         }
         let mut end = s.len().min(ERR_BODY_CUT);
         while !s.is_char_boundary(end) {
@@ -590,6 +605,7 @@ impl<'h> Drive<'h> {
             headers: vec!["Content-Type: application/x-www-form-urlencoded".to_string()],
             body: HttpBody::Bytes(form.as_bytes()),
             out: None,
+            timeout_s: API_TIMEOUT_S,
         };
         let resp = match self.http.call(&req) {
             Ok(r) => r,
@@ -633,6 +649,7 @@ impl<'h> Drive<'h> {
         headers: &[String],
         body: HttpBody<'_>,
         out: Option<&Path>,
+        timeout_s: u32,
     ) -> Result<HttpResp, DriveError> {
         let mut token = self.ensure_token()?;
         let mut retried = false;
@@ -644,6 +661,7 @@ impl<'h> Drive<'h> {
                 headers: headers.to_vec(),
                 body,
                 out,
+                timeout_s,
             };
             let resp = match self.http.call(&req) {
                 Ok(r) => r,
@@ -684,7 +702,19 @@ impl<'h> Drive<'h> {
         body: HttpBody<'_>,
         out: Option<&Path>,
     ) -> Result<HttpResp, DriveError> {
-        let resp = self.call_api_raw(method, url, headers, body, out)?;
+        self.call_api_with_timeout(method, url, headers, body, out, API_TIMEOUT_S)
+    }
+
+    fn call_api_with_timeout(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: HttpBody<'_>,
+        out: Option<&Path>,
+        timeout_s: u32,
+    ) -> Result<HttpResp, DriveError> {
+        let resp = self.call_api_raw(method, url, headers, body, out, timeout_s)?;
         if !(200..300).contains(&resp.status) {
             return Err(self.map_http_error(resp.status, &resp.body));
         }
@@ -980,6 +1010,7 @@ impl<'h> Drive<'h> {
                 &chunk_headers,
                 HttpBody::Bytes(&buf[..got]),
                 None,
+                TRANSFER_TIMEOUT_S,
             );
             let transient_err = match call_res {
                 Ok(resp) if resp.status == 200 || resp.status == 201 => {
@@ -990,15 +1021,24 @@ impl<'h> Drive<'h> {
                     return Ok(rf);
                 }
                 Ok(resp) if resp.status == 308 => {
-                    let next = parse_range_next_offset(&resp.headers)
-                        .unwrap_or(offset + got as u64);
+                    let next = parse_range_next_offset(&resp.headers).unwrap_or(0);
                     if next > total_size {
                         return Err(DriveError::Other(format!(
                             "resumable upload Range exceeded total size ({next} > {total_size})"
                         )));
                     }
-                    offset = next;
-                    retries = 0;
+                    if next > offset {
+                        offset = next;
+                        retries = 0;
+                    } else {
+                        if retries >= MAX_RESUMABLE_RETRIES {
+                            return Err(DriveError::Other(format!(
+                                "resumable upload made no progress at offset {offset}"
+                            )));
+                        }
+                        retries += 1;
+                        offset = next;
+                    }
                     continue;
                 }
                 Ok(resp) if (500..600).contains(&resp.status) => {
@@ -1025,6 +1065,7 @@ impl<'h> Drive<'h> {
                 &query_headers,
                 HttpBody::Bytes(&[]),
                 None,
+                API_TIMEOUT_S,
             )?;
             if q_resp.status == 200 || q_resp.status == 201 {
                 let (rf, parents) = parse_remote_file(&q_resp.body)?;
@@ -1039,6 +1080,9 @@ impl<'h> Drive<'h> {
                     return Err(DriveError::Other(format!(
                         "resumable upload status Range exceeded total size ({next} > {total_size})"
                     )));
+                }
+                if next > offset {
+                    retries = 0;
                 }
                 offset = next;
                 continue;
@@ -1083,18 +1127,40 @@ fn drive_q_escape(s: &str) -> String {
 }
 
 fn url_encode(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    url_encode_with_hex(s, b"0123456789ABCDEF")
+}
+
+fn url_encode_lower(s: &str) -> String {
+    url_encode_with_hex(s, b"0123456789abcdef")
+}
+
+fn url_encode_with_hex(s: &str, hex: &[u8; 16]) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
         }
     }
     out
+}
+
+fn scrub_secret(mut text: String, secret: &str) -> String {
+    if secret.is_empty() {
+        return text;
+    }
+    let encoded_upper = url_encode(secret);
+    if encoded_upper != secret {
+        text = scrub(&text, &encoded_upper);
+        let encoded_lower = url_encode_lower(secret);
+        if encoded_lower != encoded_upper {
+            text = scrub(&text, &encoded_lower);
+        }
+    }
+    scrub(&text, secret)
 }
 
 fn json_quote(s: &str) -> String {

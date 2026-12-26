@@ -4,6 +4,7 @@
 //! argv: bearer tokens go through `net_curl::CurlCall::secret_header` (`-K`, mode 0600) and byte
 //! bodies go through a mode-0600 temporary file in `work_dir` removed on every exit path.
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -18,11 +19,21 @@ const ERROR_BODY_READ_CAP: u64 = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum HttpBody<'a> {
     None,
     Bytes(&'a [u8]),
     File(&'a Path),
+}
+
+impl fmt::Debug for HttpBody<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HttpBody::None => f.write_str("HttpBody::None"),
+            HttpBody::Bytes(b) => write!(f, "HttpBody::Bytes({} bytes)", b.len()),
+            HttpBody::File(p) => f.debug_tuple("HttpBody::File").field(p).finish(),
+        }
+    }
 }
 
 pub struct HttpReq<'a> {
@@ -32,6 +43,7 @@ pub struct HttpReq<'a> {
     pub headers: Vec<String>,
     pub body: HttpBody<'a>,
     pub out: Option<&'a Path>,
+    pub timeout_s: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +55,32 @@ pub struct HttpResp {
 
 pub trait Http {
     fn call(&self, r: &HttpReq) -> Result<HttpResp, NetError>;
+
+    fn work_dir(&self) -> Option<&Path> {
+        None
+    }
+}
+
+/// Removes stale `gsync-*.tmp` files in `work_dir` left behind by a crashed run.
+pub fn sweep_temp(work_dir: &Path) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("gsync-") || !name_str.ends_with(".tmp") {
+            continue;
+        }
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                continue;
+            }
+        }
+        let _ = fs::remove_file(entry.path());
+    }
 }
 
 pub struct CurlHttp {
@@ -113,6 +151,10 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
 }
 
 impl Http for CurlHttp {
+    fn work_dir(&self) -> Option<&Path> {
+        Some(&self.work_dir)
+    }
+
     fn call(&self, r: &HttpReq) -> Result<HttpResp, NetError> {
         fs::create_dir_all(&self.work_dir)
             .map_err(|e| NetError::Setup(format!("cannot create work_dir: {e}")))?;
@@ -162,7 +204,7 @@ impl Http for CurlHttp {
             out_file,
             header_out_file: Some(&hdr_guard.0),
             work_dir: &self.work_dir,
-            timeout_s: DEFAULT_TIMEOUT_S,
+            timeout_s: if r.timeout_s == 0 { DEFAULT_TIMEOUT_S } else { r.timeout_s },
             max_filesize: None,
         };
 

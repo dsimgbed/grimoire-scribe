@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fake_drive::FakeDrive;
-use grimoire::gsync_drive::{load_creds, Drive, DriveError, GoogleCreds};
+use grimoire::gsync_drive::{load_creds, sweep_temp, Drive, DriveError, GoogleCreds};
 use grimoire::gsync_http::{CurlHttp, Http, HttpBody, HttpReq, HttpResp};
 use grimoire::md5::md5_of;
 use grimoire::net_curl::NetError;
@@ -360,6 +360,21 @@ fn duplicate_names_on_drive_are_merged_not_doubled() {
         fd.file_by_id(&id_new).as_deref(),
         Some(&b"updated-via-cache"[..])
     );
+
+    // Re-listing after the PATCH must still choose the patched (newest) copy, not the older duplicate.
+    let tree_after = drive.list_tree(&root).expect("re-list after patch");
+    let kept_after = tree_after
+        .get("notebooks/nb1/p3.qpg")
+        .expect("p3.qpg after re-list");
+    assert_eq!(
+        kept_after.id, id_new,
+        "patched copy must have a strictly newer modifiedTime than older seeded duplicate"
+    );
+    assert_eq!(kept_after.md5, md5_of(b"updated-via-cache"));
+    assert_eq!(
+        drive.duplicates(),
+        &[("notebooks/nb1/p3.qpg".to_string(), id_old)]
+    );
 }
 
 #[test]
@@ -670,6 +685,7 @@ printf '308'
             headers: vec!["Content-Type: application/x-www-form-urlencoded".to_string()],
             body: HttpBody::Bytes(secret_body),
             out: None,
+            timeout_s: 600,
         })
         .expect("CurlHttp::call");
 
@@ -689,6 +705,13 @@ printf '308'
     assert!(!argv.contains(bearer_tok), "bearer leaked to argv: {argv}");
     assert!(!argv.contains("MY_TOP_SECRET"), "body secret leaked to argv: {argv}");
     assert!(!argv.contains("MY_REFRESH"), "refresh token leaked to argv: {argv}");
+    assert!(
+        argv.contains("--max-time
+600
+"),
+        "CurlHttp must pass HttpReq::timeout_s to curl --max-time, got argv:
+{argv}"
+    );
 
     // Config file and body temp file must both be mode 600 and carry the secrets.
     assert_eq!(
@@ -753,4 +776,425 @@ fn error_body_truncated_to_300_bytes_after_scrubbing() {
         }
         other => panic!("expected Http(502, _), got {other:?}"),
     }
+}
+
+
+#[test]
+fn resumable_308_without_range_restarts_from_zero() {
+    let tmp = TempDir::new("resumable_no_range");
+    let fd = FakeDrive::new();
+    let mut drive = Drive::new(&fd, test_creds());
+    let _root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let seed = tmp.write("seed.qpg", b"seed");
+    drive
+        .upload("notebooks/nb1/seed.qpg", &seed, None)
+        .expect("seed");
+
+    let calls_before = fd.calls().len();
+    // +1: POST uploadType=resumable
+    // +2: PUT chunk 1 (0..8 MiB) -> 308 Range: bytes=0-8388607
+    // +3: PUT chunk 2 (8..9 MiB) -> 308 WITHOUT Range (nothing received -> must restart at 0)
+    // +4: PUT chunk 1 again (0..8 MiB) -> 308 Range: bytes=0-8388607
+    // +5: PUT chunk 2 again (8..9 MiB) -> 200
+    fd.set_resumable_no_range(calls_before + 3);
+
+    let large_len = 9 * 1024 * 1024 + 77;
+    let large_data: Vec<u8> = (0..large_len).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+    let large_path = tmp.write("restart.bin", &large_data);
+
+    let rf = drive
+        .upload("notebooks/nb1/restart.bin", &large_path, None)
+        .expect("upload should restart from 0 after 308 without Range");
+    assert_eq!(rf.md5, md5_of(&large_data));
+    assert_eq!(rf.size, large_len as u64);
+    assert_eq!(fd.file("notebooks/nb1/restart.bin"), Some(large_data));
+
+    let puts: Vec<_> = fd
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect();
+    assert_eq!(puts.len(), 4, "expected 4 PUTs (chunk1, chunk2->308 no Range, restart chunk1, chunk2): {puts:?}");
+    assert!(
+        puts[2]
+            .headers
+            .iter()
+            .any(|h| h.starts_with("Content-Range: bytes 0-")),
+        "PUT after 308 without Range must restart from byte 0, got {:?}",
+        puts[2].headers
+    );
+}
+
+#[test]
+fn resumable_partial_commit_resumes_at_range() {
+    let tmp = TempDir::new("resumable_partial");
+    let fd = FakeDrive::new();
+    let mut drive = Drive::new(&fd, test_creds());
+    let _root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let seed = tmp.write("seed.qpg", b"seed");
+    drive
+        .upload("notebooks/nb1/seed.qpg", &seed, None)
+        .expect("seed");
+
+    let calls_before = fd.calls().len();
+    let partial_k: usize = 2 * 1024 * 1024;
+    // +1: POST uploadType=resumable
+    // +2: PUT chunk 1 (0..8 MiB) -> server commits only first 2 MiB, returns 308 Range: bytes=0-2097151
+    // +3: PUT chunk 2 (2 MiB..9 MiB+99, which is <= 8 MiB) -> 200
+    fd.set_resumable_partial_commit(calls_before + 2, partial_k);
+
+    let large_len = 9 * 1024 * 1024 + 99;
+    let large_data: Vec<u8> = (0..large_len).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+    let large_path = tmp.write("partial.bin", &large_data);
+
+    let rf = drive
+        .upload("notebooks/nb1/partial.bin", &large_path, None)
+        .expect("upload should resume at partial Range");
+    assert_eq!(rf.md5, md5_of(&large_data));
+    assert_eq!(rf.size, large_len as u64);
+    assert_eq!(fd.file("notebooks/nb1/partial.bin"), Some(large_data));
+
+    let puts: Vec<_> = fd
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect();
+    assert_eq!(puts.len(), 2, "expected 2 PUTs: {puts:?}");
+    let expected_prefix = format!("Content-Range: bytes {partial_k}-");
+    assert!(
+        puts[1].headers.iter().any(|h| h.starts_with(&expected_prefix)),
+        "second PUT must resume at {partial_k}, got {:?}",
+        puts[1].headers
+    );
+}
+
+#[test]
+fn resumable_no_progress_gives_up() {
+    let tmp = TempDir::new("resumable_no_progress");
+
+    // Case 1: server repeatedly answers 308 without Range -> counts against MAX_RESUMABLE_RETRIES (3) and gives up.
+    {
+        let fd = FakeDrive::new();
+        let mut drive = Drive::new(&fd, test_creds());
+        let _root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+        let seed = tmp.write("seed1.qpg", b"seed");
+        drive
+            .upload("notebooks/nb1/seed1.qpg", &seed, None)
+            .expect("seed");
+
+        let calls_before = fd.calls().len();
+        for i in 0..10 {
+            fd.set_resumable_no_range(calls_before + 2 + i);
+        }
+
+        let large_len = 9 * 1024 * 1024 + 10;
+        let large_data = vec![0x42u8; large_len];
+        let large_path = tmp.write("stall1.bin", &large_data);
+
+        let err = drive
+            .upload("notebooks/nb1/stall1.bin", &large_path, None)
+            .unwrap_err();
+        assert!(matches!(err, DriveError::Other(_)), "expected error on no-progress 308, got {err:?}");
+
+        let puts: Vec<_> = fd
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect();
+        // 1 initial attempt + 3 retries = 4 PUTs, all restarting at byte 0.
+        assert_eq!(puts.len(), 4, "expected 1 + MAX_RESUMABLE_RETRIES = 4 PUTs, got {}", puts.len());
+        for (idx, p) in puts.iter().enumerate() {
+            assert!(
+                p.headers.iter().any(|h| h.starts_with("Content-Range: bytes 0-")),
+                "PUT #{idx} should start at 0, got {:?}",
+                p.headers
+            );
+        }
+    }
+
+    // Case 2: chunk 1 makes partial progress (1 MiB), then server stalls returning the same Range -> gives up.
+    {
+        let fd = FakeDrive::new();
+        let mut drive = Drive::new(&fd, test_creds());
+        let _root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+        let seed = tmp.write("seed2.qpg", b"seed");
+        drive
+            .upload("notebooks/nb1/seed2.qpg", &seed, None)
+            .expect("seed");
+
+        let calls_before = fd.calls().len();
+        let partial_k = 1024 * 1024;
+        fd.set_resumable_partial_commit(calls_before + 2, partial_k);
+        for i in 0..10 {
+            fd.set_resumable_partial_commit(calls_before + 3 + i, 0);
+        }
+
+        let large_len = 9 * 1024 * 1024 + 10;
+        let large_data = vec![0x55u8; large_len];
+        let large_path = tmp.write("stall2.bin", &large_data);
+
+        let err = drive
+            .upload("notebooks/nb1/stall2.bin", &large_path, None)
+            .unwrap_err();
+        assert!(matches!(err, DriveError::Other(_)), "expected error on stalled Range 308, got {err:?}");
+
+        let puts: Vec<_> = fd
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect();
+        // 1 progress PUT + (1 initial + 3 retries) stalled PUTs = 5 PUTs total.
+        assert_eq!(puts.len(), 5, "expected 5 PUTs (1 partial + 4 stalled), got {}", puts.len());
+    }
+}
+
+#[test]
+fn trash_folder_not_listed_nor_duplicates() {
+    let fd = FakeDrive::new();
+    let live_id = fd.put_file("notebooks/nb1/live.qpg", b"live-bytes");
+    fd.put_file("trash/2026-12-25/notebooks/nb1/old.qpg", b"trashed-one");
+    fd.put_duplicate(
+        "trash/2026-12-25/notebooks/nb1/dup.qpg",
+        b"trashed-dup-1",
+        "2026-12-25T10:00:00Z",
+    );
+    fd.put_duplicate(
+        "trash/2026-12-25/notebooks/nb1/dup.qpg",
+        b"trashed-dup-2",
+        "2026-12-25T11:00:00Z",
+    );
+    let trash_folder_id = fd.ensure_folder("trash");
+
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let tree = drive.list_tree(&root).expect("list_tree");
+
+    assert_eq!(tree.len(), 1, "only live files should be listed, got {:?}", tree.keys().collect::<Vec<_>>());
+    assert_eq!(tree["notebooks/nb1/live.qpg"].id, live_id);
+    assert!(
+        drive.duplicates().is_empty(),
+        "duplicates() must not include anything under trash/, got {:?}",
+        drive.duplicates()
+    );
+    // Verify list_tree never even queried inside the root trash/ folder.
+    let calls = fd.calls();
+    assert!(
+        !calls.iter().any(|c| c.contains(&trash_folder_id)),
+        "list_tree must not descend into root trash/ folder (id={trash_folder_id}), calls: {calls:?}"
+    );
+}
+
+#[test]
+fn upload_committed_but_response_lost_then_retry_does_not_duplicate() {
+    let tmp = TempDir::new("lost_resp");
+    let fd = FakeDrive::new();
+    fd.ensure_folder("notebooks/nb1");
+
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let _ = drive.list_tree(&root).expect("initial list_tree");
+
+    let calls_before = fd.calls().len();
+    // Next call is the multipart POST to create notebooks/nb1/p1.qpg.
+    // Server commits the upload, then the response is lost (503).
+    fd.fail_call_after_commit(calls_before + 1, 503);
+
+    let v1 = tmp.write("p1_v1.qpg", b"first-upload-bytes");
+    let err = drive
+        .upload("notebooks/nb1/p1.qpg", &v1, None)
+        .unwrap_err();
+    assert!(matches!(err, DriveError::Http(503, _)), "expected Http(503), got {err:?}");
+
+    // Server actually committed the file.
+    let ids_after_first = fd.files_at("notebooks/nb1/p1.qpg");
+    assert_eq!(ids_after_first.len(), 1);
+    let committed_id = ids_after_first[0].clone();
+    assert_eq!(
+        fd.file("notebooks/nb1/p1.qpg").as_deref(),
+        Some(&b"first-upload-bytes"[..])
+    );
+
+    // Re-list finds the committed file; retrying upload with existing=None must PATCH it, not create a second.
+    let tree = drive.list_tree(&root).expect("re-list");
+    assert_eq!(tree["notebooks/nb1/p1.qpg"].id, committed_id);
+
+    let calls_before_retry = fd.calls().len();
+    let v2 = tmp.write("p1_v2.qpg", b"retry-upload-bytes");
+    let rf = drive
+        .upload("notebooks/nb1/p1.qpg", &v2, None)
+        .expect("retry upload");
+    assert_eq!(rf.id, committed_id);
+    assert_eq!(fd.files_at("notebooks/nb1/p1.qpg").len(), 1, "must have only one file on Drive");
+    assert_eq!(
+        fd.file("notebooks/nb1/p1.qpg").as_deref(),
+        Some(&b"retry-upload-bytes"[..])
+    );
+
+    let retry_calls = &fd.calls()[calls_before_retry..];
+    assert!(
+        retry_calls.iter().any(|c| c.starts_with("PATCH ")),
+        "retry after re-list must PATCH, got {retry_calls:?}"
+    );
+}
+
+#[test]
+fn stale_secret_temp_files_swept() {
+    let tmp = TempDir::new("sweep_tmp");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let stale_req = work_dir.join("gsync-req-9999-1.tmp");
+    let stale_hdr = work_dir.join("gsync-hdr-9999-2.tmp");
+    let stale_out = work_dir.join("gsync-out-9999-3.tmp");
+    let keep_other = work_dir.join("other.tmp");
+    let keep_txt = work_dir.join("gsync-notes.txt");
+    fs::write(&stale_req, b"client_secret=leaked").unwrap();
+    fs::write(&stale_hdr, b"headers").unwrap();
+    fs::write(&stale_out, b"body").unwrap();
+    fs::write(&keep_other, b"keep-other").unwrap();
+    fs::write(&keep_txt, b"keep-txt").unwrap();
+
+    // Drive::new sweeps stale gsync-*.tmp files in CurlHttp's work_dir.
+    let http = CurlHttp {
+        curl: "/nonexistent-curl".to_string(),
+        work_dir: work_dir.clone(),
+    };
+    let _drive = Drive::new(&http, test_creds());
+
+    assert!(!stale_req.exists(), "gsync-req-*.tmp must be swept by Drive::new");
+    assert!(!stale_hdr.exists(), "gsync-hdr-*.tmp must be swept by Drive::new");
+    assert!(!stale_out.exists(), "gsync-out-*.tmp must be swept by Drive::new");
+    assert!(keep_other.exists(), "unrelated .tmp must not be removed");
+    assert!(keep_txt.exists(), "non-.tmp file must not be removed");
+
+    // Direct call to sweep_temp also removes stale gsync-*.tmp files and tolerates missing dirs.
+    let stale_direct = work_dir.join("gsync-req-42-9.tmp");
+    fs::write(&stale_direct, b"secret").unwrap();
+    sweep_temp(&work_dir);
+    assert!(!stale_direct.exists(), "direct sweep_temp must remove gsync-*.tmp");
+    sweep_temp(&tmp.path().join("does-not-exist"));
+}
+
+#[test]
+fn per_call_timeouts_are_set_correctly() {
+    let tmp = TempDir::new("timeouts");
+    let fd = FakeDrive::new();
+    let dl_id = fd.put_file("notebooks/nb1/existing.qpg", b"download-me");
+
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let _ = drive.list_tree(&root).expect("list_tree");
+
+    // Download -> 600s
+    let dl_dest = tmp.path().join("dl.qpg");
+    drive.download(&dl_id, &dl_dest).expect("download");
+
+    // Small multipart upload -> 120s
+    let small_path = tmp.write("small.qpg", b"small");
+    drive
+        .upload("notebooks/nb1/small.qpg", &small_path, None)
+        .expect("multipart upload");
+
+    // Large resumable upload -> init POST 120s, chunk PUTs 600s, status query PUT 120s
+    let calls_before = fd.calls().len();
+    fd.fail_call_net(calls_before + 3, NetError::NoNetwork);
+    let large_len = 9 * 1024 * 1024 + 17;
+    let large_path = tmp.write("large.bin", &vec![0x11u8; large_len]);
+    drive
+        .upload("notebooks/nb1/large.bin", &large_path, None)
+        .expect("resumable upload");
+
+    let reqs = fd.recorded_requests();
+    let mut saw_dl = false;
+    let mut saw_chunk_put = false;
+    let mut saw_status_put = false;
+    let mut saw_other = false;
+
+    for r in &reqs {
+        let is_download = r.method == "GET" && r.url.contains("alt=media");
+        let is_status_query = r.method == "PUT"
+            && r.headers
+                .iter()
+                .any(|h| h.to_ascii_lowercase().contains("bytes */"));
+        let is_chunk_put = r.method == "PUT" && !is_status_query;
+
+        if is_download {
+            saw_dl = true;
+            assert_eq!(r.timeout_s, 600, "download must use 600s timeout: {r:?}");
+        } else if is_chunk_put {
+            saw_chunk_put = true;
+            assert_eq!(r.timeout_s, 600, "upload chunk PUT must use 600s timeout: {r:?}");
+        } else {
+            if is_status_query {
+                saw_status_put = true;
+            } else {
+                saw_other = true;
+            }
+            assert_eq!(r.timeout_s, 120, "non-transfer call must use 120s timeout: {r:?}");
+        }
+    }
+    assert!(saw_dl && saw_chunk_put && saw_status_put && saw_other);
+}
+
+#[test]
+fn http_body_debug_redacts_bytes() {
+    let secret = b"SUPER_SECRET_FORM_PAYLOAD";
+    let dbg_bytes = format!("{:?}", HttpBody::Bytes(secret));
+    assert!(
+        dbg_bytes.contains(&secret.len().to_string()),
+        "HttpBody::Bytes Debug must print length, got: {dbg_bytes}"
+    );
+    assert!(
+        !dbg_bytes.contains("SUPER_SECRET") && !dbg_bytes.contains("83, 85, 80"),
+        "HttpBody::Bytes Debug must not print bytes, got: {dbg_bytes}"
+    );
+    let dbg_none = format!("{:?}", HttpBody::None);
+    assert!(dbg_none.contains("None"));
+    let dbg_file = format!("{:?}", HttpBody::File(Path::new("/tmp/x.bin")));
+    assert!(dbg_file.contains("x.bin"));
+}
+
+#[test]
+fn urlencoded_secret_scrubbed() {
+    let creds = GoogleCreds {
+        client_id: "cid-123".to_string(),
+        client_secret: "sec/with+plus=eq&amp".to_string(),
+        refresh_token: "1//ref+tok/987=xyz".to_string(),
+    };
+    let enc_secret = "sec%2Fwith%2Bplus%3Deq%26amp";
+    let enc_refresh = "1%2F%2Fref%2Btok%2F987%3Dxyz";
+
+    // 1. Token endpoint error echoing URL-encoded form body.
+    let fd = FakeDrive::new();
+    fd.set_token_error(
+        500,
+        format!("bad request: client_secret={enc_secret}&refresh_token={enc_refresh}"),
+    );
+    let mut drive = Drive::new(&fd, creds.clone());
+    let err = drive.ensure_root("Grimoire Sync").unwrap_err();
+    let msg = format!("{err:?} {err}");
+    assert!(!msg.contains(enc_secret), "URL-encoded client_secret leaked: {msg}");
+    assert!(!msg.contains(enc_refresh), "URL-encoded refresh_token leaked: {msg}");
+    assert!(!msg.contains("with%2Bplus"), "partial URL-encoded client_secret leaked: {msg}");
+    assert!(!msg.contains("ref%2Btok"), "partial URL-encoded refresh_token leaked: {msg}");
+    assert!(msg.contains("***"));
+
+    // 2. Drive API error echoing URL-encoded secrets (including lowercase hex percent-encoding).
+    let fd2 = FakeDrive::new();
+    let root_id = fd2.root_folder_id();
+    let mut drive2 = Drive::new(&fd2, creds);
+    let _ = drive2.list_tree(&root_id).expect("prime token");
+    let next = fd2.calls().len() + 1;
+    let enc_secret_lower = "sec%2fwith%2bplus%3deq%26amp";
+    fd2.fail_call_with(
+        next,
+        502,
+        format!("upstream echo: s={enc_secret} sl={enc_secret_lower} r={enc_refresh}"),
+    );
+    let err2 = drive2.list_tree(&root_id).unwrap_err();
+    let msg2 = format!("{err2:?} {err2}");
+    assert!(!msg2.contains(enc_secret), "URL-encoded client_secret leaked: {msg2}");
+    assert!(!msg2.contains(enc_secret_lower), "lowercase URL-encoded client_secret leaked: {msg2}");
+    assert!(!msg2.contains(enc_refresh), "URL-encoded refresh_token leaked: {msg2}");
+    assert!(msg2.contains("***"));
 }
