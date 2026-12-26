@@ -121,7 +121,12 @@ struct UiState {
     badge_cache: Option<BadgeCache>,
     bar: SessionBar,
     active: Option<ActivePlayback>,
+    /// When the first Stop tap asked "Stop the session?"; a second tap within STOP_CONFIRM_MS stops it.
+    stop_armed: Option<std::time::Instant>,
 }
+
+/// How long the "Stop the session?" question waits for the second Session tap.
+const STOP_CONFIRM_MS: u64 = 4_000;
 
 thread_local! {
     static UI: RefCell<UiState> = RefCell::new(UiState::default());
@@ -141,6 +146,22 @@ pub fn invalidate_badge_cache() {
 pub fn session_action(a: &mut App) {
     let open_nb_id = session_open_ctx(a).map(|(nb_id, ..)| nb_id);
     if let Some(info) = session_active().filter(|info| open_nb_id.as_deref() == Some(info.nb_id.as_str())) {
+        // A stray tap must not split a session: the first tap only asks, a second one within
+        // STOP_CONFIRM_MS stops it (Grimoire's "do it again" style, no sheet over the page).
+        let confirmed = UI.with(|c| {
+            let mut ui = c.borrow_mut();
+            let armed = ui.stop_armed.take();
+            let ok = armed.is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(STOP_CONFIRM_MS));
+            if !ok {
+                ui.stop_armed = Some(std::time::Instant::now());
+            }
+            ok
+        });
+        if !confirmed {
+            // TRANSLATORS: a toast (about 1700 px at 44 px in bold): asks the owner to confirm stopping the running ink session by choosing the Session action once more within a few seconds.
+            app_toast(a, tr("Stop the session? Tap Session again to stop."), STOP_CONFIRM_MS as i32);
+            return;
+        }
         let mins = (info.elapsed_ms / 60_000) as i32;
         let old_rect = UI.with(|c| c.borrow_mut().pill_shown.take().map(|(_, _, r)| r));
         session_stop();
@@ -156,6 +177,7 @@ pub fn session_action(a: &mut App) {
         return;
     }
 
+    UI.with(|c| c.borrow_mut().stop_armed = None);
     let started = session_with_open_page(a, session_start);
     match started {
         Some(Ok(info)) => {
@@ -1308,6 +1330,7 @@ pub fn on_notebook_close(a: &mut App, nb_id: &str) {
 /// Called when a notebook closes (`close_notebook`): stops audio, disarms stream, closes the bar,
 /// and clears cached badge metadata.
 pub fn on_close() {
+    UI.with(|c| c.borrow_mut().stop_armed = None);
     UI.with(|c| {
         let mut st = c.borrow_mut();
         if let Some(mut act) = st.active.take() {
@@ -1503,7 +1526,9 @@ mod tests {
         // Advance 2 min 5 s and toggle again -> stops session with elapsed minutes toast.
         test_clock_set(225_000, 1_766_670_225_000, "b1");
         assert!(editor_shortcut(&mut a, SHORTCUT_SESSION));
-        assert!(session_active().is_none(), "second action should stop the session");
+        assert!(session_active().is_some(), "the first Stop tap only asks");
+        assert!(editor_shortcut(&mut a, SHORTCUT_SESSION));
+        assert!(session_active().is_none(), "the confirming tap should stop the session");
         assert_eq!(a.toast.as_str(), "Session stopped (2 min).");
         assert!(pill_rect_for_app(&a).is_none());
 
@@ -2402,6 +2427,43 @@ mod tests {
         assert_ne!(before_nudge, after_nudge, "nudge tap must change bar clock label text");
         assert!(after_nudge.contains("+1.0 s") || after_nudge.contains("+0.5 s"), "got {after_nudge:?}");
 
+        editor_free(&mut a);
+    }
+
+    #[test]
+    fn stop_needs_a_second_tap() {
+        let _g = Guard::new("stop_confirm");
+        let (mut a, _nb) = make_app();
+        test_clock_set(100_000, 1_766_670_100_000, "b1");
+        session_action(&mut a);
+        assert!(session_active().is_some());
+
+        // First tap only asks.
+        a.toast.clear();
+        session_action(&mut a);
+        assert!(session_active().is_some(), "one tap must not stop the session");
+        assert_eq!(a.toast.as_str(), "Stop the session? Tap Session again to stop.");
+
+        // A late second tap asks again instead of stopping.
+        UI.with(|c| {
+            c.borrow_mut().stop_armed =
+                Some(std::time::Instant::now() - std::time::Duration::from_millis(STOP_CONFIRM_MS + 500))
+        });
+        session_action(&mut a);
+        assert!(session_active().is_some(), "a tap after the window must ask again");
+
+        // A second tap within the window stops.
+        session_action(&mut a);
+        assert!(session_active().is_none());
+        assert!(a.toast.as_str().starts_with("Session stopped"), "got {:?}", a.toast.as_str());
+
+        // A new session starts unarmed: its first Stop tap asks again.
+        session_action(&mut a);
+        assert!(session_active().is_some());
+        session_action(&mut a);
+        assert!(session_active().is_some());
+        session_action(&mut a);
+        assert!(session_active().is_none());
         editor_free(&mut a);
     }
 

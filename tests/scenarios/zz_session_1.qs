@@ -46,7 +46,9 @@ pen line 450 850 1300 900 30 0.6 0.6
 pen leave
 wait 300
 expect editor.strokes is 1
-# Stop session -> headless hook attaches speech60.m4a with offset 0
+# Stop session (first tap asks, second stops) -> headless hook attaches speech60.m4a with offset 0
+action session
+expect editor.session.active is 1
 action session
 wait 200
 expect editor.session.active is 0
