@@ -48,7 +48,7 @@ fn pages_sequence_merge() {
         text,
         removed_pages,
         log,
-    } = merge_notebook_ini(base, local, remote);
+    } = merge_notebook_ini(base, local, remote).expect("valid notebook.ini");
 
     assert_eq!(ini_value(&text, "pages"), Some("1,4,3,5"));
     assert_eq!(removed_pages, vec![2]);
@@ -63,14 +63,16 @@ fn next_page_id_is_max() {
         base,
         "pages=1,2,9\nnext_page_id=10\n",
         "pages=1,2,5\nnext_page_id=6\n",
-    );
+    )
+    .unwrap();
     assert_eq!(ini_value(&local_higher.text, "next_page_id"), Some("10"));
 
     let remote_higher = merge_notebook_ini(
         base,
         "pages=1,2,4\nnext_page_id=5\n",
         "pages=1,2,11\nnext_page_id=12\n",
-    );
+    )
+    .unwrap();
     assert_eq!(ini_value(&remote_higher.text, "next_page_id"), Some("12"));
 
     // Even if both sides carried a stale next_page_id below the highest page id,
@@ -79,7 +81,8 @@ fn next_page_id_is_max() {
         base,
         "pages=1,2,9\nnext_page_id=4\n",
         "pages=1,2,3\nnext_page_id=4\n",
-    );
+    )
+    .unwrap();
     assert_eq!(ini_value(&stale_next.text, "next_page_id"), Some("10"));
 }
 
@@ -89,7 +92,7 @@ fn scalar_both_changed_remote_wins_and_logs() {
     let local = "name=LocalName\nfolder=Inbox\npaper=2\ncreated=100\nmodified=250\nlast_page=1\npages=1\nnext_page_id=2\n";
     let remote = "name=RemoteName\nfolder=Archive\npaper=3\ncreated=100\nmodified=220\nlast_page=0\npages=1\nnext_page_id=2\n";
 
-    let res = merge_notebook_ini(base, local, remote);
+    let res = merge_notebook_ini(base, local, remote).unwrap();
 
     assert_eq!(ini_value(&res.text, "name"), Some("RemoteName"));
     assert_eq!(ini_value(&res.text, "folder"), Some("Archive"));
@@ -106,7 +109,7 @@ fn unknown_lines_union() {
     let local = "# Grimoire notebook\nname=N\npages=1\nnext_page_id=2\nfuture_shared=keep\nfuture_local=a = b\nraw_local_line\n";
     let remote = "# Grimoire notebook\nname=N\npages=1\nnext_page_id=2\nfuture_shared=keep\nfuture_remote=x:y\nraw_remote_line\n";
 
-    let res = merge_notebook_ini(base, local, remote);
+    let res = merge_notebook_ini(base, local, remote).unwrap();
     let lines: Vec<&str> = res.text.lines().collect();
 
     assert_eq!(lines.iter().filter(|&&l| l == "future_shared=keep").count(), 1);
@@ -126,7 +129,7 @@ fn size_keys_unchanged_kept() {
     let local = "# Grimoire notebook\nname=N\npages=1,2\nnext_page_id=3\npage_w=1860\npage_h=2480\n";
     let remote = "# Grimoire notebook\nname=N\npages=1,3\nnext_page_id=4\npage_w=1860\npage_h=2480\n";
 
-    let res = merge_notebook_ini(base, local, remote);
+    let res = merge_notebook_ini(base, local, remote).unwrap();
 
     assert_eq!(ini_value(&res.text, "page_w"), Some("1860"));
     assert_eq!(ini_value(&res.text, "page_h"), Some("2480"));
@@ -294,7 +297,7 @@ fn modified_max_last_page_remote_and_key_order() {
     let local = "# Grimoire notebook\nname=LocalEdit\nfolder=F\nmodified=300\nlast_page=4\npages=1\nnext_page_id=2\nonly_local=1\n";
     let remote = "# Grimoire notebook\nfolder=F\nname=A\nmodified=200\nlast_page=2\npages=1\nnext_page_id=2\nonly_remote=2\n";
 
-    let res = merge_notebook_ini(base, local, remote);
+    let res = merge_notebook_ini(base, local, remote).unwrap();
     assert!(res.log.is_empty(), "no conflict expected: {:?}", res.log);
     assert_eq!(
         res.text,
@@ -309,7 +312,8 @@ fn pages_local_delete_and_insert_at_start() {
         "pages=1,2,3\nnext_page_id=4\n",
         "pages=4,5,1,3\nnext_page_id=6\n",
         "pages=1,2,3,6\nnext_page_id=7\n",
-    );
+    )
+    .unwrap();
     assert_eq!(ini_value(&res.text, "pages"), Some("4,5,1,3,6"));
     assert_eq!(res.removed_pages, vec![2]);
 
@@ -318,7 +322,8 @@ fn pages_local_delete_and_insert_at_start() {
         "pages=1,2,3\nnext_page_id=4\n",
         "pages=3,1,2\nnext_page_id=4\n",
         "pages=1,2,3\nnext_page_id=4\n",
-    );
+    )
+    .unwrap();
     assert_eq!(ini_value(&reorder.text, "pages"), Some("3,1,2"));
     assert!(reorder.removed_pages.is_empty());
 }
@@ -404,4 +409,267 @@ fn renumber_noop_invalid_and_missing_source() {
     // missing source file rejected without touching notebook.ini
     assert_eq!(renumber_page(dir, 9, 10).unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(fs::metadata(dir.join("notebook.ini")).unwrap().ino(), ino);
+}
+
+#[test]
+fn renumber_updates_weblinks_source_erased() {
+    let nb = TempNbDir::new("weblinks-source-erased");
+    let dir = nb.path();
+
+    fs::write(dir.join("p1.qpg"), b"p1").unwrap();
+    fs::write(dir.join("p7.qpg"), b"p7").unwrap();
+    fs::write(dir.join("notebook.ini"), "pages=1,7\nnext_page_id=8\n").unwrap();
+    fs::write(
+        dir.join("weblinks.ini"),
+        concat!(
+            "# Grimoire: web links\n",
+            "# web.7=commented,out\n",
+            "web.7=00000001,10,20,30,40,https://example.com/a,b\n",
+            "web.17=00000002,10,20,30,40,https://example.com/keep\n",
+            "web.1=00000003,1,2,3,4,https://example.com/one\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("source.ini"),
+        concat!(
+            "# Grimoire: the book this notebook annotates\n",
+            "book=0f3c6e2a9b1d4c7e8f5a2b3c4d5e6f70\n",
+            "kind=paged\n",
+            "links=1\n",
+            "page.12.96=7\n",
+            "page.7.96=3\n",
+            "page.1.7=3\n",
+            "page.40.96=17\n",
+            "page.2.96=1\n",
+            "file=sha256:abc123\n",
+            "gamma=1.5\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("erased.txt"),
+        concat!(
+            "# erased pages\n",
+            "# 7\n",
+            "1\n",
+            "7\n",
+            "17\n",
+            "70\n",
+        ),
+    )
+    .unwrap();
+
+    renumber_page(dir, 7, 12).expect("renumber 7 -> 12 succeeds");
+
+    assert_eq!(
+        fs::read_to_string(dir.join("weblinks.ini")).unwrap(),
+        concat!(
+            "# Grimoire: web links\n",
+            "# web.7=commented,out\n",
+            "web.12=00000001,10,20,30,40,https://example.com/a,b\n",
+            "web.17=00000002,10,20,30,40,https://example.com/keep\n",
+            "web.1=00000003,1,2,3,4,https://example.com/one\n",
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("source.ini")).unwrap(),
+        concat!(
+            "# Grimoire: the book this notebook annotates\n",
+            "book=0f3c6e2a9b1d4c7e8f5a2b3c4d5e6f70\n",
+            "kind=paged\n",
+            "links=1\n",
+            "page.12.96=12\n",
+            "page.7.96=3\n",
+            "page.1.7=3\n",
+            "page.40.96=17\n",
+            "page.2.96=1\n",
+            "file=sha256:abc123\n",
+            "gamma=1.5\n",
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("erased.txt")).unwrap(),
+        concat!(
+            "# erased pages\n",
+            "# 7\n",
+            "1\n",
+            "12\n",
+            "17\n",
+            "70\n",
+        )
+    );
+
+    // Renumbering page 1 -> 9 must NOT rewrite `links=1` in source.ini.
+    renumber_page(dir, 1, 9).expect("renumber 1 -> 9 succeeds");
+    assert!(
+        fs::read_to_string(dir.join("source.ini"))
+            .unwrap()
+            .contains("links=1\n")
+    );
+    assert!(
+        fs::read_to_string(dir.join("source.ini"))
+            .unwrap()
+            .contains("page.2.96=9\n")
+    );
+    assert!(
+        fs::read_to_string(dir.join("weblinks.ini"))
+            .unwrap()
+            .contains("web.9=00000003,1,2,3,4,https://example.com/one\n")
+    );
+    assert!(
+        fs::read_to_string(dir.join("erased.txt"))
+            .unwrap()
+            .contains("\n9\n")
+    );
+
+    // Unreferenced files must remain untouched (same inode).
+    fs::write(dir.join("p50.qpg"), b"p50").unwrap();
+    let wl_ino = fs::metadata(dir.join("weblinks.ini")).unwrap().ino();
+    let src_ino = fs::metadata(dir.join("source.ini")).unwrap().ino();
+    let er_ino = fs::metadata(dir.join("erased.txt")).unwrap().ino();
+    renumber_page(dir, 50, 51).expect("renumber 50 -> 51 succeeds");
+    assert_eq!(fs::metadata(dir.join("weblinks.ini")).unwrap().ino(), wl_ino);
+    assert_eq!(fs::metadata(dir.join("source.ini")).unwrap().ino(), src_ino);
+    assert_eq!(fs::metadata(dir.join("erased.txt")).unwrap().ino(), er_ino);
+}
+
+#[test]
+fn renumber_resumes_half_done_state() {
+    let nb = TempNbDir::new("resume-half-done");
+    let dir = nb.path();
+
+    // Simulate crash right after renaming p7.qpg -> p12.qpg and rewriting links.ini,
+    // before notebook.ini and nav.ini were updated.
+    fs::write(dir.join("p12.qpg"), b"already-renamed-7").unwrap();
+    fs::write(dir.join("notebook.ini"), "pages=1,7\nnext_page_id=8\n").unwrap();
+    fs::write(dir.join("nav.ini"), "# Grimoire nav\nname.7=Seven\n").unwrap();
+    fs::write(dir.join("links.ini"), "# Grimoire links\nlink.12=aaaa0001,p1\n").unwrap();
+    let links_ino_before = fs::metadata(dir.join("links.ini")).unwrap().ino();
+
+    renumber_page(dir, 7, 12).expect("resumed renumber_page succeeds");
+
+    assert!(!dir.join("p7.qpg").exists());
+    assert_eq!(fs::read(dir.join("p12.qpg")).unwrap(), b"already-renamed-7");
+    assert_eq!(
+        fs::read_to_string(dir.join("notebook.ini")).unwrap(),
+        "pages=1,12\nnext_page_id=13\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("nav.ini")).unwrap(),
+        "# Grimoire nav\nname.12=Seven\n"
+    );
+    assert_eq!(
+        fs::metadata(dir.join("links.ini")).unwrap().ino(),
+        links_ino_before
+    );
+
+    // Calling again once fully finished is an idempotent no-op.
+    let nb_ino = fs::metadata(dir.join("notebook.ini")).unwrap().ino();
+    let nav_ino = fs::metadata(dir.join("nav.ini")).unwrap().ino();
+    renumber_page(dir, 7, 12).expect("second resumed call is idempotent");
+    assert_eq!(fs::metadata(dir.join("notebook.ini")).unwrap().ino(), nb_ino);
+    assert_eq!(fs::metadata(dir.join("nav.ini")).unwrap().ino(), nav_ino);
+}
+
+#[test]
+fn keyed_line_both_changed_remote_wins() {
+    // nav.ini: both sides edited name.1= -> keep only remote's line.
+    let nav_base = "# Grimoire nav\nname.1=Intro\nname.2=Body\n";
+    let nav_local = "# Grimoire nav\nname.1=Local Intro\nname.2=Body\nname.3=Local Only\n";
+    let nav_remote = "# Grimoire nav\nname.1=Remote Intro\nname.2=Body\n";
+    assert_eq!(
+        merge_lines(nav_base, nav_local, nav_remote),
+        "# Grimoire nav\nname.1=Remote Intro\nname.2=Body\nname.3=Local Only\n"
+    );
+
+    // bg/pages.ini: both sides added p3= with different values -> remote wins;
+    // only-local edit to p2= still wins.
+    let bg_base = "# bg\np1=100\np2=101\n";
+    let bg_local = "# bg\np1=100\np2=102\np3=200\n";
+    let bg_remote = "# bg\np1=100\np2=101\np3=300\n";
+    assert_eq!(
+        merge_lines(bg_base, bg_local, bg_remote),
+        "# bg\np1=100\np2=102\np3=300\n"
+    );
+
+    // links.ini: multi-valued key (link.1=) still keeps union of distinct links.
+    let links_base = "# links\nlink.1=aaaa0001,p2\n";
+    let links_local = "# links\nlink.1=aaaa0001,p2\nlink.1=bbbb0002,p3\n";
+    let links_remote = "# links\nlink.1=aaaa0001,p2\nlink.1=cccc0003,p4\n";
+    assert_eq!(
+        merge_lines(links_base, links_local, links_remote),
+        "# links\nlink.1=aaaa0001,p2\nlink.1=cccc0003,p4\nlink.1=bbbb0002,p3\n"
+    );
+}
+
+#[test]
+fn pages_over_2000_logged() {
+    let ids_1999: Vec<String> = (1..=1999).map(|i| i.to_string()).collect();
+    let base = format!("pages={}\nnext_page_id=2000\n", ids_1999.join(","));
+    let local_2000 = format!("pages={},2000\nnext_page_id=2001\n", ids_1999.join(","));
+    let remote_2001 = format!("pages={},2001\nnext_page_id=2002\n", ids_1999.join(","));
+
+    // Exactly 2000 pages: within limit, nothing logged.
+    let ok_2000 = merge_notebook_ini(&base, &local_2000, &base).unwrap();
+    assert!(
+        ok_2000.log.is_empty(),
+        "2000 pages should not log: {:?}",
+        ok_2000.log
+    );
+
+    // 2001 pages: exceeds 2000 limit, must log.
+    let over = merge_notebook_ini(&base, &local_2000, &remote_2001).unwrap();
+    assert!(
+        over.log.iter().any(|m| m.contains("2000") && m.contains("pages")),
+        "expected >2000 pages log entry, got: {:?}",
+        over.log
+    );
+}
+
+#[test]
+fn unknown_lines_over_2048_bytes_logged() {
+    let base = "pages=1\nnext_page_id=2\n";
+    let big_local = format!("pages=1\nnext_page_id=2\nunk_local={}\n", "a".repeat(1100));
+    let big_remote = format!("pages=1\nnext_page_id=2\nunk_remote={}\n", "b".repeat(1100));
+
+    let over = merge_notebook_ini(base, &big_local, &big_remote).unwrap();
+    assert!(
+        over.log.iter().any(|m| m.contains("2048") && m.contains("unknown")),
+        "expected >2048 unknown-lines log entry, got: {:?}",
+        over.log
+    );
+
+    let under_local = format!("pages=1\nnext_page_id=2\nunk_local={}\n", "a".repeat(100));
+    let under = merge_notebook_ini(base, &under_local, base).unwrap();
+    assert!(
+        under.log.is_empty(),
+        "unknown lines under 2048 bytes should not log: {:?}",
+        under.log
+    );
+}
+
+#[test]
+fn missing_pages_key_is_error() {
+    let valid = "name=Notes\npages=1,2\nnext_page_id=3\n";
+    let no_pages = "name=Notes\nnext_page_id=3\n";
+
+    // Missing `pages` in local or remote must fail (never read as "all pages deleted").
+    assert!(merge_notebook_ini(valid, no_pages, valid).is_err());
+    assert!(merge_notebook_ini(valid, "", valid).is_err());
+    assert!(merge_notebook_ini(valid, valid, no_pages).is_err());
+    assert!(merge_notebook_ini(valid, valid, "").is_err());
+
+    // Non-empty base without `pages` is also malformed -> error.
+    assert!(merge_notebook_ini(no_pages, valid, valid).is_err());
+
+    // Empty base means first sync: treat base pages as empty and succeed.
+    let first_sync = merge_notebook_ini(
+        "",
+        "name=Notes\npages=1,2\nnext_page_id=3\n",
+        "name=Notes\npages=1,3\nnext_page_id=4\n",
+    )
+    .expect("empty base is valid for first sync");
+    assert_eq!(ini_value(&first_sync.text, "pages"), Some("1,2,3"));
+    assert!(first_sync.removed_pages.is_empty());
 }

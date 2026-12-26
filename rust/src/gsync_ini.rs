@@ -1,6 +1,6 @@
 //! Three-way merge for `notebook.ini` and line-list files (`nav.ini`, `links.ini`,
 //! `doclinks.ini`, `bg/pages.ini`, `folders.ini`), plus page-id clash detection and
-//! atomic page renumbering for Drive sync (docs/FORMAT.md).
+//! atomic, resumable page renumbering for Drive sync (docs/FORMAT.md).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,6 +14,11 @@ pub struct IniMerge {
     pub removed_pages: Vec<u32>,
     pub log: Vec<String>,
 }
+
+/// Format cap for pages listed in `notebook.ini` (docs/FORMAT.md).
+const MAX_NOTEBOOK_PAGES: usize = 2000;
+/// Format cap for unknown carried lines in `notebook.ini` (docs/FORMAT.md).
+const MAX_UNKNOWN_LINES_BYTES: usize = 2048;
 
 const KNOWN_KEYS: &[&str] = &[
     "name",
@@ -194,10 +199,23 @@ fn merge_scalar<'a>(
 }
 
 /// Three-way merge of `notebook.ini`.
-pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
+///
+/// Returns `Err` if `local` or `remote` lacks a `pages` key, or if a non-empty `base`
+/// lacks a `pages` key (an empty `base` is valid and represents a first sync).
+pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> Result<IniMerge, String> {
     let b = parse_ini(base);
     let l = parse_ini(local);
     let r = parse_ini(remote);
+
+    if !base.trim().is_empty() && !b.kv.contains_key("pages") {
+        return Err("base notebook.ini is missing 'pages' key".to_string());
+    }
+    if !l.kv.contains_key("pages") {
+        return Err("local notebook.ini is missing 'pages' key".to_string());
+    }
+    if !r.kv.contains_key("pages") {
+        return Err("remote notebook.ini is missing 'pages' key".to_string());
+    }
 
     let base_pages = b
         .kv
@@ -236,19 +254,14 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
     let merged_next_page_id = local_next
         .unwrap_or(0)
         .max(remote_next.unwrap_or(0))
-        .max(if l.kv.contains_key("pages") || r.kv.contains_key("pages") {
-            min_next_page_id
-        } else {
-            0
-        });
+        .max(min_next_page_id);
 
     let mut log = Vec::new();
     let mut out_lines: Vec<String> = Vec::new();
+    let mut unknown_bytes: usize = 0;
 
     // Header comments: keep once from remote (or local if remote has no content).
-    let header_src = if !r.header_comments.is_empty() {
-        &r.header_comments
-    } else if r.items.is_empty() {
+    let header_src = if r.header_comments.is_empty() && r.items.is_empty() {
         &l.header_comments
     } else {
         &r.header_comments
@@ -270,7 +283,10 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
                 || r.key_counts.get(key).copied().unwrap_or(0) > 1)
     };
 
-    let emit_key = |key: &str, out_lines: &mut Vec<String>, log: &mut Vec<String>| {
+    let emit_key = |key: &str,
+                    out_lines: &mut Vec<String>,
+                    log: &mut Vec<String>,
+                    unknown_bytes: &mut usize| {
         match key {
             "pages" => {
                 out_lines.push(format!("pages={merged_pages_str}"));
@@ -320,6 +336,7 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
                 let lr = l.kv.get(k).map(|(_, raw)| *raw);
                 let rr = r.kv.get(k).map(|(_, raw)| *raw);
                 if let Some(raw) = merge_scalar(k, br, lr, rr, log) {
+                    *unknown_bytes += raw.len() + 1;
                     out_lines.push(raw.to_string());
                 }
             }
@@ -331,7 +348,7 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
         match *item {
             IniItem::Kv { key, .. } if !is_multi_unknown(key) => {
                 if emitted_keys.insert(key) {
-                    emit_key(key, &mut out_lines, &mut log);
+                    emit_key(key, &mut out_lines, &mut log, &mut unknown_bytes);
                 }
             }
             IniItem::Kv { raw, .. } | IniItem::Raw(raw) => {
@@ -339,6 +356,7 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
                     continue;
                 }
                 if emitted_raw.insert(raw) {
+                    unknown_bytes += raw.len() + 1;
                     out_lines.push(raw.to_string());
                 }
             }
@@ -350,15 +368,30 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
         match *item {
             IniItem::Kv { key, .. } if !is_multi_unknown(key) => {
                 if emitted_keys.insert(key) {
-                    emit_key(key, &mut out_lines, &mut log);
+                    emit_key(key, &mut out_lines, &mut log, &mut unknown_bytes);
                 }
             }
             IniItem::Kv { raw, .. } | IniItem::Raw(raw) => {
                 if !b.raw_lines.contains(raw) && emitted_raw.insert(raw) {
+                    unknown_bytes += raw.len() + 1;
                     out_lines.push(raw.to_string());
                 }
             }
         }
+    }
+
+    if merged_pages.len() > MAX_NOTEBOOK_PAGES {
+        log.push(format!(
+            "notebook.ini: merged pages has {} ids (exceeds {} page limit)",
+            merged_pages.len(),
+            MAX_NOTEBOOK_PAGES
+        ));
+    }
+    if unknown_bytes > MAX_UNKNOWN_LINES_BYTES {
+        log.push(format!(
+            "notebook.ini: unknown lines total {} bytes (exceeds {} byte limit)",
+            unknown_bytes, MAX_UNKNOWN_LINES_BYTES
+        ));
     }
 
     let mut text = out_lines.join("\n");
@@ -366,11 +399,11 @@ pub fn merge_notebook_ini(base: &str, local: &str, remote: &str) -> IniMerge {
         text.push('\n');
     }
 
-    IniMerge {
+    Ok(IniMerge {
         text,
         removed_pages,
         log,
-    }
+    })
 }
 
 fn split_header_and_body(text: &str) -> (Vec<&str>, Vec<&str>) {
@@ -390,10 +423,34 @@ fn split_header_and_body(text: &str) -> (Vec<&str>, Vec<&str>) {
     (headers, body)
 }
 
-/// Three-way line-level union for independent-line files (`nav.ini`, `links.ini`,
+fn line_key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once('=')?;
+    if !key.is_empty() && !line.starts_with('#') {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn index_keyed_lines<'a>(body: &[&'a str]) -> (HashMap<&'a str, &'a str>, HashMap<&'a str, usize>) {
+    let mut kv = HashMap::new();
+    let mut counts = HashMap::new();
+    for &line in body {
+        if let Some(key) = line_key(line) {
+            *counts.entry(key).or_insert(0) += 1;
+            kv.insert(key, line);
+        }
+    }
+    (kv, counts)
+}
+
+/// Three-way line-level merge for independent-line files (`nav.ini`, `links.ini`,
 /// `doclinks.ini`, `bg/pages.ini`, `folders.ini`): remote lines in order, minus lines
-/// local removed since `base`, plus lines local added since `base`. Leading `#` comment
-/// header lines are kept once from remote (or from local when remote is empty).
+/// local removed since `base`, plus lines local added since `base`. For single-valued
+/// keyed lines (same text before the first `=`, e.g. `name.1=`, `p3=`), when both sides
+/// changed the same key, only remote's line is kept (consistent with `notebook.ini`
+/// scalars). Leading `#` comment header lines are kept once from remote (or from local
+/// when remote is empty).
 pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     let (_, base_body) = split_header_and_body(base);
     let (local_headers, local_body) = split_header_and_body(local);
@@ -402,11 +459,19 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     let base_set: HashSet<&str> = base_body.iter().copied().collect();
     let local_set: HashSet<&str> = local_body.iter().copied().collect();
 
+    let (base_kv, base_counts) = index_keyed_lines(&base_body);
+    let (local_kv, local_counts) = index_keyed_lines(&local_body);
+    let (remote_kv, remote_counts) = index_keyed_lines(&remote_body);
+
+    let is_single_key = |key: &str| -> bool {
+        base_counts.get(key).copied().unwrap_or(0) <= 1
+            && local_counts.get(key).copied().unwrap_or(0) <= 1
+            && remote_counts.get(key).copied().unwrap_or(0) <= 1
+    };
+
     let mut out: Vec<&str> = Vec::new();
 
-    let header_src = if !remote_headers.is_empty() {
-        &remote_headers
-    } else if remote_body.is_empty() {
+    let header_src = if remote_headers.is_empty() && remote_body.is_empty() {
         &local_headers
     } else {
         &remote_headers
@@ -419,7 +484,34 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
     }
 
     let mut seen_body = HashSet::new();
+    let mut emitted_keys = HashSet::new();
+
+    let choose_single_key = |key: &str| {
+        let bk = base_kv.get(key).copied();
+        let lk = local_kv.get(key).copied();
+        let rk = remote_kv.get(key).copied();
+        if lk == rk || lk == bk {
+            rk
+        } else if rk == bk {
+            lk
+        } else {
+            rk
+        }
+    };
+
     for &line in &remote_body {
+        if let Some(key) = line_key(line) {
+            if is_single_key(key) {
+                if emitted_keys.insert(key) {
+                    if let Some(chosen) = choose_single_key(key) {
+                        if seen_body.insert(chosen) {
+                            out.push(chosen);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         if base_set.contains(line) && !local_set.contains(line) {
             continue;
         }
@@ -428,6 +520,18 @@ pub fn merge_lines(base: &str, local: &str, remote: &str) -> String {
         }
     }
     for &line in &local_body {
+        if let Some(key) = line_key(line) {
+            if is_single_key(key) {
+                if emitted_keys.insert(key) {
+                    if let Some(chosen) = choose_single_key(key) {
+                        if seen_body.insert(chosen) {
+                            out.push(chosen);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         if !base_set.contains(line) && seen_body.insert(line) {
             out.push(line);
         }
@@ -543,7 +647,7 @@ fn rewrite_prefixed_page_id(text: &str, prefix: &str, old: u32, new: u32) -> Opt
     if changed { Some(out) } else { None }
 }
 
-fn rewrite_links_ini_page_id(text: &str, old: u32, new: u32) -> Option<String> {
+fn rewrite_link_lines_page_id(text: &str, old: u32, new: u32) -> Option<String> {
     let old_str = old.to_string();
     let new_str = new.to_string();
     let old_target = format!("p{old}");
@@ -575,28 +679,47 @@ fn rewrite_links_ini_page_id(text: &str, old: u32, new: u32) -> Option<String> {
                     continue;
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("area.") {
-            if let Some((pid_part, val)) = rest.split_once('=') {
-                if pid_part == old_str {
-                    changed = true;
-                    out.push_str("area.");
-                    out.push_str(&new_str);
-                    out.push('=');
-                    out.push_str(val);
-                    out.push_str(eol);
-                    continue;
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("outline.") {
-            if let Some((pid_part, val)) = rest.split_once('=') {
-                if pid_part == old_str {
-                    changed = true;
-                    out.push_str("outline.");
-                    out.push_str(&new_str);
-                    out.push('=');
-                    out.push_str(val);
-                    out.push_str(eol);
-                    continue;
+        }
+        out.push_str(seg);
+    }
+
+    if changed { Some(out) } else { None }
+}
+
+fn rewrite_links_ini_page_id(text: &str, old: u32, new: u32) -> Option<String> {
+    let mut current = rewrite_link_lines_page_id(text, old, new);
+    for prefix in ["area.", "outline."] {
+        let src = current.as_deref().unwrap_or(text);
+        if let Some(updated) = rewrite_prefixed_page_id(src, prefix, old, new) {
+            current = Some(updated);
+        }
+    }
+    current
+}
+
+fn rewrite_source_ini_page_id(text: &str, old: u32, new: u32) -> Option<String> {
+    let old_str = old.to_string();
+    let new_str = new.to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+
+    for seg in text.split_inclusive('\n') {
+        let (line, eol) = split_line_eol(seg);
+        if let Some((key, val)) = line.split_once('=') {
+            if let Some(rest) = key.strip_prefix("page.") {
+                if let Some((book_page, page_count)) = rest.split_once('.') {
+                    let valid_key = !book_page.is_empty()
+                        && book_page.bytes().all(|b| b.is_ascii_digit())
+                        && !page_count.is_empty()
+                        && page_count.bytes().all(|b| b.is_ascii_digit());
+                    if valid_key && val == old_str {
+                        changed = true;
+                        out.push_str(key);
+                        out.push('=');
+                        out.push_str(&new_str);
+                        out.push_str(eol);
+                        continue;
+                    }
                 }
             }
         }
@@ -604,6 +727,34 @@ fn rewrite_links_ini_page_id(text: &str, old: u32, new: u32) -> Option<String> {
     }
 
     if changed { Some(out) } else { None }
+}
+
+fn rewrite_erased_txt_page_id(text: &str, old: u32, new: u32) -> Option<String> {
+    let old_str = old.to_string();
+    let new_str = new.to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+
+    for seg in text.split_inclusive('\n') {
+        let (line, eol) = split_line_eol(seg);
+        if !line.starts_with('#') && line.trim() == old_str {
+            changed = true;
+            out.push_str(&new_str);
+            out.push_str(eol);
+        } else {
+            out.push_str(seg);
+        }
+    }
+
+    if changed { Some(out) } else { None }
+}
+
+fn path_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -631,11 +782,17 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Renumbers page `old` to `new` inside a notebook directory.
 ///
-/// Fails without modifying any file if `old == 0`, `new == 0`, `p<new>.qpg` already exists,
-/// `p<old>.qpg` does not exist, or any referenced metadata file cannot be read.
-/// Renames `p<old>.qpg` to `p<new>.qpg` and atomically rewrites only those files among
-/// `notebook.ini`, `nav.ini`, `links.ini`, `bg/pages.ini`, and `doclinks.ini` that actually
-/// reference `old` by page id.
+/// Fails without modifying any file if `old == 0`, `new == 0`, both `p<old>.qpg` and
+/// `p<new>.qpg` exist (`AlreadyExists`), neither exists (`NotFound`), or any referenced
+/// metadata file cannot be read.
+///
+/// Resumable if interrupted after renaming the page file: when `p<old>.qpg` is missing
+/// and `p<new>.qpg` already exists, skips the rename and finishes rewriting any metadata
+/// files that still reference `old`.
+///
+/// Atomically rewrites only those files among `notebook.ini`, `nav.ini`, `links.ini`,
+/// `bg/pages.ini`, `doclinks.ini`, `weblinks.ini`, `source.ini`, and `erased.txt` that
+/// actually reference `old` by page id.
 pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
     if old == 0 || new == 0 {
         return Err(io::Error::new(
@@ -650,17 +807,29 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
     let src = nb_dir.join(format!("p{old}.qpg"));
     let dst = nb_dir.join(format!("p{new}.qpg"));
 
-    if fs::symlink_metadata(&dst).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("target page file already exists: {}", dst.display()),
-        ));
-    }
-    fs::symlink_metadata(&src)?;
+    let src_exists = path_exists(&src)?;
+    let dst_exists = path_exists(&dst)?;
+
+    let need_rename = match (src_exists, dst_exists) {
+        (true, true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("target page file already exists: {}", dst.display()),
+            ));
+        }
+        (false, false) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source page file not found: {}", src.display()),
+            ));
+        }
+        (true, false) => true,
+        (false, true) => false,
+    };
 
     // Plan all text rewrites in memory before mutating disk so read failures leave no partial state.
     type PageRewriter = fn(&str, u32, u32) -> Option<String>;
-    let candidates: [(PathBuf, PageRewriter); 5] = [
+    let candidates: [(PathBuf, PageRewriter); 8] = [
         (nb_dir.join("notebook.ini"), rewrite_notebook_ini_page_id),
         (nb_dir.join("nav.ini"), |t, o, n| {
             rewrite_prefixed_page_id(t, "name.", o, n)
@@ -670,6 +839,11 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
             rewrite_prefixed_page_id(t, "p", o, n)
         }),
         (nb_dir.join("doclinks.ini"), rewrite_links_ini_page_id),
+        (nb_dir.join("weblinks.ini"), |t, o, n| {
+            rewrite_prefixed_page_id(t, "web.", o, n)
+        }),
+        (nb_dir.join("source.ini"), rewrite_source_ini_page_id),
+        (nb_dir.join("erased.txt"), rewrite_erased_txt_page_id),
     ];
 
     let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
@@ -685,12 +859,17 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
         }
     }
 
-    fs::rename(&src, &dst)?;
+    if need_rename {
+        fs::rename(&src, &dst)?;
+    }
+    let wrote_any = !pending_writes.is_empty();
     for (path, updated) in pending_writes {
         write_file_atomic(&path, updated.as_bytes())?;
     }
-    if let Ok(dir) = fs::File::open(nb_dir) {
-        let _ = dir.sync_all();
+    if need_rename || wrote_any {
+        if let Ok(dir) = fs::File::open(nb_dir) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }
