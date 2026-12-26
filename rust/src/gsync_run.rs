@@ -1004,6 +1004,108 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         }
     }
 
+    fn record_upload_outcome(
+        &mut self,
+        rel: &str,
+        abs: &Path,
+        outcome: UploadOutcome,
+        was_merged: bool,
+        conflict_copies: Option<&mut Vec<(u32, u32)>>,
+    ) {
+        match outcome {
+            UploadOutcome::Clean(rf) => {
+                let pb = page_base_for_file(rel, abs);
+                self.state.files.insert(
+                    rel.to_string(),
+                    BaseEntry {
+                        md5: rf.md5,
+                        drive_id: rf.id,
+                        page: pb,
+                    },
+                );
+                if was_merged {
+                    self.res.merged += 1;
+                } else {
+                    self.res.uploaded += 1;
+                }
+            }
+            UploadOutcome::Remerged(rf) => {
+                let pb = page_base_for_file(rel, abs);
+                self.state.files.insert(
+                    rel.to_string(),
+                    BaseEntry {
+                        md5: rf.md5,
+                        drive_id: rf.id,
+                        page: pb,
+                    },
+                );
+                self.res.merged += 1;
+            }
+            UploadOutcome::ConflictCopy { orig_pid, new_pid } => {
+                if let Some(copies) = conflict_copies {
+                    copies.push((orig_pid, new_pid));
+                }
+                self.res.conflicts += 1;
+            }
+            UploadOutcome::NonPageConflict(rf) => {
+                self.state.files.insert(
+                    rel.to_string(),
+                    BaseEntry {
+                        md5: rf.md5,
+                        drive_id: rf.id,
+                        page: None,
+                    },
+                );
+                self.res.conflicts += 1;
+            }
+        }
+    }
+
+    fn upload_meta_file(
+        &mut self,
+        rel: &str,
+        abs: &Path,
+        was_merged: bool,
+        nb_id_for_ini: Option<&str>,
+        local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
+    ) -> Result<(), DriveError> {
+        let cur_bytes = fs::read(abs)
+            .map_err(|e| DriveError::Other(format!("read {rel}: {e}")))?;
+        let remote_rf = self.remote.get(rel).cloned();
+        if was_merged
+            && remote_rf
+                .as_ref()
+                .is_some_and(|r| md5_of(&cur_bytes).eq_ignore_ascii_case(&r.md5))
+        {
+            let r = remote_rf.unwrap();
+            self.state.files.insert(
+                rel.to_string(),
+                BaseEntry {
+                    md5: r.md5,
+                    drive_id: r.id,
+                    page: None,
+                },
+            );
+            self.res.merged += 1;
+            return Ok(());
+        }
+        let existing = remote_rf
+            .map(|r| r.id)
+            .or_else(|| self.state.files.get(rel).map(|b| b.drive_id.clone()))
+            .filter(|s| !s.is_empty());
+        let outcome = self.upload_verified(
+            rel,
+            abs,
+            existing.as_deref(),
+            None,
+            nb_id_for_ini,
+            local_files_for_ini,
+            None,
+        )?;
+        self.record_upload_outcome(rel, abs, outcome, was_merged, None);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_generic_action(
         &mut self,
@@ -1036,7 +1138,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .or_else(|| self.state.files.get(rel).map(|b| b.drive_id.clone()))
                     .filter(|s| !s.is_empty());
                 let base_pb = self.state.files.get(rel).and_then(|b| b.page.clone());
-                match self.upload_verified(
+                let outcome = self.upload_verified(
                     rel,
                     &abs,
                     existing.as_deref(),
@@ -1044,47 +1146,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     None,
                     None,
                     next_conflict_pid.as_deref_mut(),
-                )? {
-                    UploadOutcome::Clean(rf) => {
-                        let pb = page_base_for_file(rel, &abs);
-                        self.state.files.insert(
-                            rel.to_string(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: pb,
-                            },
-                        );
-                        self.res.uploaded += 1;
-                    }
-                    UploadOutcome::Remerged(rf) => {
-                        let pb = page_base_for_file(rel, &abs);
-                        self.state.files.insert(
-                            rel.to_string(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: pb,
-                            },
-                        );
-                        self.res.merged += 1;
-                    }
-                    UploadOutcome::ConflictCopy { orig_pid, new_pid } => {
-                        conflict_copies.push((orig_pid, new_pid));
-                        self.res.conflicts += 1;
-                    }
-                    UploadOutcome::NonPageConflict(rf) => {
-                        self.state.files.insert(
-                            rel.to_string(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.conflicts += 1;
-                    }
-                }
+                )?;
+                self.record_upload_outcome(rel, &abs, outcome, false, Some(conflict_copies));
             }
             Action::Download => {
                 let Some(rf) = self.remote.get(rel).cloned() else {
@@ -1124,217 +1187,44 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.res.trashed += 1;
             }
             Action::Merge => {
-                let Some(rf) = self.remote.get(rel).cloned() else {
-                    return Ok(());
-                };
-                // Zotero ownership rule:
-                // - non-kindle: remote wins, no conflict copy, no upload.
-                // - kindle: kindle's local copy wins (upload).
-                if is_zotero_file(rel) {
-                    if self.o.device != "kindle" {
-                        if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-                            self.res.deferred_big += 1;
-                            return Ok(());
-                        }
-                        self.drive.download(&rf.id, &abs)?;
-                        self.state.files.insert(
-                            rel.to_string(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.downloaded += 1;
-                        return Ok(());
-                    } else {
-                        return self.apply_generic_action(
-                            rel,
-                            Action::Upload,
-                            local,
-                            skipped,
-                            big_files_ok,
-                            next_conflict_pid,
-                            conflict_copies,
-                        );
-                    }
-                }
+                self.apply_merge_action(
+                    rel,
+                    &abs,
+                    local,
+                    skipped,
+                    big_files_ok,
+                    next_conflict_pid,
+                    conflict_copies,
+                )?;
+            }
+        }
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_merge_action(
+        &mut self,
+        rel: &str,
+        abs: &Path,
+        local: &BTreeMap<String, FileSig>,
+        skipped: &[String],
+        big_files_ok: bool,
+        mut next_conflict_pid: Option<&mut u32>,
+        conflict_copies: &mut Vec<(u32, u32)>,
+    ) -> Result<(), DriveError> {
+        let Some(rf) = self.remote.get(rel).cloned() else {
+            return Ok(());
+        };
+        // Zotero ownership rule:
+        // - non-kindle: remote wins, no conflict copy, no upload.
+        // - kindle: kindle's local copy wins (upload).
+        if is_zotero_file(rel) {
+            if self.o.device != "kindle" {
                 if !big_files_ok && rf.size > BIG_FILE_LIMIT {
                     self.res.deferred_big += 1;
                     return Ok(());
                 }
-
-                // Page merge (.qpg).
-                if let Some((nb_id, orig_pid)) = page_id_of(rel) {
-                    let local_bytes = fs::read(&abs)
-                        .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
-                    let remote_bytes = self.download_to_vec(&rf.id)?;
-                    if local_bytes == remote_bytes {
-                        let pb = page_base(&remote_bytes);
-                        self.state.files.insert(
-                            rel.to_string(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: pb,
-                            },
-                        );
-                        return Ok(());
-                    }
-                    let base_pb = self.state.files.get(rel).and_then(|b| b.page.clone());
-                    let merged = base_pb
-                        .as_ref()
-                        .map(|bp| merge_page(bp, &local_bytes, &remote_bytes))
-                        .unwrap_or(PageMerge::Conflict);
-                    match merged {
-                        PageMerge::Merged(m_bytes) => {
-                            write_file_atomic(&abs, &m_bytes).map_err(|e| {
-                                DriveError::Other(format!("write merged {rel}: {e}"))
-                            })?;
-                            let m_md5 = md5_of(&m_bytes);
-                            if m_md5.eq_ignore_ascii_case(&rf.md5) {
-                                let pb = page_base(&m_bytes);
-                                self.state.files.insert(
-                                    rel.to_string(),
-                                    BaseEntry {
-                                        md5: rf.md5,
-                                        drive_id: rf.id,
-                                        page: pb,
-                                    },
-                                );
-                                self.res.merged += 1;
-                                return Ok(());
-                            }
-                            match self.upload_verified(
-                                rel,
-                                &abs,
-                                Some(&rf.id),
-                                base_pb.as_ref(),
-                                None,
-                                None,
-                                next_conflict_pid.as_deref_mut(),
-                            )? {
-                                UploadOutcome::Clean(new_rf) | UploadOutcome::Remerged(new_rf) => {
-                                    let pb = page_base_for_file(rel, &abs);
-                                    self.state.files.insert(
-                                        rel.to_string(),
-                                        BaseEntry {
-                                            md5: new_rf.md5,
-                                            drive_id: new_rf.id,
-                                            page: pb,
-                                        },
-                                    );
-                                    self.res.merged += 1;
-                                }
-                                UploadOutcome::ConflictCopy { orig_pid, new_pid } => {
-                                    conflict_copies.push((orig_pid, new_pid));
-                                    self.res.conflicts += 1;
-                                }
-                                UploadOutcome::NonPageConflict(new_rf) => {
-                                    self.state.files.insert(
-                                        rel.to_string(),
-                                        BaseEntry {
-                                            md5: new_rf.md5,
-                                            drive_id: new_rf.id,
-                                            page: None,
-                                        },
-                                    );
-                                    self.res.conflicts += 1;
-                                }
-                            }
-                        }
-                        PageMerge::Conflict => {
-                            let np = next_conflict_pid.ok_or_else(|| {
-                                DriveError::Other(format!("missing page allocator for {nb_id}"))
-                            })?;
-                            let new_pid = self.create_page_conflict_copy(
-                                nb_id,
-                                orig_pid,
-                                &local_bytes,
-                                &remote_bytes,
-                                &rf,
-                                np,
-                            )?;
-                            conflict_copies.push((orig_pid, new_pid));
-                            self.res.conflicts += 1;
-                        }
-                    }
-                    return Ok(());
-                }
-
-                // List file merge (union via merge_lines with base = "").
-                if is_list_file(rel) {
-                    let local_bytes = fs::read(&abs)
-                        .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
-                    let remote_bytes = self.download_to_vec(&rf.id)?;
-                    if let (Ok(lt), Ok(rt)) =
-                        (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
-                    {
-                        let merged = merge_lines("", lt, rt);
-                        write_file_atomic(&abs, merged.as_bytes()).map_err(|e| {
-                            DriveError::Other(format!("write merged list {rel}: {e}"))
-                        })?;
-                        if md5_of(merged.as_bytes()).eq_ignore_ascii_case(&rf.md5) {
-                            self.state.files.insert(
-                                rel.to_string(),
-                                BaseEntry {
-                                    md5: rf.md5,
-                                    drive_id: rf.id,
-                                    page: None,
-                                },
-                            );
-                            self.res.merged += 1;
-                            return Ok(());
-                        }
-                        match self.upload_verified(
-                            rel,
-                            &abs,
-                            Some(&rf.id),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )? {
-                            UploadOutcome::Clean(new_rf) | UploadOutcome::Remerged(new_rf) => {
-                                self.state.files.insert(
-                                    rel.to_string(),
-                                    BaseEntry {
-                                        md5: new_rf.md5,
-                                        drive_id: new_rf.id,
-                                        page: None,
-                                    },
-                                );
-                                self.res.merged += 1;
-                            }
-                            UploadOutcome::NonPageConflict(new_rf) => {
-                                self.state.files.insert(
-                                    rel.to_string(),
-                                    BaseEntry {
-                                        md5: new_rf.md5,
-                                        drive_id: new_rf.id,
-                                        page: None,
-                                    },
-                                );
-                                self.res.conflicts += 1;
-                            }
-                            UploadOutcome::ConflictCopy { .. } => {}
-                        }
-                        return Ok(());
-                    }
-                }
-
-                // Any other non-page, non-list file: remote wins, local saved beside it as
-                // `<file>.conflict-<device>-<YYYYMMDD-HHMMSS>`.
-                let local_bytes = fs::read(&abs)
-                    .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
-                let remote_bytes = self.download_to_vec(&rf.id)?;
-                write_non_page_conflict_copy(&abs, &local_bytes, self.o.device, self.o.today)
-                    .map_err(|e| {
-                        DriveError::Other(format!("write conflict copy for {rel}: {e}"))
-                    })?;
-                write_file_atomic(&abs, &remote_bytes)
-                    .map_err(|e| DriveError::Other(format!("write remote {rel}: {e}")))?;
+                self.drive.download(&rf.id, abs)?;
                 self.state.files.insert(
                     rel.to_string(),
                     BaseEntry {
@@ -1343,8 +1233,621 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         page: None,
                     },
                 );
-                self.res.conflicts += 1;
+                self.res.downloaded += 1;
+                return Ok(());
+            } else {
+                return self.apply_generic_action(
+                    rel,
+                    Action::Upload,
+                    local,
+                    skipped,
+                    big_files_ok,
+                    next_conflict_pid,
+                    conflict_copies,
+                );
             }
+        }
+
+        if !big_files_ok && rf.size > BIG_FILE_LIMIT {
+            self.res.deferred_big += 1;
+            return Ok(());
+        }
+
+        // Page merge (.qpg).
+        if let Some((nb_id, orig_pid)) = page_id_of(rel) {
+            let local_bytes = fs::read(abs)
+                .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
+            let remote_bytes = self.download_to_vec(&rf.id)?;
+            if local_bytes == remote_bytes {
+                let pb = page_base(&remote_bytes);
+                self.state.files.insert(
+                    rel.to_string(),
+                    BaseEntry {
+                        md5: rf.md5,
+                        drive_id: rf.id,
+                        page: pb,
+                    },
+                );
+                return Ok(());
+            }
+            let base_pb = self.state.files.get(rel).and_then(|b| b.page.clone());
+            let merged = base_pb
+                .as_ref()
+                .map(|bp| merge_page(bp, &local_bytes, &remote_bytes))
+                .unwrap_or(PageMerge::Conflict);
+            match merged {
+                PageMerge::Merged(m_bytes) => {
+                    write_file_atomic(abs, &m_bytes)
+                        .map_err(|e| DriveError::Other(format!("write merged {rel}: {e}")))?;
+                    let m_md5 = md5_of(&m_bytes);
+                    if m_md5.eq_ignore_ascii_case(&rf.md5) {
+                        let pb = page_base(&m_bytes);
+                        self.state.files.insert(
+                            rel.to_string(),
+                            BaseEntry {
+                                md5: rf.md5,
+                                drive_id: rf.id,
+                                page: pb,
+                            },
+                        );
+                        self.res.merged += 1;
+                        return Ok(());
+                    }
+                    let outcome = self.upload_verified(
+                        rel,
+                        abs,
+                        Some(&rf.id),
+                        base_pb.as_ref(),
+                        None,
+                        None,
+                        next_conflict_pid.as_deref_mut(),
+                    )?;
+                    self.record_upload_outcome(rel, abs, outcome, true, Some(conflict_copies));
+                }
+                PageMerge::Conflict => {
+                    let np = next_conflict_pid.ok_or_else(|| {
+                        DriveError::Other(format!("missing page allocator for {nb_id}"))
+                    })?;
+                    let new_pid = self.create_page_conflict_copy(
+                        nb_id,
+                        orig_pid,
+                        &local_bytes,
+                        &remote_bytes,
+                        &rf,
+                        np,
+                    )?;
+                    conflict_copies.push((orig_pid, new_pid));
+                    self.res.conflicts += 1;
+                }
+            }
+            return Ok(());
+        }
+
+        // List file merge (union via merge_lines with base = "").
+        if is_list_file(rel) {
+            let local_bytes = fs::read(abs)
+                .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
+            let remote_bytes = self.download_to_vec(&rf.id)?;
+            if let (Ok(lt), Ok(rt)) =
+                (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
+            {
+                let merged = merge_lines("", lt, rt);
+                write_file_atomic(abs, merged.as_bytes())
+                    .map_err(|e| DriveError::Other(format!("write merged list {rel}: {e}")))?;
+                if md5_of(merged.as_bytes()).eq_ignore_ascii_case(&rf.md5) {
+                    self.state.files.insert(
+                        rel.to_string(),
+                        BaseEntry {
+                            md5: rf.md5,
+                            drive_id: rf.id,
+                            page: None,
+                        },
+                    );
+                    self.res.merged += 1;
+                    return Ok(());
+                }
+                let outcome = self.upload_verified(
+                    rel,
+                    abs,
+                    Some(&rf.id),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.record_upload_outcome(rel, abs, outcome, true, None);
+                return Ok(());
+            }
+        }
+
+        // Any other non-page, non-list file: remote wins, local saved beside it as
+        // `<file>.conflict-<device>-<YYYYMMDD-HHMMSS>`.
+        let local_bytes = fs::read(abs)
+            .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
+        let remote_bytes = self.download_to_vec(&rf.id)?;
+        write_non_page_conflict_copy(abs, &local_bytes, self.o.device, self.o.today)
+            .map_err(|e| DriveError::Other(format!("write conflict copy for {rel}: {e}")))?;
+        write_file_atomic(abs, &remote_bytes)
+            .map_err(|e| DriveError::Other(format!("write remote {rel}: {e}")))?;
+        self.state.files.insert(
+            rel.to_string(),
+            BaseEntry {
+                md5: rf.md5,
+                drive_id: rf.id,
+                page: None,
+            },
+        );
+        self.res.conflicts += 1;
+        Ok(())
+    }
+
+    fn download_remote_notebook_ini(
+        &mut self,
+        ini_rel: &str,
+    ) -> Result<Result<String, String>, DriveError> {
+        let Some(rf) = self.remote.get(ini_rel).cloned() else {
+            return Ok(Err("missing remote notebook.ini".to_string()));
+        };
+        if rf.size > NOTEBOOK_INI_MAX {
+            return Ok(Err(format!(
+                "remote notebook.ini exceeds 1 MiB ({})",
+                rf.size
+            )));
+        }
+        let r_bytes = self.download_to_vec(&rf.id)?;
+        if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
+            return Ok(Err("remote notebook.ini invalid or > 1 MiB".to_string()));
+        }
+        Ok(String::from_utf8(r_bytes)
+            .map_err(|e| format!("remote notebook.ini invalid UTF-8: {e}")))
+    }
+
+    /// Step A0: Detect clashing newly-added page ids and renumber local pages BEFORE merging
+    /// notebook.ini or any list file. Returns `Ok(false)` if the notebook must be skipped.
+    fn nb_step_renumber_clashes(&mut self, nb: &mut NotebookSync) -> Result<bool, DriveError> {
+        let ini_action = nb.action_for(&nb.ini_rel);
+        let mut clash_set: BTreeSet<u32> = nb
+            .actions
+            .iter()
+            .filter_map(|(rel, act)| {
+                if *act != Action::Merge || self.state.files.contains_key(rel) {
+                    return None;
+                }
+                page_id_of(rel).map(|(_, pid)| pid)
+            })
+            .collect();
+
+        if ini_action != Some(Action::Merge) && clash_set.is_empty() {
+            return Ok(true);
+        }
+
+        let local_ini_for_clash = read_notebook_ini_checked(&nb.dir.join("notebook.ini"));
+        let remote_ini_for_clash = if ini_action == Some(Action::Noop) {
+            local_ini_for_clash.clone()
+        } else if self.remote.contains_key(&nb.ini_rel) {
+            self.download_remote_notebook_ini(&nb.ini_rel)?
+        } else {
+            Err("no remote notebook.ini".to_string())
+        };
+
+        if ini_action == Some(Action::Merge) {
+            if let Err(ref e) = local_ini_for_clash {
+                qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                self.res.conflicts += 1;
+                return Ok(false);
+            }
+            if let Err(ref e) = remote_ini_for_clash {
+                qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                self.res.conflicts += 1;
+                return Ok(false);
+            }
+        }
+
+        if let Ok(ref r_ini) = remote_ini_for_clash {
+            nb.remote_ini_cache = Some(r_ini.clone());
+        }
+
+        if let (Ok(ref l_ini), Ok(ref r_ini)) = (&local_ini_for_clash, &remote_ini_for_clash) {
+            let base_ini = reconstruct_base_notebook_ini(
+                &nb.id,
+                l_ini,
+                r_ini,
+                &nb.local,
+                self.remote,
+                self.state,
+            );
+            for pid in clashing_pages(&base_ini, l_ini, r_ini) {
+                let p_rel = format!("notebooks/{}/p{pid}.qpg", nb.id);
+                if self.state.files.contains_key(&p_rel) {
+                    continue;
+                }
+                let is_clash = match (nb.local.get(&p_rel), self.remote.get(&p_rel)) {
+                    (Some(l), Some(r)) => !l.md5.eq_ignore_ascii_case(&r.md5),
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if is_clash {
+                    clash_set.insert(pid);
+                }
+            }
+        }
+
+        if !clash_set.is_empty() {
+            let mut next_free = max_page_id_in_notebook(
+                &nb.id,
+                local_ini_for_clash.as_deref().ok(),
+                nb.remote_ini_cache.as_deref(),
+                &nb.local,
+                self.remote,
+                self.state,
+            )
+            .saturating_add(1)
+            .max(1);
+            for old_id in clash_set {
+                if let Err(e) = renumber_page(&nb.dir, old_id, next_free) {
+                    qlog_str(&format!(
+                        "gsync: skip notebook {}: renumber p{old_id} -> p{next_free} failed: {e}",
+                        nb.id
+                    ));
+                    self.res.conflicts += 1;
+                    return Ok(false);
+                }
+                next_free = next_free.saturating_add(1);
+            }
+            let rescanned = scan_local(self.o.root)
+                .map_err(|e| DriveError::Other(format!("rescan after renumber: {e}")))?;
+            nb.local = rescanned
+                .files
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(&nb.prefix))
+                .collect();
+            nb.skipped = rescanned
+                .skipped
+                .into_iter()
+                .filter(|s| s.starts_with(&nb.prefix) || s == "notebooks/")
+                .collect();
+            let nb_remote: BTreeMap<String, RemoteFile> = self
+                .remote
+                .iter()
+                .filter(|(k, _)| k.starts_with(&nb.prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut nb_base = SyncState::default();
+            for (k, v) in &self.state.files {
+                if k.starts_with(&nb.prefix) {
+                    nb_base.files.insert(k.clone(), v.clone());
+                }
+            }
+            nb.actions = plan(&nb.local, &nb.skipped, &nb_base, &nb_remote);
+        }
+
+        Ok(true)
+    }
+
+    /// Step A: Handle notebook.ini first. Returns `Ok(false)` if the notebook must be skipped.
+    fn nb_step_notebook_ini(&mut self, nb: &mut NotebookSync) -> Result<bool, DriveError> {
+        match nb.action_for(&nb.ini_rel) {
+            Some(Action::Merge) => {
+                let effective_local_ini =
+                    match read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                            self.res.conflicts += 1;
+                            return Ok(false);
+                        }
+                    };
+                let remote_ini = if let Some(cached) = nb.remote_ini_cache.clone() {
+                    cached
+                } else {
+                    match self.download_remote_notebook_ini(&nb.ini_rel)? {
+                        Ok(s) => {
+                            nb.remote_ini_cache = Some(s.clone());
+                            s
+                        }
+                        Err(e) => {
+                            qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                            self.res.conflicts += 1;
+                            return Ok(false);
+                        }
+                    }
+                };
+
+                let base_ini = reconstruct_base_notebook_ini(
+                    &nb.id,
+                    &effective_local_ini,
+                    &remote_ini,
+                    &nb.local,
+                    self.remote,
+                    self.state,
+                );
+                let merged = match merge_notebook_ini(&base_ini, &effective_local_ini, &remote_ini)
+                {
+                    Ok(m) => m,
+                    Err(msg) => {
+                        qlog_str(&format!(
+                            "gsync: notebook.ini conflict for {} ({msg}); keeping local",
+                            nb.id
+                        ));
+                        self.res.conflicts += 1;
+                        return Ok(false);
+                    }
+                };
+                for line in &merged.log {
+                    qlog_str(&format!("gsync: {line}"));
+                }
+                if merged.text.len() as u64 > NOTEBOOK_INI_MAX {
+                    qlog_str(&format!(
+                        "gsync: merged notebook.ini for {} exceeds 1 MiB; keeping local",
+                        nb.id
+                    ));
+                    self.res.conflicts += 1;
+                    return Ok(false);
+                }
+                write_file_atomic(&nb.dir.join("notebook.ini"), merged.text.as_bytes())
+                    .map_err(|e| DriveError::Other(format!("write merged notebook.ini: {e}")))?;
+                for pid in merged.removed_pages {
+                    nb.removed_pages_by_ini.insert(pid);
+                }
+                nb.ini_needs_upload = true;
+                nb.ini_was_merged = true;
+            }
+            Some(Action::Download) => {
+                if let Some(rf) = self.remote.get(&nb.ini_rel).cloned() {
+                    if rf.size > NOTEBOOK_INI_MAX {
+                        qlog_str(&format!(
+                            "gsync: skip notebook {}: remote notebook.ini exceeds 1 MiB",
+                            nb.id
+                        ));
+                        self.res.conflicts += 1;
+                        return Ok(false);
+                    }
+                    self.drive.download(&rf.id, &nb.dir.join("notebook.ini"))?;
+                    self.state.files.insert(
+                        nb.ini_rel.clone(),
+                        BaseEntry {
+                            md5: rf.md5,
+                            drive_id: rf.id,
+                            page: None,
+                        },
+                    );
+                    self.res.downloaded += 1;
+                }
+            }
+            Some(Action::Upload) => {
+                if let Err(e) = read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
+                    qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                    self.res.conflicts += 1;
+                    return Ok(false);
+                }
+                nb.ini_needs_upload = true;
+            }
+            Some(Action::Noop) => {
+                self.reconcile_noop(&nb.ini_rel, &nb.local, &nb.skipped);
+            }
+            Some(Action::TrashLocal) => {
+                trash_local_file(self.o.root, &nb.ini_rel, self.o.today)
+                    .map_err(|e| DriveError::Other(format!("trash local {}: {e}", nb.ini_rel)))?;
+                self.state.files.remove(&nb.ini_rel);
+                self.res.trashed += 1;
+            }
+            Some(Action::TrashRemote) => {
+                if let Some(rf) = self.remote.get(&nb.ini_rel).cloned() {
+                    self.drive.move_to_trash(&nb.ini_rel, &rf.id, self.o.today)?;
+                    self.remote.remove(&nb.ini_rel);
+                }
+                self.state.files.remove(&nb.ini_rel);
+                self.res.trashed += 1;
+            }
+            Some(Action::ForgetBase) => {
+                self.state.files.remove(&nb.ini_rel);
+            }
+            None => {}
+        }
+        Ok(true)
+    }
+
+    /// Step B: Handle nav.ini download/merge before pages (deferring upload until after
+    /// conflict copies may append sections).
+    fn nb_step_nav_ini(
+        &mut self,
+        nb: &mut NotebookSync,
+        big_files_ok: bool,
+    ) -> Result<(), DriveError> {
+        match nb.action_for(&nb.nav_rel) {
+            Some(Action::Download) => {
+                if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                    if !big_files_ok && rf.size > BIG_FILE_LIMIT {
+                        self.res.deferred_big += 1;
+                    } else {
+                        self.drive.download(&rf.id, &nb.dir.join("nav.ini"))?;
+                        self.state.files.insert(
+                            nb.nav_rel.clone(),
+                            BaseEntry {
+                                md5: rf.md5,
+                                drive_id: rf.id,
+                                page: None,
+                            },
+                        );
+                        self.res.downloaded += 1;
+                    }
+                }
+            }
+            Some(Action::Merge) => {
+                if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                    let abs = nb.dir.join("nav.ini");
+                    let local_bytes = fs::read(&abs).map_err(|e| {
+                        DriveError::Other(format!("read local {}: {e}", nb.nav_rel))
+                    })?;
+                    let remote_bytes = self.download_to_vec(&rf.id)?;
+                    if let (Ok(lt), Ok(rt)) =
+                        (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
+                    {
+                        let merged = merge_lines("", lt, rt);
+                        write_file_atomic(&abs, merged.as_bytes()).map_err(|e| {
+                            DriveError::Other(format!("write merged {}: {e}", nb.nav_rel))
+                        })?;
+                        nb.nav_needs_upload = true;
+                        nb.nav_was_merged = true;
+                    } else {
+                        write_non_page_conflict_copy(
+                            &abs,
+                            &local_bytes,
+                            self.o.device,
+                            self.o.today,
+                        )
+                        .map_err(|e| {
+                            DriveError::Other(format!("conflict copy {}: {e}", nb.nav_rel))
+                        })?;
+                        write_file_atomic(&abs, &remote_bytes).map_err(|e| {
+                            DriveError::Other(format!("write remote {}: {e}", nb.nav_rel))
+                        })?;
+                        self.state.files.insert(
+                            nb.nav_rel.clone(),
+                            BaseEntry {
+                                md5: rf.md5,
+                                drive_id: rf.id,
+                                page: None,
+                            },
+                        );
+                        self.res.conflicts += 1;
+                    }
+                }
+            }
+            Some(Action::Upload) => {
+                nb.nav_needs_upload = true;
+            }
+            Some(Action::Noop) => {
+                self.reconcile_noop(&nb.nav_rel, &nb.local, &nb.skipped);
+            }
+            Some(Action::ForgetBase) => {
+                self.state.files.remove(&nb.nav_rel);
+            }
+            Some(Action::TrashLocal) | Some(Action::TrashRemote) | None => {}
+        }
+        Ok(())
+    }
+
+    /// Step C: Process all other files in this notebook and trash unedited pages removed by
+    /// `merge_notebook_ini`.
+    fn nb_step_other_files(
+        &mut self,
+        nb: &mut NotebookSync,
+        big_files_ok: bool,
+    ) -> Result<Vec<(u32, u32)>, DriveError> {
+        let local_ini_now = fs::read_to_string(nb.dir.join("notebook.ini")).ok();
+        let mut next_conflict_pid = max_page_id_in_notebook(
+            &nb.id,
+            local_ini_now.as_deref(),
+            nb.remote_ini_cache.as_deref(),
+            &nb.local,
+            self.remote,
+            self.state,
+        )
+        .saturating_add(1)
+        .max(1);
+
+        let mut conflict_copies: Vec<(u32, u32)> = Vec::new();
+        for (rel, action) in &nb.actions {
+            if rel == &nb.ini_rel || rel == &nb.nav_rel {
+                continue;
+            }
+            self.apply_generic_action(
+                rel,
+                *action,
+                &nb.local,
+                &nb.skipped,
+                big_files_ok,
+                Some(&mut next_conflict_pid),
+                &mut conflict_copies,
+            )?;
+        }
+
+        for &pid in &nb.removed_pages_by_ini {
+            let p_rel = format!("notebooks/{}/p{pid}.qpg", nb.id);
+            let p_abs = self.o.root.join(&p_rel);
+            if p_abs.exists() {
+                let was_edited_locally = match (nb.local.get(&p_rel), self.state.files.get(&p_rel))
+                {
+                    (Some(l), Some(b)) => !l.md5.eq_ignore_ascii_case(&b.md5),
+                    _ => false,
+                };
+                if !was_edited_locally {
+                    trash_local_file(self.o.root, &p_rel, self.o.today)
+                        .map_err(|e| DriveError::Other(format!("trash removed page {p_rel}: {e}")))?;
+                    self.state.files.remove(&p_rel);
+                    self.res.trashed += 1;
+                }
+            }
+        }
+
+        Ok(conflict_copies)
+    }
+
+    /// Step D: Apply conflict-copy updates to `notebook.ini`/`nav.ini`, or run deferred `nav.ini`
+    /// trash when no conflict copies were created.
+    fn nb_step_conflict_meta(
+        &mut self,
+        nb: &mut NotebookSync,
+        conflict_copies: &[(u32, u32)],
+    ) -> Result<(), DriveError> {
+        if !conflict_copies.is_empty() {
+            let ini_abs = nb.dir.join("notebook.ini");
+            if let Ok(mut ini_text) = read_notebook_ini_checked(&ini_abs) {
+                for &(orig_pid, new_pid) in conflict_copies {
+                    ini_text = insert_page_in_notebook_ini(&ini_text, orig_pid, new_pid);
+                }
+                write_file_atomic(&ini_abs, ini_text.as_bytes())
+                    .map_err(|e| DriveError::Other(format!("write conflict notebook.ini: {e}")))?;
+                nb.ini_needs_upload = true;
+            }
+            let nav_abs = nb.dir.join("nav.ini");
+            let mut nav_text = fs::read_to_string(&nav_abs).unwrap_or_default();
+            let title = format_conflict_nav_title(self.o.device);
+            for &(_, new_pid) in conflict_copies {
+                nav_text = append_nav_section(&nav_text, new_pid, &title);
+            }
+            write_file_atomic(&nav_abs, nav_text.as_bytes())
+                .map_err(|e| DriveError::Other(format!("write conflict nav.ini: {e}")))?;
+            nb.nav_needs_upload = true;
+        } else {
+            match nb.action_for(&nb.nav_rel) {
+                Some(Action::TrashLocal) => {
+                    trash_local_file(self.o.root, &nb.nav_rel, self.o.today).map_err(|e| {
+                        DriveError::Other(format!("trash local {}: {e}", nb.nav_rel))
+                    })?;
+                    self.state.files.remove(&nb.nav_rel);
+                    self.res.trashed += 1;
+                }
+                Some(Action::TrashRemote) => {
+                    if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                        self.drive.move_to_trash(&nb.nav_rel, &rf.id, self.o.today)?;
+                        self.remote.remove(&nb.nav_rel);
+                    }
+                    self.state.files.remove(&nb.nav_rel);
+                    self.res.trashed += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Step E: Upload `nav.ini` and `notebook.ini` last (after all pages exist on Drive).
+    fn nb_step_upload_meta(&mut self, nb: &NotebookSync) -> Result<(), DriveError> {
+        if nb.nav_needs_upload {
+            let nav_abs = nb.dir.join("nav.ini");
+            self.upload_meta_file(&nb.nav_rel, &nav_abs, nb.nav_was_merged, None, None)?;
+        }
+        if nb.ini_needs_upload {
+            let ini_abs = nb.dir.join("notebook.ini");
+            self.upload_meta_file(
+                &nb.ini_rel,
+                &ini_abs,
+                nb.ini_was_merged,
+                Some(&nb.id),
+                Some(&nb.local),
+            )?;
         }
         Ok(())
     }
@@ -1373,633 +1876,87 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             return Ok(());
         }
 
-        let nb_dir = self.o.root.join("notebooks").join(nb_id);
-        let ini_rel = format!("notebooks/{nb_id}/notebook.ini");
-        let nav_rel = format!("notebooks/{nb_id}/nav.ini");
-        let nb_prefix = format!("notebooks/{nb_id}/");
+        let mut nb = NotebookSync::new(
+            self.o.root,
+            nb_id,
+            initial_actions,
+            local_all,
+            skipped_all,
+        );
 
-        let mut nb_local: BTreeMap<String, FileSig> = local_all
+        if !self.nb_step_renumber_clashes(&mut nb)? {
+            return Ok(());
+        }
+        if !self.nb_step_notebook_ini(&mut nb)? {
+            return Ok(());
+        }
+        self.nb_step_nav_ini(&mut nb, big_files_ok)?;
+        let conflict_copies = self.nb_step_other_files(&mut nb, big_files_ok)?;
+        self.nb_step_conflict_meta(&mut nb, &conflict_copies)?;
+        self.nb_step_upload_meta(&nb)?;
+        Ok(())
+    }
+}
+
+struct NotebookSync {
+    id: String,
+    dir: PathBuf,
+    ini_rel: String,
+    nav_rel: String,
+    prefix: String,
+    local: BTreeMap<String, FileSig>,
+    skipped: Vec<String>,
+    actions: Vec<(String, Action)>,
+    ini_needs_upload: bool,
+    ini_was_merged: bool,
+    nav_needs_upload: bool,
+    nav_was_merged: bool,
+    removed_pages_by_ini: BTreeSet<u32>,
+    remote_ini_cache: Option<String>,
+}
+
+impl NotebookSync {
+    fn new(
+        root: &Path,
+        nb_id: &str,
+        actions: Vec<(String, Action)>,
+        local_all: &BTreeMap<String, FileSig>,
+        skipped_all: &[String],
+    ) -> Self {
+        let prefix = format!("notebooks/{nb_id}/");
+        let local = local_all
             .iter()
-            .filter(|(k, _)| k.starts_with(&nb_prefix))
+            .filter(|(k, _)| k.starts_with(&prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let mut nb_skipped: Vec<String> = skipped_all
+        let skipped = skipped_all
             .iter()
-            .filter(|s| s.starts_with(&nb_prefix) || *s == "notebooks/")
+            .filter(|s| s.starts_with(&prefix) || *s == "notebooks/")
             .cloned()
             .collect();
-        let mut nb_actions = initial_actions;
+        Self {
+            id: nb_id.to_string(),
+            dir: root.join("notebooks").join(nb_id),
+            ini_rel: format!("notebooks/{nb_id}/notebook.ini"),
+            nav_rel: format!("notebooks/{nb_id}/nav.ini"),
+            prefix,
+            local,
+            skipped,
+            actions,
+            ini_needs_upload: false,
+            ini_was_merged: false,
+            nav_needs_upload: false,
+            nav_was_merged: false,
+            removed_pages_by_ini: BTreeSet::new(),
+            remote_ini_cache: None,
+        }
+    }
 
-        let mut nb_ini_needs_upload = false;
-        let mut nb_ini_was_merged = false;
-        let mut nav_ini_needs_upload = false;
-        let mut nav_ini_was_merged = false;
-        let mut removed_pages_by_ini: BTreeSet<u32> = BTreeSet::new();
-        let mut remote_ini_text_cache: Option<String> = None;
-
-        // Step A0: Detect clashing newly-added page ids and renumber local pages BEFORE merging
-        // notebook.ini or any list file. Handles both diverging notebook.ini (Action::Merge) and
-        // byte-identical notebook.ini (Action::Noop when both sides added the same page id).
-        let mut ini_action = nb_actions
+    fn action_for(&self, rel: &str) -> Option<Action> {
+        self.actions
             .iter()
-            .find(|(r, _)| r == &ini_rel)
-            .map(|(_, a)| *a);
-
-        let mut clash_set: BTreeSet<u32> = nb_actions
-            .iter()
-            .filter_map(|(rel, act)| {
-                if *act != Action::Merge || self.state.files.contains_key(rel) {
-                    return None;
-                }
-                page_id_of(rel).map(|(_, pid)| pid)
-            })
-            .collect();
-
-        if ini_action == Some(Action::Merge) || !clash_set.is_empty() {
-            let local_ini_for_clash = read_notebook_ini_checked(&nb_dir.join("notebook.ini"));
-            let remote_ini_for_clash = if ini_action == Some(Action::Merge) {
-                match self.remote.get(&ini_rel).cloned() {
-                    Some(rf) if rf.size <= NOTEBOOK_INI_MAX => {
-                        let r_bytes = self.download_to_vec(&rf.id)?;
-                        if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
-                            Err("remote notebook.ini invalid or > 1 MiB".to_string())
-                        } else {
-                            String::from_utf8(r_bytes)
-                                .map_err(|e| format!("remote notebook.ini invalid UTF-8: {e}"))
-                        }
-                    }
-                    Some(rf) => Err(format!(
-                        "remote notebook.ini exceeds 1 MiB ({})",
-                        rf.size
-                    )),
-                    None => Err("missing remote notebook.ini".to_string()),
-                }
-            } else if ini_action == Some(Action::Noop) {
-                local_ini_for_clash.clone()
-            } else if let Some(rf) = self.remote.get(&ini_rel).cloned() {
-                if rf.size <= NOTEBOOK_INI_MAX {
-                    let r_bytes = self.download_to_vec(&rf.id)?;
-                    String::from_utf8(r_bytes)
-                        .map_err(|e| format!("remote notebook.ini invalid UTF-8: {e}"))
-                } else {
-                    Err("remote notebook.ini exceeds 1 MiB".to_string())
-                }
-            } else {
-                Err("no remote notebook.ini".to_string())
-            };
-
-            if ini_action == Some(Action::Merge) {
-                if let Err(ref e) = local_ini_for_clash {
-                    qlog_str(&format!("gsync: skip notebook {nb_id}: {e}"));
-                    self.res.conflicts += 1;
-                    return Ok(());
-                }
-                if let Err(ref e) = remote_ini_for_clash {
-                    qlog_str(&format!("gsync: skip notebook {nb_id}: {e}"));
-                    self.res.conflicts += 1;
-                    return Ok(());
-                }
-            }
-
-            if let Ok(ref r_ini) = remote_ini_for_clash {
-                remote_ini_text_cache = Some(r_ini.clone());
-            }
-
-            if let (Ok(ref l_ini), Ok(ref r_ini)) = (&local_ini_for_clash, &remote_ini_for_clash) {
-                let base_ini = reconstruct_base_notebook_ini(
-                    nb_id,
-                    l_ini,
-                    r_ini,
-                    &nb_local,
-                    self.remote,
-                    self.state,
-                );
-                for pid in clashing_pages(&base_ini, l_ini, r_ini) {
-                    let p_rel = format!("notebooks/{nb_id}/p{pid}.qpg");
-                    if self.state.files.contains_key(&p_rel) {
-                        continue;
-                    }
-                    let is_clash = match (nb_local.get(&p_rel), self.remote.get(&p_rel)) {
-                        (Some(l), Some(r)) => !l.md5.eq_ignore_ascii_case(&r.md5),
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if is_clash {
-                        clash_set.insert(pid);
-                    }
-                }
-            }
-
-            if !clash_set.is_empty() {
-                let mut next_free = max_page_id_in_notebook(
-                    nb_id,
-                    local_ini_for_clash.as_deref().ok(),
-                    remote_ini_text_cache.as_deref(),
-                    &nb_local,
-                    self.remote,
-                    self.state,
-                )
-                .saturating_add(1)
-                .max(1);
-                for old_id in clash_set {
-                    if let Err(e) = renumber_page(&nb_dir, old_id, next_free) {
-                        qlog_str(&format!(
-                            "gsync: skip notebook {nb_id}: renumber p{old_id} -> p{next_free} failed: {e}"
-                        ));
-                        self.res.conflicts += 1;
-                        return Ok(());
-                    }
-                    next_free = next_free.saturating_add(1);
-                }
-                let rescanned = scan_local(self.o.root)
-                    .map_err(|e| DriveError::Other(format!("rescan after renumber: {e}")))?;
-                nb_local = rescanned
-                    .files
-                    .into_iter()
-                    .filter(|(k, _)| k.starts_with(&nb_prefix))
-                    .collect();
-                nb_skipped = rescanned
-                    .skipped
-                    .into_iter()
-                    .filter(|s| s.starts_with(&nb_prefix) || s == "notebooks/")
-                    .collect();
-                let nb_remote: BTreeMap<String, RemoteFile> = self
-                    .remote
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&nb_prefix))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let mut nb_base = SyncState::default();
-                for (k, v) in &self.state.files {
-                    if k.starts_with(&nb_prefix) {
-                        nb_base.files.insert(k.clone(), v.clone());
-                    }
-                }
-                nb_actions = plan(&nb_local, &nb_skipped, &nb_base, &nb_remote);
-                ini_action = nb_actions
-                    .iter()
-                    .find(|(r, _)| r == &ini_rel)
-                    .map(|(_, a)| *a);
-            }
-        }
-
-        // Step A: Handle notebook.ini first.
-        match ini_action {
-            Some(Action::Merge) => {
-                let effective_local_ini =
-                    match read_notebook_ini_checked(&nb_dir.join("notebook.ini")) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            qlog_str(&format!("gsync: skip notebook {nb_id}: {e}"));
-                            self.res.conflicts += 1;
-                            return Ok(());
-                        }
-                    };
-                let remote_ini = if let Some(cached) = remote_ini_text_cache.clone() {
-                    cached
-                } else {
-                    let Some(rf) = self.remote.get(&ini_rel).cloned() else {
-                        return Ok(());
-                    };
-                    if rf.size > NOTEBOOK_INI_MAX {
-                        qlog_str(&format!(
-                            "gsync: skip notebook {nb_id}: remote notebook.ini exceeds 1 MiB ({})",
-                            rf.size
-                        ));
-                        self.res.conflicts += 1;
-                        return Ok(());
-                    }
-                    let r_bytes = self.download_to_vec(&rf.id)?;
-                    if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
-                        qlog_str(&format!(
-                            "gsync: skip notebook {nb_id}: remote notebook.ini invalid or > 1 MiB"
-                        ));
-                        self.res.conflicts += 1;
-                        return Ok(());
-                    }
-                    match String::from_utf8(r_bytes) {
-                        Ok(s) => {
-                            remote_ini_text_cache = Some(s.clone());
-                            s
-                        }
-                        Err(e) => {
-                            qlog_str(&format!(
-                                "gsync: skip notebook {nb_id}: remote notebook.ini invalid UTF-8: {e}"
-                            ));
-                            self.res.conflicts += 1;
-                            return Ok(());
-                        }
-                    }
-                };
-
-                let base_ini2 = reconstruct_base_notebook_ini(
-                    nb_id,
-                    &effective_local_ini,
-                    &remote_ini,
-                    &nb_local,
-                    self.remote,
-                    self.state,
-                );
-                let merged = match merge_notebook_ini(&base_ini2, &effective_local_ini, &remote_ini) {
-                    Ok(m) => m,
-                    Err(msg) => {
-                        qlog_str(&format!(
-                            "gsync: notebook.ini conflict for {nb_id} ({msg}); keeping local"
-                        ));
-                        self.res.conflicts += 1;
-                        return Ok(());
-                    }
-                };
-                for line in &merged.log {
-                    qlog_str(&format!("gsync: {line}"));
-                }
-                if merged.text.len() as u64 > NOTEBOOK_INI_MAX {
-                    qlog_str(&format!(
-                        "gsync: merged notebook.ini for {nb_id} exceeds 1 MiB; keeping local"
-                    ));
-                    self.res.conflicts += 1;
-                    return Ok(());
-                }
-                write_file_atomic(&nb_dir.join("notebook.ini"), merged.text.as_bytes())
-                    .map_err(|e| DriveError::Other(format!("write merged notebook.ini: {e}")))?;
-                for pid in merged.removed_pages {
-                    removed_pages_by_ini.insert(pid);
-                }
-                nb_ini_needs_upload = true;
-                nb_ini_was_merged = true;
-            }
-            Some(Action::Download) => {
-                if let Some(rf) = self.remote.get(&ini_rel).cloned() {
-                    if rf.size > NOTEBOOK_INI_MAX {
-                        qlog_str(&format!(
-                            "gsync: skip notebook {nb_id}: remote notebook.ini exceeds 1 MiB"
-                        ));
-                        self.res.conflicts += 1;
-                        return Ok(());
-                    }
-                    self.drive.download(&rf.id, &nb_dir.join("notebook.ini"))?;
-                    self.state.files.insert(
-                        ini_rel.clone(),
-                        BaseEntry {
-                            md5: rf.md5,
-                            drive_id: rf.id,
-                            page: None,
-                        },
-                    );
-                    self.res.downloaded += 1;
-                }
-            }
-            Some(Action::Upload) => {
-                if let Err(e) = read_notebook_ini_checked(&nb_dir.join("notebook.ini")) {
-                    qlog_str(&format!("gsync: skip notebook {nb_id}: {e}"));
-                    self.res.conflicts += 1;
-                    return Ok(());
-                }
-                nb_ini_needs_upload = true;
-            }
-            Some(Action::Noop) => {
-                self.reconcile_noop(&ini_rel, &nb_local, &nb_skipped);
-            }
-            Some(Action::TrashLocal) => {
-                trash_local_file(self.o.root, &ini_rel, self.o.today)
-                    .map_err(|e| DriveError::Other(format!("trash local {ini_rel}: {e}")))?;
-                self.state.files.remove(&ini_rel);
-                self.res.trashed += 1;
-            }
-            Some(Action::TrashRemote) => {
-                if let Some(rf) = self.remote.get(&ini_rel).cloned() {
-                    self.drive.move_to_trash(&ini_rel, &rf.id, self.o.today)?;
-                    self.remote.remove(&ini_rel);
-                }
-                self.state.files.remove(&ini_rel);
-                self.res.trashed += 1;
-            }
-            Some(Action::ForgetBase) => {
-                self.state.files.remove(&ini_rel);
-            }
-            None => {}
-        }
-
-        // Step B: Handle nav.ini download/merge before pages (deferring upload until after
-        // conflict copies may append sections).
-        let nav_action = nb_actions
-            .iter()
-            .find(|(r, _)| r == &nav_rel)
-            .map(|(_, a)| *a);
-        match nav_action {
-            Some(Action::Download) => {
-                if let Some(rf) = self.remote.get(&nav_rel).cloned() {
-                    if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-                        self.res.deferred_big += 1;
-                    } else {
-                        self.drive.download(&rf.id, &nb_dir.join("nav.ini"))?;
-                        self.state.files.insert(
-                            nav_rel.clone(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.downloaded += 1;
-                    }
-                }
-            }
-            Some(Action::Merge) => {
-                if let Some(rf) = self.remote.get(&nav_rel).cloned() {
-                    let abs = nb_dir.join("nav.ini");
-                    let local_bytes = fs::read(&abs)
-                        .map_err(|e| DriveError::Other(format!("read local {nav_rel}: {e}")))?;
-                    let remote_bytes = self.download_to_vec(&rf.id)?;
-                    if let (Ok(lt), Ok(rt)) =
-                        (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
-                    {
-                        let merged = merge_lines("", lt, rt);
-                        write_file_atomic(&abs, merged.as_bytes()).map_err(|e| {
-                            DriveError::Other(format!("write merged {nav_rel}: {e}"))
-                        })?;
-                        nav_ini_needs_upload = true;
-                        nav_ini_was_merged = true;
-                    } else {
-                        write_non_page_conflict_copy(
-                            &abs,
-                            &local_bytes,
-                            self.o.device,
-                            self.o.today,
-                        )
-                        .map_err(|e| DriveError::Other(format!("conflict copy {nav_rel}: {e}")))?;
-                        write_file_atomic(&abs, &remote_bytes)
-                            .map_err(|e| DriveError::Other(format!("write remote {nav_rel}: {e}")))?;
-                        self.state.files.insert(
-                            nav_rel.clone(),
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.conflicts += 1;
-                    }
-                }
-            }
-            Some(Action::Upload) => {
-                nav_ini_needs_upload = true;
-            }
-            Some(Action::Noop) => {
-                self.reconcile_noop(&nav_rel, &nb_local, &nb_skipped);
-            }
-            Some(Action::ForgetBase) => {
-                self.state.files.remove(&nav_rel);
-            }
-            Some(Action::TrashLocal) | Some(Action::TrashRemote) | None => {}
-        }
-
-        // Compute the next fresh page id for any conflict copies created during Step C.
-        let local_ini_now = fs::read_to_string(nb_dir.join("notebook.ini")).ok();
-        let mut next_conflict_pid = max_page_id_in_notebook(
-            nb_id,
-            local_ini_now.as_deref(),
-            remote_ini_text_cache.as_deref(),
-            &nb_local,
-            self.remote,
-            self.state,
-        )
-        .saturating_add(1)
-        .max(1);
-
-        // Step C: Process all other files in this notebook.
-        let mut conflict_copies: Vec<(u32, u32)> = Vec::new();
-        for (rel, action) in &nb_actions {
-            if rel == &ini_rel || rel == &nav_rel {
-                continue;
-            }
-            self.apply_generic_action(
-                rel,
-                *action,
-                &nb_local,
-                &nb_skipped,
-                big_files_ok,
-                Some(&mut next_conflict_pid),
-                &mut conflict_copies,
-            )?;
-        }
-
-        // Any page removed by merge_notebook_ini that still exists locally (and wasn't edited)
-        // is moved to local trash, never unlinked.
-        for pid in removed_pages_by_ini {
-            let p_rel = format!("notebooks/{nb_id}/p{pid}.qpg");
-            let p_abs = self.o.root.join(&p_rel);
-            if p_abs.exists() {
-                let was_edited_locally = match (nb_local.get(&p_rel), self.state.files.get(&p_rel))
-                {
-                    (Some(l), Some(b)) => !l.md5.eq_ignore_ascii_case(&b.md5),
-                    _ => false,
-                };
-                if !was_edited_locally {
-                    trash_local_file(self.o.root, &p_rel, self.o.today)
-                        .map_err(|e| DriveError::Other(format!("trash removed page {p_rel}: {e}")))?;
-                    self.state.files.remove(&p_rel);
-                    self.res.trashed += 1;
-                }
-            }
-        }
-
-        // Step D: If any page conflict copies were created, insert them into notebook.ini and
-        // add their "Conflict copy – <device>" sections to nav.ini.
-        if !conflict_copies.is_empty() {
-            let ini_abs = nb_dir.join("notebook.ini");
-            if let Ok(mut ini_text) = read_notebook_ini_checked(&ini_abs) {
-                for &(orig_pid, new_pid) in &conflict_copies {
-                    ini_text = insert_page_in_notebook_ini(&ini_text, orig_pid, new_pid);
-                }
-                write_file_atomic(&ini_abs, ini_text.as_bytes())
-                    .map_err(|e| DriveError::Other(format!("write conflict notebook.ini: {e}")))?;
-                nb_ini_needs_upload = true;
-            }
-            let nav_abs = nb_dir.join("nav.ini");
-            let mut nav_text = fs::read_to_string(&nav_abs).unwrap_or_default();
-            let title = format_conflict_nav_title(self.o.device);
-            for &(_, new_pid) in &conflict_copies {
-                nav_text = append_nav_section(&nav_text, new_pid, &title);
-            }
-            write_file_atomic(&nav_abs, nav_text.as_bytes())
-                .map_err(|e| DriveError::Other(format!("write conflict nav.ini: {e}")))?;
-            nav_ini_needs_upload = true;
-        } else {
-            // No conflict copies added to nav.ini; apply deferred nav.ini TrashLocal / TrashRemote.
-            match nav_action {
-                Some(Action::TrashLocal) => {
-                    trash_local_file(self.o.root, &nav_rel, self.o.today)
-                        .map_err(|e| DriveError::Other(format!("trash local {nav_rel}: {e}")))?;
-                    self.state.files.remove(&nav_rel);
-                    self.res.trashed += 1;
-                }
-                Some(Action::TrashRemote) => {
-                    if let Some(rf) = self.remote.get(&nav_rel).cloned() {
-                        self.drive.move_to_trash(&nav_rel, &rf.id, self.o.today)?;
-                        self.remote.remove(&nav_rel);
-                    }
-                    self.state.files.remove(&nav_rel);
-                    self.res.trashed += 1;
-                }
-                _ => {}
-            }
-        }
-
-        // Step E: Upload nav.ini and notebook.ini last (after all pages exist on Drive).
-        if nav_ini_needs_upload {
-            let nav_abs = nb_dir.join("nav.ini");
-            let cur_bytes = fs::read(&nav_abs)
-                .map_err(|e| DriveError::Other(format!("read {nav_rel}: {e}")))?;
-            let remote_rf = self.remote.get(&nav_rel).cloned();
-            if nav_ini_was_merged
-                && remote_rf
-                    .as_ref()
-                    .is_some_and(|r| md5_of(&cur_bytes).eq_ignore_ascii_case(&r.md5))
-            {
-                let r = remote_rf.unwrap();
-                self.state.files.insert(
-                    nav_rel.clone(),
-                    BaseEntry {
-                        md5: r.md5,
-                        drive_id: r.id,
-                        page: None,
-                    },
-                );
-                self.res.merged += 1;
-            } else {
-                let existing = remote_rf
-                    .map(|r| r.id)
-                    .or_else(|| self.state.files.get(&nav_rel).map(|b| b.drive_id.clone()))
-                    .filter(|s| !s.is_empty());
-                match self.upload_verified(
-                    &nav_rel,
-                    &nav_abs,
-                    existing.as_deref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                )? {
-                    UploadOutcome::Clean(rf) => {
-                        self.state.files.insert(
-                            nav_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        if nav_ini_was_merged {
-                            self.res.merged += 1;
-                        } else {
-                            self.res.uploaded += 1;
-                        }
-                    }
-                    UploadOutcome::Remerged(rf) => {
-                        self.state.files.insert(
-                            nav_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.merged += 1;
-                    }
-                    UploadOutcome::NonPageConflict(rf) => {
-                        self.state.files.insert(
-                            nav_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.conflicts += 1;
-                    }
-                    UploadOutcome::ConflictCopy { .. } => {}
-                }
-            }
-        }
-
-        if nb_ini_needs_upload {
-            let ini_abs = nb_dir.join("notebook.ini");
-            let cur_bytes = fs::read(&ini_abs)
-                .map_err(|e| DriveError::Other(format!("read {ini_rel}: {e}")))?;
-            let remote_rf = self.remote.get(&ini_rel).cloned();
-            if nb_ini_was_merged
-                && remote_rf
-                    .as_ref()
-                    .is_some_and(|r| md5_of(&cur_bytes).eq_ignore_ascii_case(&r.md5))
-            {
-                let r = remote_rf.unwrap();
-                self.state.files.insert(
-                    ini_rel.clone(),
-                    BaseEntry {
-                        md5: r.md5,
-                        drive_id: r.id,
-                        page: None,
-                    },
-                );
-                self.res.merged += 1;
-            } else {
-                let existing = remote_rf
-                    .map(|r| r.id)
-                    .or_else(|| self.state.files.get(&ini_rel).map(|b| b.drive_id.clone()))
-                    .filter(|s| !s.is_empty());
-                match self.upload_verified(
-                    &ini_rel,
-                    &ini_abs,
-                    existing.as_deref(),
-                    None,
-                    Some(nb_id),
-                    Some(&nb_local),
-                    None,
-                )? {
-                    UploadOutcome::Clean(rf) => {
-                        self.state.files.insert(
-                            ini_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        if nb_ini_was_merged {
-                            self.res.merged += 1;
-                        } else {
-                            self.res.uploaded += 1;
-                        }
-                    }
-                    UploadOutcome::Remerged(rf) => {
-                        self.state.files.insert(
-                            ini_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.merged += 1;
-                    }
-                    UploadOutcome::NonPageConflict(rf) => {
-                        self.state.files.insert(
-                            ini_rel,
-                            BaseEntry {
-                                md5: rf.md5,
-                                drive_id: rf.id,
-                                page: None,
-                            },
-                        );
-                        self.res.conflicts += 1;
-                    }
-                    UploadOutcome::ConflictCopy { .. } => {}
-                }
-            }
-        }
-
-        Ok(())
+            .find(|(r, _)| r == rel)
+            .map(|(_, a)| *a)
     }
 }
 
