@@ -549,6 +549,46 @@ fn trash_local_notebook(root: &Path, nb_id: &str) -> io::Result<()> {
 /// - Pages (`notebooks/<nb>/p<pid>.qpg`) use `<nb>-p<pid>-<time>` (`TrashKind::Page`).
 /// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
 ///   (`FORMAT.md` "The trash").
+/// Derives `root`'s path relative to Grimoire's storage root (mirroring `fsview::fsview_root`
+/// and `FsStorage::open`): checks `GRIMOIRE_STORAGE` off-Kindle, then `/mnt/us`, and falls back
+/// to `root` relative to its parent directory when outside any storage root.
+fn storage_prefix_for_root(root: &Path) -> String {
+    let valid_rel = |r: &str| -> bool {
+        !r.is_empty()
+            && !r.contains(['\n', '\r', '\0'])
+            && r.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    };
+    let strip_under = |root_str: &str, storage_root: &str| -> Option<String> {
+        let base = storage_root.trim_end_matches('/');
+        if !base.starts_with('/') || base.is_empty() {
+            return None;
+        }
+        let rel = root_str
+            .strip_prefix(base)
+            .and_then(|r| r.strip_prefix('/'))?
+            .trim_end_matches('/');
+        valid_rel(rel).then(|| rel.to_string())
+    };
+
+    if let Some(root_str) = root.to_str().map(|s| s.trim_end_matches('/')) {
+        #[cfg(not(feature = "kindle"))]
+        if let Ok(env_storage) = std::env::var("GRIMOIRE_STORAGE") {
+            if let Some(rel) = strip_under(root_str, &env_storage) {
+                return rel;
+            }
+        }
+        if let Some(rel) = strip_under(root_str, "/mnt/us") {
+            return rel;
+        }
+    }
+
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\n', '\r', '\0']))
+        .unwrap_or("grimoire")
+        .to_string()
+}
+
 fn trash_local_file(root: &Path, rel: &str, today: &str) -> io::Result<()> {
     let src = root.join(rel);
     if !src.exists() {
@@ -593,13 +633,9 @@ fn trash_local_file(root: &Path, rel: &str, today: &str) -> io::Result<()> {
         io::Error::new(io::ErrorKind::AlreadyExists, "cannot allocate trash wrapper dir")
     })?;
 
-    let root_name = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\n'))
-        .unwrap_or("grimoire");
+    let root_prefix = storage_prefix_for_root(root);
     let record = format!(
-        "# Grimoire: where this went from, for Restore (docs/FORMAT.md, The trash)\nfrom={root_name}/{rel}\ntime={ts}\n"
+        "# Grimoire: where this went from, for Restore (docs/FORMAT.md, The trash)\nfrom={root_prefix}/{rel}\ntime={ts}\n"
     );
     write_file_atomic(&wrapper.join(".grimoire-trash"), record.as_bytes())?;
 

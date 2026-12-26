@@ -1083,3 +1083,121 @@ fn notebook_deleted_there_with_page_edited_here_revived() {
         assert_eq!(fs::read(root.join("notebooks/nb2/nav.ini")).unwrap(), b"name.1=Intro\n");
     }
 }
+
+
+#[test]
+fn trash_record_from_uses_real_root() {
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref v) = self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("trash_from_a");
+    let state_a = TempDir::new("trash_from_sa");
+
+    // Nested root under GRIMOIRE_STORAGE, mirroring `/mnt/us/grimoire-bridge/grimoire`.
+    let storage = TempDir::new("trash_from_storage");
+    let nested_root = storage.path().join("grimoire-bridge").join("grimoire");
+    fs::create_dir_all(&nested_root).unwrap();
+    let state_b = TempDir::new("trash_from_sb");
+
+    let _guard = EnvGuard {
+        key: "GRIMOIRE_STORAGE",
+        prev: std::env::var_os("GRIMOIRE_STORAGE"),
+    };
+    std::env::set_var("GRIMOIRE_STORAGE", storage.path());
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)]);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("TrashTest", "1,2", 3));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &build_page(&[s2.clone()]));
+    write_file(root_a.path(), "notebooks/nb1/nav.ini", b"name.1=Cover\n");
+
+    let r1 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(r1.error, None);
+    let r2 = sync_run(&drive, test_creds(), &default_opts(&nested_root, state_b.path(), "phone"));
+    assert_eq!(r2.error, None);
+
+    // Delete p2.qpg and nav.ini on Device A, then sync A -> B.
+    fs::remove_file(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    fs::remove_file(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("TrashTest", "1", 3));
+    let r3 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(r3.error, None);
+    let r4 = sync_run(&drive, test_creds(), &default_opts(&nested_root, state_b.path(), "phone"));
+    assert_eq!(r4.error, None);
+
+    let trash_dir = nested_root.join("trash");
+    let entries: Vec<String> = fs::read_dir(&trash_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+
+    // Page uses exact store_delete_page shape: `<nb_id>-p<pid>-<time>`.
+    let page_entry = entries
+        .iter()
+        .find(|n| n.starts_with("nb1-p2-") && n["nb1-p2-".len()..].chars().all(|c| c.is_ascii_digit()))
+        .expect("expected nb1-p2-<time> page trash entry");
+    assert_eq!(fs::read(trash_dir.join(page_entry)).unwrap(), build_page(&[s2]));
+
+    // Non-page file uses `files-<stamp>-<hex>/` with `.grimoire-trash` whose `from=` is
+    // relative to GRIMOIRE_STORAGE: `grimoire-bridge/grimoire/notebooks/nb1/nav.ini`.
+    let file_wrapper = entries
+        .iter()
+        .find(|n| n.starts_with("files-"))
+        .expect("expected files-<stamp>-<hex> wrapper dir");
+    let rec_text = fs::read_to_string(trash_dir.join(file_wrapper).join(".grimoire-trash")).unwrap();
+    assert!(
+        rec_text.contains("from=grimoire-bridge/grimoire/notebooks/nb1/nav.ini\n"),
+        "expected full storage-relative from= path, got:\n{rec_text}"
+    );
+    let storage_view = grimoire::fsview::FsStorage::open(
+        storage.path().to_str().unwrap(),
+        nested_root.to_str().unwrap(),
+    )
+    .expect("FsStorage::open");
+    let parsed = storage_view
+        .trash_record(file_wrapper.as_bytes())
+        .expect("FsStorage::trash_record must parse .grimoire-trash");
+    assert_eq!(
+        parsed.from.as_bytes(),
+        b"grimoire-bridge/grimoire/notebooks/nb1/nav.ini"
+    );
+
+    // Fallback: root NOT under GRIMOIRE_STORAGE writes path relative to root's parent.
+    let outside = TempDir::new("trash_from_outside");
+    let custom_root = outside.path().join("my-custom-grimoire");
+    fs::create_dir_all(&custom_root).unwrap();
+    let state_c = TempDir::new("trash_from_sc");
+    write_file(root_a.path(), "notebooks/nb1/nav.ini", b"name.1=Cover2\n");
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(&custom_root, state_c.path(), "phone")).error, None);
+    fs::remove_file(root_a.path().join("notebooks/nb1/nav.ini")).unwrap();
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(&custom_root, state_c.path(), "phone")).error, None);
+
+    let out_trash = custom_root.join("trash");
+    let out_wrapper = fs::read_dir(&out_trash)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("files-"))
+        .expect("expected files- wrapper in outside root");
+    let out_rec = fs::read_to_string(out_trash.join(&out_wrapper).join(".grimoire-trash")).unwrap();
+    assert!(
+        out_rec.contains("from=my-custom-grimoire/notebooks/nb1/nav.ini\n"),
+        "expected parent-relative fallback from=, got:\n{out_rec}"
+    );
+}
