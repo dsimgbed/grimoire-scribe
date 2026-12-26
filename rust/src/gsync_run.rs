@@ -824,6 +824,11 @@ enum RaceMergeStep {
     Done(UploadOutcome),
 }
 
+enum TargetUpload {
+    Uploaded,
+    RemoteChanged(RemoteFile),
+}
+
 struct SyncCtx<'a, 'h> {
     drive: &'a mut Drive<'h>,
     state: &'a mut SyncState,
@@ -840,9 +845,25 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         fs::read(&tmp.0).map_err(|e| DriveError::Other(format!("read downloaded temp: {e}")))
     }
 
+    /// Downloads remote `notebook.ini` into memory without mutating `self.remote` (so callers
+    /// inspecting it for page-id allocation never refresh expected remote md5).
+    fn peek_remote_notebook_ini(&mut self, ini_rel: &str) -> Result<Option<String>, DriveError> {
+        let Some(rf) = self.remote.get(ini_rel).cloned() else {
+            return Ok(None);
+        };
+        if rf.size > NOTEBOOK_INI_MAX {
+            return Ok(None);
+        }
+        let r_bytes = self.download_to_vec(&rf.id)?;
+        if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(r_bytes).ok())
+    }
+
     /// Computes a clash-resistant minimum conflict-copy page id using local `next_page_id`,
     /// remote `next_page_id`, local notebook page files, state, and every pid present in the
-    /// current Drive listing for `nb_id`.
+    /// current Drive listing for `nb_id`. Never modifies `self.remote` or any expected md5.
     fn conflict_page_id_floor(
         &mut self,
         nb_id: &str,
@@ -852,10 +873,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         let local_ini = fs::read_to_string(self.o.root.join(&ini_rel)).ok();
         let fetched_remote_ini = if cached_remote_ini.is_some() {
             None
-        } else if self.remote.contains_key(&ini_rel) {
-            self.download_remote_notebook_ini(&ini_rel)?.ok()
         } else {
-            None
+            self.peek_remote_notebook_ini(&ini_rel)?
         };
         let remote_ini = cached_remote_ini.or(fetched_remote_ini.as_deref());
         let mut max_used = max_page_id_in_notebook(
@@ -871,41 +890,108 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     }
 
     /// Uploads in-memory `bytes` to `rel` on Drive (used when resolving Drive duplicates before
-    /// local sync runs), checking parent/trashed before updating an existing file id.
+    /// local sync runs), checking parent/trashed and expected content md5 before updating an
+    /// existing file id, and re-checking parent/trashed and md5 after upload as `upload_verified`
+    /// does.
     fn upload_bytes_to_drive_target(
         &mut self,
         rel: &str,
         bytes: &[u8],
         existing_id: Option<&str>,
-    ) -> Result<RemoteFile, DriveError> {
+        expected_remote_md5: Option<&str>,
+    ) -> Result<TargetUpload, DriveError> {
         let tmp = unique_state_tmp(self.o.state_dir, "dupm")
             .map_err(|e| DriveError::Other(format!("temp file for {rel}: {e}")))?;
         write_file_atomic(&tmp.0, bytes)
             .map_err(|e| DriveError::Other(format!("write temp for {rel}: {e}")))?;
+        let sent_md5 = md5_of(bytes);
         let mut target_id = existing_id.map(str::to_string);
-        if let Some(ref ex_id) = target_id {
-            let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
-            match self.drive.stat_meta(ex_id) {
-                Ok(pre) => {
-                    let parent_ok = expected_parent
-                        .as_deref()
-                        .is_none_or(|exp| pre.parents.iter().any(|p| p == exp));
-                    if pre.trashed || !parent_ok {
+        let mut move_round: u32 = 0;
+
+        loop {
+            if let Some(ref ex_id) = target_id {
+                let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
+                match self.drive.stat_meta(ex_id) {
+                    Ok(pre) => {
+                        let parent_ok = expected_parent
+                            .as_deref()
+                            .is_none_or(|exp| pre.parents.iter().any(|p| p == exp));
+                        if pre.trashed || !parent_ok {
+                            qlog_str(&format!(
+                                "gsync: remote moved or trashed before target upload on {rel}; uploading as new file"
+                            ));
+                            self.drive.forget_file(rel);
+                            target_id = None;
+                        } else {
+                            let matches_expected = expected_remote_md5
+                                .is_some_and(|exp| pre.file.md5.eq_ignore_ascii_case(exp));
+                            if !matches_expected {
+                                qlog_str(&format!(
+                                    "gsync: remote changed before target upload on {rel}; skipping overwrite"
+                                ));
+                                return Ok(TargetUpload::RemoteChanged(pre.file));
+                            }
+                        }
+                    }
+                    Err(DriveError::Http(404, _)) => {
+                        qlog_str(&format!(
+                            "gsync: remote deleted before target upload on {rel}; uploading as new file"
+                        ));
                         self.drive.forget_file(rel);
                         target_id = None;
                     }
+                    Err(e) => return Err(e),
                 }
+            }
+
+            let rf = self.drive.upload(rel, &tmp.0, target_id.as_deref())?;
+            let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
+            let st_meta = match self.drive.stat_meta(&rf.id) {
+                Ok(meta) => meta,
                 Err(DriveError::Http(404, _)) => {
                     self.drive.forget_file(rel);
-                    target_id = None;
+                    if move_round < MAX_RACE_ROUNDS {
+                        move_round += 1;
+                        target_id = None;
+                        continue;
+                    }
+                    return Err(DriveError::Http(
+                        404,
+                        format!("remote vanished after upload on {rel}"),
+                    ));
                 }
                 Err(e) => return Err(e),
+            };
+            let parent_ok = expected_parent
+                .as_deref()
+                .is_none_or(|exp| st_meta.parents.iter().any(|p| p == exp));
+            if st_meta.trashed || !parent_ok {
+                self.drive.forget_file(rel);
+                if move_round < MAX_RACE_ROUNDS {
+                    qlog_str(&format!(
+                        "gsync: remote moved or trashed right after target upload on {rel} (round {move_round}); re-uploading as new file"
+                    ));
+                    move_round += 1;
+                    target_id = None;
+                    continue;
+                }
+                qlog_str(&format!(
+                    "gsync: remote moved or trashed right after target upload on {rel} after {MAX_RACE_ROUNDS} retries"
+                ));
+                return Err(DriveError::Other(format!(
+                    "remote moved or trashed after upload on {rel} after {MAX_RACE_ROUNDS} retries"
+                )));
             }
+            let st = st_meta.file;
+            if rf.md5.eq_ignore_ascii_case(&sent_md5) && st.md5.eq_ignore_ascii_case(&sent_md5) {
+                self.remote.insert(rel.to_string(), st.clone());
+                return Ok(TargetUpload::Uploaded);
+            }
+            qlog_str(&format!(
+                "gsync: racing upload detected after target upload on {rel}"
+            ));
+            return Ok(TargetUpload::RemoteChanged(st));
         }
-        let rf = self.drive.upload(rel, &tmp.0, target_id.as_deref())?;
-        let st = self.drive.stat(&rf.id)?;
-        self.remote.insert(rel.to_string(), st.clone());
-        Ok(st)
     }
 
     fn create_duplicate_page_conflict_copy(
@@ -916,26 +1002,63 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     ) -> Result<u32, DriveError> {
         let new_pid = self.conflict_page_id_floor(nb_id, None)?;
         let new_rel = format!("notebooks/{nb_id}/p{new_pid}.qpg");
-        let _ = self.upload_bytes_to_drive_target(&new_rel, dup_bytes, None)?;
+        match self.upload_bytes_to_drive_target(&new_rel, dup_bytes, None, None)? {
+            TargetUpload::Uploaded => {}
+            TargetUpload::RemoteChanged(_) => {
+                return Err(DriveError::Other(format!(
+                    "racing upload on new duplicate conflict copy {new_rel}"
+                )));
+            }
+        }
 
-        // Register conflict copy in notebook.ini (Drive copy if present, else local fallback).
+        // Register conflict copy in notebook.ini (Drive copy if present, else local fallback)
+        // using change-detection (download + merge again on concurrent remote updates).
         let ini_rel = format!("notebooks/{nb_id}/notebook.ini");
         if let Some(ini_rf) = self.remote.get(&ini_rel).cloned() {
-            match self.download_remote_notebook_ini(&ini_rel)? {
-                Ok(r_ini) => {
-                    let updated_ini = insert_page_in_notebook_ini(&r_ini, orig_pid, new_pid);
-                    if updated_ini.len() as u64 <= NOTEBOOK_INI_MAX {
-                        let _ = self.upload_bytes_to_drive_target(
-                            &ini_rel,
-                            updated_ini.as_bytes(),
-                            Some(&ini_rf.id),
-                        )?;
-                    }
-                }
-                Err(msg) => {
+            let mut cur_id = ini_rf.id;
+            let mut round: u32 = 0;
+            loop {
+                let r_bytes = self.download_to_vec(&cur_id)?;
+                let r_md5 = md5_of(&r_bytes);
+                if r_bytes.len() as u64 > NOTEBOOK_INI_MAX || r_bytes.contains(&0) {
                     qlog_str(&format!(
-                        "gsync: cannot read remote notebook.ini for duplicate conflict copy in {nb_id}: {msg}"
+                        "gsync: cannot read remote notebook.ini for duplicate conflict copy in {nb_id}: invalid or > 1 MiB"
                     ));
+                    break;
+                }
+                let Ok(r_ini) = String::from_utf8(r_bytes) else {
+                    qlog_str(&format!(
+                        "gsync: cannot read remote notebook.ini for duplicate conflict copy in {nb_id}: invalid UTF-8"
+                    ));
+                    break;
+                };
+                let updated_ini = insert_page_in_notebook_ini(&r_ini, orig_pid, new_pid);
+                if updated_ini.len() as u64 > NOTEBOOK_INI_MAX {
+                    break;
+                }
+                if md5_of(updated_ini.as_bytes()).eq_ignore_ascii_case(&r_md5) {
+                    if let Some(entry) = self.remote.get_mut(&ini_rel) {
+                        entry.id = cur_id;
+                        entry.md5 = r_md5;
+                    }
+                    break;
+                }
+                match self.upload_bytes_to_drive_target(
+                    &ini_rel,
+                    updated_ini.as_bytes(),
+                    Some(&cur_id),
+                    Some(&r_md5),
+                )? {
+                    TargetUpload::Uploaded => break,
+                    TargetUpload::RemoteChanged(st) => {
+                        if round >= MAX_RACE_ROUNDS {
+                            return Err(DriveError::Other(format!(
+                                "remote notebook.ini kept changing while registering duplicate conflict copy p{new_pid} in {nb_id}"
+                            )));
+                        }
+                        round += 1;
+                        cur_id = st.id;
+                    }
                 }
             }
         } else {
@@ -950,22 +1073,60 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
         }
 
-        // Register conflict copy section in nav.ini on Drive.
+        // Register conflict copy section in nav.ini on Drive with change-detection retry.
         let nav_rel = format!("notebooks/{nb_id}/nav.ini");
         let title = format_conflict_nav_title(self.o.device);
-        if let Some(nav_rf) = self.remote.get(&nav_rel).cloned() {
-            let nav_bytes = self.download_to_vec(&nav_rf.id)?;
-            if let Ok(nav_text) = std::str::from_utf8(&nav_bytes) {
-                let updated_nav = append_nav_section(nav_text, new_pid, &title);
-                let _ = self.upload_bytes_to_drive_target(
-                    &nav_rel,
-                    updated_nav.as_bytes(),
-                    Some(&nav_rf.id),
-                )?;
+        let expected_line = format!("name.{new_pid}={title}");
+        let mut cur_nav_id = self.remote.get(&nav_rel).map(|rf| rf.id.clone());
+        let mut nav_round: u32 = 0;
+        loop {
+            let (base_text, expected_md5) = if let Some(ref id) = cur_nav_id {
+                let nav_bytes = self.download_to_vec(id)?;
+                let md5 = md5_of(&nav_bytes);
+                let Ok(nav_text) = String::from_utf8(nav_bytes) else {
+                    break;
+                };
+                (nav_text, Some(md5))
+            } else {
+                (String::new(), None)
+            };
+            let updated_nav = if base_text
+                .lines()
+                .any(|l| l.trim_end_matches('\r') == expected_line)
+            {
+                base_text.clone()
+            } else {
+                append_nav_section(&base_text, new_pid, &title)
+            };
+            if expected_md5
+                .as_deref()
+                .is_some_and(|exp| md5_of(updated_nav.as_bytes()).eq_ignore_ascii_case(exp))
+            {
+                if let (Some(id), Some(exp)) = (cur_nav_id, expected_md5) {
+                    if let Some(entry) = self.remote.get_mut(&nav_rel) {
+                        entry.id = id;
+                        entry.md5 = exp;
+                    }
+                }
+                break;
             }
-        } else {
-            let updated_nav = append_nav_section("", new_pid, &title);
-            let _ = self.upload_bytes_to_drive_target(&nav_rel, updated_nav.as_bytes(), None)?;
+            match self.upload_bytes_to_drive_target(
+                &nav_rel,
+                updated_nav.as_bytes(),
+                cur_nav_id.as_deref(),
+                expected_md5.as_deref(),
+            )? {
+                TargetUpload::Uploaded => break,
+                TargetUpload::RemoteChanged(st) => {
+                    if nav_round >= MAX_RACE_ROUNDS {
+                        return Err(DriveError::Other(format!(
+                            "remote nav.ini kept changing while registering duplicate conflict copy p{new_pid} in {nb_id}"
+                        )));
+                    }
+                    nav_round += 1;
+                    cur_nav_id = Some(st.id);
+                }
+            }
         }
 
         Ok(new_pid)
@@ -979,7 +1140,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         duplicates.sort_by_key(|(rel, _)| {
             if rel.ends_with("/notebook.ini") {
                 0u8
-            } else if is_list_file(rel) || rel.ends_with(".ini") {
+            } else if is_list_file(rel) {
                 1u8
             } else if page_id_of(rel).is_some() {
                 2u8
@@ -987,6 +1148,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 3u8
             }
         });
+
+        let effective_big_ok = self.o.big_files_ok || self.o.only.is_some();
 
         for (rel, dup_id) in duplicates {
             let dup_nb = notebook_id_of(&rel);
@@ -1013,6 +1176,28 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 continue;
             }
 
+            if !effective_big_ok {
+                let dup_rf = match self.drive.stat(&dup_id) {
+                    Ok(rf) => rf,
+                    Err(DriveError::Http(404, _)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let needs_chosen_dl = page_id_of(&rel).is_some()
+                    || rel.ends_with("/notebook.ini")
+                    || is_list_file(&rel)
+                    || chosen_rf.md5.is_empty();
+                if dup_rf.size > BIG_FILE_LIMIT
+                    || (needs_chosen_dl && chosen_rf.size > BIG_FILE_LIMIT)
+                {
+                    qlog_str(&format!(
+                        "gsync: deferring big duplicate {dup_id} for {rel} (dup={}B, chosen={}B)",
+                        dup_rf.size, chosen_rf.size
+                    ));
+                    self.res.deferred_big += 1;
+                    continue;
+                }
+            }
+
             let dup_bytes = self.download_to_vec(&dup_id)?;
 
             if let Some((nb_id, orig_pid)) = page_id_of(&rel) {
@@ -1028,12 +1213,24 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     match merged {
                         PageMerge::Merged(m_bytes) => {
                             if m_bytes != chosen_bytes {
-                                let _ = self.upload_bytes_to_drive_target(
+                                let chosen_md5 = md5_of(&chosen_bytes);
+                                match self.upload_bytes_to_drive_target(
                                     &rel,
                                     &m_bytes,
                                     Some(&chosen_rf.id),
-                                )?;
-                                self.res.merged += 1;
+                                    Some(&chosen_md5),
+                                )? {
+                                    TargetUpload::Uploaded => {
+                                        self.res.merged += 1;
+                                    }
+                                    TargetUpload::RemoteChanged(st) => {
+                                        qlog_str(&format!(
+                                            "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
+                                        ));
+                                        self.remote.insert(rel.clone(), st);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         PageMerge::Conflict => {
@@ -1076,12 +1273,24 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     };
                     if let Some(m_bytes) = merged_ok {
                         if m_bytes != chosen_bytes {
-                            let _ = self.upload_bytes_to_drive_target(
+                            let chosen_md5 = md5_of(&chosen_bytes);
+                            match self.upload_bytes_to_drive_target(
                                 &rel,
                                 &m_bytes,
                                 Some(&chosen_rf.id),
-                            )?;
-                            self.res.merged += 1;
+                                Some(&chosen_md5),
+                            )? {
+                                TargetUpload::Uploaded => {
+                                    self.res.merged += 1;
+                                }
+                                TargetUpload::RemoteChanged(st) => {
+                                    qlog_str(&format!(
+                                        "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
+                                    ));
+                                    self.remote.insert(rel.clone(), st);
+                                    continue;
+                                }
+                            }
                         }
                     } else {
                         write_non_page_conflict_copy(
@@ -1100,7 +1309,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 continue;
             }
 
-            if is_list_file(&rel) || rel.ends_with(".ini") {
+            if is_list_file(&rel) {
                 let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
                 if dup_bytes != chosen_bytes {
                     if let (Ok(ct), Ok(dt)) = (
@@ -1109,12 +1318,24 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     ) {
                         let merged = merge_lines("", dt, ct);
                         if merged.as_bytes() != chosen_bytes.as_slice() {
-                            let _ = self.upload_bytes_to_drive_target(
+                            let chosen_md5 = md5_of(&chosen_bytes);
+                            match self.upload_bytes_to_drive_target(
                                 &rel,
                                 merged.as_bytes(),
                                 Some(&chosen_rf.id),
-                            )?;
-                            self.res.merged += 1;
+                                Some(&chosen_md5),
+                            )? {
+                                TargetUpload::Uploaded => {
+                                    self.res.merged += 1;
+                                }
+                                TargetUpload::RemoteChanged(st) => {
+                                    qlog_str(&format!(
+                                        "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
+                                    ));
+                                    self.remote.insert(rel.clone(), st);
+                                    continue;
+                                }
+                            }
                         }
                     } else {
                         write_non_page_conflict_copy(
@@ -1156,6 +1377,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_page_conflict_copy(
         &mut self,
         nb_id: &str,
@@ -1164,8 +1386,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         remote_bytes: &[u8],
         remote_rf: &RemoteFile,
         next_conflict_pid: &mut u32,
+        cached_remote_ini: Option<&str>,
     ) -> Result<u32, DriveError> {
-        let floor = self.conflict_page_id_floor(nb_id, None)?;
+        let floor = self.conflict_page_id_floor(nb_id, cached_remote_ini)?;
         let new_pid = (*next_conflict_pid).max(floor);
         *next_conflict_pid = new_pid.saturating_add(1);
 
@@ -1272,6 +1495,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
         newly_created_pages: Option<&BTreeSet<u32>>,
         next_conflict_pid: Option<&mut u32>,
+        cached_remote_ini: Option<&str>,
     ) -> Result<UploadOutcome, DriveError> {
         let mut our_bytes = fs::read(abs)
             .map_err(|e| DriveError::Other(format!("read {rel} for upload: {e}")))?;
@@ -1329,27 +1553,41 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 let expected_parent = self.drive.listed_parent(rel).map(str::to_string);
                 let st_meta = match self.drive.stat_meta(&rf.id) {
                     Ok(meta) => meta,
-                    Err(DriveError::Http(404, _)) if race_round < MAX_RACE_ROUNDS => {
-                        race_round += 1;
+                    Err(DriveError::Http(404, _)) => {
                         self.drive.forget_file(rel);
-                        cur_existing = None;
-                        cur_expected_md5 = None;
-                        continue;
+                        if race_round < MAX_RACE_ROUNDS {
+                            race_round += 1;
+                            cur_existing = None;
+                            cur_expected_md5 = None;
+                            continue;
+                        }
+                        return Err(DriveError::Http(
+                            404,
+                            format!("remote vanished after upload on {rel} after {MAX_RACE_ROUNDS} retries"),
+                        ));
                     }
                     Err(e) => return Err(e),
                 };
                 let parent_ok = expected_parent
                     .as_deref()
                     .is_none_or(|exp| st_meta.parents.iter().any(|p| p == exp));
-                if (st_meta.trashed || !parent_ok) && race_round < MAX_RACE_ROUNDS {
-                    qlog_str(&format!(
-                        "gsync: remote moved or trashed right after upload on {rel} (round {race_round}); re-uploading as new file"
-                    ));
-                    race_round += 1;
+                if st_meta.trashed || !parent_ok {
                     self.drive.forget_file(rel);
-                    cur_existing = None;
-                    cur_expected_md5 = None;
-                    continue;
+                    if race_round < MAX_RACE_ROUNDS {
+                        qlog_str(&format!(
+                            "gsync: remote moved or trashed right after upload on {rel} (round {race_round}); re-uploading as new file"
+                        ));
+                        race_round += 1;
+                        cur_existing = None;
+                        cur_expected_md5 = None;
+                        continue;
+                    }
+                    qlog_str(&format!(
+                        "gsync: remote moved or trashed right after upload on {rel} after {MAX_RACE_ROUNDS} retries; failing file so next run retries"
+                    ));
+                    return Err(DriveError::Other(format!(
+                        "remote moved or trashed after upload on {rel} after {MAX_RACE_ROUNDS} retries"
+                    )));
                 }
                 let st = st_meta.file;
 
@@ -1396,6 +1634,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     &r_bytes,
                     &st_actual,
                     next_pid_opt.as_deref_mut(),
+                    cached_remote_ini,
                 );
             }
 
@@ -1413,6 +1652,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 local_files_for_ini,
                 newly_created_pages,
                 next_pid_opt.as_deref_mut(),
+                cached_remote_ini,
             )? {
                 RaceMergeStep::Retry(new_bytes) => {
                     our_bytes = new_bytes;
@@ -1436,6 +1676,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         local_files_for_ini: Option<&BTreeMap<String, FileSig>>,
         newly_created_pages: Option<&BTreeSet<u32>>,
         next_conflict_pid: Option<&mut u32>,
+        cached_remote_ini: Option<&str>,
     ) -> Result<RaceMergeStep, DriveError> {
         if let Some((nb_id, orig_pid)) = page_id_of(rel) {
             let merged = base_page
@@ -1457,7 +1698,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         DriveError::Other(format!("missing page allocator for {nb_id}"))
                     })?;
                     let new_pid = self.create_page_conflict_copy(
-                        nb_id, orig_pid, our_bytes, r_bytes, st, np,
+                        nb_id,
+                        orig_pid,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        np,
+                        cached_remote_ini,
                     )?;
                     Ok(RaceMergeStep::Done(UploadOutcome::ConflictCopy(new_pid)))
                 }
@@ -1467,19 +1714,43 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         if rel.ends_with("/notebook.ini") {
             let (Some(nb_id), Some(lf)) = (nb_id_for_ini, local_files_for_ini) else {
                 return self
-                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .finish_race_conflict(
+                        rel,
+                        abs,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        next_conflict_pid,
+                        cached_remote_ini,
+                    )
                     .map(RaceMergeStep::Done);
             };
             if r_bytes.len() as u64 > NOTEBOOK_INI_MAX {
                 return self
-                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .finish_race_conflict(
+                        rel,
+                        abs,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        next_conflict_pid,
+                        cached_remote_ini,
+                    )
                     .map(RaceMergeStep::Done);
             }
             let (Ok(our_text), Ok(r_text)) =
                 (std::str::from_utf8(our_bytes), std::str::from_utf8(r_bytes))
             else {
                 return self
-                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .finish_race_conflict(
+                        rel,
+                        abs,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        next_conflict_pid,
+                        cached_remote_ini,
+                    )
                     .map(RaceMergeStep::Done);
             };
             let empty_set = BTreeSet::new();
@@ -1508,7 +1779,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     }
                 }
                 _ => self
-                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .finish_race_conflict(
+                        rel,
+                        abs,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        next_conflict_pid,
+                        cached_remote_ini,
+                    )
                     .map(RaceMergeStep::Done),
             };
         }
@@ -1518,7 +1797,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 (std::str::from_utf8(our_bytes), std::str::from_utf8(r_bytes))
             else {
                 return self
-                    .finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
+                    .finish_race_conflict(
+                        rel,
+                        abs,
+                        our_bytes,
+                        r_bytes,
+                        st,
+                        next_conflict_pid,
+                        cached_remote_ini,
+                    )
                     .map(RaceMergeStep::Done);
             };
             let merged = merge_lines("", our_text, r_text);
@@ -1536,9 +1823,18 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             return Ok(RaceMergeStep::Retry(our_bytes.to_vec()));
         }
 
-        self.finish_race_conflict(rel, abs, our_bytes, r_bytes, st, next_conflict_pid)
-            .map(RaceMergeStep::Done)
+        self.finish_race_conflict(
+            rel,
+            abs,
+            our_bytes,
+            r_bytes,
+            st,
+            next_conflict_pid,
+            cached_remote_ini,
+        )
+        .map(RaceMergeStep::Done)
     }
+    #[allow(clippy::too_many_arguments)]
     fn finish_race_conflict(
         &mut self,
         rel: &str,
@@ -1547,6 +1843,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         remote_bytes: &[u8],
         remote_rf: &RemoteFile,
         next_conflict_pid: Option<&mut u32>,
+        cached_remote_ini: Option<&str>,
     ) -> Result<UploadOutcome, DriveError> {
         if let Some((nb_id, orig_pid)) = page_id_of(rel) {
             let np = next_conflict_pid.ok_or_else(|| {
@@ -1559,6 +1856,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 remote_bytes,
                 remote_rf,
                 np,
+                cached_remote_ini,
             )?;
             return Ok(UploadOutcome::ConflictCopy(new_pid));
         }
@@ -1703,6 +2001,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             local_files_for_ini,
             newly_created_pages,
             None,
+            None,
         )?;
         self.record_upload_outcome(rel, abs, outcome, was_merged, None);
         Ok(())
@@ -1718,6 +2017,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
         created_conflicts: &mut BTreeSet<u32>,
+        cached_remote_ini: Option<&str>,
     ) -> Result<(), DriveError> {
         let abs = self.o.root.join(rel);
         let zotero_non_kindle = is_zotero_file(rel) && self.o.device != "kindle";
@@ -1762,6 +2062,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     None,
                     None,
                     next_conflict_pid.as_deref_mut(),
+                    cached_remote_ini,
                 )?;
                 self.record_upload_outcome(rel, &abs, outcome, false, Some(created_conflicts));
             }
@@ -1823,6 +2124,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     big_files_ok,
                     next_conflict_pid,
                     created_conflicts,
+                    cached_remote_ini,
                 )?;
             }
         }
@@ -1839,6 +2141,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
         created_conflicts: &mut BTreeSet<u32>,
+        cached_remote_ini: Option<&str>,
     ) -> Result<(), DriveError> {
         let Some(rf) = self.remote.get(rel).cloned() else {
             return Ok(());
@@ -1874,6 +2177,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     big_files_ok,
                     next_conflict_pid,
                     created_conflicts,
+                    cached_remote_ini,
                 );
             }
         }
@@ -1940,6 +2244,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         None,
                         None,
                         next_conflict_pid.as_deref_mut(),
+                        cached_remote_ini,
                     )?;
                     self.record_upload_outcome(rel, abs, outcome, true, Some(created_conflicts));
                 }
@@ -1954,6 +2259,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         &remote_bytes,
                         &rf,
                         np,
+                        cached_remote_ini,
                     )?;
                     created_conflicts.insert(new_pid);
                     self.res.conflicts += 1;
@@ -1991,6 +2297,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     abs,
                     Some(&rf.id),
                     Some(&r_md5),
+                    None,
                     None,
                     None,
                     None,
@@ -2560,6 +2867,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 big_files_ok,
                 Some(&mut next_conflict_pid),
                 &mut nb.created_conflicts,
+                nb.remote_ini_cache.as_deref(),
             )?;
         }
 
@@ -2852,6 +3160,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     o.big_files_ok,
                     None,
                     &mut unused_conflicts,
+                    None,
                 ) {
                     ctx.res.error = Some(e);
                     let _ = ctx.state.save(o.state_dir);

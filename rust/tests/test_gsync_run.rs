@@ -1663,3 +1663,407 @@ fn duplicate_same_path_pages_are_merged_not_trashed() {
     let b_nb2_cp = fs::read(root_b.path().join(format!("notebooks/nb2/p{cpid}.qpg"))).unwrap();
     assert!(stroke_hashes(&b_nb2_cp).contains(&s_ink.hash()));
 }
+
+
+#[test]
+fn conflict_copy_floor_does_not_refresh_expected_ini_md5() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n1_a");
+    let state_a = TempDir::new("n1_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    // Baseline synced notebooks: nb1 (merged notebook.ini -> cached) and nb2 (noop notebook.ini -> uncached).
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Base1", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("Base2", "1", 2));
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(
+        sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error,
+        None
+    );
+
+    // nb1: both sides edit notebook.ini (Action::Merge) AND p1.qpg has an erase-overlap conflict.
+    // Right after our merge input for nb1/notebook.ini is downloaded, another device adds page 9!
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Local1", "1", 2));
+    write_file(
+        root_a.path(),
+        "notebooks/nb1/p1.qpg",
+        &build_page(&[s_base.clone(), s_ink.clone()]),
+    );
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("Remote1", "1,2", 3));
+    drive.put_file("notebooks/nb1/p2.qpg", &build_page(&[s_base.clone()]));
+    drive.put_file(
+        "notebooks/nb1/p1.qpg",
+        &build_page(&[s_base.clone(), s_erase.clone()]),
+    );
+    drive.mutate_after_next_download(
+        "notebooks/nb1/notebook.ini",
+        nb_ini("Remote1", "1,2,9", 10),
+    );
+
+    // nb2: notebook.ini is unchanged at list_tree (Action::Noop -> remote_ini_cache is None),
+    // while p1.qpg has an erase-overlap conflict. After list_tree, another device adds page 9!
+    write_file(
+        root_a.path(),
+        "notebooks/nb2/p1.qpg",
+        &build_page(&[s_base.clone(), s_ink.clone()]),
+    );
+    drive.put_file(
+        "notebooks/nb2/p1.qpg",
+        &build_page(&[s_base.clone(), s_erase.clone()]),
+    );
+    drive.mutate_after_next_list("notebooks/nb2/notebook.ini", nb_ini("Base2", "1,9", 10));
+
+    let res = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(res.error, None);
+
+    let parse_pages = |ini: &str| -> Vec<u32> {
+        ini.lines()
+            .find_map(|l| l.strip_prefix("pages="))
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect()
+    };
+
+    // nb1: Drive and local notebook.ini MUST keep page 9 AND page 2 AND the conflict copy pid!
+    let nb1_drive = String::from_utf8(drive.file("notebooks/nb1/notebook.ini").unwrap()).unwrap();
+    let nb1_local = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    let nb1_dp = parse_pages(&nb1_drive);
+    let nb1_lp = parse_pages(&nb1_local);
+    assert!(
+        nb1_dp.contains(&9) && nb1_dp.contains(&2) && nb1_dp.len() >= 4,
+        "nb1 Drive notebook.ini lost concurrent page 9 or conflict copy:\n{nb1_drive}"
+    );
+    assert_eq!(nb1_dp, nb1_lp, "nb1 local/remote notebook.ini diverged");
+
+    // nb2: Drive and local notebook.ini MUST keep page 9 AND the conflict copy pid!
+    let nb2_drive = String::from_utf8(drive.file("notebooks/nb2/notebook.ini").unwrap()).unwrap();
+    let nb2_local = fs::read_to_string(root_a.path().join("notebooks/nb2/notebook.ini")).unwrap();
+    let nb2_dp = parse_pages(&nb2_drive);
+    let nb2_lp = parse_pages(&nb2_local);
+    assert!(
+        nb2_dp.contains(&9) && nb2_dp.len() >= 3,
+        "nb2 Drive notebook.ini lost concurrent page 9 or conflict copy:\n{nb2_drive}"
+    );
+    assert_eq!(nb2_dp, nb2_lp, "nb2 local/remote notebook.ini diverged");
+}
+
+#[test]
+fn duplicate_merge_skips_when_target_changed_meanwhile() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n2_dup_a");
+    let state_a = TempDir::new("n2_dup_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_dup = make_stroke(0, 2, 1.5, &[(200.0, 200.0), (260.0, 200.0)]);
+    let s_chosen = make_stroke(0, 3, 1.5, &[(400.0, 400.0), (460.0, 400.0)]);
+    let s_racer = make_stroke(0, 4, 1.5, &[(600.0, 600.0), (660.0, 600.0)]);
+
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("DupRace", "1,5", 6));
+    drive.put_file("notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    let dup_id = drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_base.clone(), s_dup.clone()]),
+        "2026-12-25T10:00:00Z",
+    );
+    let chosen_id = drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_base.clone(), s_chosen.clone()]),
+        "2026-12-26T10:00:00Z",
+    );
+
+    // Mutate the chosen copy between our download of chosen and our merged upload!
+    drive.mutate_id_after_next_download(
+        &chosen_id,
+        build_page(&[s_base.clone(), s_chosen.clone(), s_racer.clone()]),
+    );
+
+    // Run 1: must NOT overwrite chosen (s_racer must survive), and duplicate MUST be left in place!
+    let r1 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(r1.error, None);
+    let live_ids = drive.files_at("notebooks/nb1/p5.qpg");
+    assert_eq!(
+        live_ids.len(),
+        2,
+        "duplicate should have been left in place when chosen changed meanwhile: {live_ids:?}"
+    );
+    assert!(live_ids.contains(&dup_id) && live_ids.contains(&chosen_id));
+    assert_eq!(drive.file("trash/2026-12-26/notebooks/nb1/p5.qpg"), None);
+
+    let local_p5_r1 = fs::read(root_a.path().join("notebooks/nb1/p5.qpg")).unwrap();
+    let hashes_r1 = stroke_hashes(&local_p5_r1);
+    assert!(
+        hashes_r1.contains(&s_racer.hash()),
+        "s_racer was overwritten during duplicate merge!"
+    );
+    assert!(hashes_r1.contains(&s_chosen.hash()));
+
+    // Run 2: completes the merge cleanly; all four strokes are present and duplicate is trashed!
+    let r2 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(r2.error, None);
+    assert_eq!(drive.files_at("notebooks/nb1/p5.qpg"), vec![chosen_id]);
+    assert!(drive.file("trash/2026-12-26/notebooks/nb1/p5.qpg").is_some());
+
+    let drive_p5 = drive.file("notebooks/nb1/p5.qpg").unwrap();
+    let local_p5 = fs::read(root_a.path().join("notebooks/nb1/p5.qpg")).unwrap();
+    for bytes in [&drive_p5, &local_p5] {
+        let hashes = stroke_hashes(bytes);
+        assert!(hashes.contains(&s_base.hash()), "missing s_base");
+        assert!(hashes.contains(&s_chosen.hash()), "missing s_chosen");
+        assert!(hashes.contains(&s_racer.hash()), "missing s_racer");
+        assert!(hashes.contains(&s_dup.hash()), "missing s_dup");
+    }
+}
+
+#[test]
+fn duplicate_conflict_copy_ini_and_nav_remerge_on_concurrent_change() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n2_cc_a");
+    let state_a = TempDir::new("n2_cc_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    let ini_id = drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("DupCC", "1,5", 6));
+    let nav_id = drive.put_file("notebooks/nb1/nav.ini", b"name.1=Intro\n");
+    drive.put_file("notebooks/nb1/p1.qpg", &build_page(&[s_base]));
+    drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_ink.clone()]),
+        "2026-12-25T10:00:00Z",
+    );
+    drive.put_duplicate(
+        "notebooks/nb1/p5.qpg",
+        &build_page(&[s_erase.clone()]),
+        "2026-12-26T10:00:00Z",
+    );
+
+    // 1st download of notebook.ini is conflict_page_id_floor; 2nd is inside create_duplicate_page_conflict_copy.
+    // Mutate notebook.ini right after that 2nd download so pre-upload check detects the concurrent change!
+    drive.skip_next_download_mutation_for_id(&ini_id);
+    drive.mutate_id_after_next_download(&ini_id, nb_ini("DupCC", "1,5,12", 13));
+    // Mutate nav.ini right after its download before conflict-copy nav update uploads!
+    drive.mutate_id_after_next_download(&nav_id, b"name.1=Intro\nname.12=FromOtherDevice\n".to_vec());
+
+    let r1 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(r1.error, None);
+
+    let ini = String::from_utf8(drive.file("notebooks/nb1/notebook.ini").unwrap()).unwrap();
+    let pages: Vec<u32> = ini
+        .lines()
+        .find_map(|l| l.strip_prefix("pages="))
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    assert!(
+        pages.contains(&12) && pages.len() >= 4,
+        "conflict-copy ini update overwrote concurrent page 12:\n{ini}"
+    );
+
+    let nav = String::from_utf8(drive.file("notebooks/nb1/nav.ini").unwrap()).unwrap();
+    assert!(
+        nav.contains("name.12=FromOtherDevice"),
+        "conflict-copy nav update overwrote concurrent nav entry:\n{nav}"
+    );
+    assert!(
+        nav.contains("Conflict copy \u{2013} kindle"),
+        "conflict-copy nav entry missing:\n{nav}"
+    );
+}
+
+#[test]
+fn repeatedly_trashed_after_upload_returns_error_and_retries_next_run() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n3_a");
+    let state_a = TempDir::new("n3_sa");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (150.0, 100.0)]);
+    let s_edit = make_stroke(0, 2, 1.5, &[(220.0, 220.0), (280.0, 220.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("TrashLoop", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(
+        sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error,
+        None
+    );
+    let base_entry_before = SyncState::load(state_a.path())
+        .files
+        .get("notebooks/nb1/p1.qpg")
+        .cloned()
+        .expect("baseline state for p1.qpg");
+
+    // Edit p1.qpg locally, and trash every upload right after commit for all 3 rounds (initial + 2 retries).
+    let edited_bytes = build_page(&[s_base.clone(), s_edit.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &edited_bytes);
+    drive.google_trash_after_next_upload("notebooks/nb1/p1.qpg");
+    drive.move_to_trash_after_next_upload("notebooks/nb1/p1.qpg", "2026-12-26");
+    drive.google_trash_after_next_upload("notebooks/nb1/p1.qpg");
+
+    // Run 1: must return an error and MUST NOT advance state for p1.qpg!
+    let r1 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert!(
+        r1.error.is_some(),
+        "expected error when file keeps getting trashed after every allowed upload round"
+    );
+    let base_entry_after_r1 = SyncState::load(state_a.path())
+        .files
+        .get("notebooks/nb1/p1.qpg")
+        .cloned()
+        .expect("baseline state should still be preserved");
+    assert_eq!(
+        base_entry_after_r1.md5, base_entry_before.md5,
+        "state must NOT advance for repeatedly trashed file"
+    );
+
+    // Run 2 (no more trashing): retries and succeeds cleanly!
+    let r2 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(r2.error, None);
+    let live_p1 = drive.file("notebooks/nb1/p1.qpg").expect("live p1 on Drive after retry");
+    assert!(stroke_hashes(&live_p1).contains(&s_edit.hash()));
+}
+
+#[test]
+fn duplicate_bigger_than_5mib_skipped_when_big_files_not_ok() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n4_a");
+    let state_a = TempDir::new("n4_sa");
+
+    let big_dup = vec![0x11u8; 5 * 1024 * 1024 + 1024];
+    let big_chosen = vec![0x22u8; 5 * 1024 * 1024 + 1024];
+
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("BigDup", "1", 2));
+    drive.put_file("notebooks/nb1/p1.qpg", &build_page(&[]));
+    let dup_id = drive.put_duplicate(
+        "notebooks/nb1/bg/big.pdf",
+        &big_dup,
+        "2026-12-25T10:00:00Z",
+    );
+    let chosen_id = drive.put_duplicate(
+        "notebooks/nb1/bg/big.pdf",
+        &big_chosen,
+        "2026-12-26T10:00:00Z",
+    );
+
+    // Run 1 with big_files_ok = false: big duplicate is skipped (not downloaded, not moved).
+    let mut opts = default_opts(root_a.path(), state_a.path(), "phone");
+    opts.big_files_ok = false;
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert!(r1.deferred_big >= 1, "expected deferred_big >= 1");
+    let live_ids = drive.files_at("notebooks/nb1/bg/big.pdf");
+    assert_eq!(live_ids.len(), 2, "big duplicate must stay in place when big_files_ok=false");
+    assert!(live_ids.contains(&dup_id) && live_ids.contains(&chosen_id));
+    assert_eq!(drive.file("trash/2026-12-26/notebooks/nb1/bg/big.pdf"), None);
+    let downloaded_big = drive.recorded_requests().iter().any(|req| {
+        req.method == "GET"
+            && req.url.contains("alt=media")
+            && (req.url.contains(&dup_id) || req.url.contains(&chosen_id))
+    });
+    assert!(
+        !downloaded_big,
+        "must not download >5 MiB duplicate or chosen copy when big_files_ok=false"
+    );
+
+    // Run 2 with big_files_ok = true: duplicate resolved and preserved locally as .conflict-*, then trashed.
+    let r2 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "phone"),
+    );
+    assert_eq!(r2.error, None);
+    assert_eq!(drive.files_at("notebooks/nb1/bg/big.pdf"), vec![chosen_id]);
+    assert!(drive.file("trash/2026-12-26/notebooks/nb1/bg/big.pdf").is_some());
+    assert_eq!(
+        fs::read(root_a.path().join("notebooks/nb1/bg/big.pdf")).unwrap(),
+        big_chosen
+    );
+    let conflicts: Vec<_> = fs::read_dir(root_a.path().join("notebooks/nb1/bg"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("big.pdf.conflict-phone-"))
+        .collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(fs::read(conflicts[0].path()).unwrap(), big_dup);
+}
+
+#[test]
+fn duplicate_non_list_ini_saved_as_conflict_not_line_merged() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("n5_a");
+    let state_a = TempDir::new("n5_sa");
+
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("SourceIniDup", "1", 2));
+    drive.put_file("notebooks/nb1/p1.qpg", &build_page(&[]));
+    let dup_bytes = b"book=old_book\nchapter=1\n";
+    let chosen_bytes = b"book=new_book\npage=42\n";
+    let dup_id = drive.put_duplicate(
+        "notebooks/nb1/source.ini",
+        dup_bytes,
+        "2026-12-25T10:00:00Z",
+    );
+    let chosen_id = drive.put_duplicate(
+        "notebooks/nb1/source.ini",
+        chosen_bytes,
+        "2026-12-26T10:00:00Z",
+    );
+
+    let r1 = sync_run(
+        &drive,
+        test_creds(),
+        &default_opts(root_a.path(), state_a.path(), "kindle"),
+    );
+    assert_eq!(r1.error, None);
+    assert_eq!(drive.files_at("notebooks/nb1/source.ini"), vec![chosen_id]);
+    assert_eq!(drive.is_google_trashed(&dup_id), Some(false));
+    assert!(drive.file("trash/2026-12-26/notebooks/nb1/source.ini").is_some());
+
+    // Chosen copy must NOT be line-merged with dup_bytes!
+    assert_eq!(
+        drive.file("notebooks/nb1/source.ini").as_deref(),
+        Some(&chosen_bytes[..]),
+        "source.ini should NOT be line-merged"
+    );
+    assert_eq!(
+        fs::read(root_a.path().join("notebooks/nb1/source.ini")).unwrap(),
+        chosen_bytes
+    );
+
+    // Duplicate saved locally as source.ini.conflict-kindle-<stamp> with dup_bytes.
+    let conflicts: Vec<_> = fs::read_dir(root_a.path().join("notebooks/nb1"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("source.ini.conflict-kindle-"))
+        .collect();
+    assert_eq!(conflicts.len(), 1, "expected local conflict copy for duplicate source.ini");
+    assert_eq!(fs::read(conflicts[0].path()).unwrap(), dup_bytes);
+}

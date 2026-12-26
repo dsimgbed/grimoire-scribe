@@ -77,7 +77,10 @@ struct State {
     resumable_hooks: BTreeMap<usize, ResumableHook>,
     race_after_upload: BTreeMap<String, VecDeque<Vec<u8>>>,
     mutate_after_list: BTreeMap<String, VecDeque<Vec<u8>>>,
+    mutate_after_download: BTreeMap<String, VecDeque<Option<Vec<u8>>>>,
+    mutate_after_download_id: BTreeMap<String, VecDeque<Option<Vec<u8>>>>,
     trash_after_list: BTreeMap<String, VecDeque<TrashAfterList>>,
+    trash_after_upload: BTreeMap<String, VecDeque<TrashAfterList>>,
     fail_after_upload: BTreeMap<String, VecDeque<u16>>,
     fail_next_call: Option<u16>,
 }
@@ -122,7 +125,10 @@ impl State {
             resumable_hooks: BTreeMap::new(),
             race_after_upload: BTreeMap::new(),
             mutate_after_list: BTreeMap::new(),
+            mutate_after_download: BTreeMap::new(),
+            mutate_after_download_id: BTreeMap::new(),
             trash_after_list: BTreeMap::new(),
+            trash_after_upload: BTreeMap::new(),
             fail_after_upload: BTreeMap::new(),
             fail_next_call: None,
         }
@@ -535,6 +541,61 @@ impl FakeDrive {
             .push_back(TrashAfterList::GoogleTrash);
     }
 
+    /// Queues a simulated remote mutation to `rel` immediately after the next media download of `rel`.
+    pub fn mutate_after_next_download(&self, rel: &str, new_bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .mutate_after_download
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(Some(new_bytes));
+    }
+
+    /// Queues a simulated remote mutation to file `id` immediately after its next media download.
+    pub fn mutate_id_after_next_download(&self, id: &str, new_bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .mutate_after_download_id
+            .entry(id.to_string())
+            .or_default()
+            .push_back(Some(new_bytes));
+    }
+
+    /// Consumes one media download of file `id` without mutating, so a subsequent queued mutation fires later.
+    pub fn skip_next_download_mutation_for_id(&self, id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .mutate_after_download_id
+            .entry(id.to_string())
+            .or_default()
+            .push_back(None);
+    }
+
+    /// Moves the file at `rel` into `trash/<day>/<rel's dir>` right after the next upload to `rel` commits.
+    pub fn move_to_trash_after_next_upload(&self, rel: &str, day: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .trash_after_upload
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(TrashAfterList::MoveToDriveTrash(day.to_string()));
+    }
+
+    /// Marks the file at `rel` as Google-trashed (`trashed=true`) right after the next upload to `rel` commits.
+    pub fn google_trash_after_next_upload(&self, rel: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .trash_after_upload
+            .entry(rel.to_string())
+            .or_default()
+            .push_back(TrashAfterList::GoogleTrash);
+    }
+
     /// Replaces the existing file at `rel` with a brand-new Drive file (new `id`) holding `bytes`.
     pub fn replace_file_with_new_id(&self, rel: &str, bytes: &[u8]) -> String {
         let mut s = self.state.lock().unwrap();
@@ -912,32 +973,58 @@ fn handle_create_metadata(s: &mut State, body: &[u8]) -> Result<HttpResp, NetErr
 }
 
 fn handle_download(
-    s: &State,
+    s: &mut State,
     id: &str,
     out: Option<&std::path::Path>,
 ) -> Result<HttpResp, NetError> {
-    let Some(node) = s.nodes.get(id).filter(|n| !n.trashed) else {
-        return Ok(HttpResp {
-            status: 404,
-            body: br#"{"error":{"code":404,"message":"File not found"}}"#.to_vec(),
-            headers: Vec::new(),
-        });
+    let data = match s.nodes.get(id).filter(|n| !n.trashed) {
+        Some(node) => node.data.clone(),
+        None => {
+            return Ok(HttpResp {
+                status: 404,
+                body: br#"{"error":{"code":404,"message":"File not found"}}"#.to_vec(),
+                headers: Vec::new(),
+            });
+        }
     };
-    if let Some(path) = out {
-        fs::write(path, &node.data)
+    let resp = if let Some(path) = out {
+        fs::write(path, &data)
             .map_err(|e| NetError::Setup(format!("fake_drive write out: {e}")))?;
-        Ok(HttpResp {
+        HttpResp {
             status: 200,
             body: Vec::new(),
             headers: Vec::new(),
-        })
+        }
     } else {
-        Ok(HttpResp {
+        HttpResp {
             status: 200,
-            body: node.data.clone(),
+            body: data,
             headers: Vec::new(),
-        })
+        }
+    };
+    let mut pending = s
+        .mutate_after_download_id
+        .get_mut(id)
+        .and_then(|q| q.pop_front())
+        .flatten();
+    if pending.is_none() {
+        if let Some(rel) = s.rel_path_of(id) {
+            pending = s
+                .mutate_after_download
+                .get_mut(&rel)
+                .and_then(|q| q.pop_front())
+                .flatten();
+        }
     }
+    if let Some(new_bytes) = pending {
+        let mtime = s.next_mtime();
+        if let Some(node) = s.nodes.get_mut(id) {
+            node.md5 = md5_of(&new_bytes);
+            node.data = new_bytes;
+            node.modified_time = mtime;
+        }
+    }
+    Ok(resp)
 }
 
 fn handle_stat(s: &State, id: &str) -> Result<HttpResp, NetError> {
@@ -1321,6 +1408,37 @@ fn apply_race_hook(s: &mut State, id: &str) {
             node.md5 = md5_of(&racer_bytes);
             node.data = racer_bytes;
             node.modified_time = mtime;
+        }
+    }
+    let pending_trash = s
+        .trash_after_upload
+        .get_mut(&rel)
+        .and_then(|q| q.pop_front());
+    if let Some(action) = pending_trash {
+        let mtime = s.next_mtime();
+        match action {
+            TrashAfterList::MoveToDriveTrash(day) => {
+                let rel_dir = match rel.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
+                };
+                let trash_dir = if rel_dir.is_empty() {
+                    format!("trash/{day}")
+                } else {
+                    format!("trash/{day}/{rel_dir}")
+                };
+                let dst_parent = s.ensure_folder_path(&trash_dir);
+                if let Some(node) = s.nodes.get_mut(id) {
+                    node.parents = vec![dst_parent];
+                    node.modified_time = mtime;
+                }
+            }
+            TrashAfterList::GoogleTrash => {
+                if let Some(node) = s.nodes.get_mut(id) {
+                    node.trashed = true;
+                    node.modified_time = mtime;
+                }
+            }
         }
     }
     let fail_status = s
