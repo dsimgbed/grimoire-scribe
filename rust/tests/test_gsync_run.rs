@@ -1201,3 +1201,215 @@ fn trash_record_from_uses_real_root() {
         "expected parent-relative fallback from=, got:\n{out_rec}"
     );
 }
+
+
+#[test]
+fn kindle_zotero_file_wins_after_max_race_rounds() {
+    let drive = FakeDrive::new();
+    let root_k = TempDir::new("zot_race_k");
+    let state_k = TempDir::new("zot_race_sk");
+
+    write_file(root_k.path(), "notebooks/nb1/notebook.ini", &nb_ini("Paper", "1", 2));
+    write_file(root_k.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_k.path(), "notebooks/nb1/zotero_source.json", br#"{"v":1}"#);
+
+    let r1 = sync_run(&drive, test_creds(), &default_opts(root_k.path(), state_k.path(), "kindle"));
+    assert_eq!(r1.error, None);
+
+    // Kindle edits zotero_source.json, and Drive races on every upload across all MAX_RACE_ROUNDS (0, 1, 2).
+    let kindle_bytes = br#"{"v":"kindle-final"}"#.to_vec();
+    write_file(root_k.path(), "notebooks/nb1/zotero_source.json", &kindle_bytes);
+    drive.race_after_next_upload("notebooks/nb1/zotero_source.json", br#"{"v":"racer-0"}"#.to_vec());
+    drive.race_after_next_upload("notebooks/nb1/zotero_source.json", br#"{"v":"racer-1"}"#.to_vec());
+    drive.race_after_next_upload("notebooks/nb1/zotero_source.json", br#"{"v":"racer-2"}"#.to_vec());
+
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root_k.path(), state_k.path(), "kindle"));
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.conflicts, 0, "Kindle zotero_* should win without conflict copy");
+    assert_eq!(
+        fs::read(root_k.path().join("notebooks/nb1/zotero_source.json")).unwrap(),
+        kindle_bytes,
+        "Kindle local zotero_* must not be overwritten by remote"
+    );
+    assert_eq!(
+        drive.file("notebooks/nb1/zotero_source.json").as_deref(),
+        Some(kindle_bytes.as_slice()),
+        "Kindle zotero_* must win on Drive after MAX_RACE_ROUNDS"
+    );
+    let has_conflict = fs::read_dir(root_k.path().join("notebooks/nb1"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".conflict-"));
+    assert!(!has_conflict, "no conflict copy should be created for Kindle zotero_*");
+}
+
+#[test]
+fn non_kindle_zotero_upload_and_trash_remote_record_state_noop() {
+    let drive = FakeDrive::new();
+    let root_k = TempDir::new("zot_m2_k");
+    let state_k = TempDir::new("zot_m2_sk");
+    let root_p = TempDir::new("zot_m2_p");
+    let state_p = TempDir::new("zot_m2_sp");
+
+    write_file(root_k.path(), "notebooks/nb1/notebook.ini", &nb_ini("Paper", "1", 2));
+    write_file(root_k.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_k.path(), "notebooks/nb1/zotero_source.json", br#"{"v":1}"#);
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_k.path(), state_k.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone")).error, None);
+
+    // Case A: local-only zotero_* on phone -> Upload becomes no-op recording base = local md5.
+    let local_only = br#"{"phone_only":true}"#;
+    write_file(root_p.path(), "notebooks/nb1/zotero_local.json", local_only);
+    let rp1 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp1.error, None);
+    assert_eq!(rp1.uploaded, 0);
+    assert_eq!(drive.file("notebooks/nb1/zotero_local.json"), None);
+    let st1 = SyncState::load(state_p.path());
+    let local_md5 = grimoire::md5::md5_hex(&{
+        let mut h = grimoire::md5::Md5::new();
+        h.update(local_only);
+        h.finish()
+    });
+    assert_eq!(
+        st1.files.get("notebooks/nb1/zotero_local.json").map(|b| b.md5.as_str()),
+        Some(local_md5.as_str()),
+        "non-kindle Upload no-op must record base = local md5"
+    );
+    // Second run must be a pure no-op (not re-attempting Upload or trashing local-only file).
+    let rp1b = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp1b.error, None);
+    assert_eq!((rp1b.uploaded, rp1b.downloaded, rp1b.trashed), (0, 0, 0));
+    assert!(root_p.path().join("notebooks/nb1/zotero_local.json").exists());
+
+    // Case B: phone edits Kindle-owned zotero_source.json -> Upload becomes no-op recording base = local md5.
+    let phone_edit = br#"{"v":"phone"}"#;
+    write_file(root_p.path(), "notebooks/nb1/zotero_source.json", phone_edit);
+    let rp2 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp2.error, None);
+    assert_eq!(rp2.uploaded, 0);
+    assert_eq!(drive.file("notebooks/nb1/zotero_source.json").as_deref(), Some(&br#"{"v":1}"#[..]));
+    let st2 = SyncState::load(state_p.path());
+    let edit_md5 = grimoire::md5::md5_hex(&{
+        let mut h = grimoire::md5::Md5::new();
+        h.update(phone_edit);
+        h.finish()
+    });
+    assert_eq!(
+        st2.files.get("notebooks/nb1/zotero_source.json").map(|b| b.md5.as_str()),
+        Some(edit_md5.as_str()),
+        "non-kindle Upload no-op on existing zotero_* must record base = local md5"
+    );
+    // Next run downloads Kindle's authoritative copy once, then converges to Noop.
+    let rp3 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp3.error, None);
+    assert_eq!(rp3.downloaded, 1);
+    assert_eq!(fs::read(root_p.path().join("notebooks/nb1/zotero_source.json")).unwrap(), br#"{"v":1}"#);
+    let rp4 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!((rp4.uploaded, rp4.downloaded, rp4.trashed), (0, 0, 0));
+
+    // Case C: phone deletes Kindle-owned zotero_source.json -> TrashRemote becomes no-op that clears/updates state so it doesn't repeat every run.
+    fs::remove_file(root_p.path().join("notebooks/nb1/zotero_source.json")).unwrap();
+    let rp5 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp5.error, None);
+    assert_eq!(rp5.trashed, 0);
+    assert_eq!(drive.file("notebooks/nb1/zotero_source.json").as_deref(), Some(&br#"{"v":1}"#[..]));
+    let st5 = SyncState::load(state_p.path());
+    assert!(
+        !st5.files.contains_key("notebooks/nb1/zotero_source.json"),
+        "non-kindle TrashRemote no-op must update state so TrashRemote does not repeat every run"
+    );
+    let rp6 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!(rp6.error, None);
+    assert_eq!(rp6.downloaded, 1);
+    let rp7 = sync_run(&drive, test_creds(), &default_opts(root_p.path(), state_p.path(), "phone"));
+    assert_eq!((rp7.uploaded, rp7.downloaded, rp7.trashed), (0, 0, 0));
+}
+
+#[test]
+fn run_start_sweeps_stale_local_gsync_tmp_files() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("sweep_tmp_r");
+    let state = TempDir::new("sweep_tmp_s");
+
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Sweep", "1", 2));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root.path(), "notebooks/nb1/.p1.qpg.gsync.9999.1.tmp", b"stale");
+    write_file(root.path(), "notebooks/nb1/.keep", b"not gsync");
+    write_file(root.path(), "notebooks/nb_busy/notebook.ini", &nb_ini("Busy", "1", 2));
+    write_file(root.path(), "notebooks/nb_busy/.p1.qpg.gsync.9999.2.tmp", b"busy stale");
+    write_file(root.path(), ".folders.ini.gsync.9999.3.tmp", b"root stale");
+
+    let busy = vec!["nb_busy".to_string()];
+    let mut opts = default_opts(root.path(), state.path(), "kindle");
+    opts.busy = &busy;
+    let res = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(res.error, None);
+
+    assert!(
+        !root.path().join("notebooks/nb1/.p1.qpg.gsync.9999.1.tmp").exists(),
+        "stale notebook gsync tmp file must be swept"
+    );
+    assert!(
+        !root.path().join(".folders.ini.gsync.9999.3.tmp").exists(),
+        "stale root gsync tmp file must be swept"
+    );
+    assert!(
+        root.path().join("notebooks/nb1/.keep").exists(),
+        "unrelated dotfile must not be swept"
+    );
+    assert!(
+        root.path().join("notebooks/nb_busy/.p1.qpg.gsync.9999.2.tmp").exists(),
+        "busy notebook must not be touched by sweep"
+    );
+}
+
+#[test]
+fn download_records_md5_of_actual_downloaded_bytes() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("dl_md5_a");
+    let state_a = TempDir::new("dl_md5_sa");
+    let root_b = TempDir::new("dl_md5_b");
+    let state_b = TempDir::new("dl_md5_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)]);
+    let p1_v1 = build_page(&[s1.clone()]);
+    let p1_v2 = build_page(&[s1, s2]);
+    let nav_v1 = b"name.1=V1\n";
+    let nav_v2 = b"name.1=V2\n";
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("DlMd5", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &p1_v1);
+    write_file(root_a.path(), "notebooks/nb1/nav.ini", nav_v1);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Mutate Drive right after list_tree so listing md5 is v1 while downloaded bytes are v2.
+    drive.mutate_after_next_list("notebooks/nb1/p1.qpg", p1_v2.clone());
+    drive.mutate_after_next_list("notebooks/nb1/nav.ini", nav_v2.to_vec());
+
+    let rb1 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb1.error, None);
+
+    let md5_hex_of = |bytes: &[u8]| {
+        let mut h = grimoire::md5::Md5::new();
+        h.update(bytes);
+        grimoire::md5::md5_hex(&h.finish())
+    };
+    let st = SyncState::load(state_b.path());
+    assert_eq!(
+        st.files.get("notebooks/nb1/p1.qpg").map(|b| b.md5.as_str()),
+        Some(md5_hex_of(&p1_v2).as_str()),
+        "p1.qpg state md5 must match actually downloaded bytes, not listing md5"
+    );
+    assert_eq!(
+        st.files.get("notebooks/nb1/nav.ini").map(|b| b.md5.as_str()),
+        Some(md5_hex_of(nav_v2).as_str()),
+        "nav.ini state md5 must match actually downloaded bytes, not listing md5"
+    );
+
+    // Next sync on B must be pure Noop (not falsely seeing local != base!).
+    let rb2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(rb2.error, None);
+    assert_eq!((rb2.uploaded, rb2.downloaded, rb2.merged, rb2.conflicts), (0, 0, 0, 0));
+}

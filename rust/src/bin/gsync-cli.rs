@@ -55,7 +55,7 @@ fn main() {
     let state_dir = PathBuf::from(&args[2]);
     let creds_path = PathBuf::from(&args[3]);
 
-    let mut device = "vm".to_string();
+    let mut device = if is_seed { "kindle" } else { "vm" }.to_string();
     let mut only: Option<String> = None;
     let mut big_files_ok = true;
     let mut today = today_utc();
@@ -65,6 +65,10 @@ fn main() {
     while i < args.len() {
         let arg = args[i].as_str();
         if let Some(val) = arg.strip_prefix("--device=") {
+            if !matches!(val, "kindle" | "phone" | "vm") {
+                eprintln!("gsync-cli: invalid --device '{val}' (expected kindle, phone, or vm)");
+                usage();
+            }
             if !is_seed {
                 device = val.to_string();
             }
@@ -74,8 +78,13 @@ fn main() {
             if i >= args.len() {
                 usage();
             }
+            let val = args[i].as_str();
+            if !matches!(val, "kindle" | "phone" | "vm") {
+                eprintln!("gsync-cli: invalid --device '{val}' (expected kindle, phone, or vm)");
+                usage();
+            }
             if !is_seed {
-                device = args[i].clone();
+                device = val.to_string();
             }
             i += 1;
         } else if let Some(val) = arg.strip_prefix("--only=") {

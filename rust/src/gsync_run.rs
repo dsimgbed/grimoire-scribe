@@ -27,7 +27,7 @@ use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
     plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
 };
-use crate::md5::md5_of;
+use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
 
 pub const SYNC_VERSION: u32 = 1;
@@ -108,6 +108,60 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn md5_of_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut f = File::open(path)?;
+    let mut h = Md5::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(md5_hex(&h.finish()))
+}
+
+fn sweep_dir_gsync_tmp(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with('.') && s.contains(".gsync.") && s.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sweep_local_gsync_tmp(root: &Path, busy: &[String]) {
+    sweep_dir_gsync_tmp(root);
+    let nb_root = root.join("notebooks");
+    let Ok(entries) = fs::read_dir(&nb_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(nb_id) = name.to_str() else {
+            continue;
+        };
+        if busy.iter().any(|b| b == nb_id) {
+            continue;
+        }
+        sweep_dir_gsync_tmp(&entry.path());
+    }
 }
 
 fn now_unix_secs() -> i64 {
@@ -936,6 +990,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
 
             if race_round >= MAX_RACE_ROUNDS {
+                if is_zotero_file(rel) && self.o.device == "kindle" {
+                    write_file_atomic(abs, &our_bytes)
+                        .map_err(|e| DriveError::Other(format!("write kindle zotero {rel}: {e}")))?;
+                    let rf = self.drive.upload(rel, abs, cur_existing.as_deref())?;
+                    self.remote.insert(rel.to_string(), rf.clone());
+                    return Ok(UploadOutcome::Clean(rf));
+                }
                 return self.finish_race_conflict(
                     rel,
                     abs,
@@ -1278,6 +1339,21 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             Action::Upload => {
                 if zotero_non_kindle {
+                    if let Some(sig) = local.get(rel) {
+                        let drive_id = self
+                            .remote
+                            .get(rel)
+                            .map(|r| r.id.clone())
+                            .unwrap_or_default();
+                        self.state.files.insert(
+                            rel.to_string(),
+                            BaseEntry {
+                                md5: sig.md5.clone(),
+                                drive_id,
+                                page: None,
+                            },
+                        );
+                    }
                     return Ok(());
                 }
                 let remote_rf = self.remote.get(rel).cloned();
@@ -1306,11 +1382,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     return Ok(());
                 }
                 self.drive.download(&rf.id, &abs)?;
+                let actual_md5 = md5_of_file(&abs)
+                    .map_err(|e| DriveError::Other(format!("hash downloaded {rel}: {e}")))?;
                 let pb = page_base_for_file(rel, &abs);
                 self.state.files.insert(
                     rel.to_string(),
                     BaseEntry {
-                        md5: rf.md5,
+                        md5: actual_md5,
                         drive_id: rf.id,
                         page: pb,
                     },
@@ -1318,6 +1396,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.res.downloaded += 1;
             }
             Action::TrashLocal => {
+                if zotero_non_kindle
+                    && self
+                        .state
+                        .files
+                        .get(rel)
+                        .is_some_and(|b| b.drive_id.is_empty())
+                {
+                    return Ok(());
+                }
                 trash_local_file(self.o.root, rel, self.o.today)
                     .map_err(|e| DriveError::Other(format!("trash local {rel}: {e}")))?;
                 self.state.files.remove(rel);
@@ -1325,6 +1412,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             Action::TrashRemote => {
                 if zotero_non_kindle {
+                    self.state.files.remove(rel);
                     return Ok(());
                 }
                 if let Some(rf) = self.remote.get(rel).cloned() {
@@ -1373,10 +1461,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     return Ok(());
                 }
                 self.drive.download(&rf.id, abs)?;
+                let actual_md5 = md5_of_file(abs)
+                    .map_err(|e| DriveError::Other(format!("hash downloaded {rel}: {e}")))?;
                 self.state.files.insert(
                     rel.to_string(),
                     BaseEntry {
-                        md5: rf.md5,
+                        md5: actual_md5,
                         drive_id: rf.id,
                         page: None,
                     },
@@ -1411,7 +1501,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.state.files.insert(
                     rel.to_string(),
                     BaseEntry {
-                        md5: rf.md5,
+                        md5: md5_of(&remote_bytes),
                         drive_id: rf.id,
                         page: pb,
                     },
@@ -1532,7 +1622,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         self.state.files.insert(
             rel.to_string(),
             BaseEntry {
-                md5: rf.md5,
+                md5: md5_of(&remote_bytes),
                 drive_id: rf.id,
                 page: None,
             },
@@ -1909,9 +1999,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         md5_of(cached.as_bytes())
                     } else {
                         self.drive.download(&rf.id, &ini_abs)?;
-                        md5_of(&fs::read(&ini_abs).map_err(|e| {
-                            DriveError::Other(format!("read downloaded {}: {e}", nb.ini_rel))
-                        })?)
+                        md5_of_file(&ini_abs).map_err(|e| {
+                            DriveError::Other(format!("hash downloaded {}: {e}", nb.ini_rel))
+                        })?
                     };
                     self.state.files.insert(
                         nb.ini_rel.clone(),
@@ -1969,11 +2059,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     if !big_files_ok && rf.size > BIG_FILE_LIMIT {
                         self.res.deferred_big += 1;
                     } else {
-                        self.drive.download(&rf.id, &nb.dir.join("nav.ini"))?;
+                        let nav_abs = nb.dir.join("nav.ini");
+                        self.drive.download(&rf.id, &nav_abs)?;
+                        let actual_md5 = md5_of_file(&nav_abs).map_err(|e| {
+                            DriveError::Other(format!("hash downloaded {}: {e}", nb.nav_rel))
+                        })?;
                         self.state.files.insert(
                             nb.nav_rel.clone(),
                             BaseEntry {
-                                md5: rf.md5,
+                                md5: actual_md5,
                                 drive_id: rf.id,
                                 page: None,
                             },
@@ -1991,7 +2085,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     let remote_bytes = self.download_to_vec(&rf.id)?;
                     let r_md5 = md5_of(&remote_bytes);
                     if let Some(entry) = self.remote.get_mut(&nb.nav_rel) {
-                        entry.md5 = r_md5;
+                        entry.md5 = r_md5.clone();
                     }
                     if let (Ok(lt), Ok(rt)) =
                         (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
@@ -2018,7 +2112,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         self.state.files.insert(
                             nb.nav_rel.clone(),
                             BaseEntry {
-                                md5: rf.md5,
+                                md5: r_md5,
                                 drive_id: rf.id,
                                 page: None,
                             },
@@ -2259,6 +2353,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     if let Some(wd) = http.work_dir() {
         sweep_temp(wd);
     }
+    sweep_local_gsync_tmp(o.root, o.busy);
 
     let mut state = SyncState::load(o.state_dir);
     state.device = o.device.to_string();
