@@ -25,6 +25,36 @@ version = 2
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Zlib", "Unicode-3.0", "Unlicense", "0BSD", "GPL-3.0-or-later"]
 confidence-threshold = 0.9
 
+# Symphonia crates (fork: Sessions, audio_stream.rs): owner allowed it 2026-12-25 for notebook audio sessions
+# (m4a from the phone); MPL-2.0 is GPL-3.0-compatible; no other crate may use it.
+[[licenses.exceptions]]
+crate = "symphonia"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-common"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-format-isomp4"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-codec-aac"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-bundle-mp3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "symphonia-metadata"
+allow = ["MPL-2.0"]
+
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"

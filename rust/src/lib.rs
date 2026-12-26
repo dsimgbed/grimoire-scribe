@@ -151,6 +151,14 @@ pub mod send_job; // "Send to…": the background send job (export, upload, reme
 pub mod send_sheet; // "Send to…": the Library's Send sheet (destination, transcribe, prompt)
 pub mod github_fetch; // Two-way GitHub: fetch PDFs from a destination's fetch folder into import/ // fork: Two-way GitHub
 pub mod coach_feedback; // Coach: parses a study coach's feedback file (remarks that come back onto a notebook) // fork: Coach
+pub mod session_log; // fork: Sessions
+pub mod session; // fork: Sessions
+pub mod session_align; // fork: Sessions
+pub mod session_replay; // fork: Sessions
+pub mod session_attach; // fork: Sessions
+pub mod session_bar; // fork: Sessions
+pub mod session_ui; // fork: Sessions
+pub mod audio_stream; // fork: Sessions
 pub mod gsync_page; // Drive sync: raw QPG1 page codec and three-way stroke merge // fork: Drive sync
 pub mod gsync_ini; // Drive sync: notebook.ini/list-file merges and page id renumbering // fork: Drive sync
 pub mod gsync_state; // Drive sync: scope, local scan, state store and per-file plan // fork: Drive sync

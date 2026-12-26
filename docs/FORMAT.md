@@ -3297,3 +3297,103 @@ that wrote, a folder past 1,200 files or 24 MiB (icons), or 32 files or 48 MiB (
 entries (by their files' newest time, both files of an entry together), down to three quarters of each. An app's
 entry is removed when the app is removed or updated. Deleting `.cache/packages/` loses nothing: the pictures are
 made again as their screens show. No other version reads it.
+
+## Ink sessions: `notebooks/<id>/sessions/` (fork: Sessions)
+
+An ink + audio session records every ink change and page view in a notebook alongside an optional phone audio
+recording (`docs/DESIGN.md`, "Ink + audio sessions"). Each notebook's sessions live in its own subfolder:
+
+```text
+notebooks/<id>/sessions/
+  <sid>.log        append-only binary change log (self-contained for replay)
+  <sid>.ini        session metadata, attached audio filename, duration, alignment and nudge
+  <sid>.m4a|.mp3   attached phone recording, kept as sent (optional)
+```
+
+`<sid>` is the session's local start time formatted as `YYYYMMDD-HHMMSS` (with `-2`, `-3`, ... appended up to
+`-9999` if a `<sid>.log` or `<sid>.ini` already exists). Only one session runs at a time across notebooks.
+
+### The change log: `<sid>.log`
+
+Little-endian throughout. Begins with an 8-byte magic header:
+
+```text
+GRSESS01
+```
+
+Followed by zero or more framed records, each:
+
+```text
+u8   kind
+u32  payload_len     (little-endian byte count of payload)
+u8[] payload         (payload_len bytes)
+```
+
+Every record begins with `u32 t`, milliseconds elapsed since session start on the monotonic boot clock
+(`CLOCK_BOOTTIME`). Five record kinds exist in version 1:
+
+- **Kind `1` (`Anchor`, 20 bytes):** `u32 t`, `u64 boot_ms`, `i64 real_ms` (`CLOCK_BOOTTIME` and `CLOCK_REALTIME` in
+  Unix milliseconds). Written at session start (`t = 0`), whenever `real_ms - boot_ms` drifts by more than 1,000 ms
+  (such as after sleep or an NTP adjustment), and at session stop.
+- **Kind `2` (`View`, 8 bytes):** `u32 t`, `u32 page` (stable page id). Written at session start and on every page
+  turn within the notebook.
+- **Kind `3` (`Add`, `16 + N` bytes):** `u32 t`, `u32 page`, `u64 key`, followed by `N` bytes produced by
+  `page_serialize` for a `Blank` (`PAPER_BLANK`) `page_w x page_h` page holding only that one stroke. `key` is a
+  restart-stable 64-bit FNV-1a `StrokeKey` hashed over the stroke's tool byte, `seed`, `ext` bytes, `pts.len()` as
+  `u32`, and the `f32` bit patterns of `(x, y)` of the first and last point. Strokes already on a page at session
+  start (or when a page is first visited during the session) are emitted as `Add` records at that `t`, making the log
+  self-contained: replay never reads the live `.qpg` page file.
+- **Kind `4` (`Remove`, 16 bytes):** `u32 t`, `u32 page`, `u64 key`. Removes one stroke matching `key` on `page`
+  using LIFO multiset semantics (the most recently added live copy with that key), covering erases, lasso
+  cuts/moves/deletes, shape snaps, undo, and external ink removal.
+- **Kind `5` (`Stop`, 4 bytes):** `u32 t`. Written on clean session stop.
+
+Decoding stops cleanly at the first truncated record, unknown `kind`, or unparseable payload and returns all valid
+records decoded before it (`clean_end = false`), so a crash mid-write never discards earlier ink. A session log is
+capped at 64 MiB (`SESSION_LOG_MAX_BYTES`); reaching the cap stops appending and closes the session.
+
+### Session metadata: `<sid>.ini`
+
+Plain UTF-8 `key=value` lines (LF line endings; blank lines and `#` comments are skipped on read, unknown keys are
+ignored), written atomically (`<sid>.ini.tmp`, fsync, rename):
+
+```ini
+version=1
+notebook=20261225-140200-a1b2
+start_boot_ms=18420000
+start_real_ms=1798207320000
+stop_boot_ms=18480000
+stop_real_ms=1798207380000
+boot_id=550e8400-e29b-41d4-a716-446655440000
+pages=1,2
+audio=20261225-140200.m4a
+audio_ms=1380000
+offset_ms=-1200
+nudge_ms=500
+approx=0
+```
+
+- **Session keys:** `version` (`1`; any other value is rejected on read), `notebook` (notebook id), `start_boot_ms`
+  and `start_real_ms` (start clocks in ms), `stop_boot_ms` and `stop_real_ms` (empty while a session is running or if
+  it ended uncleanly), `boot_id` (`/proc/sys/kernel/random/boot_id` at session start, to detect reboots before
+  upload), `pages` (comma-separated page ids touched by the session, in first-touch order).
+- **Audio keys** (written once a recording is attached or an alignment/nudge is saved): `audio` (basename of the
+  attached `<sid>.m4a` or `<sid>.mp3` in the same `sessions/` folder), `audio_ms` (probed audio duration in ms),
+  `offset_ms` (signed ms; log time `t` maps to audio position `max(0, t + offset_ms + nudge_ms)`), `nudge_ms`
+  (signed ms, owner's ±500 ms manual adjustments), `approx` (`0` or `1`; `1` marks an approximate line-up on the
+  player bar).
+
+### Attached recording: `<sid>.<m4a|mp3>`
+
+The recording uploaded through the Share page (`POST /upload-audio`), stored verbatim beside `<sid>.ini` under the
+session's `<sid>` stem and the container extension detected from magic bytes (`m4a` for `ftyp` at bytes 4..8; `mp3`
+for `ID3` or frame sync `0xFF` + `(b1 & 0xE0) == 0xE0`), capped at 128 MiB (`AUDIO_UPLOAD_MAX`). When replacing an
+earlier recording on the same session, the new audio file and updated `.ini` are written before any old file of the
+other extension is removed.
+
+### Forward compatibility
+
+Older Grimoire versions (and upstream builds) ignore `notebooks/<id>/sessions/` completely: nothing in the
+notebook's `.qpg` page files, `notebook.ini`, or exported notebook PDF changes. The `sessions/` subfolder is never
+counted as a page, exported into a PDF, or swept. Deleting `sessions/` (or any `<sid>.*` file, or leaving a damaged
+log/audio file in place) leaves the notebook and all of its ink intact.

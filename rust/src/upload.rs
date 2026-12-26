@@ -38,6 +38,7 @@ pub const UPLOAD_FALLBACK: &str = "Untitled.pdf";
 pub const PART_NAME: &str = "share-upload.part";
 /// The first bytes of every PDF the import takes, checked before the Kindle asks.
 pub const PDF_MAGIC: &[u8; 5] = b"%PDF-";
+pub use crate::session_attach::{audio_magic_ok, AUDIO_BODY_MS, AUDIO_MAGIC_LEN, AUDIO_PART_NAME, AUDIO_UPLOAD_MAX}; // fork: Sessions
 
 /// The name the Kindle shows and the file in import/ takes: the client's, percent-decoded and cleaned (`cleaned`), so
 /// that what the question shows is what the file is called, and a name fsview's rules let a file of Grimoire's folders
@@ -317,6 +318,21 @@ impl Part {
         }
         Err(libc::EEXIST)
     }
+
+    pub fn create_audio() -> Result<Part, i32> { // fork: Sessions
+        let root = root_dir()?; // fork: Sessions
+        let dir = sub_dir(root.as_raw_fd(), ".cache", true)?; // fork: Sessions
+        let name = CString::new(AUDIO_PART_NAME).map_err(|_| libc::EINVAL)?; // fork: Sessions
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) }; // fork: Sessions
+        let fd = unsafe { // fork: Sessions
+            libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) // fork: Sessions
+        }; // fork: Sessions
+        if fd < 0 { return Err(errno()); } // fork: Sessions
+        let file = unsafe { std::fs::File::from_raw_fd(fd) }; // fork: Sessions
+        Ok(Part { dir, file: Some(file), kept: false, name }) // fork: Sessions
+    } // fork: Sessions
+
+    pub fn mark_kept(&mut self) { self.kept = true; } // fork: Sessions
 }
 
 impl Drop for Part {
@@ -341,8 +357,9 @@ pub fn upload_sweep() -> bool {
             unsafe { libc::unlinkat(dir.as_raw_fd(), held.as_ptr(), 0) };
         }
     }
+    let audio = CString::new(AUDIO_PART_NAME).is_ok_and(|a| unsafe { libc::unlinkat(dir.as_raw_fd(), a.as_ptr(), 0) == 0 }); // fork: Sessions
     // SAFETY: unlinkat on our descriptor and a NUL-terminated name.
-    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+    (unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }) || audio // fork: Sessions
 }
 
 /// Slots for a paired computer's PDFs that wait for a yes beside the next upload (httpd's LINK_HELD_MAX is at most
@@ -358,6 +375,10 @@ pub fn held_name(n: usize) -> String {
 pub fn part_path() -> String {
     format!("{}/.cache/{}", store_root(), PART_NAME)
 }
+
+pub fn audio_part_path() -> String { // fork: Sessions
+    format!("{}/.cache/{}", store_root(), AUDIO_PART_NAME) // fork: Sessions
+} // fork: Sessions
 
 #[cfg(test)]
 mod tests {
