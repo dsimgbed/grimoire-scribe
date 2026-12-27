@@ -524,6 +524,7 @@ pub fn drivesync_run_with(
         big_files_ok: true,
         only: None,
         today: &today,
+        gate: None,
     };
     let res = sync_run(http, creds, &opts);
     let last = last_from_result(&res, now);

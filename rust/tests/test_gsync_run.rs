@@ -10,7 +10,7 @@ use fake_drive::FakeDrive;
 use grimoire::fsview::{fsview_trash_entries, FsEntry, FsKind, TrashKind};
 use grimoire::gsync_drive::GoogleCreds;
 use grimoire::gsync_page::{raw_parse, RawChunk, RawStroke};
-use grimoire::gsync_run::{sync_run, RunOpts, SYNC_VERSION};
+use grimoire::gsync_run::{sync_run, RunOpts, WriteGate, SYNC_VERSION};
 use grimoire::gsync_state::{in_scope, scan_local, SyncState};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
@@ -139,6 +139,7 @@ fn default_opts<'a>(root: &'a Path, state_dir: &'a Path, device: &'a str) -> Run
         big_files_ok: true,
         only: None,
         today: "2026-12-26",
+        gate: None,
     }
 }
 
@@ -2066,4 +2067,227 @@ fn duplicate_non_list_ini_saved_as_conflict_not_line_merged() {
         .collect();
     assert_eq!(conflicts.len(), 1, "expected local conflict copy for duplicate source.ini");
     assert_eq!(fs::read(conflicts[0].path()).unwrap(), dup_bytes);
+}
+
+
+#[test]
+fn gate_stops_writes_when_notebook_becomes_busy_mid_run() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlipAfterGate {
+        target_nb: String,
+        allow_commits: usize,
+        seen: AtomicUsize,
+    }
+
+    impl WriteGate for FlipAfterGate {
+        fn is_busy(&self, nb_id: &str) -> bool {
+            nb_id == self.target_nb && self.seen.load(Ordering::SeqCst) >= self.allow_commits
+        }
+
+        fn write(
+            &self,
+            nb_id: &str,
+            commit: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<bool> {
+            if nb_id == self.target_nb {
+                let prev = self.seen.fetch_add(1, Ordering::SeqCst);
+                if prev >= self.allow_commits {
+                    return Ok(false);
+                }
+            }
+            commit()?;
+            Ok(true)
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let root = TempDir::new("gate_mid_root");
+    let state = TempDir::new("gate_mid_state");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)]);
+    let s3 = make_stroke(0, 3, 1.0, &[(50.0, 50.0), (60.0, 60.0)]);
+    let p1 = build_page(&[s1]);
+    let p2 = build_page(&[s2]);
+    let p3 = build_page(&[s3]);
+
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("First", "1,2,3", 4));
+    drive.put_file("notebooks/nb1/nav.ini", b"name.1=Intro\nname.2=Body\n");
+    drive.put_file("notebooks/nb1/p1.qpg", &p1);
+    drive.put_file("notebooks/nb1/p2.qpg", &p2);
+    drive.put_file("notebooks/nb1/p3.qpg", &p3);
+
+    drive.put_file("notebooks/nb2/notebook.ini", &nb_ini("Second", "1", 2));
+    drive.put_file("notebooks/nb2/p1.qpg", &p1);
+
+    // Allow only 1 commit to nb1 (p1.qpg), then flip nb1 to busy.
+    let gate = FlipAfterGate {
+        target_nb: "nb1".to_string(),
+        allow_commits: 1,
+        seen: AtomicUsize::new(0),
+    };
+    let mut opts = default_opts(root.path(), state.path(), "kindle");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_busy, 1, "nb1 became busy mid-run");
+
+    // First page of nb1 committed; later pages and metadata untouched.
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert!(!root.path().join("notebooks/nb1/p2.qpg").exists(), "p2 must not be committed after busy");
+    assert!(!root.path().join("notebooks/nb1/p3.qpg").exists(), "p3 must not be committed after busy");
+    assert!(!root.path().join("notebooks/nb1/nav.ini").exists(), "nav.ini must not be committed after busy");
+    assert!(!root.path().join("notebooks/nb1/notebook.ini").exists(), "notebook.ini must not be committed after busy");
+
+    // State keeps only committed files of nb1, and all of nb2.
+    let st1 = SyncState::load(state.path());
+    assert!(st1.files.contains_key("notebooks/nb1/p1.qpg"));
+    assert!(!st1.files.contains_key("notebooks/nb1/p2.qpg"));
+    assert!(!st1.files.contains_key("notebooks/nb1/p3.qpg"));
+    assert!(!st1.files.contains_key("notebooks/nb1/nav.ini"));
+    assert!(!st1.files.contains_key("notebooks/nb1/notebook.ini"));
+
+    // Other notebook (nb2) synced completely despite nb1 stopping.
+    assert_eq!(fs::read(root.path().join("notebooks/nb2/p1.qpg")).unwrap(), p1);
+    assert!(root.path().join("notebooks/nb2/notebook.ini").exists());
+    assert!(st1.files.contains_key("notebooks/nb2/notebook.ini"));
+    assert!(st1.files.contains_key("notebooks/nb2/p1.qpg"));
+
+    // Next run without nb1 busy completes nb1 cleanly.
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.skipped_busy, 0);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p3.qpg")).unwrap(), p3);
+    assert!(root.path().join("notebooks/nb1/nav.ini").exists());
+    assert!(root.path().join("notebooks/nb1/notebook.ini").exists());
+}
+
+#[test]
+fn notebook_ini_committed_after_pages() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct OrderGate {
+        nb_dir: PathBuf,
+        order: Mutex<Vec<String>>,
+    }
+
+    impl OrderGate {
+        fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
+            let mut m = BTreeMap::new();
+            if let Ok(rd) = fs::read_dir(&self.nb_dir) {
+                for e in rd.flatten() {
+                    if e.file_type().is_ok_and(|ft| ft.is_file()) {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if !name.starts_with('.') {
+                            if let Ok(b) = fs::read(e.path()) {
+                                m.insert(name, b);
+                            }
+                        }
+                    }
+                }
+            }
+            m
+        }
+    }
+
+    impl WriteGate for OrderGate {
+        fn write(
+            &self,
+            _nb_id: &str,
+            commit: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<bool> {
+            let before = self.snapshot();
+            commit()?;
+            let after = self.snapshot();
+            let mut changed = Vec::new();
+            for (k, v) in &after {
+                if before.get(k) != Some(v) {
+                    changed.push(k.clone());
+                }
+            }
+            let mut log = self.order.lock().unwrap();
+            log.extend(changed);
+            Ok(true)
+        }
+    }
+
+    // Part 1: Fresh download of notebook with 3 pages + nav.ini + links.ini + notebook.ini.
+    let drive = FakeDrive::new();
+    let root = TempDir::new("order_root");
+    let state = TempDir::new("order_state");
+
+    let p1 = build_page(&[make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]);
+    let p2 = build_page(&[make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)])]);
+    let p3 = build_page(&[make_stroke(0, 3, 1.0, &[(50.0, 50.0), (60.0, 60.0)])]);
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("Ordered", "1,2,3", 4));
+    drive.put_file("notebooks/nb1/nav.ini", b"name.1=One\n");
+    drive.put_file("notebooks/nb1/links.ini", b"1->2\n");
+    drive.put_file("notebooks/nb1/p1.qpg", &p1);
+    drive.put_file("notebooks/nb1/p2.qpg", &p2);
+    drive.put_file("notebooks/nb1/p3.qpg", &p3);
+
+    let gate = OrderGate {
+        nb_dir: root.path().join("notebooks/nb1"),
+        order: Mutex::new(Vec::new()),
+    };
+    let mut opts = default_opts(root.path(), state.path(), "kindle");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+
+    let order1 = gate.order.lock().unwrap().clone();
+    let pos = |name: &str| order1.iter().position(|x| x == name).unwrap_or_else(|| panic!("missing {name} in {order1:?}"));
+    let max_page = [pos("p1.qpg"), pos("p2.qpg"), pos("p3.qpg")].into_iter().max().unwrap();
+    assert!(max_page < pos("notebook.ini"), "notebook.ini must commit after all pages: {order1:?}");
+    assert!(max_page < pos("nav.ini"), "nav.ini must commit after all pages: {order1:?}");
+    assert!(max_page < pos("links.ini"), "links.ini must commit after all pages: {order1:?}");
+
+    // Part 2: Merge case (local edits notebook.ini name, remote adds p4 + updates notebook.ini & nav.ini).
+    gate.order.lock().unwrap().clear();
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Renamed Local", "1,2,3", 4));
+    let p4 = build_page(&[make_stroke(0, 4, 1.0, &[(70.0, 70.0), (80.0, 80.0)])]);
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("Ordered", "1,2,3,4", 5));
+    drive.put_file("notebooks/nb1/nav.ini", b"name.1=One\nname.4=Four\n");
+    drive.put_file("notebooks/nb1/p4.qpg", &p4);
+
+    let r2 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r2.error, None);
+    let order2 = gate.order.lock().unwrap().clone();
+    let pos2 = |name: &str| order2.iter().position(|x| x == name).unwrap_or_else(|| panic!("missing {name} in {order2:?}"));
+    assert!(pos2("p4.qpg") < pos2("notebook.ini"), "merged notebook.ini must commit after p4.qpg: {order2:?}");
+    assert!(pos2("p4.qpg") < pos2("nav.ini"), "nav.ini must commit after p4.qpg: {order2:?}");
+}
+
+#[test]
+fn conflict_notebooks_populated_on_conflict() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("conflict_nb_a");
+    let state_a = TempDir::new("conflict_nb_sa");
+    let root_b = TempDir::new("conflict_nb_b");
+    let state_b = TempDir::new("conflict_nb_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Physics", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("Clean", "1", 2));
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &build_page(&[]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_ink]));
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base, s_erase]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    let r = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(r.error, None);
+    assert_eq!(r.conflicts, 1);
+    assert_eq!(r.conflict_notebooks, vec!["nb1".to_string()]);
 }

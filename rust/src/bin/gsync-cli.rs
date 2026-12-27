@@ -152,6 +152,7 @@ fn main() {
         big_files_ok,
         only: only.as_deref(),
         today: &today,
+        gate: None,
     };
 
     let res = sync_run(&http, creds, &opts);

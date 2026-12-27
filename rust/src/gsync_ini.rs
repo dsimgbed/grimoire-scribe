@@ -783,29 +783,6 @@ fn path_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp = PathBuf::from(tmp_os);
-    {
-        let mut f = fs::File::create(&tmp)?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
 /// Renumbers page `old` to `new` inside a notebook directory.
 ///
 /// Fails without modifying any file if `old == 0`, `new == 0`, both `p<old>.qpg` and
@@ -820,6 +797,25 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// `bg/pages.ini`, `doclinks.ini`, `weblinks.ini`, `source.ini`, and `erased.txt` that
 /// actually reference `old` by page id.
 pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
+    let _ = renumber_page_with(nb_dir, old, new, |commit| {
+        commit()?;
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+/// Like `renumber_page`, preparing all temporary rewritten files outside `gate_commit` and
+/// performing the final renames inside a single `gate_commit` call. Returns `Ok(false)` without
+/// modifying any target file when `gate_commit` rejects (notebook became busy).
+pub fn renumber_page_with<F>(
+    nb_dir: &Path,
+    old: u32,
+    new: u32,
+    mut gate_commit: F,
+) -> io::Result<bool>
+where
+    F: FnMut(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
+{
     if old == 0 || new == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -827,7 +823,7 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
         ));
     }
     if old == new {
-        return Ok(());
+        return Ok(true);
     }
 
     let src = nb_dir.join(format!("p{old}.qpg"));
@@ -854,22 +850,23 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
     };
 
     // Plan all text rewrites in memory before mutating disk so read failures leave no partial state.
+    // Keep notebook.ini last so metadata referencing the new page id commits last.
     type PageRewriter = fn(&str, u32, u32) -> Option<String>;
     let candidates: [(PathBuf, PageRewriter); 8] = [
-        (nb_dir.join("notebook.ini"), rewrite_notebook_ini_page_id),
-        (nb_dir.join("nav.ini"), |t, o, n| {
-            rewrite_prefixed_page_id(t, "name.", o, n)
-        }),
-        (nb_dir.join("links.ini"), rewrite_links_ini_page_id),
+        (nb_dir.join("source.ini"), rewrite_source_ini_page_id),
+        (nb_dir.join("erased.txt"), rewrite_erased_txt_page_id),
         (nb_dir.join("bg").join("pages.ini"), |t, o, n| {
             rewrite_prefixed_page_id(t, "p", o, n)
         }),
+        (nb_dir.join("links.ini"), rewrite_links_ini_page_id),
         (nb_dir.join("doclinks.ini"), rewrite_links_ini_page_id),
         (nb_dir.join("weblinks.ini"), |t, o, n| {
             rewrite_prefixed_page_id(t, "web.", o, n)
         }),
-        (nb_dir.join("source.ini"), rewrite_source_ini_page_id),
-        (nb_dir.join("erased.txt"), rewrite_erased_txt_page_id),
+        (nb_dir.join("nav.ini"), |t, o, n| {
+            rewrite_prefixed_page_id(t, "name.", o, n)
+        }),
+        (nb_dir.join("notebook.ini"), rewrite_notebook_ini_page_id),
     ];
 
     let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
@@ -885,17 +882,55 @@ pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
         }
     }
 
-    if need_rename {
-        fs::rename(&src, &dst)?;
+    if !need_rename && pending_writes.is_empty() {
+        return Ok(true);
     }
-    let wrote_any = !pending_writes.is_empty();
-    for (path, updated) in pending_writes {
-        write_file_atomic(&path, updated.as_bytes())?;
-    }
-    if need_rename || wrote_any {
-        if let Ok(dir) = fs::File::open(nb_dir) {
-            let _ = dir.sync_all();
+
+    struct CleanupTmps(Vec<PathBuf>);
+    impl Drop for CleanupTmps {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::remove_file(p);
+            }
         }
     }
-    Ok(())
+
+    let mut tmps = CleanupTmps(Vec::with_capacity(pending_writes.len()));
+    let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending_writes.len());
+    for (path, updated) in &pending_writes {
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+        tmps.0.push(tmp.clone());
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        prepared.push((tmp, path.clone()));
+    }
+
+    let wrote_any = !prepared.is_empty();
+    let committed = gate_commit(&mut || {
+        if need_rename {
+            fs::rename(&src, &dst)?;
+        }
+        for (tmp, path) in &prepared {
+            fs::rename(tmp, path)?;
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        if need_rename || wrote_any {
+            if let Ok(dir) = fs::File::open(nb_dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })?;
+
+    if committed {
+        tmps.0.clear();
+    }
+    Ok(committed)
 }
