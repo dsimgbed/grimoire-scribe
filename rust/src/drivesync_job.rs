@@ -209,6 +209,7 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
     }
     OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(path)

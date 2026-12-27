@@ -679,6 +679,7 @@ fn storage_prefix_for_root(root: &Path) -> String {
 /// - Pages (`notebooks/<nb>/p<pid>.qpg`) use `<nb>-p<pid>-<time>` (`TrashKind::Page`).
 /// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
 ///   (`FORMAT.md` "The trash").
+///
 /// Returns `Ok(false)` without moving when `gate` rejects (notebook became busy).
 fn trash_local_file_gated(
     root: &Path,
@@ -3776,7 +3777,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         if o.only.is_none() {
             let mut unused_conflicts = BTreeSet::new();
             for (rel, action) in root_actions {
-                if let Err(err) = ctx.apply_generic_action(
+                if let Err(SyncErr::Drive(e)) = ctx.apply_generic_action(
                     &rel,
                     action,
                     &scan.files,
@@ -3787,11 +3788,9 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     None,
                     None,
                 ) {
-                    if let SyncErr::Drive(e) = err {
-                        ctx.res.error = Some(e);
-                        let _ = ctx.state.save(o.state_dir);
-                        return res;
-                    }
+                    ctx.res.error = Some(e);
+                    let _ = ctx.state.save(o.state_dir);
+                    return res;
                 }
             }
         }
