@@ -93,6 +93,8 @@ pub fn load_creds(path: &Path) -> Option<GoogleCreds> {
 pub enum DriveError {
     NeedsSignIn,
     NoNetwork,
+    /// A download or upload ran out of time: that file's own trouble, not the network's.
+    Timeout,
     Quota,
     Http(u16, String),
     Other(String),
@@ -103,6 +105,7 @@ impl fmt::Display for DriveError {
         match self {
             DriveError::NeedsSignIn => write!(f, "Sync needs sign-in"),
             DriveError::NoNetwork => write!(f, "No network"),
+            DriveError::Timeout => write!(f, "The transfer timed out"),
             DriveError::Quota => write!(f, "Google Drive storage quota exceeded"),
             DriveError::Http(code, msg) => write!(f, "HTTP {code}: {msg}"),
             DriveError::Other(msg) => write!(f, "{msg}"),
@@ -170,6 +173,9 @@ pub struct Drive<'h> {
     duplicates: Vec<(String, String)>,
     /// Drive's own clock (the `Date` header) at the last list response, in unix seconds.
     server_time: Option<i64>,
+    /// Relative paths that were downloaded or uploaded, and those whose transfer ran out of time.
+    transferred: BTreeSet<String>,
+    timed_out: BTreeSet<String>,
 }
 
 impl<'h> Drive<'h> {
@@ -191,6 +197,31 @@ impl<'h> Drive<'h> {
             listed_parents: BTreeMap::new(),
             duplicates: Vec::new(),
             server_time: None,
+            transferred: BTreeSet::new(),
+            timed_out: BTreeSet::new(),
+        }
+    }
+
+    /// What this client's transfers did so far: (went through, ran out of time).
+    pub fn transfers(&self) -> (&BTreeSet<String>, &BTreeSet<String>) {
+        (&self.transferred, &self.timed_out)
+    }
+
+    /// Counts `rel` as gone through: it is in step with no transfer needed.
+    pub fn mark_settled(&mut self, rel: &str) {
+        self.transferred.insert(rel.to_string());
+    }
+
+    fn note_transfer<T>(&mut self, rel: Option<String>, done: &Result<T, DriveError>) {
+        let Some(rel) = rel else { return };
+        match done {
+            Ok(_) => {
+                self.transferred.insert(rel);
+            }
+            Err(DriveError::Timeout) => {
+                self.timed_out.insert(rel);
+            }
+            Err(_) => {}
         }
     }
 
@@ -384,6 +415,16 @@ impl<'h> Drive<'h> {
 
     /// Downloads file `id` atomically to `to` (writes to a sibling `.tmp`, fsyncs, then renames).
     pub fn download(&mut self, id: &str, to: &Path) -> Result<(), DriveError> {
+        let done = self.fetch(id, to);
+        let listed = self.file_ids.iter().find(|(_, v)| *v == id).map(|(rel, _)| rel);
+        let rel = listed
+            .or_else(|| self.duplicates.iter().find(|(_, d)| d == id).map(|(rel, _)| rel))
+            .cloned();
+        self.note_transfer(rel, &done);
+        done
+    }
+
+    fn fetch(&mut self, id: &str, to: &Path) -> Result<(), DriveError> {
         if let Some(parent) = to.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -443,6 +484,17 @@ impl<'h> Drive<'h> {
     /// and resumable 8 MiB chunked upload above. Updates in place when `existing` is `Some(id)`
     /// or when `rel` is present in the listed-tree cache.
     pub fn upload(
+        &mut self,
+        rel: &str,
+        from: &Path,
+        existing: Option<&str>,
+    ) -> Result<RemoteFile, DriveError> {
+        let done = self.send_file(rel, from, existing);
+        self.note_transfer(Some(rel.to_string()), &done);
+        done
+    }
+
+    fn send_file(
         &mut self,
         rel: &str,
         from: &Path,
@@ -538,7 +590,9 @@ impl<'h> Drive<'h> {
             None => return Ok(None),
         };
         let url = format!("{DRIVE_API}/files/{}?alt=media", url_encode(&id));
-        let resp = self.call_api_raw("GET", &url, &[], HttpBody::None, None, API_TIMEOUT_S)?;
+        let resp = self
+            .call_api_raw("GET", &url, &[], HttpBody::None, None, API_TIMEOUT_S)
+            .map_err(network_timeout)?;
         if resp.status == 404 {
             self.file_ids.remove(rel);
             return Ok(None);
@@ -565,7 +619,9 @@ impl<'h> Drive<'h> {
         } else {
             None
         };
-        let rf = self.upload_multipart(name, parent_id.as_deref(), existing_id.as_deref(), data)?;
+        let rf = self
+            .upload_multipart(name, parent_id.as_deref(), existing_id.as_deref(), data)
+            .map_err(network_timeout)?;
         self.file_ids.insert(rel.to_string(), rf.id.clone());
         if let Some(pid) = parent_id {
             self.file_parents.insert(rf.id, pid.clone());
@@ -764,7 +820,8 @@ impl<'h> Drive<'h> {
             };
             let resp = match self.http.call(&req) {
                 Ok(r) => r,
-                Err(NetError::NoNetwork | NetError::Timeout) => return Err(DriveError::NoNetwork),
+                Err(NetError::NoNetwork) => return Err(DriveError::NoNetwork),
+                Err(NetError::Timeout) => return Err(DriveError::Timeout),
                 Err(NetError::Http(status, msg)) => HttpResp {
                     status,
                     body: msg.into_bytes(),
@@ -793,6 +850,8 @@ impl<'h> Drive<'h> {
         }
     }
 
+    /// A call that moves no file (listing, metadata, folders): running out of time there is
+    /// the network's trouble. Transfers use [`Self::call_api_with_timeout`].
     fn call_api(
         &mut self,
         method: &str,
@@ -802,6 +861,7 @@ impl<'h> Drive<'h> {
         out: Option<&Path>,
     ) -> Result<HttpResp, DriveError> {
         self.call_api_with_timeout(method, url, headers, body, out, API_TIMEOUT_S)
+            .map_err(network_timeout)
     }
 
     fn call_api_with_timeout(
@@ -1021,7 +1081,14 @@ impl<'h> Drive<'h> {
         body.extend_from_slice(b"--\r\n");
 
         let headers = vec![format!("Content-Type: multipart/related; boundary={boundary}")];
-        let resp = self.call_api(method, &url, &headers, HttpBody::Bytes(&body), None)?;
+        let resp = self.call_api_with_timeout(
+            method,
+            &url,
+            &headers,
+            HttpBody::Bytes(&body),
+            None,
+            API_TIMEOUT_S,
+        )?;
         let (rf, parents) = parse_remote_file(&resp.body)?;
         if let Some(p) = parents.into_iter().next() {
             self.file_parents.insert(rf.id.clone(), p);
@@ -1070,12 +1137,13 @@ impl<'h> Drive<'h> {
             "X-Upload-Content-Type: application/octet-stream".to_string(),
             format!("X-Upload-Content-Length: {total_size}"),
         ];
-        let init_resp = self.call_api(
+        let init_resp = self.call_api_with_timeout(
             method,
             &url,
             &init_headers,
             HttpBody::Bytes(meta_json.as_bytes()),
             None,
+            API_TIMEOUT_S,
         )?;
         let session_uri = find_header(&init_resp.headers, "location")
             .filter(|s| !s.is_empty())
@@ -1147,7 +1215,7 @@ impl<'h> Drive<'h> {
                     self.map_http_error(resp.status, &resp.body)
                 }
                 Ok(resp) => return Err(self.map_http_error(resp.status, &resp.body)),
-                Err(DriveError::NoNetwork) => DriveError::NoNetwork,
+                Err(e @ (DriveError::NoNetwork | DriveError::Timeout)) => e,
                 Err(e) => return Err(e),
             };
 
@@ -1199,6 +1267,13 @@ impl<'h> Drive<'h> {
 }
 
 // ---- Pure helpers ----
+
+fn network_timeout(e: DriveError) -> DriveError {
+    match e {
+        DriveError::Timeout => DriveError::NoNetwork,
+        other => other,
+    }
+}
 
 fn split_rel(rel: &str) -> Result<(&str, &str), DriveError> {
     if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {

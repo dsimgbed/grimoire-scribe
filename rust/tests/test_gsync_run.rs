@@ -137,6 +137,7 @@ fn default_opts<'a>(root: &'a Path, state_dir: &'a Path, device: &'a str) -> Run
         device,
         busy: &[],
         big_files_ok: true,
+        manual: false,
         only: None,
         today: "2026-12-26",
         gate: None,
@@ -3227,6 +3228,10 @@ struct FailingHttp<'a> {
 enum Failure {
     Status(u16, &'static str),
     Net,
+    /// curl ran out of time (exit 28): every request for the id.
+    Timeout,
+    /// curl ran out of time while bytes moved: only downloads and uploads of the id.
+    TransferTimeout,
 }
 
 impl grimoire::gsync_http::Http for FailingHttp<'_> {
@@ -3237,7 +3242,8 @@ impl grimoire::gsync_http::Http for FailingHttp<'_> {
         let hit = self.bad.iter().any(|id| {
             r.url.contains(&format!("/files/{id}?")) || r.url.ends_with(&format!("/files/{id}"))
         });
-        if !hit {
+        let transfer = r.url.contains("alt=media") || r.url.contains("uploadType=");
+        if !hit || (matches!(self.how, Failure::TransferTimeout) && !transfer) {
             return self.inner.call(r);
         }
         match self.how {
@@ -3247,6 +3253,9 @@ impl grimoire::gsync_http::Http for FailingHttp<'_> {
                 headers: Vec::new(),
             }),
             Failure::Net => Err(grimoire::net_curl::NetError::NoNetwork),
+            Failure::Timeout | Failure::TransferTimeout => {
+                Err(grimoire::net_curl::NetError::Timeout)
+            }
         }
     }
 }
@@ -3341,6 +3350,165 @@ fn global_error_still_stops_run() {
         // Progress up to it is saved.
         assert!(SyncState::load(state.path()).files.contains_key("notebooks/nb1/p1.qpg"));
     }
+}
+
+#[test]
+fn transfer_timeout_fails_only_that_notebook() {
+    // A download that runs out of time.
+    let drive = three_notebooks_on_drive();
+    let root = TempDir::new("to_dl");
+    let state = TempDir::new("to_dl_s");
+    let http = FailingHttp {
+        inner: &drive,
+        bad: drive.files_at("notebooks/nb1/p2.qpg"),
+        how: Failure::TransferTimeout,
+    };
+    let opts = default_opts(root.path(), state.path(), "phone");
+    let r = sync_run(&http, test_creds(), &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks.len(), 1, "{:?}", r.failed_notebooks);
+    assert_eq!(r.failed_notebooks[0].0, "nb1");
+    assert!(root.path().join("notebooks/nb3/p2.qpg").is_file());
+    assert!(!root.path().join("notebooks/nb1/notebook.ini").exists());
+
+    // And an upload.
+    assert_eq!(sync_run(&drive, test_creds(), &opts).error, None);
+    for nb in ["nb1", "nb2"] {
+        let s = make_stroke(0, 7, 1.0, &[(3.0, 3.0), (40.0, 40.0)]);
+        write_file(root.path(), &format!("notebooks/{nb}/p2.qpg"), &build_page(&[s]));
+    }
+    let before = drive.file("notebooks/nb1/p2.qpg");
+    let r = sync_run(&http, test_creds(), &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks.len(), 1, "{:?}", r.failed_notebooks);
+    assert_eq!(r.failed_notebooks[0].0, "nb1");
+    assert_eq!(r.uploaded, 1, "nb2 still went up");
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg"), before);
+}
+
+#[test]
+fn connect_failure_still_stops_run() {
+    use grimoire::gsync_drive::DriveError;
+    // No connection during a transfer, and time running out on anything that is not a transfer.
+    for (rel, how) in [
+        ("notebooks/nb1/p2.qpg", Failure::Net),
+        ("sync.ini", Failure::Timeout),
+    ] {
+        let drive = three_notebooks_on_drive();
+        let root = TempDir::new("to_conn");
+        let state = TempDir::new("to_conn_s");
+        let http = FailingHttp {
+            inner: &drive,
+            bad: drive.files_at(rel),
+            how,
+        };
+        let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+        assert_eq!(r.error, Some(DriveError::NoNetwork), "{rel}");
+        assert!(r.failed_notebooks.is_empty());
+        assert!(!root.path().join("notebooks/nb2").exists(), "nothing after the error");
+    }
+}
+
+#[test]
+fn repeatedly_timing_out_file_is_deferred() {
+    let drive = three_notebooks_on_drive();
+    let root = TempDir::new("slow");
+    let state = TempDir::new("slow_s");
+    let http = FailingHttp {
+        inner: &drive,
+        bad: drive.files_at("notebooks/nb1/p2.qpg"),
+        how: Failure::TransferTimeout,
+    };
+    let page = root.path().join("notebooks/nb1/p2.qpg");
+    let auto = default_opts(root.path(), state.path(), "phone");
+    for run in 1..=2 {
+        let r = sync_run(&http, test_creds(), &auto);
+        assert_eq!((r.failed_notebooks.len(), r.deferred_big), (1, 0), "run {run}");
+    }
+    // Third run: left alone, the rest of its notebook goes through.
+    let r = sync_run(&http, test_creds(), &auto);
+    assert!(r.failed_notebooks.is_empty(), "{:?}", r.failed_notebooks);
+    assert_eq!((r.error, r.deferred_big), (None, 1));
+    assert_eq!(r.deferred_notebooks, ["nb1"]);
+    assert!(root.path().join("notebooks/nb1/notebook.ini").is_file());
+    assert!(!page.exists());
+
+    // Neither "Sync now" on a metered network nor opening the notebook tries it.
+    let mut metered = default_opts(root.path(), state.path(), "phone");
+    metered.manual = true;
+    metered.big_files_ok = false;
+    let mut opened = default_opts(root.path(), state.path(), "phone");
+    opened.only = Some("nb1");
+    opened.big_files_ok = false;
+    for opts in [&metered, &opened] {
+        let r = sync_run(&http, test_creds(), opts);
+        assert_eq!(r.deferred_big, 1);
+        assert!(r.failed_notebooks.is_empty(), "{:?}", r.failed_notebooks);
+    }
+
+    // "Sync now" on Wi-Fi does.
+    let mut now = default_opts(root.path(), state.path(), "phone");
+    now.manual = true;
+    let r = sync_run(&drive, test_creds(), &now);
+    assert_eq!((r.downloaded, r.deferred_big), (1, 0));
+    assert!(page.is_file());
+
+    // The success ends the count: the next timeouts start from none, here for an upload.
+    let edit = |seed| {
+        let s = make_stroke(0, seed, 1.0, &[(3.0, 3.0), (40.0 + seed as f32, 40.0)]);
+        write_file(root.path(), "notebooks/nb1/p2.qpg", &build_page(&[s]));
+    };
+    edit(11);
+    assert_eq!(sync_run(&http, test_creds(), &auto).failed_notebooks.len(), 1);
+    assert_eq!(sync_run(&drive, test_creds(), &auto).uploaded, 1);
+    edit(12);
+    assert_eq!(sync_run(&http, test_creds(), &auto).failed_notebooks.len(), 1);
+    let r = sync_run(&http, test_creds(), &auto);
+    assert_eq!((r.failed_notebooks.len(), r.deferred_big), (1, 0), "not two in a row yet");
+
+    let before = drive.file("notebooks/nb1/p2.qpg");
+    let local = fs::read(&page).unwrap();
+    let r = sync_run(&http, test_creds(), &auto);
+    assert!(r.failed_notebooks.is_empty(), "{:?}", r.failed_notebooks);
+    assert_eq!((r.uploaded, r.deferred_big), (0, 1));
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg"), before);
+    assert_eq!(fs::read(&page).unwrap(), local, "the ink stays");
+    assert_eq!(sync_run(&drive, test_creds(), &now).uploaded, 1);
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg"), Some(local));
+}
+
+#[test]
+fn a_held_back_new_page_survives_its_removal_on_the_other_device() {
+    let drive = three_notebooks_on_drive();
+    let (root_a, state_a) = (TempDir::new("held_a"), TempDir::new("held_a_s"));
+    let (root_b, state_b) = (TempDir::new("held_b"), TempDir::new("held_b_s"));
+    let a = default_opts(root_a.path(), state_a.path(), "phone");
+    let b = default_opts(root_b.path(), state_b.path(), "tablet");
+    assert_eq!(sync_run(&drive, test_creds(), &a).error, None);
+
+    // A new page on A whose upload has timed out in two runs.
+    let ink = build_page(&[make_stroke(0, 9, 1.0, &[(5.0, 5.0), (60.0, 60.0)])]);
+    write_file(root_a.path(), "notebooks/nb1/p3.qpg", &ink);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("nb1", "1,2,3", 4));
+    fs::write(state_a.path().join("slow.txt"), "2\tnotebooks/nb1/p3.qpg\n").unwrap();
+    assert_eq!(sync_run(&drive, test_creds(), &a).deferred_big, 1);
+    assert_eq!(drive.file("notebooks/nb1/p3.qpg"), None);
+
+    // B sees it listed, without its file, and removes it.
+    assert_eq!(sync_run(&drive, test_creds(), &b).error, None);
+    write_file(root_b.path(), "notebooks/nb1/notebook.ini", &nb_ini("nb1", "1,2", 4));
+    assert_eq!(sync_run(&drive, test_creds(), &b).error, None);
+
+    for _ in 0..2 {
+        assert_eq!(sync_run(&drive, test_creds(), &a).error, None);
+        assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p3.qpg")).unwrap(), ink);
+    }
+    let mut now = default_opts(root_a.path(), state_a.path(), "phone");
+    now.manual = true;
+    assert_eq!(sync_run(&drive, test_creds(), &now).error, None);
+    assert_eq!(drive.file("notebooks/nb1/p3.qpg"), Some(ink));
+    let ini = fs::read_to_string(root_a.path().join("notebooks/nb1/notebook.ini")).unwrap();
+    assert!(ini.contains("pages=1,2,3"), "{ini}");
 }
 
 #[test]

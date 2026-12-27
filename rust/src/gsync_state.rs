@@ -87,6 +87,62 @@ fn read_small_file(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
+/// Files whose transfers ran out of time, in the state directory: `<runs in a row>\t<rel>`.
+pub const SLOW_FILE: &str = "slow.txt";
+/// After this many runs in a row a file waits, like a big one.
+const SLOW_RUNS: u32 = 2;
+
+/// The counts of [`SLOW_FILE`] as a run found them: what it holds back, and what it counts from.
+#[derive(Debug, Default)]
+pub struct SlowFiles {
+    at_start: BTreeMap<String, u32>,
+}
+
+impl SlowFiles {
+    pub fn load(state_dir: &Path) -> SlowFiles {
+        let text = fs::read_to_string(state_dir.join(SLOW_FILE)).unwrap_or_default();
+        let at_start = text
+            .lines()
+            .filter_map(|line| {
+                let (runs, rel) = line.split_once('\t')?;
+                Some((rel.to_string(), runs.parse().ok()?))
+            })
+            .collect();
+        SlowFiles { at_start }
+    }
+
+    pub fn is_counted(&self, rel: &str) -> bool {
+        self.at_start.contains_key(rel)
+    }
+
+    pub fn is_slow(&self, rel: &str) -> bool {
+        self.at_start.get(rel).is_some_and(|&runs| runs >= SLOW_RUNS)
+    }
+
+    /// Writes the counts as this run leaves them: none for a file that went through, one more
+    /// for a file that ran out of time. Safe to call again as the run goes on.
+    pub fn save(
+        &self,
+        state_dir: &Path,
+        done: &BTreeSet<String>,
+        timed_out: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        let mut now = self.at_start.clone();
+        now.retain(|rel, _| !done.contains(rel));
+        for rel in timed_out {
+            let before = self.at_start.get(rel).copied().unwrap_or(0);
+            now.insert(rel.clone(), before.saturating_add(1));
+        }
+        let path = state_dir.join(SLOW_FILE);
+        if now.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        let text: String = now.iter().map(|(rel, runs)| format!("{runs}\t{rel}\n")).collect();
+        fs::create_dir_all(state_dir)?;
+        write_if_changed_atomic(&path, text.as_bytes())
+    }
+}
+
 /// The md5 cache file in the state directory.
 pub const MD5_CACHE_FILE: &str = "md5cache.txt";
 const MD5_CACHE_HEADER: &str = "# Grimoire Drive sync md5 cache v1";

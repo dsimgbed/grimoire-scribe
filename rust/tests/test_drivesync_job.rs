@@ -291,7 +291,7 @@ fn failed_run_waits_for_next_slot() {
     drive.fail_call_net(1, NetError::NoNetwork);
 
     let failed_at: i64 = 1_766_790_000;
-    let last = drivesync_run_with(&drive, root, &sync_dir, &[], failed_at);
+    let last = drivesync_run_with(&drive, root, &sync_dir, &[], failed_at, false);
     assert_eq!(last.error, "NoNetwork");
     assert_eq!(last.time, failed_at);
 
@@ -336,7 +336,7 @@ fn open_notebook_passed_as_busy() {
     drive.put_file("notebooks/nb-remote/notebook.ini", b"name=From Phone\npages=1\nnext_page_id=2\n");
 
     let busy_list = vec!["nb-open".to_string()];
-    let last = drivesync_run_with(&drive, root, &sync_dir, &busy_list, 1_766_790_100);
+    let last = drivesync_run_with(&drive, root, &sync_dir, &busy_list, 1_766_790_100, false);
     assert_eq!(last.error, "");
     assert!(!last.needs_update);
     assert_eq!(last.skipped_busy, 1);
@@ -1063,6 +1063,31 @@ fn failed_notebooks_reach_last_ini_toast_and_sheet() {
 }
 
 #[test]
+fn kindle_sync_now_retries_a_deferred_file() {
+    let tmp = TempDir::new("slow-kindle");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    let drive = FakeDrive::new();
+    drive.put_file("notebooks/nb1/notebook.ini", b"name=N\npages=1\nnext_page_id=2\n");
+    drive.put_file("notebooks/nb1/p1.qpg", b"bytes");
+    // p1 has run out of time in two runs.
+    fs::create_dir_all(sync_dir.join("state")).unwrap();
+    fs::write(sync_dir.join("state/slow.txt"), "2\tnotebooks/nb1/p1.qpg\n").unwrap();
+    let page = root.join("notebooks/nb1/p1.qpg");
+
+    let last = drivesync_run_with(&drive, root, &sync_dir, &[], 1_766_790_000, false);
+    assert_eq!((last.error.as_str(), last.deferred_big, last.failed_count), ("", 1, 0));
+    let text = fs::read_to_string(sync_dir.join("last.ini")).unwrap();
+    assert!(text.contains("deferred_big=1\n"), "{text}");
+    assert!(!page.exists());
+
+    let last = drivesync_run_with(&drive, root, &sync_dir, &[], 1_766_790_900, true);
+    assert_eq!(last.deferred_big, 0);
+    assert!(page.is_file());
+}
+
+#[test]
 fn run_records_the_failed_notebook_in_last_ini() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new("failed-run-nb");
@@ -1075,7 +1100,7 @@ fn run_records_the_failed_notebook_in_last_ini() {
     let nb = root.join("notebooks/nb1");
     fs::create_dir_all(&nb).unwrap();
     fs::set_permissions(&nb, fs::Permissions::from_mode(0o500)).unwrap();
-    let last = drivesync_run_with(&drive, root, &sync_dir, &[], 1_766_790_000);
+    let last = drivesync_run_with(&drive, root, &sync_dir, &[], 1_766_790_000, false);
     fs::set_permissions(&nb, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(last.error, "");
     assert_eq!((last.failed_nb.as_str(), last.failed_count), ("nb1", 1));

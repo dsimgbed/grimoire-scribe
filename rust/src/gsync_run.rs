@@ -31,7 +31,7 @@ use crate::gsync_ini::{
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
     in_scope, load_base_text, plan, scan_local_cached, store_base_text, Action, BaseEntry, FileSig,
-    Md5Cache, RemoteFile, SyncState,
+    Md5Cache, RemoteFile, SlowFiles, SyncState,
 };
 use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
@@ -70,6 +70,9 @@ pub struct RunOpts<'a> {
     pub device: &'a str,
     pub busy: &'a [String],
     pub big_files_ok: bool,
+    /// The user asked for this run ("Sync now"): with `big_files_ok`, files that kept timing
+    /// out are tried again.
+    pub manual: bool,
     pub only: Option<&'a str>,
     pub today: &'a str,
     pub gate: Option<&'a dyn WriteGate>,
@@ -1148,6 +1151,7 @@ struct SyncCtx<'a, 'h> {
     o: &'a RunOpts<'a>,
     res: &'a mut RunResult,
     asides: &'a Asides,
+    slow: &'a SlowFiles,
 }
 
 impl<'a, 'h> SyncCtx<'a, 'h> {
@@ -1162,6 +1166,27 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             if !self.res.deferred_notebooks.iter().any(|x| x == id) {
                 self.res.deferred_notebooks.push(id.to_string());
             }
+        }
+    }
+
+    /// A file that ran out of time in two runs in a row waits, like a big one, for a "Sync now"
+    /// on a network where big files go. A notebook's page list and navigation are never big.
+    fn defer_slow(&mut self, rel: &str) -> bool {
+        let retry = self.o.manual && self.o.big_files_ok;
+        let index = rel.ends_with("/notebook.ini") || rel.ends_with("/nav.ini");
+        if retry || index || !self.slow.is_slow(rel) {
+            return false;
+        }
+        qlog_str(&format!("gsync: {rel} timed out before; waiting for Sync now"));
+        self.record_deferred(rel);
+        true
+    }
+
+    /// Saved as the run goes, so that a run that is cut short still counts.
+    fn save_slow(&self) {
+        let (done, timed_out) = self.drive.transfers();
+        if let Err(e) = self.slow.save(self.o.state_dir, done, timed_out) {
+            qlog_str(&format!("gsync: cannot save the slow files: {e}"));
         }
     }
 
@@ -1700,6 +1725,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         };
         if rel == SYNC_INI_REL {
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
+        }
+        if self.defer_slow(rel) {
             return Ok(());
         }
 
@@ -2586,6 +2614,14 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     ) -> Result<(), SyncErr> {
         let abs = self.o.root.join(rel);
         let zotero_non_kindle = is_zotero_file(rel) && self.o.device != "kindle";
+
+        if matches!(action, Action::Upload | Action::Download | Action::Merge) {
+            if self.defer_slow(rel) {
+                return Ok(());
+            }
+        } else if self.slow.is_counted(rel) {
+            self.drive.mark_settled(rel);
+        }
 
         match action {
             Action::Noop => {
@@ -4153,6 +4189,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     };
     let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
     let mut asides = Asides::load(o.root, o.state_dir);
+    let slow = SlowFiles::load(o.state_dir);
     // A root file's own failure does not hold up the notebooks; it is reported at the end.
     let mut root_error = None;
     if !duplicates.is_empty() {
@@ -4163,8 +4200,11 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             o,
             res: &mut res,
             asides: &asides,
+            slow: &slow,
         };
-        match ctx.resolve_drive_duplicates(duplicates) {
+        let resolved = ctx.resolve_drive_duplicates(duplicates);
+        ctx.save_slow();
+        match resolved {
             Ok(failed) => root_error = failed,
             Err(e) => {
                 ctx.res.error = Some(e);
@@ -4219,6 +4259,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             o,
             res: &mut res,
             asides: &asides,
+            slow: &slow,
         };
 
         if o.only.is_none() {
@@ -4236,6 +4277,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     None,
                     None,
                 );
+                ctx.save_slow();
                 // Changed here since the scan: left for the next run.
                 if matches!(applied, Err(SyncErr::Changed)) {
                     qlog_str(&format!("gsync: {rel} changed on disk mid-run; skipping it"));
@@ -4279,6 +4321,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 &scan.skipped,
                 effective_big_ok,
             );
+            ctx.save_slow();
             // Persist per-notebook progress immediately (resumable across interruptions).
             keep_list_bases(o, ctx.state, &format!("notebooks/{nb_id}/"));
             if let Err(io_err) = ctx.state.save_notebook(o.state_dir, &nb_id) {

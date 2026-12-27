@@ -150,6 +150,7 @@ fn main() {
         device: &device,
         busy: &[],
         big_files_ok,
+        manual: true,
         only: only.as_deref(),
         today: &today,
         gate: None,

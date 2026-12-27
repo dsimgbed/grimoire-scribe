@@ -1077,6 +1077,38 @@ fn stale_secret_temp_files_swept() {
 }
 
 #[test]
+fn only_transfers_report_a_timeout_of_their_own() {
+    let tmp = TempDir::new("transfer-timeout");
+    let fd = FakeDrive::new();
+    let dl_id = fd.put_file("notebooks/nb1/existing.qpg", b"download-me");
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+    let _ = drive.list_tree(&root).expect("list_tree");
+    let small = tmp.write("small.qpg", b"small");
+    let large = tmp.write("large.bin", &vec![0x11u8; 6 * 1024 * 1024]);
+    let next_times_out = || fd.fail_call_net(fd.calls().len() + 1, NetError::Timeout);
+
+    next_times_out();
+    let dl = drive.download(&dl_id, &tmp.path().join("dl.qpg"));
+    assert_eq!(dl.unwrap_err(), DriveError::Timeout);
+    next_times_out();
+    let up = drive.upload("notebooks/nb1/existing.qpg", &small, None);
+    assert_eq!(up.unwrap_err(), DriveError::Timeout);
+    // The start of a resumable upload.
+    next_times_out();
+    let up = drive.upload("notebooks/nb1/existing.qpg", &large, None);
+    assert_eq!(up.unwrap_err(), DriveError::Timeout);
+    // A new folder is looked up first, and that is no transfer.
+    next_times_out();
+    let up = drive.upload("notebooks/nb9/new.qpg", &small, None);
+    assert_eq!(up.unwrap_err(), DriveError::NoNetwork);
+    next_times_out();
+    assert_eq!(drive.read_small("notebooks/nb1/existing.qpg").unwrap_err(), DriveError::NoNetwork);
+    next_times_out();
+    assert_eq!(drive.stat(&dl_id).unwrap_err(), DriveError::NoNetwork);
+}
+
+#[test]
 fn per_call_timeouts_are_set_correctly() {
     let tmp = TempDir::new("timeouts");
     let fd = FakeDrive::new();

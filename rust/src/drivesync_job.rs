@@ -326,7 +326,8 @@ fn error_tag(err: &Option<DriveError>) -> String {
     match err {
         None => String::new(),
         Some(DriveError::NeedsSignIn) => "NeedsSignIn".to_string(),
-        Some(DriveError::NoNetwork) => "NoNetwork".to_string(),
+        // Timeout reaches here only from a root file; the notebooks' own go to failed_nb.
+        Some(DriveError::NoNetwork | DriveError::Timeout) => "NoNetwork".to_string(),
         Some(DriveError::Quota) => "Quota".to_string(),
         Some(DriveError::Http(_, _)) => "Http".to_string(),
         Some(DriveError::Other(_)) => "Other".to_string(),
@@ -658,6 +659,7 @@ pub fn drivesync_run_with(
     sync_dir: &Path,
     busy: &[String],
     now: i64,
+    manual: bool,
 ) -> LastSync {
     let Some(creds) = load_creds(&sync_dir.join(GOOGLE_INI_FILE)) else {
         let last = LastSync {
@@ -680,6 +682,7 @@ pub fn drivesync_run_with(
         device: "kindle",
         busy,
         big_files_ok: true,
+        manual,
         only: None,
         today: &today,
         gate: Some(&gate),
@@ -710,7 +713,7 @@ pub fn drivesync_run_with(
 /// The `bgjob` entry point (runs in the forked, `nice(10)` child):
 /// 0 on success, 1 on error/needs_update, `DRIVESYNC_EXIT_ALREADY_RUNNING` (2) if another
 /// sync process already holds `<sync>/run.lock` (writes nothing in that case).
-pub fn drivesync_job_run(_mode: &str, sync_dir_arg: &str) -> i32 {
+pub fn drivesync_job_run(mode: &str, sync_dir_arg: &str) -> i32 {
     let (sync_dir, arg_busy) = drivesync_decode_arg(sync_dir_arg);
     let _run_lock = match drivesync_try_run_lock(&sync_dir) {
         Ok(Some(lock)) => lock,
@@ -752,7 +755,7 @@ pub fn drivesync_job_run(_mode: &str, sync_dir_arg: &str) -> i32 {
         curl,
         work_dir: sync_dir.join("work"),
     };
-    let last = drivesync_run_with(&http, &root, &sync_dir, &busy, now);
+    let last = drivesync_run_with(&http, &root, &sync_dir, &busy, now, mode == "manual");
     if last.error.is_empty() && !last.needs_update {
         0
     } else {
