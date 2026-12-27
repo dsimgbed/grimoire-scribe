@@ -2839,6 +2839,123 @@ fn page_written_over_a_set_aside_page_keeps_drive_ink() {
 }
 
 #[test]
+fn deleted_page_with_aside_is_not_restored() {
+    // The page was set aside and then deleted by the user: it is out of the page list, so the
+    // core would not bring it back, and neither may sync.
+    let (drive, root, state, _p1, p2) = set_aside_fixture("aside_del");
+    let aside = set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Notes", "2", 3));
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.downloaded, 0);
+    assert_eq!(res.trashed, 1);
+    assert!(!root.path().join("notebooks/nb1/p1.qpg").exists());
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), None);
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg"), Some(p2));
+    assert_eq!(fs::read(&aside).unwrap(), b"garbage-bytes");
+}
+
+#[test]
+fn aside_with_same_bytes_on_drive_is_not_restored_again() {
+    // Drive holds exactly what the core could not read: restoring it would only set it aside
+    // again, on every run.
+    let (drive, root, state, p1, _p2) = set_aside_fixture("aside_loop");
+    let aside = set_aside(root.path(), "notebooks/nb1/p1.qpg", &p1);
+    let local = root.path().join("notebooks/nb1/p1.qpg");
+
+    for _ in 0..2 {
+        let res =
+            sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+        assert_eq!(res.error, None);
+        assert_eq!(res.downloaded, 0);
+        assert_eq!(res.trashed, 0);
+        assert!(!local.exists());
+        assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1.clone()));
+        assert_eq!(fs::read(&aside).unwrap(), p1);
+    }
+
+    // The core's blank page saved in its place is no reason to bring those bytes back either.
+    let blank = build_page(&[]);
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &blank);
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.downloaded, 0);
+    assert_eq!(res.conflicts, 0);
+    assert_eq!(res.uploaded, 0);
+    assert_eq!(fs::read(&local).unwrap(), blank);
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1.clone()));
+    fs::remove_file(&local).unwrap();
+
+    // A different file on Drive (repaired or edited elsewhere) is restored.
+    let newer = build_page(&[make_stroke(0, 5, 1.0, &[(50.0, 50.0), (60.0, 60.0)])]);
+    drive.put_file("notebooks/nb1/p1.qpg", &newer);
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.downloaded, 1);
+    assert_eq!(fs::read(&local).unwrap(), newer);
+}
+
+#[test]
+fn blank_page_over_aside_takes_remote_without_conflict_copy() {
+    for remote_changed in [false, true] {
+        let (drive, root, state, p1, _p2) = set_aside_fixture("aside_zero");
+        set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+        write_file(root.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+        let expected = if remote_changed {
+            let newer = build_page(&[make_stroke(0, 5, 1.0, &[(50.0, 50.0), (60.0, 60.0)])]);
+            drive.put_file("notebooks/nb1/p1.qpg", &newer);
+            newer
+        } else {
+            p1
+        };
+
+        let res =
+            sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+        assert_eq!(res.error, None);
+        assert_eq!(res.conflicts, 0, "a blank page has nothing to keep");
+        assert_eq!(res.downloaded, 1);
+        assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), expected);
+        assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(expected));
+        assert_eq!(drive.file("notebooks/nb1/p3.qpg"), None);
+        assert!(!root.path().join("notebooks/nb1/p3.qpg").exists());
+    }
+}
+
+#[test]
+fn page_with_only_a_critical_chunk_over_aside_is_kept() {
+    // No strokes, but data this version does not know: not blank, so both versions are kept.
+    let (drive, root, state, p1, _p2) = set_aside_fixture("aside_crit");
+    set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+    let chunk = RawChunk { tag: *b"Text", data: b"typed words".to_vec() };
+    let fresh = build_page_with_chunks(&[], &[chunk]);
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &fresh);
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 1);
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1));
+    assert_eq!(drive.file("notebooks/nb1/p3.qpg"), Some(fresh));
+}
+
+#[test]
+fn cached_root_folder_preferred_over_newer_duplicate() {
+    let (drive, root, state, p1, _p2) = set_aside_fixture("two_roots");
+    let cached = SyncState::load(state.path()).folder_id;
+    assert_eq!(cached, drive.root_folder_id());
+    let newer = drive.put_duplicate_root("2027-06-01T00:00:00Z");
+    assert_ne!(newer, cached);
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.uploaded, 0, "nothing moves to the duplicate folder");
+    assert_eq!(res.downloaded, 0);
+    assert_eq!(res.trashed, 0);
+    assert_eq!(SyncState::load(state.path()).folder_id, cached);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+}
+
+#[test]
 fn replaced_drive_folder_never_trashes_local_files() {
     // Another account, another OAuth client (drive.file scope) or a removed "Grimoire Sync"
     // folder gives an empty tree with another folder id: that is not "everything was deleted".

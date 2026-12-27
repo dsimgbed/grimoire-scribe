@@ -130,7 +130,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn md5_of_file(path: &Path) -> io::Result<String> {
+pub(crate) fn md5_of_file(path: &Path) -> io::Result<String> {
     use std::io::Read;
     let mut f = File::open(path)?;
     let mut h = Md5::new();
@@ -245,7 +245,7 @@ fn notebook_id_of(rel: &str) -> Option<&str> {
     }
 }
 
-fn page_id_of(rel: &str) -> Option<(&str, u32)> {
+pub(crate) fn page_id_of(rel: &str) -> Option<(&str, u32)> {
     let rest = rel.strip_prefix("notebooks/")?;
     let (nb_id, tail) = rest.split_once('/')?;
     let stem = tail.strip_prefix('p')?.strip_suffix(".qpg")?;
@@ -384,7 +384,7 @@ fn read_optional_string_with_snap(path: &Path) -> io::Result<(String, ExpectedLo
     }
 }
 
-fn parse_ini_pages(ini: &str) -> Vec<u32> {
+pub(crate) fn parse_ini_pages(ini: &str) -> Vec<u32> {
     for raw in ini.lines() {
         let line = raw.trim_end_matches('\r');
         if let Some(val) = line.strip_prefix("pages=") {
@@ -4012,7 +4012,8 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     let mut drive = Drive::new(http, creds);
 
     // 1. Ensure `Grimoire Sync/` root folder exists.
-    let root_id = match drive.ensure_root(DRIVE_ROOT_NAME) {
+    // The folder synced with before wins over a newer one of the same name.
+    let root_id = match drive.ensure_root_preferring(DRIVE_ROOT_NAME, &state.folder_id) {
         Ok(id) => id,
         Err(e) => {
             res.error = Some(e);

@@ -208,13 +208,24 @@ impl<'h> Drive<'h> {
 
     /// Finds or creates the named sync root folder directly under Google Drive's `'root'`.
     pub fn ensure_root(&mut self, name: &str) -> Result<String, DriveError> {
+        self.ensure_root_preferring(name, "")
+    }
+
+    /// As `ensure_root`, but takes the folder with id `cached` when it is among those found
+    /// (Drive allows several folders of one name); otherwise the newest.
+    pub fn ensure_root_preferring(
+        &mut self,
+        name: &str,
+        cached: &str,
+    ) -> Result<String, DriveError> {
         let q = format!(
             "'root' in parents and name='{}' and mimeType='{}' and trashed=false",
             drive_q_escape(name),
             FOLDER_MIME
         );
         let found = self.list_query(&q, "files(id,name,mimeType,modifiedTime,parents),nextPageToken")?;
-        let id = if let Some(best) = pick_newest(&found) {
+        let known = found.iter().find(|e| e.id == cached);
+        let id = if let Some(best) = known.or_else(|| pick_newest(&found)) {
             best.id.clone()
         } else {
             self.create_folder("root", name)?

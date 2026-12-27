@@ -279,6 +279,28 @@ impl FakeDrive {
         self.state.lock().unwrap().ensure_sync_root()
     }
 
+    /// Creates a second `Grimoire Sync` folder beside the first (Drive allows equal names).
+    pub fn put_duplicate_root(&self, mtime: &str) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.observe_mtime(mtime);
+        let id = s.alloc_id();
+        let name = s.root_name.clone();
+        s.nodes.insert(
+            id.clone(),
+            Node {
+                id: id.clone(),
+                name,
+                mime_type: FOLDER_MIME.to_string(),
+                parents: vec!["root".to_string()],
+                data: Vec::new(),
+                md5: String::new(),
+                modified_time: mtime.to_string(),
+                trashed: false,
+            },
+        );
+        id
+    }
+
     /// Creates or replaces a file at `rel` under the `Grimoire Sync` root folder.
     pub fn put_file(&self, rel: &str, bytes: &[u8]) -> String {
         let mut s = self.state.lock().unwrap();

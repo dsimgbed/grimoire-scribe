@@ -5,15 +5,25 @@
 //! not replace the Drive copy. An aside is *answered* once its file is back and in step with the
 //! sync base; from then on the file is treated like any other (it can be deleted again).
 //! Answered asides are kept in `<state_dir>/asides.txt`. The `.damaged-*` files themselves are
-//! out of sync scope and are never read, moved or removed here.
+//! out of sync scope: they are only read (to compare them with the Drive copy), never written,
+//! moved or removed here.
+//!
+//! Three limits on restoring:
+//! - A page no longer in `notebook.ini`'s `pages=` was deleted by the user (the core's own
+//!   recovery rule, `store_recover_pages`): that is an ordinary delete.
+//! - A Drive copy with the bytes of an aside would only be set aside again: it is left on Drive.
+//! - A blank page over an aside holds nothing, so the Drive copy simply replaces it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::gsync_page::{raw_parse, RawChunk};
+use crate::gsync_run::{md5_of_file, page_id_of, parse_ini_pages};
 use crate::gsync_state::{Action, RemoteFile, SyncState};
 use crate::md5::md5_of;
+use crate::util::qlog_str;
 
 const MARK: &str = ".damaged-";
 const ANSWERED_FILE: &str = "asides.txt";
@@ -25,6 +35,7 @@ pub struct Asides {
     answered: BTreeSet<String>,
     saved: BTreeSet<String>,
     path: PathBuf,
+    root: PathBuf,
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<String>>) {
@@ -80,6 +91,7 @@ impl Asides {
             answered: saved.clone(),
             saved,
             path,
+            root: root.to_path_buf(),
         }
     }
 
@@ -87,6 +99,39 @@ impl Asides {
         self.found
             .get(rel)
             .is_some_and(|asides| asides.iter().any(|a| !self.answered.contains(a)))
+    }
+
+    /// A page that `notebook.ini` no longer lists: the user deleted it, or the list was rebuilt
+    /// without it. Either way the core never brings it back.
+    fn page_deleted(&self, rel: &str) -> bool {
+        let Some((nb_id, pid)) = page_id_of(rel) else {
+            return false;
+        };
+        let ini = self.root.join("notebooks").join(nb_id).join("notebook.ini");
+        let ini = fs::read(ini).unwrap_or_default();
+        !parse_ini_pages(&String::from_utf8_lossy(&ini)).contains(&pid)
+    }
+
+    /// A page file here with no strokes and no data this version does not know.
+    fn blank_page(&self, rel: &str) -> bool {
+        page_id_of(rel).is_some()
+            && fs::read(self.root.join(rel)).is_ok_and(|bytes| {
+                raw_parse(&bytes).is_some_and(|p| {
+                    p.strokes.is_empty()
+                        && !p.trailing_garbage
+                        && !p.chunks.iter().any(RawChunk::critical)
+                })
+            })
+    }
+
+    fn same_as_an_aside(&self, rel: &str, md5: &str) -> bool {
+        self.found.get(rel).is_some_and(|asides| {
+            asides.iter().any(|a| {
+                let abs = self.root.join(a);
+                fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_file())
+                    && md5_of_file(&abs).is_ok_and(|x| x.eq_ignore_ascii_case(md5))
+            })
+        })
     }
 
     /// Marks asides whose file is present and equals its sync base as answered.
@@ -109,9 +154,11 @@ impl Asides {
     }
 
     /// Adjusts `plan()`'s actions for files with an unanswered aside:
-    /// - missing here: `TrashRemote` becomes `Download`;
+    /// - missing here: `TrashRemote` becomes `Download`, unless the page was deleted;
+    /// - a blank page in its place: `Download`;
     /// - a different file in its place: merged without a page base, so a page becomes a
-    ///   conflict copy and both versions are kept.
+    ///   conflict copy and both versions are kept;
+    /// - any `Download` of the very bytes set aside becomes `Noop`.
     pub fn apply(
         &self,
         actions: &mut [(String, Action)],
@@ -122,16 +169,29 @@ impl Asides {
             if !self.unanswered(rel) {
                 continue;
             }
+            let rf = remote.get(rel);
             match *action {
-                Action::TrashRemote => *action = Action::Download,
-                Action::Upload | Action::Merge if remote.contains_key(rel) => {
-                    if let Some(base) = state.files.get_mut(rel) {
-                        base.page = None;
-                        *action = Action::Merge;
+                Action::TrashRemote if self.page_deleted(rel) => continue,
+                Action::TrashRemote | Action::Download => {}
+                Action::Upload | Action::Merge if rf.is_some() => {
+                    if !self.blank_page(rel) {
+                        if let Some(base) = state.files.get_mut(rel) {
+                            base.page = None;
+                            *action = Action::Merge;
+                        }
+                        continue;
                     }
                 }
-                _ => {}
+                _ => continue,
             }
+            *action = if rf.is_some_and(|r| self.same_as_an_aside(rel, &r.md5)) {
+                qlog_str(&format!(
+                    "gsync: {rel} on Drive is the copy that was set aside; not restoring it"
+                ));
+                Action::Noop
+            } else {
+                Action::Download
+            };
         }
     }
 
