@@ -7743,7 +7743,9 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     // compaction, queued or running, is stopped before anything here reads or writes its pages (a
     // stopped compaction leaves each page file as it was; the list keeps the pages for later).
     bg_cancel_notebook(id);
+    crate::drivesync_job::drivesync_note_open(id); // fork: Drive sync
     if store_load_info(id, &mut ed(a).nb) != 0 {
+        crate::drivesync_job::drivesync_clear_busy(); // fork: Drive sync
         app_toast(a, tr("Couldn't open notebook"), 3000);
         return;
     }
@@ -7759,6 +7761,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     s.page = s.page_at(s.index);
     if s.page.is_none() {
         s.free_histories();
+        crate::drivesync_job::drivesync_clear_busy(); // fork: Drive sync
         app_toast(a, tr("Couldn't open notebook"), 3000);
         return;
     }
@@ -7805,7 +7808,6 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     snip::card_relayout(a); // fork: Snip
     feedback::feedback_on_open(a); // fork: Coach
     crate::session_ui::on_open(a); // fork: Sessions
-    crate::drivesync_job::drivesync_note_open(a); // fork: Drive sync
     nav_jumped(a);
 }
 

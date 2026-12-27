@@ -8,10 +8,14 @@
 
 use crate::gsync_drive::{load_creds, DriveError, GoogleCreds};
 use crate::gsync_http::{CurlHttp, Http};
-use crate::gsync_run::{sync_run, RunOpts, RunResult};
+use crate::gsync_run::{sync_run, RunOpts, RunResult, WriteGate};
 use crate::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Automatic Drive sync runs at most this often (seconds).
 pub const DRIVESYNC_INTERVAL_S: i64 = 15 * 60;
@@ -19,10 +23,16 @@ pub const DRIVESYNC_INTERVAL_S: i64 = 15 * 60;
 pub const DRIVESYNC_STATUS_WAIT_MS: u32 = 30_000;
 /// After a Wi-Fi check saw offline, wait this long before checking Wi-Fi again (seconds).
 pub const DRIVESYNC_OFFLINE_RETRY_S: i64 = 120;
+/// Distinct child exit code when another Drive sync process already holds `<sync>/run.lock`.
+pub const DRIVESYNC_EXIT_ALREADY_RUNNING: i32 = 2;
+/// How long the editor waits for `<sync>/nb.lock` before proceeding anyway (ms).
+pub const DRIVESYNC_LOCK_WAIT_MS: u64 = 5_000;
 
 const GOOGLE_INI_FILE: &str = "google.ini";
 const LAST_INI_FILE: &str = "last.ini";
 const BUSY_FILE: &str = "busy";
+const NB_LOCK_FILE: &str = "nb.lock";
+const RUN_LOCK_FILE: &str = "run.lock";
 const PHONE_PAYLOAD_PREFIX: &str = "grimoire-sync:1:";
 
 pub struct DriveSyncEnv {
@@ -187,6 +197,108 @@ pub fn drivesync_read_busy(sync_dir: &Path) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
+}
+
+// ---- file locks (`nb.lock` write gate and `run.lock` single-instance guard) ----
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+fn flock_ex_blocking(file: &File) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: fd is a valid open file descriptor for the lifetime of `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn flock_ex_try(file: &File) -> io::Result<bool> {
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: fd is a valid open file descriptor for the lifetime of `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+}
+
+fn flock_unlock(file: &File) {
+    // SAFETY: fd is a valid open file descriptor for the lifetime of `file`.
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+/// Tries to acquire the exclusive `<sync_dir>/run.lock` without blocking.
+/// Returns `Ok(Some(file))` when acquired (keep the `File` alive for the whole sync run),
+/// or `Ok(None)` when another sync process already holds it.
+pub fn drivesync_try_run_lock(sync_dir: &Path) -> io::Result<Option<File>> {
+    let file = open_lock_file(&sync_dir.join(RUN_LOCK_FILE))?;
+    if flock_ex_try(&file)? {
+        Ok(Some(file))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Kindle `WriteGate`: serializes every local notebook commit against the editor opening
+/// that notebook using an exclusive `flock` on `<sync_dir>/nb.lock` and `<sync_dir>/busy`.
+pub struct FileLockGate {
+    sync_dir: PathBuf,
+}
+
+impl FileLockGate {
+    pub fn new(sync_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            sync_dir: sync_dir.into(),
+        }
+    }
+}
+
+impl WriteGate for FileLockGate {
+    fn is_busy(&self, nb_id: &str) -> bool {
+        drivesync_read_busy(&self.sync_dir)
+            .iter()
+            .any(|b| b == nb_id)
+    }
+
+    fn write(
+        &self,
+        nb_id: &str,
+        commit: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let lock = open_lock_file(&self.sync_dir.join(NB_LOCK_FILE))?;
+        flock_ex_blocking(&lock)?;
+        if self.is_busy(nb_id) {
+            flock_unlock(&lock);
+            return Ok(false);
+        }
+        let res = commit();
+        flock_unlock(&lock);
+        res.map(|()| true)
+    }
 }
 
 // ---- last.ini persistence ----
@@ -441,7 +553,12 @@ fn snapshot_notebooks(root: &Path) -> NbSnapshot {
     out
 }
 
-fn regenerate_changed_notebooks(root: &Path, before: &NbSnapshot, busy: &[String]) {
+fn regenerate_changed_notebooks(
+    root: &Path,
+    before: &NbSnapshot,
+    busy: &[String],
+    gate: &FileLockGate,
+) {
     let store_path = PathBuf::from(store_root());
     if root != store_path.as_path() {
         return;
@@ -449,14 +566,16 @@ fn regenerate_changed_notebooks(root: &Path, before: &NbSnapshot, busy: &[String
     let after = snapshot_notebooks(root);
     let busy_set: BTreeSet<&str> = busy.iter().map(String::as_str).collect();
     for (id, files) in &after {
-        if busy_set.contains(id.as_str()) {
+        if busy_set.contains(id.as_str()) || gate.is_busy(id) {
             continue;
         }
         if before.get(id) == Some(files) {
             continue;
         }
-        // Invalidate cached page previews so the Pages view regenerates them fresh.
-        store_invalidate_page_previews(id);
+        // Invalidate cached page previews under the notebook write gate.
+        if !matches!(gate.write(id, &mut || { store_invalidate_page_previews(id); Ok(()) }), Ok(true)) {
+            continue;
+        }
         // Regenerate the Library thumbnail (thumb.pgm) from the notebook's landing page.
         let mut nb = NotebookInfo::default();
         if store_load_info(id, &mut nb) == 0 && !nb.page_ids.is_empty() {
@@ -469,7 +588,10 @@ fn regenerate_changed_notebooks(root: &Path, before: &NbSnapshot, busy: &[String
                     let mut thumb = Canvas::default();
                     if canvas_init(&mut thumb, pw / 3, ph / 3) == 0 {
                         page_render_thumb(&mut thumb, &p, 300.0);
-                        store_save_thumb(id, &thumb);
+                        let _ = gate.write(id, &mut || {
+                            store_save_thumb(id, &thumb);
+                            Ok(())
+                        });
                         canvas_free(&mut thumb);
                     }
                 }
@@ -516,6 +638,7 @@ pub fn drivesync_run_with(
     let before = snapshot_notebooks(root);
     let today = utc_today(now);
     let state_dir = sync_dir.join("state");
+    let gate = FileLockGate::new(sync_dir);
     let opts = RunOpts {
         root,
         state_dir: &state_dir,
@@ -524,13 +647,13 @@ pub fn drivesync_run_with(
         big_files_ok: true,
         only: None,
         today: &today,
-        gate: None,
+        gate: Some(&gate),
     };
     let res = sync_run(http, creds, &opts);
     let last = last_from_result(&res, now);
 
     if last.local_changed() {
-        regenerate_changed_notebooks(root, &before, busy);
+        regenerate_changed_notebooks(root, &before, busy, &gate);
     }
 
     let _ = drivesync_write_last(sync_dir, &last);
@@ -548,9 +671,22 @@ pub fn drivesync_run_with(
     last
 }
 
-/// The `bgjob` entry point (runs in the forked, `nice(10)` child): 0 on success, 1 on error/needs_update.
+/// The `bgjob` entry point (runs in the forked, `nice(10)` child):
+/// 0 on success, 1 on error/needs_update, `DRIVESYNC_EXIT_ALREADY_RUNNING` (2) if another
+/// sync process already holds `<sync>/run.lock` (writes nothing in that case).
 pub fn drivesync_job_run(_mode: &str, sync_dir_arg: &str) -> i32 {
     let (sync_dir, arg_busy) = drivesync_decode_arg(sync_dir_arg);
+    let _run_lock = match drivesync_try_run_lock(&sync_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            qlog!("drivesync: another sync already holds run.lock; exiting");
+            return DRIVESYNC_EXIT_ALREADY_RUNNING;
+        }
+        Err(e) => {
+            qlog!("drivesync: failed to lock run.lock: %s", &e.to_string());
+            return 1;
+        }
+    };
     let root = sync_root_for(&sync_dir);
     let now = wall_time();
 
@@ -720,13 +856,57 @@ fn ui<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
     })
 }
 
-/// Called when a notebook is opened in the editor so any Drive sync skips it.
-pub fn drivesync_note_open(a: &App) {
-    let env = drivesync_env();
-    if drivesync_offered(&env.sync_dir) {
-        let open_id = crate::editor::editor_open_id(a);
-        drivesync_mark_busy(&env.sync_dir, open_id.as_deref());
+/// Marks `nb_id` busy in `<sync_dir>/busy`, then takes and releases `<sync_dir>/nb.lock`
+/// (waiting up to `timeout`) so any in-flight commit by a running sync child finishes before
+/// the editor loads the notebook. Returns `true` if the lock was acquired (or sync is not
+/// configured), `false` if waiting timed out (logged).
+pub fn drivesync_note_open_at(sync_dir: &Path, nb_id: &str, timeout: Duration) -> bool {
+    if nb_id.is_empty() || !drivesync_offered(sync_dir) {
+        return true;
     }
+    drivesync_mark_busy(sync_dir, Some(nb_id));
+    let lock = match open_lock_file(&sync_dir.join(NB_LOCK_FILE)) {
+        Ok(f) => f,
+        Err(e) => {
+            qlog!("drivesync: failed to open nb.lock for %s: %s", nb_id, &e.to_string());
+            return false;
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match flock_ex_try(&lock) {
+            Ok(true) => {
+                flock_unlock(&lock);
+                return true;
+            }
+            Ok(false) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    qlog!("drivesync: timed out waiting for nb.lock opening %s", nb_id);
+                    return false;
+                }
+                let step = (deadline - now).min(Duration::from_millis(10));
+                std::thread::sleep(step);
+            }
+            Err(e) => {
+                qlog!("drivesync: nb.lock wait error for %s: %s", nb_id, &e.to_string());
+                return false;
+            }
+        }
+    }
+}
+
+/// Called BEFORE the editor loads notebook `nb_id` so any running Drive sync finishes its
+/// current atomic commit and skips `nb_id` thereafter.
+pub fn drivesync_note_open(nb_id: &str) {
+    let env = drivesync_env();
+    let _ = drivesync_note_open_at(&env.sync_dir, nb_id, Duration::from_millis(DRIVESYNC_LOCK_WAIT_MS));
+}
+
+/// Clears the `<sync_dir>/busy` marker without queueing a sync (used if opening a notebook fails).
+pub fn drivesync_clear_busy() {
+    let env = drivesync_env();
+    drivesync_mark_busy(&env.sync_dir, None);
 }
 
 /// Called when a notebook closes in the editor: clears its busy marker and schedules a sync

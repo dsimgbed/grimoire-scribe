@@ -1,3 +1,4 @@
+use grimoire::gsync_run::WriteGate;
 #[path = "support/fake_drive.rs"]
 mod fake_drive;
 
@@ -8,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fake_drive::FakeDrive;
 use grimoire::bgjob::{bg_kind_count, bg_pending, BgKind};
 use grimoire::drivesync_job::{
+    drivesync_job_run, drivesync_note_open_at, drivesync_try_run_lock, FileLockGate,
+    DRIVESYNC_EXIT_ALREADY_RUNNING,
     drivesync_decode_arg, drivesync_due, drivesync_encode_arg, drivesync_mark_busy,
     drivesync_offered, drivesync_parse_phone_payload, drivesync_phone_payload, drivesync_read_busy,
     drivesync_read_last, drivesync_result_message, drivesync_run_with, drivesync_tick_step,
@@ -341,4 +344,148 @@ fn last_ini_roundtrip_and_toasts() {
     assert!(drivesync_error_line(&upd).is_some());
     assert!(drivesync_error_line(&ok).is_none());
     let _ = DriveError::NoNetwork;
+}
+
+
+#[test]
+fn file_lock_gate_respects_marker() {
+    let tmp = TempDir::new("flock-gate");
+    let sync_dir = tmp.path().join("sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let gate = FileLockGate::new(&sync_dir);
+
+    assert!(!gate.is_busy("nb1"));
+    let mut ran = false;
+    assert_eq!(gate.write("nb1", &mut || { ran = true; Ok(()) }).unwrap(), true);
+    assert!(ran);
+
+    drivesync_mark_busy(&sync_dir, Some("nb1"));
+    assert!(gate.is_busy("nb1"));
+    assert!(!gate.is_busy("nb2"));
+
+    let mut ran_busy = false;
+    assert_eq!(gate.write("nb1", &mut || { ran_busy = true; Ok(()) }).unwrap(), false);
+    assert!(!ran_busy, "commit must not run for busy notebook");
+
+    let mut ran_other = false;
+    assert_eq!(gate.write("nb2", &mut || { ran_other = true; Ok(()) }).unwrap(), true);
+    assert!(ran_other, "other notebook must still commit");
+
+    drivesync_mark_busy(&sync_dir, None);
+    assert!(!gate.is_busy("nb1"));
+    let mut ran_after = false;
+    assert_eq!(gate.write("nb1", &mut || { ran_after = true; Ok(()) }).unwrap(), true);
+    assert!(ran_after);
+}
+
+#[test]
+fn note_open_waits_for_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("note-open-wait");
+    let sync_dir = tmp.path().join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let still_holding = Arc::new(AtomicBool::new(false));
+    let e2 = Arc::clone(&entered);
+    let h2 = Arc::clone(&still_holding);
+    let sd2 = sync_dir.clone();
+
+    let worker = std::thread::spawn(move || {
+        let gate = FileLockGate::new(&sd2);
+        let ok = gate
+            .write("nb1", &mut || {
+                h2.store(true, Ordering::SeqCst);
+                e2.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(220));
+                h2.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert!(ok, "in-flight commit before marker must finish");
+    });
+
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t0 = Instant::now();
+    let acquired = drivesync_note_open_at(&sync_dir, "nb1", Duration::from_secs(5));
+    let elapsed = t0.elapsed();
+    assert!(acquired, "note_open must acquire nb.lock after holder releases");
+    assert!(
+        !still_holding.load(Ordering::SeqCst),
+        "note_open must not return while commit still holds nb.lock"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "expected note_open to wait for holder, elapsed={elapsed:?}"
+    );
+    worker.join().unwrap();
+
+    // Marker is written and blocks any further writes for nb1.
+    assert_eq!(drivesync_read_busy(&sync_dir), vec!["nb1".to_string()]);
+    let gate = FileLockGate::new(&sync_dir);
+    let mut ran = false;
+    assert_eq!(gate.write("nb1", &mut || { ran = true; Ok(()) }).unwrap(), false);
+    assert!(!ran);
+
+    // Timeout path: returns false when lock stays held past timeout, but still marks busy.
+    drivesync_mark_busy(&sync_dir, None);
+    let entered2 = Arc::new(AtomicBool::new(false));
+    let e3 = Arc::clone(&entered2);
+    let sd3 = sync_dir.clone();
+    let holder = std::thread::spawn(move || {
+        let gate = FileLockGate::new(&sd3);
+        let _ = gate.write("nb2", &mut || {
+            e3.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(250));
+            Ok(())
+        });
+    });
+    while !entered2.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got_timeout = drivesync_note_open_at(&sync_dir, "nb2", Duration::from_millis(60));
+    assert!(!got_timeout, "expected timeout when lock held longer than deadline");
+    assert_eq!(drivesync_read_busy(&sync_dir), vec!["nb2".to_string()]);
+    holder.join().unwrap();
+}
+
+#[test]
+fn second_run_exits_when_run_lock_held() {
+    let tmp = TempDir::new("run-lock");
+    let sync_dir = tmp.path().join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+
+    let prev = LastSync {
+        time: 12_345,
+        uploaded: 7,
+        ..Default::default()
+    };
+    assert_eq!(drivesync_write_last(&sync_dir, &prev), 0);
+
+    let guard = drivesync_try_run_lock(&sync_dir)
+        .expect("run.lock io")
+        .expect("first run.lock must succeed");
+
+    let rc = drivesync_job_run("manual", &sync_dir.to_string_lossy());
+    assert_eq!(rc, DRIVESYNC_EXIT_ALREADY_RUNNING);
+    assert_eq!(
+        drivesync_read_last(&sync_dir),
+        Some(prev),
+        "second run must not overwrite last.ini"
+    );
+    assert!(
+        !sync_dir.join("state").exists(),
+        "second run must not write sync state"
+    );
+
+    drop(guard);
+    let guard2 = drivesync_try_run_lock(&sync_dir)
+        .expect("run.lock io after drop")
+        .expect("run.lock must be acquirable after release");
+    drop(guard2);
 }
