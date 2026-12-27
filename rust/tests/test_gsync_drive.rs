@@ -1245,3 +1245,14 @@ fn stat_meta_reports_parents_and_trashed_and_forget_file_creates_new() {
     let trashed_meta = drive.stat_meta(&new_rf.id).expect("stat_meta trashed");
     assert!(trashed_meta.trashed);
 }
+
+#[test]
+fn root_tie_broken_by_id() {
+    let drive_fake = FakeDrive::new();
+    let first = drive_fake.put_duplicate_root("2026-01-01T00:00:00Z");
+    let second = drive_fake.put_duplicate_root("2026-01-01T00:00:00Z");
+    assert!(first < second);
+
+    let mut drive = Drive::new(&drive_fake, test_creds());
+    assert_eq!(drive.ensure_root("Grimoire Sync").expect("ensure_root"), first);
+}

@@ -120,6 +120,8 @@ struct DriveEntry {
     md5: String,
     size: u64,
     modified_time: String,
+    /// Only requested (and set) where `ensure_root` chooses between folders.
+    created_time: String,
     parents: Vec<String>,
 }
 
@@ -207,25 +209,16 @@ impl<'h> Drive<'h> {
     }
 
     /// Finds or creates the named sync root folder directly under Google Drive's `'root'`.
+    /// Drive allows several folders of one name: the oldest (by `createdTime`, then id) is
+    /// taken, so that every device ends up in the same one.
     pub fn ensure_root(&mut self, name: &str) -> Result<String, DriveError> {
-        self.ensure_root_preferring(name, "")
-    }
-
-    /// As `ensure_root`, but takes the folder with id `cached` when it is among those found
-    /// (Drive allows several folders of one name); otherwise the newest.
-    pub fn ensure_root_preferring(
-        &mut self,
-        name: &str,
-        cached: &str,
-    ) -> Result<String, DriveError> {
         let q = format!(
             "'root' in parents and name='{}' and mimeType='{}' and trashed=false",
             drive_q_escape(name),
             FOLDER_MIME
         );
-        let found = self.list_query(&q, "files(id,name,mimeType,modifiedTime,parents),nextPageToken")?;
-        let known = found.iter().find(|e| e.id == cached);
-        let id = if let Some(best) = known.or_else(|| pick_newest(&found)) {
+        let found = self.list_query(&q, "files(id,name,mimeType,createdTime,parents),nextPageToken")?;
+        let id = if let Some(best) = pick_oldest(&found) {
             best.id.clone()
         } else {
             self.create_folder("root", name)?
@@ -1283,6 +1276,12 @@ fn is_quota_exceeded(body: &[u8]) -> bool {
     String::from_utf8_lossy(body).contains("storageQuotaExceeded")
 }
 
+fn pick_oldest(entries: &[DriveEntry]) -> Option<&DriveEntry> {
+    entries.iter().min_by(|a, b| {
+        cmp_rfc3339(&a.created_time, &b.created_time).then_with(|| a.id.cmp(&b.id))
+    })
+}
+
 fn pick_newest(entries: &[DriveEntry]) -> Option<&DriveEntry> {
     entries.iter().max_by(|a, b| {
         cmp_rfc3339(&a.modified_time, &b.modified_time).then_with(|| a.id.cmp(&b.id))
@@ -1490,6 +1489,7 @@ fn parse_file_list(body: &[u8]) -> Result<(Vec<DriveEntry>, Option<String>), Dri
         let md5 = jstr(body, toks, item, "md5Checksum", 128).unwrap_or_default();
         let size = ju64(body, toks, item, "size").unwrap_or(0);
         let modified_time = jstr(body, toks, item, "modifiedTime", 128).unwrap_or_default();
+        let created_time = jstr(body, toks, item, "createdTime", 128).unwrap_or_default();
         let parents = jstr_array(body, toks, item, "parents");
         out.push(DriveEntry {
             id,
@@ -1498,6 +1498,7 @@ fn parse_file_list(body: &[u8]) -> Result<(Vec<DriveEntry>, Option<String>), Dri
             md5,
             size,
             modified_time,
+            created_time,
             parents,
         });
     }

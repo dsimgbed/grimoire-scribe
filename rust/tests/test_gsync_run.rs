@@ -2923,6 +2923,74 @@ fn blank_page_over_aside_takes_remote_without_conflict_copy() {
 }
 
 #[test]
+fn writing_over_aside_with_same_drive_bytes_uploads_without_conflict() {
+    // Drive holds exactly the bytes the core set aside; the aside keeps them, so new writing
+    // simply replaces them. `drive_changed`: another device put those bytes there since the
+    // last run (planned as a merge) instead of this device having synced them (an upload).
+    for drive_changed in [false, true] {
+        let (drive, root, state, p1, _p2) = set_aside_fixture("aside_same");
+        let unreadable = if drive_changed {
+            let bytes = b"garbage-from-elsewhere".to_vec();
+            drive.put_file("notebooks/nb1/p1.qpg", &bytes);
+            bytes
+        } else {
+            p1
+        };
+        let aside = set_aside(root.path(), "notebooks/nb1/p1.qpg", &unreadable);
+        let local = root.path().join("notebooks/nb1/p1.qpg");
+
+        let first = build_page(&[make_stroke(0, 9, 1.0, &[(500.0, 500.0), (600.0, 600.0)])]);
+        let second = build_page(&[
+            make_stroke(0, 9, 1.0, &[(500.0, 500.0), (600.0, 600.0)]),
+            make_stroke(0, 10, 1.0, &[(700.0, 700.0), (800.0, 800.0)]),
+        ]);
+        for page in [first, second] {
+            write_file(root.path(), "notebooks/nb1/p1.qpg", &page);
+            let res =
+                sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+            assert_eq!(res.error, None);
+            assert_eq!(res.conflicts, 0, "drive_changed={drive_changed}");
+            assert_eq!(res.uploaded, 1);
+            assert_eq!(res.downloaded, 0, "the unreadable bytes are never written back");
+            assert_eq!(fs::read(&local).unwrap(), page);
+            assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(page));
+        }
+        assert_eq!(drive.file("notebooks/nb1/p3.qpg"), None);
+        assert!(!root.path().join("notebooks/nb1/p3.qpg").exists());
+        assert_eq!(fs::read(&aside).unwrap(), unreadable);
+    }
+}
+
+#[test]
+fn missing_notebook_ini_restores_aside_page() {
+    // Without a readable page list nothing says the page was deleted. `ini` is what is left of
+    // notebook.ini: nothing, something with no page list, or a folder (a read error). The last
+    // two stop the whole notebook, so there the page stays on Drive until the list is back.
+    for ini in ["missing", "damaged", "unreadable"] {
+        let (drive, root, state, p1, _p2) = set_aside_fixture("aside_noini");
+        let aside = set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+        let ini_path = root.path().join("notebooks/nb1/notebook.ini");
+        fs::remove_file(&ini_path).unwrap();
+        match ini {
+            "damaged" => fs::write(&ini_path, b"name=Notes\n").unwrap(),
+            "unreadable" => fs::create_dir(&ini_path).unwrap(),
+            _ => {}
+        }
+
+        let res =
+            sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+        assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1.clone()), "{ini}");
+        assert_eq!(res.trashed, 0, "{ini}");
+        if ini == "missing" {
+            assert_eq!(res.error, None);
+            assert_eq!(res.downloaded, 2, "the page and the page list");
+            assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+        }
+        assert_eq!(fs::read(&aside).unwrap(), b"garbage-bytes");
+    }
+}
+
+#[test]
 fn page_with_only_a_critical_chunk_over_aside_is_kept() {
     // No strokes, but data this version does not know: not blank, so both versions are kept.
     let (drive, root, state, p1, _p2) = set_aside_fixture("aside_crit");
@@ -2953,6 +3021,45 @@ fn cached_root_folder_preferred_over_newer_duplicate() {
     assert_eq!(res.trashed, 0);
     assert_eq!(SyncState::load(state.path()).folder_id, cached);
     assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+}
+
+#[test]
+fn two_devices_converge_on_oldest_root() {
+    // Two "Grimoire Sync" folders: the Kindle synced into the newer one before the older one
+    // was visible to it. Every device must end on the oldest, and no local file may be lost.
+    let drive = FakeDrive::new();
+    let newer = drive.put_duplicate_root("2027-06-01T00:00:00Z");
+
+    let k = TempDir::new("conv_k");
+    let k_state = TempDir::new("conv_ks");
+    let k_page = build_page(&[make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 200.0)])]);
+    write_file(k.path(), "notebooks/nbk/notebook.ini", &nb_ini("Kindle", "1", 2));
+    write_file(k.path(), "notebooks/nbk/p1.qpg", &k_page);
+    let res = sync_run(&drive, test_creds(), &default_opts(k.path(), k_state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(SyncState::load(k_state.path()).folder_id, newer);
+
+    let older = drive.put_duplicate_root("2025-01-01T00:00:00Z");
+
+    let p = TempDir::new("conv_p");
+    let p_state = TempDir::new("conv_ps");
+    let p_page = build_page(&[make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)])]);
+    write_file(p.path(), "notebooks/nbp/notebook.ini", &nb_ini("Phone", "1", 2));
+    write_file(p.path(), "notebooks/nbp/p1.qpg", &p_page);
+
+    for _ in 0..2 {
+        for (root, state, device) in [(&p, &p_state, "phone"), (&k, &k_state, "kindle")] {
+            let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), device));
+            assert_eq!(res.error, None);
+            assert_eq!(res.trashed, 0, "moving folders never trashes anything ({device})");
+            assert_eq!(res.conflicts, 0);
+            assert_eq!(SyncState::load(state.path()).folder_id, older, "{device}");
+        }
+    }
+    for root in [&p, &k] {
+        assert_eq!(fs::read(root.path().join("notebooks/nbk/p1.qpg")).unwrap(), k_page);
+        assert_eq!(fs::read(root.path().join("notebooks/nbp/p1.qpg")).unwrap(), p_page);
+    }
 }
 
 #[test]

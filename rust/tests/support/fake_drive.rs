@@ -45,6 +45,7 @@ struct Node {
     data: Vec<u8>,
     md5: String,
     modified_time: String,
+    created_time: String,
     trashed: bool,
 }
 
@@ -102,6 +103,7 @@ impl State {
                 parents: Vec::new(),
                 data: Vec::new(),
                 md5: String::new(),
+                created_time: "2026-01-01T00:00:00Z".to_string(),
                 modified_time: "2026-01-01T00:00:00Z".to_string(),
                 trashed: false,
             },
@@ -178,6 +180,7 @@ impl State {
                 parents: vec![parent_id.to_string()],
                 data: Vec::new(),
                 md5: String::new(),
+                created_time: mtime.clone(),
                 modified_time: mtime,
                 trashed: false,
             },
@@ -294,6 +297,7 @@ impl FakeDrive {
                 parents: vec!["root".to_string()],
                 data: Vec::new(),
                 md5: String::new(),
+                created_time: mtime.to_string(),
                 modified_time: mtime.to_string(),
                 trashed: false,
             },
@@ -362,6 +366,7 @@ impl FakeDrive {
                 parents: vec![parent_id],
                 data: bytes.to_vec(),
                 md5: md5_of(bytes),
+                created_time: mtime.to_string(),
                 modified_time: mtime.to_string(),
                 trashed: false,
             },
@@ -902,7 +907,17 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
     };
 
     let listed_ids: Vec<String> = slice.iter().map(|n| n.id.clone()).collect();
-    let items: Vec<String> = slice.iter().map(|n| node_to_json(n)).collect();
+    let asks_created = params.get("fields").is_some_and(|f| f.contains("createdTime"));
+    let items: Vec<String> = slice
+        .iter()
+        .map(|n| {
+            let mut n = (*n).clone();
+            if !asks_created {
+                n.created_time.clear();
+            }
+            node_to_json(&n)
+        })
+        .collect();
     let mut body = format!("{{\"files\":[{}]", items.join(","));
     for lid in listed_ids {
         if let Some(rel) = s.rel_path_of(&lid) {
@@ -982,6 +997,7 @@ fn handle_create_metadata(s: &mut State, body: &[u8]) -> Result<HttpResp, NetErr
         },
         data: Vec::new(),
         md5: md5_of(&[]),
+        created_time: mtime.clone(),
         modified_time: mtime,
         trashed: false,
     };
@@ -1407,6 +1423,7 @@ fn upsert_file_node(
         },
         data,
         md5,
+        created_time: mtime.clone(),
         modified_time: mtime,
         trashed: false,
     };
@@ -1479,6 +1496,7 @@ fn node_to_json(n: &Node) -> String {
         format!("\"name\":{}", json_quote(&n.name)),
         format!("\"mimeType\":{}", json_quote(&n.mime_type)),
         format!("\"modifiedTime\":{}", json_quote(&n.modified_time)),
+        format!("\"createdTime\":{}", json_quote(&n.created_time)),
         format!("\"parents\":[{}]", parents.join(",")),
         format!("\"trashed\":{}", n.trashed),
     ];

@@ -4012,8 +4012,9 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     let mut drive = Drive::new(http, creds);
 
     // 1. Ensure `Grimoire Sync/` root folder exists.
-    // The folder synced with before wins over a newer one of the same name.
-    let root_id = match drive.ensure_root_preferring(DRIVE_ROOT_NAME, &state.folder_id) {
+    // With several folders of that name every device takes the oldest; one that had synced with
+    // another moves over once, below.
+    let root_id = match drive.ensure_root(DRIVE_ROOT_NAME) {
         Ok(id) => id,
         Err(e) => {
             res.error = Some(e);

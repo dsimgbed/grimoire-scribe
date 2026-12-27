@@ -11,7 +11,8 @@
 //! Three limits on restoring:
 //! - A page no longer in `notebook.ini`'s `pages=` was deleted by the user (the core's own
 //!   recovery rule, `store_recover_pages`): that is an ordinary delete.
-//! - A Drive copy with the bytes of an aside would only be set aside again: it is left on Drive.
+//! - A Drive copy with the bytes of an aside would only be set aside again: it is left on Drive,
+//!   and what is written here in its place is uploaded over it (the aside keeps those bytes).
 //! - A blank page over an aside holds nothing, so the Drive copy simply replaces it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,14 +103,18 @@ impl Asides {
     }
 
     /// A page that `notebook.ini` no longer lists: the user deleted it, or the list was rebuilt
-    /// without it. Either way the core never brings it back.
+    /// without it. Either way the core never brings it back. A `notebook.ini` that is missing,
+    /// unreadable or without a page list says nothing (the core would rebuild the list).
     fn page_deleted(&self, rel: &str) -> bool {
         let Some((nb_id, pid)) = page_id_of(rel) else {
             return false;
         };
         let ini = self.root.join("notebooks").join(nb_id).join("notebook.ini");
-        let ini = fs::read(ini).unwrap_or_default();
-        !parse_ini_pages(&String::from_utf8_lossy(&ini)).contains(&pid)
+        let Ok(ini) = fs::read(ini) else {
+            return false;
+        };
+        let pages = parse_ini_pages(&String::from_utf8_lossy(&ini));
+        !pages.is_empty() && !pages.contains(&pid)
     }
 
     /// A page file here with no strokes and no data this version does not know.
@@ -156,7 +161,8 @@ impl Asides {
     /// Adjusts `plan()`'s actions for files with an unanswered aside:
     /// - missing here: `TrashRemote` becomes `Download`, unless the page was deleted;
     /// - a blank page in its place: `Download`;
-    /// - a different file in its place: merged without a page base, so a page becomes a
+    /// - a different file in its place while Drive holds the very bytes set aside: `Upload`;
+    /// - a different file in its place otherwise: merged without a page base, so a page becomes a
     ///   conflict copy and both versions are kept;
     /// - any `Download` of the very bytes set aside becomes `Noop`.
     pub fn apply(
@@ -175,7 +181,9 @@ impl Asides {
                 Action::TrashRemote | Action::Download => {}
                 Action::Upload | Action::Merge if rf.is_some() => {
                     if !self.blank_page(rel) {
-                        if let Some(base) = state.files.get_mut(rel) {
+                        if rf.is_some_and(|r| self.same_as_an_aside(rel, &r.md5)) {
+                            *action = Action::Upload;
+                        } else if let Some(base) = state.files.get_mut(rel) {
                             base.page = None;
                             *action = Action::Merge;
                         }
