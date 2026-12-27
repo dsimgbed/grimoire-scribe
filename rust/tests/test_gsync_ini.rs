@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use grimoire::gsync_ini::{
-    clashing_pages, merge_lines, merge_notebook_ini, renumber_page, IniMerge,
+    clashing_pages, merge_lines, merge_notebook_ini, renumber_page, renumber_page_with, IniMerge,
 };
 
 struct TempNbDir(PathBuf);
@@ -788,4 +788,60 @@ fn folders_bare_names_union() {
             "link.1=noseed_local\n",
         )
     );
+}
+
+
+#[test]
+fn renumber_leaves_existing_dot_tmp_untouched() {
+    let tmp = TempNbDir::new("preserve-dot-tmp");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("bg")).unwrap();
+
+    fs::write(dir.join("p7.qpg"), b"QPG1-page-7").unwrap();
+    fs::write(dir.join("notebook.ini"), "name=Test\npages=1,7\nnext_page_id=8\n").unwrap();
+    fs::write(dir.join("nav.ini"), "name.7=Chapter\n").unwrap();
+    fs::write(dir.join("bg/pages.ini"), "p7=bg1\n").unwrap();
+
+    // Pre-existing editor-style `<file>.tmp` files must never be overwritten or deleted.
+    let nb_tmp = dir.join("notebook.ini.tmp");
+    let nav_tmp = dir.join("nav.ini.tmp");
+    let bg_tmp = dir.join("bg/pages.ini.tmp");
+    fs::write(&nb_tmp, b"editor-temp-notebook").unwrap();
+    fs::write(&nav_tmp, b"editor-temp-nav").unwrap();
+    fs::write(&bg_tmp, b"editor-temp-bg").unwrap();
+
+    // 1. Rejected gate path: target files untouched, pre-existing `<file>.tmp` untouched,
+    //    and no `.gsync.*.tmp` files left behind.
+    let rejected = renumber_page_with(dir, 7, 12, |_commit| Ok(false)).unwrap();
+    assert!(!rejected, "gate rejection must report not committed");
+    assert_eq!(fs::read(&nb_tmp).unwrap(), b"editor-temp-notebook");
+    assert_eq!(fs::read(&nav_tmp).unwrap(), b"editor-temp-nav");
+    assert_eq!(fs::read(&bg_tmp).unwrap(), b"editor-temp-bg");
+    assert!(dir.join("p7.qpg").exists());
+    assert!(!dir.join("p12.qpg").exists());
+
+    // 2. Success path: renumber commits, pre-existing `<file>.tmp` STILL untouched.
+    let committed = renumber_page_with(dir, 7, 12, |commit| {
+        commit()?;
+        Ok(true)
+    })
+    .unwrap();
+    assert!(committed, "renumber must commit when gate allows");
+    assert_eq!(fs::read(&nb_tmp).unwrap(), b"editor-temp-notebook");
+    assert_eq!(fs::read(&nav_tmp).unwrap(), b"editor-temp-nav");
+    assert_eq!(fs::read(&bg_tmp).unwrap(), b"editor-temp-bg");
+    assert!(!dir.join("p7.qpg").exists());
+    assert!(dir.join("p12.qpg").exists());
+
+    // Verify no leftover `.gsync.*.tmp` files in dir or dir/bg.
+    for sub in [dir.to_path_buf(), dir.join("bg")] {
+        for e in fs::read_dir(&sub).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".gsync."),
+                "leftover gsync temp file: {}",
+                e.path().display()
+            );
+        }
+    }
 }

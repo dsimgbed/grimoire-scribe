@@ -6,6 +6,20 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static GSYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn unique_gsync_tmp_near(path: &Path, tag: &str) -> PathBuf {
+    let seq = GSYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    parent.join(format!(".{name}.{tag}.{pid}.{seq}.tmp"))
+}
 
 /// Result of three-way merging a `notebook.ini` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,11 +912,12 @@ where
     let mut tmps = CleanupTmps(Vec::with_capacity(pending_writes.len()));
     let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending_writes.len());
     for (path, updated) in &pending_writes {
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp = PathBuf::from(tmp_os);
+        let tmp = unique_gsync_tmp_near(path, "gsync");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         tmps.0.push(tmp.clone());
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(updated.as_bytes())?;
         f.sync_all()?;
         prepared.push((tmp, path.clone()));

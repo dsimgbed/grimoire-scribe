@@ -22,7 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gsync_drive::{sweep_temp, Drive, DriveError, GoogleCreds};
 use crate::gsync_http::Http;
-use crate::gsync_ini::{clashing_pages, merge_lines, merge_notebook_ini, renumber_page_with};
+use crate::gsync_ini::{
+    clashing_pages, merge_lines, merge_notebook_ini, renumber_page_with, unique_gsync_tmp_near,
+};
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
     plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
@@ -92,14 +94,7 @@ impl Drop for TempPath {
 }
 
 fn unique_tmp_near(path: &Path, tag: &str) -> TempPath {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    TempPath(parent.join(format!(".{name}.{tag}.{pid}.{seq}.tmp")))
+    TempPath(unique_gsync_tmp_near(path, tag))
 }
 
 fn unique_state_tmp(state_dir: &Path, tag: &str) -> io::Result<TempPath> {
@@ -180,6 +175,7 @@ fn sweep_local_gsync_tmp(root: &Path, busy: &[String], gate: Option<&dyn WriteGa
             continue;
         }
         sweep_dir_gsync_tmp(&entry.path());
+        sweep_dir_gsync_tmp(&entry.path().join("bg"));
     }
 }
 
