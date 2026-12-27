@@ -87,6 +87,8 @@ pub struct RunResult {
     pub deferred_big: u32,
     /// Notebooks that still have big files waiting for an unmetered network.
     pub deferred_notebooks: Vec<String>,
+    /// Notebooks that hit an error of their own (id, short text). The run went on without them.
+    pub failed_notebooks: Vec<(String, String)>,
     pub error: Option<DriveError>,
     pub needs_update: bool,
 }
@@ -215,6 +217,33 @@ fn format_stamp(today: &str) -> String {
         let year = y + if m <= 2 { 1 } else { 0 };
         format!("{year:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
     }
+}
+
+/// Errors that would hit every notebook alike: they stop the run. Anything else is one
+/// notebook's own, and the run goes on with the next.
+fn is_global(e: &DriveError) -> bool {
+    matches!(
+        e,
+        DriveError::NeedsSignIn | DriveError::NoNetwork | DriveError::Quota
+    )
+}
+
+/// Notes in `res` that `nb_id` could not be synced (the first error of a notebook counts).
+fn record_failed(res: &mut RunResult, nb_id: &str, e: &DriveError) {
+    let short: String = e
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    qlog_str(&format!("gsync: notebook {nb_id} failed: {short}"));
+    if !res.failed_notebooks.iter().any(|(id, _)| id == nb_id) {
+        res.failed_notebooks.push((nb_id.to_string(), short));
+    }
+}
+
+fn has_failed(res: &RunResult, nb_id: &str) -> bool {
+    res.failed_notebooks.iter().any(|(id, _)| id == nb_id)
 }
 
 fn sanitize_device_segment(device: &str) -> String {
@@ -1601,10 +1630,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     }
 
     /// Merges or preserves every non-chosen duplicate Drive file before moving it to Drive trash.
+    /// A notebook whose duplicate cannot be resolved is recorded as failed and left alone; the
+    /// error of a root file is returned, to be reported once the run is over.
     fn resolve_drive_duplicates(
         &mut self,
         mut duplicates: Vec<(String, String)>,
-    ) -> Result<(), DriveError> {
+    ) -> Result<Option<DriveError>, DriveError> {
         duplicates.sort_by_key(|(rel, _)| {
             if rel.ends_with("/notebook.ini") {
                 0u8
@@ -1617,8 +1648,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
         });
 
-        let effective_big_ok = self.o.big_files_ok || self.o.only.is_some();
-
+        let mut root_error = None;
         for (rel, dup_id) in duplicates {
             let dup_nb = notebook_id_of(&rel);
             if let Some(only_id) = self.o.only {
@@ -1627,126 +1657,76 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
             }
             if let Some(nb) = dup_nb {
-                if self.is_nb_busy(nb) {
+                if self.is_nb_busy(nb) || has_failed(self.res, nb) {
                     continue;
                 }
             }
             if is_zotero_file(&rel) && self.o.device != "kindle" {
                 continue;
             }
-
-            let Some(chosen_rf) = self.remote.get(&rel).cloned() else {
-                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
-                continue;
-            };
-            if rel == SYNC_INI_REL {
-                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
-                continue;
-            }
-
-            if !effective_big_ok {
-                let dup_rf = match self.drive.stat(&dup_id) {
-                    Ok(rf) => rf,
-                    Err(DriveError::Http(404, _)) => continue,
-                    Err(e) => return Err(e),
-                };
-                let needs_chosen_dl = page_id_of(&rel).is_some()
-                    || rel.ends_with("/notebook.ini")
-                    || is_list_file(&rel)
-                    || chosen_rf.md5.is_empty();
-                if dup_rf.size > BIG_FILE_LIMIT
-                    || (needs_chosen_dl && chosen_rf.size > BIG_FILE_LIMIT)
-                {
-                    qlog_str(&format!(
-                        "gsync: deferring big duplicate {dup_id} for {rel} (dup={}B, chosen={}B)",
-                        dup_rf.size, chosen_rf.size
-                    ));
-                    self.record_deferred(&rel);
-                    continue;
-                }
-            }
-
-            let dup_bytes = self.download_to_vec(&dup_id)?;
-
-            if let Some((nb_id, orig_pid)) = page_id_of(&rel) {
-                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
-                if dup_bytes != chosen_bytes {
-                    let merged = match page_base(&chosen_bytes) {
-                        Some(mut empty_base) => {
-                            empty_base.strokes.clear();
-                            merge_page(&empty_base, &dup_bytes, &chosen_bytes)
-                        }
-                        None => PageMerge::Conflict,
-                    };
-                    match merged {
-                        PageMerge::Merged(m_bytes) => {
-                            if m_bytes != chosen_bytes {
-                                let chosen_md5 = md5_of(&chosen_bytes);
-                                match self.upload_bytes_to_drive_target(
-                                    &rel,
-                                    &m_bytes,
-                                    Some(&chosen_rf.id),
-                                    Some(&chosen_md5),
-                                )? {
-                                    TargetUpload::Uploaded => {
-                                        self.res.merged += 1;
-                                    }
-                                    TargetUpload::RemoteChanged(st) => {
-                                        qlog_str(&format!(
-                                            "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
-                                        ));
-                                        self.remote.insert(rel.clone(), st);
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        PageMerge::Conflict => {
-                            match self.create_duplicate_page_conflict_copy(
-                                nb_id,
-                                orig_pid,
-                                &dup_bytes,
-                            ) {
-                                Ok(_) => self.record_conflict(Some(nb_id)),
-                                Err(SyncErr::Busy) => continue,
-                                Err(SyncErr::Changed) => {
-                                    self.res.skipped_changed += 1;
-                                    continue;
-                                }
-                                Err(SyncErr::Drive(e)) => return Err(e),
-                            }
-                        }
+            match self.resolve_duplicate(&rel, &dup_id) {
+                Ok(()) => {}
+                Err(e) if is_global(&e) => return Err(e),
+                Err(e) => match dup_nb {
+                    Some(nb) => record_failed(self.res, nb, &e),
+                    None => {
+                        qlog_str(&format!("gsync: duplicate {rel} failed: {e}"));
+                        root_error.get_or_insert(e);
                     }
-                }
-                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
-                continue;
+                },
             }
+        }
 
-            if rel.ends_with("/notebook.ini") {
-                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
-                if dup_bytes != chosen_bytes {
-                    let merged_ok = if chosen_bytes.len() as u64 <= NOTEBOOK_INI_MAX
-                        && dup_bytes.len() as u64 <= NOTEBOOK_INI_MAX
-                    {
-                        match (
-                            std::str::from_utf8(&chosen_bytes),
-                            std::str::from_utf8(&dup_bytes),
-                        ) {
-                            (Ok(ct), Ok(dt)) => match merge_notebook_ini("", dt, ct) {
-                                Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
-                                    for line in &im.log {
-                                        qlog_str(&format!("gsync: {line}"));
-                                    }
-                                    Some(im.text.into_bytes())
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(m_bytes) = merged_ok {
+        Ok(root_error)
+    }
+
+    fn resolve_duplicate(&mut self, rel: &str, dup_id: &str) -> Result<(), DriveError> {
+        let effective_big_ok = self.o.big_files_ok || self.o.only.is_some();
+        let Some(chosen_rf) = self.remote.get(rel).cloned() else {
+            self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
+        };
+        if rel == SYNC_INI_REL {
+            self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
+        }
+
+        if !effective_big_ok {
+            let dup_rf = match self.drive.stat(&dup_id) {
+                Ok(rf) => rf,
+                Err(DriveError::Http(404, _)) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let needs_chosen_dl = page_id_of(rel).is_some()
+                || rel.ends_with("/notebook.ini")
+                || is_list_file(rel)
+                || chosen_rf.md5.is_empty();
+            if dup_rf.size > BIG_FILE_LIMIT
+                || (needs_chosen_dl && chosen_rf.size > BIG_FILE_LIMIT)
+            {
+                qlog_str(&format!(
+                    "gsync: deferring big duplicate {dup_id} for {rel} (dup={}B, chosen={}B)",
+                    dup_rf.size, chosen_rf.size
+                ));
+                self.record_deferred(rel);
+                return Ok(());
+            }
+        }
+
+        let dup_bytes = self.download_to_vec(dup_id)?;
+
+        if let Some((nb_id, orig_pid)) = page_id_of(rel) {
+            let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+            if dup_bytes != chosen_bytes {
+                let merged = match page_base(&chosen_bytes) {
+                    Some(mut empty_base) => {
+                        empty_base.strokes.clear();
+                        merge_page(&empty_base, &dup_bytes, &chosen_bytes)
+                    }
+                    None => PageMerge::Conflict,
+                };
+                match merged {
+                    PageMerge::Merged(m_bytes) => {
                         if m_bytes != chosen_bytes {
                             let chosen_md5 = md5_of(&chosen_bytes);
                             match self.upload_bytes_to_drive_target(
@@ -1762,109 +1742,175 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                     qlog_str(&format!(
                                         "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
                                     ));
-                                    self.remote.insert(rel.clone(), st);
-                                    continue;
+                                    self.remote.insert(rel.to_string(), st);
+                                    return Ok(());
                                 }
                             }
                         }
-                    } else {
-                        match self.write_non_page_conflict_gated(
-                            &rel,
-                            &self.o.root.join(&rel),
+                    }
+                    PageMerge::Conflict => {
+                        match self.create_duplicate_page_conflict_copy(
+                            nb_id,
+                            orig_pid,
                             &dup_bytes,
-                            None,
-                            &format!("write duplicate conflict {rel}"),
                         ) {
-                            Ok(()) => self.record_conflict(notebook_id_of(&rel)),
-                            Err(SyncErr::Busy) => continue,
+                            Ok(_) => self.record_conflict(Some(nb_id)),
+                            Err(SyncErr::Busy) => return Ok(()),
                             Err(SyncErr::Changed) => {
                                 self.res.skipped_changed += 1;
-                                continue;
+                                return Ok(());
                             }
                             Err(SyncErr::Drive(e)) => return Err(e),
                         }
                     }
                 }
-                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
-                continue;
             }
+            self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
+        }
 
-            if is_list_file(&rel) {
-                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
-                if dup_bytes != chosen_bytes {
-                    if let (Ok(ct), Ok(dt)) = (
+        if rel.ends_with("/notebook.ini") {
+            let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+            if dup_bytes != chosen_bytes {
+                let merged_ok = if chosen_bytes.len() as u64 <= NOTEBOOK_INI_MAX
+                    && dup_bytes.len() as u64 <= NOTEBOOK_INI_MAX
+                {
+                    match (
                         std::str::from_utf8(&chosen_bytes),
                         std::str::from_utf8(&dup_bytes),
                     ) {
-                        let merged = merge_lines("", dt, ct);
-                        if merged.as_bytes() != chosen_bytes.as_slice() {
-                            let chosen_md5 = md5_of(&chosen_bytes);
-                            match self.upload_bytes_to_drive_target(
-                                &rel,
-                                merged.as_bytes(),
-                                Some(&chosen_rf.id),
-                                Some(&chosen_md5),
-                            )? {
-                                TargetUpload::Uploaded => {
-                                    self.res.merged += 1;
+                        (Ok(ct), Ok(dt)) => match merge_notebook_ini("", dt, ct) {
+                            Ok(im) if im.text.len() as u64 <= NOTEBOOK_INI_MAX => {
+                                for line in &im.log {
+                                    qlog_str(&format!("gsync: {line}"));
                                 }
-                                TargetUpload::RemoteChanged(st) => {
-                                    qlog_str(&format!(
-                                        "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
-                                    ));
-                                    self.remote.insert(rel.clone(), st);
-                                    continue;
-                                }
+                                Some(im.text.into_bytes())
                             }
-                        }
-                    } else {
-                        match self.write_non_page_conflict_gated(
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(m_bytes) = merged_ok {
+                    if m_bytes != chosen_bytes {
+                        let chosen_md5 = md5_of(&chosen_bytes);
+                        match self.upload_bytes_to_drive_target(
                             &rel,
-                            &self.o.root.join(&rel),
-                            &dup_bytes,
-                            None,
-                            &format!("write duplicate conflict {rel}"),
-                        ) {
-                            Ok(()) => self.record_conflict(notebook_id_of(&rel)),
-                            Err(SyncErr::Busy) => continue,
-                            Err(SyncErr::Changed) => {
-                                self.res.skipped_changed += 1;
-                                continue;
+                            &m_bytes,
+                            Some(&chosen_rf.id),
+                            Some(&chosen_md5),
+                        )? {
+                            TargetUpload::Uploaded => {
+                                self.res.merged += 1;
                             }
-                            Err(SyncErr::Drive(e)) => return Err(e),
+                            TargetUpload::RemoteChanged(st) => {
+                                qlog_str(&format!(
+                                    "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
+                                ));
+                                self.remote.insert(rel.to_string(), st);
+                                return Ok(());
+                            }
                         }
                     }
-                }
-                self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
-                continue;
-            }
-
-            // Other files: keep chosen on Drive, preserve differing duplicate locally before trashing.
-            let identical = if !chosen_rf.md5.is_empty() {
-                md5_of(&dup_bytes).eq_ignore_ascii_case(&chosen_rf.md5)
-            } else {
-                let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
-                dup_bytes == chosen_bytes
-            };
-            if !identical {
-                match self.write_non_page_conflict_gated(
-                    &rel,
-                    &self.o.root.join(&rel),
-                    &dup_bytes,
-                    None,
-                    &format!("write duplicate conflict {rel}"),
-                ) {
-                    Ok(()) => self.record_conflict(notebook_id_of(&rel)),
-                    Err(SyncErr::Busy) => continue,
-                    Err(SyncErr::Changed) => {
-                        self.res.skipped_changed += 1;
-                        continue;
+                } else {
+                    match self.write_non_page_conflict_gated(
+                        &rel,
+                        &self.o.root.join(rel),
+                        &dup_bytes,
+                        None,
+                        &format!("write duplicate conflict {rel}"),
+                    ) {
+                        Ok(()) => self.record_conflict(notebook_id_of(rel)),
+                        Err(SyncErr::Busy) => return Ok(()),
+                        Err(SyncErr::Changed) => {
+                            self.res.skipped_changed += 1;
+                            return Ok(());
+                        }
+                        Err(SyncErr::Drive(e)) => return Err(e),
                     }
-                    Err(SyncErr::Drive(e)) => return Err(e),
                 }
             }
-            self.drive.move_to_trash(&rel, &dup_id, self.o.today)?;
+            self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
         }
+
+        if is_list_file(rel) {
+            let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+            if dup_bytes != chosen_bytes {
+                if let (Ok(ct), Ok(dt)) = (
+                    std::str::from_utf8(&chosen_bytes),
+                    std::str::from_utf8(&dup_bytes),
+                ) {
+                    let merged = merge_lines("", dt, ct);
+                    if merged.as_bytes() != chosen_bytes.as_slice() {
+                        let chosen_md5 = md5_of(&chosen_bytes);
+                        match self.upload_bytes_to_drive_target(
+                            &rel,
+                            merged.as_bytes(),
+                            Some(&chosen_rf.id),
+                            Some(&chosen_md5),
+                        )? {
+                            TargetUpload::Uploaded => {
+                                self.res.merged += 1;
+                            }
+                            TargetUpload::RemoteChanged(st) => {
+                                qlog_str(&format!(
+                                    "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
+                                ));
+                                self.remote.insert(rel.to_string(), st);
+                                return Ok(());
+                            }
+                        }
+                    }
+                } else {
+                    match self.write_non_page_conflict_gated(
+                        &rel,
+                        &self.o.root.join(rel),
+                        &dup_bytes,
+                        None,
+                        &format!("write duplicate conflict {rel}"),
+                    ) {
+                        Ok(()) => self.record_conflict(notebook_id_of(rel)),
+                        Err(SyncErr::Busy) => return Ok(()),
+                        Err(SyncErr::Changed) => {
+                            self.res.skipped_changed += 1;
+                            return Ok(());
+                        }
+                        Err(SyncErr::Drive(e)) => return Err(e),
+                    }
+                }
+            }
+            self.drive.move_to_trash(rel, dup_id, self.o.today)?;
+            return Ok(());
+        }
+
+        // Other files: keep chosen on Drive, preserve differing duplicate locally before trashing.
+        let identical = if !chosen_rf.md5.is_empty() {
+            md5_of(&dup_bytes).eq_ignore_ascii_case(&chosen_rf.md5)
+        } else {
+            let chosen_bytes = self.download_to_vec(&chosen_rf.id)?;
+            dup_bytes == chosen_bytes
+        };
+        if !identical {
+            match self.write_non_page_conflict_gated(
+                &rel,
+                &self.o.root.join(rel),
+                &dup_bytes,
+                None,
+                &format!("write duplicate conflict {rel}"),
+            ) {
+                Ok(()) => self.record_conflict(notebook_id_of(rel)),
+                Err(SyncErr::Busy) => return Ok(()),
+                Err(SyncErr::Changed) => {
+                    self.res.skipped_changed += 1;
+                    return Ok(());
+                }
+                Err(SyncErr::Drive(e)) => return Err(e),
+            }
+        }
+        self.drive.move_to_trash(rel, dup_id, self.o.today)?;
 
         Ok(())
     }
@@ -4077,6 +4123,8 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     };
     let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
     let mut asides = Asides::load(o.root, o.state_dir);
+    // A root file's own failure does not hold up the notebooks; it is reported at the end.
+    let mut root_error = None;
     if !duplicates.is_empty() {
         let mut ctx = SyncCtx {
             drive: &mut drive,
@@ -4086,9 +4134,12 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             res: &mut res,
             asides: &asides,
         };
-        if let Err(e) = ctx.resolve_drive_duplicates(duplicates) {
-            ctx.res.error = Some(e);
-            return res;
+        match ctx.resolve_drive_duplicates(duplicates) {
+            Ok(failed) => root_error = failed,
+            Err(e) => {
+                ctx.res.error = Some(e);
+                return res;
+            }
         }
     }
 
@@ -4155,9 +4206,13 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     None,
                     None,
                 ) {
-                    ctx.res.error = Some(e);
-                    let _ = ctx.state.save(o.state_dir);
-                    return res;
+                    if is_global(&e) {
+                        ctx.res.error = Some(e);
+                        let _ = ctx.state.save(o.state_dir);
+                        return res;
+                    }
+                    qlog_str(&format!("gsync: {rel} failed: {e}"));
+                    root_error.get_or_insert(e);
                 }
             }
         }
@@ -4168,6 +4223,9 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 if nb_id != only_id {
                     continue;
                 }
+            }
+            if has_failed(ctx.res, &nb_id) {
+                continue;
             }
             if ctx.is_nb_busy(&nb_id) {
                 qlog_str(&format!("gsync: skip busy notebook {nb_id}"));
@@ -4185,13 +4243,13 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             );
             // Persist per-notebook progress immediately (resumable across interruptions).
             if let Err(io_err) = ctx.state.save_notebook(o.state_dir, &nb_id) {
+                // The state directory is every notebook's: stop, with the sync error if any.
                 qlog_str(&format!("gsync: save_notebook({nb_id}) failed: {io_err}"));
-                if nb_res.is_ok() {
-                    ctx.res.error = Some(DriveError::Other(format!(
-                        "save_notebook({nb_id}): {io_err}"
-                    )));
-                    return res;
-                }
+                ctx.res.error = Some(match nb_res {
+                    Err(SyncErr::Drive(e)) => e,
+                    _ => DriveError::Other(format!("save_notebook({nb_id}): {io_err}")),
+                });
+                return res;
             }
             match nb_res {
                 Ok(()) => {}
@@ -4209,11 +4267,12 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     // The plan may have used a cached md5: read the notebook's files again.
                     forget_md5(o.state_dir, &format!("notebooks/{nb_id}/"));
                 }
-                Err(SyncErr::Drive(e)) => {
+                Err(SyncErr::Drive(e)) if is_global(&e) => {
                     ctx.res.error = Some(e);
                     let _ = ctx.state.save(o.state_dir);
                     return res;
                 }
+                Err(SyncErr::Drive(e)) => record_failed(ctx.res, &nb_id, &e),
             }
         }
     }
@@ -4224,6 +4283,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
 
     // 9. Final full state save.
+    res.error = root_error;
     if let Err(e) = state.save(o.state_dir) {
         res.error = Some(DriveError::Other(format!("save state: {e}")));
     }

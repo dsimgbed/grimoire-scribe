@@ -8049,3 +8049,12 @@ msgid_plural "Sync: %d conflict copies in %s"
 msgstr[0] ""
 msgstr[1] ""
 msgstr[2] ""
+
+#. TRANSLATORS: a toast and the Drive Sync sheet's error line (about 1400 px at 44 px) when some notebooks could not be synced and the others were; %d is how many.
+#: rust/src/drivesync_job.rs
+#, c-format
+msgid "Couldn't sync %d notebook"
+msgid_plural "Couldn't sync %d notebooks"
+msgstr[0] "Niezsynchronizowane notatniki: %d"
+msgstr[1] "Niezsynchronizowane notatniki: %d"
+msgstr[2] "Niezsynchronizowane notatniki: %d"

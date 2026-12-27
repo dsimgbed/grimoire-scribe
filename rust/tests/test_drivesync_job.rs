@@ -420,6 +420,7 @@ fn last_ini_roundtrip_and_toasts() {
         error: "Quota".to_string(),
         needs_update: true,
         conflict_nb: "nb-42".to_string(),
+        ..Default::default()
     };
     assert_eq!(drivesync_write_last(&sync_dir, &sample), 0);
     assert_eq!(drivesync_read_last(&sync_dir), Some(sample));
@@ -1007,4 +1008,62 @@ fn realistic_length_qr_payload_matches_drawn_code() {
         );
         canvas_free(&mut c);
     }
+}
+
+#[test]
+fn failed_notebooks_reach_last_ini_toast_and_sheet() {
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("failed-nb");
+    let sync_dir = tmp.path().join("sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let last = LastSync {
+        time: 1_766_790_000,
+        uploaded: 1,
+        failed_nb: "nb-phys".to_string(),
+        failed_count: 2,
+        ..Default::default()
+    };
+    assert_eq!(drivesync_write_last(&sync_dir, &last), 0);
+    let text = fs::read_to_string(sync_dir.join("last.ini")).unwrap();
+    assert!(text.contains("failed_nb=nb-phys\n"), "{text}");
+    assert!(text.contains("failed_count=2\n"), "{text}");
+    assert_eq!(drivesync_read_last(&sync_dir), Some(last.clone()));
+
+    let mut ts = DriveSyncToastState::default();
+    assert_eq!(
+        drivesync_result_message(&last, true, &mut ts, None),
+        Some("Couldn't sync 2 notebooks".to_string())
+    );
+    assert_eq!(drivesync_result_message(&last, false, &mut ts, None), None);
+    assert_eq!(
+        drivesync_error_line(&last),
+        Some("Couldn't sync 2 notebooks".to_string())
+    );
+    let one = LastSync {
+        failed_count: 1,
+        ..last
+    };
+    assert_eq!(
+        drivesync_error_line(&one),
+        Some("Couldn't sync 1 notebook".to_string())
+    );
+}
+
+#[test]
+fn run_records_the_failed_notebook_in_last_ini() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("failed-run-nb");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    let drive = FakeDrive::new();
+    drive.put_file("notebooks/nb1/notebook.ini", b"name=N\npages=1\nnext_page_id=2\n");
+    drive.put_file("notebooks/nb1/p1.qpg", b"bytes");
+    let nb = root.join("notebooks/nb1");
+    fs::create_dir_all(&nb).unwrap();
+    fs::set_permissions(&nb, fs::Permissions::from_mode(0o500)).unwrap();
+    let last = drivesync_run_with(&drive, root, &sync_dir, &[], 1_766_790_000);
+    fs::set_permissions(&nb, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(last.error, "");
+    assert_eq!((last.failed_nb.as_str(), last.failed_count), ("nb1", 1));
 }

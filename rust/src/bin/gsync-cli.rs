@@ -157,14 +157,16 @@ fn main() {
 
     let res = sync_run(&http, creds, &opts);
     println!(
-        "uploaded={} downloaded={} merged={} conflicts={} trashed={} skipped_busy={} deferred_big={} needs_update={}",
+        "uploaded={} downloaded={} merged={} conflicts={} trashed={} skipped_busy={} skipped_changed={} deferred_big={} failed={} needs_update={}",
         res.uploaded,
         res.downloaded,
         res.merged,
         res.conflicts,
         res.trashed,
         res.skipped_busy,
+        res.skipped_changed,
         res.deferred_big,
+        res.failed_notebooks.len(),
         res.needs_update
     );
 
@@ -172,8 +174,13 @@ fn main() {
         eprintln!("gsync-cli: remote sync version is newer; update the app to keep syncing");
         std::process::exit(3);
     }
-    if let Some(err) = res.error {
+    for (id, err) in &res.failed_notebooks {
+        eprintln!("gsync-cli: notebook {id} failed: {err}");
+    }
+    if let Some(err) = &res.error {
         eprintln!("gsync-cli: sync error: {err}");
+    }
+    if res.error.is_some() || !res.failed_notebooks.is_empty() {
         std::process::exit(1);
     }
 }

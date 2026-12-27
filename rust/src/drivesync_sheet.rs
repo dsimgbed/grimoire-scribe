@@ -141,7 +141,8 @@ pub fn drivesync_error_line(last: &LastSync) -> Option<String> {
         return Some(tr("Update Grimoire to keep syncing").to_string());
     }
     match last.error.as_str() {
-        "" => None,
+        "" => (last.failed_count > 0)
+            .then(|| crate::drivesync_job::drivesync_failed_line(last.failed_count)),
         // TRANSLATORS: error line on the Drive Sync sheet when OAuth credentials are invalid or revoked.
         "NeedsSignIn" => Some(tr("Sync needs sign-in").to_string()),
         // TRANSLATORS: error line on the Drive Sync sheet when the Kindle had no network connection.

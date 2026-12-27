@@ -515,7 +515,7 @@ fn interrupted_run_resumes_cleanly() {
     drive.fail_call_after_commit(10, 500);
 
     let r1 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
-    assert!(r1.error.is_some(), "expected injected error on run 1");
+    assert_eq!(r1.failed_notebooks.len(), 1, "expected injected error on run 1");
 
     // Resume on run 2.
     let r2 = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
@@ -943,7 +943,7 @@ fn conflict_copy_survives_failure_after_creation() {
     drive.fail_next_call_after_upload("notebooks/nb1/p2.qpg", 500);
 
     let rb1 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
-    assert!(rb1.error.is_some(), "expected injected error right after conflict copy creation");
+    assert_eq!(rb1.failed_notebooks.len(), 1, "expected injected error right after conflict copy creation");
 
     // Even after the mid-conflict failure, state must not have recorded the failed p2.qpg/notebook.ini/nav.ini.
     let st_mid = SyncState::load(state_b.path());
@@ -1928,8 +1928,9 @@ fn repeatedly_trashed_after_upload_returns_error_and_retries_next_run() {
         test_creds(),
         &default_opts(root_a.path(), state_a.path(), "kindle"),
     );
-    assert!(
-        r1.error.is_some(),
+    assert_eq!(
+        r1.failed_notebooks.len(),
+        1,
         "expected error when file keeps getting trashed after every allowed upload round"
     );
     let base_entry_after_r1 = SyncState::load(state_a.path())
@@ -3207,4 +3208,175 @@ fn forge_cached_md5(cache: &Path, rel: &str, file: &Path, md5: &str) -> bool {
     body.push('\n');
     let end = format!("end {}\n", md5_of(body.as_bytes()));
     fs::write(cache, body + &end).is_ok()
+}
+
+// ---- notebook-local errors (E3) ----
+
+/// The fake Drive with every request about the files in `bad` failing.
+struct FailingHttp<'a> {
+    inner: &'a FakeDrive,
+    bad: Vec<String>,
+    how: Failure,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Status(u16, &'static str),
+    Net,
+}
+
+impl grimoire::gsync_http::Http for FailingHttp<'_> {
+    fn call(
+        &self,
+        r: &grimoire::gsync_http::HttpReq,
+    ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
+        let hit = self.bad.iter().any(|id| {
+            r.url.contains(&format!("/files/{id}?")) || r.url.ends_with(&format!("/files/{id}"))
+        });
+        if !hit {
+            return self.inner.call(r);
+        }
+        match self.how {
+            Failure::Status(status, body) => Ok(grimoire::gsync_http::HttpResp {
+                status,
+                body: body.as_bytes().to_vec(),
+                headers: Vec::new(),
+            }),
+            Failure::Net => Err(grimoire::net_curl::NetError::NoNetwork),
+        }
+    }
+}
+
+/// Three notebooks of two pages on Drive, seeded by one device.
+fn three_notebooks_on_drive() -> FakeDrive {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("e3_seed");
+    let state = TempDir::new("e3_seed_s");
+    for nb in ["nb1", "nb2", "nb3"] {
+        write_file(root.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(nb, "1,2", 3));
+        for pid in [1u32, 2] {
+            let s = make_stroke(0, pid, 1.0, &[(1.0, 1.0), (pid as f32 * 9.0, 9.0)]);
+            write_file(root.path(), &format!("notebooks/{nb}/p{pid}.qpg"), &build_page(&[s]));
+        }
+    }
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+    drive
+}
+
+#[test]
+fn one_failing_notebook_does_not_block_others() {
+    let drive = three_notebooks_on_drive();
+    let root = TempDir::new("e3_b");
+    let state = TempDir::new("e3_b_s");
+    let http = FailingHttp {
+        inner: &drive,
+        bad: drive.files_at("notebooks/nb1/p2.qpg"),
+        how: Failure::Status(500, "{\"error\":{\"code\":500}}"),
+    };
+    let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks.len(), 1, "{:?}", r.failed_notebooks);
+    assert_eq!(r.failed_notebooks[0].0, "nb1");
+    assert!(r.failed_notebooks[0].1.contains("500"), "{:?}", r.failed_notebooks);
+    for nb in ["nb2", "nb3"] {
+        assert!(root.path().join(format!("notebooks/{nb}/notebook.ini")).is_file(), "{nb}");
+        assert!(root.path().join(format!("notebooks/{nb}/p2.qpg")).is_file(), "{nb}");
+    }
+    assert!(!root.path().join("notebooks/nb1/notebook.ini").exists(), "ini only after its pages");
+    // What nb1 did commit is in the saved state.
+    let st = SyncState::load(state.path());
+    assert!(st.files.contains_key("notebooks/nb1/p1.qpg"));
+    assert!(!st.files.contains_key("notebooks/nb1/p2.qpg"));
+
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!((r2.error, r2.failed_notebooks.len(), r2.conflicts), (None, 0, 0));
+    assert!(root.path().join("notebooks/nb1/notebook.ini").is_file());
+}
+
+#[test]
+fn local_io_error_in_one_notebook_does_not_block_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let drive = three_notebooks_on_drive();
+    let root = TempDir::new("e3_io");
+    let state = TempDir::new("e3_io_s");
+    let nb1 = root.path().join("notebooks/nb1");
+    fs::create_dir_all(&nb1).unwrap();
+    fs::set_permissions(&nb1, fs::Permissions::from_mode(0o500)).unwrap();
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    fs::set_permissions(&nb1, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks.len(), 1, "{:?}", r.failed_notebooks);
+    assert_eq!(r.failed_notebooks[0].0, "nb1");
+    assert!(root.path().join("notebooks/nb3/p2.qpg").is_file());
+}
+
+#[test]
+fn global_error_still_stops_run() {
+    use grimoire::gsync_drive::DriveError;
+    for (how, want) in [
+        (Failure::Net, DriveError::NoNetwork),
+        (
+            Failure::Status(403, "{\"error\":{\"errors\":[{\"reason\":\"storageQuotaExceeded\"}]}}"),
+            DriveError::Quota,
+        ),
+        (Failure::Status(401, "{}"), DriveError::NeedsSignIn),
+    ] {
+        let drive = three_notebooks_on_drive();
+        let root = TempDir::new("e3_global");
+        let state = TempDir::new("e3_global_s");
+        let http = FailingHttp {
+            inner: &drive,
+            bad: drive.files_at("notebooks/nb1/p2.qpg"),
+            how,
+        };
+        let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+        assert_eq!(r.error, Some(want));
+        assert!(r.failed_notebooks.is_empty());
+        assert!(!root.path().join("notebooks/nb2").exists(), "nothing after the error");
+        // Progress up to it is saved.
+        assert!(SyncState::load(state.path()).files.contains_key("notebooks/nb1/p1.qpg"));
+    }
+}
+
+#[test]
+fn failing_root_file_does_not_block_notebooks() {
+    use grimoire::gsync_drive::DriveError;
+    let drive = three_notebooks_on_drive();
+    drive.put_file("folders.ini", b"Work\n");
+    let root = TempDir::new("e3_root");
+    let state = TempDir::new("e3_root_s");
+    let http = FailingHttp {
+        inner: &drive,
+        bad: drive.files_at("folders.ini"),
+        how: Failure::Status(500, "{}"),
+    };
+    let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert!(matches!(r.error, Some(DriveError::Http(500, _))), "{:?}", r.error);
+    assert!(root.path().join("notebooks/nb3/p2.qpg").is_file());
+}
+
+#[test]
+fn failing_duplicate_holds_back_its_notebook_only() {
+    let drive = three_notebooks_on_drive();
+    drive.put_duplicate("notebooks/nb1/p1.qpg", b"older", "2020-01-01T00:00:00Z");
+    let root = TempDir::new("e3_dup");
+    let state = TempDir::new("e3_dup_s");
+    let bad: Vec<String> = drive
+        .files_at("notebooks/nb1/p1.qpg")
+        .into_iter()
+        .filter(|id| drive.file_by_id(id).as_deref() == Some(&b"older"[..]))
+        .collect();
+    assert_eq!(bad.len(), 1);
+    let http = FailingHttp {
+        inner: &drive,
+        bad,
+        how: Failure::Status(500, "{}"),
+    };
+    let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks.len(), 1, "{:?}", r.failed_notebooks);
+    assert_eq!(r.failed_notebooks[0].0, "nb1");
+    assert!(!root.path().join("notebooks/nb1/notebook.ini").exists());
+    assert!(root.path().join("notebooks/nb2/notebook.ini").is_file());
 }

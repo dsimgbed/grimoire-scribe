@@ -62,6 +62,9 @@ pub struct LastSync {
     pub needs_update: bool,
     /// First notebook id that had a conflict during this sync (empty when none).
     pub conflict_nb: String,
+    /// First notebook that could not be synced, and how many could not (empty and 0 when none).
+    pub failed_nb: String,
+    pub failed_count: u32,
 }
 
 impl LastSync {
@@ -333,7 +336,7 @@ fn error_tag(err: &Option<DriveError>) -> String {
 /// Formats `LastSync` as `last.ini` lines.
 pub fn format_last_ini(last: &LastSync) -> String {
     format!(
-        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\nskipped_changed={}\ndeferred_big={}\nerror={}\nneeds_update={}\nconflict_nb={}\n",
+        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\nskipped_changed={}\ndeferred_big={}\nerror={}\nneeds_update={}\nconflict_nb={}\nfailed_nb={}\nfailed_count={}\n",
         last.time,
         last.uploaded,
         last.downloaded,
@@ -346,6 +349,8 @@ pub fn format_last_ini(last: &LastSync) -> String {
         last.error,
         if last.needs_update { 1 } else { 0 },
         last.conflict_nb,
+        last.failed_nb,
+        last.failed_count,
     )
 }
 
@@ -384,6 +389,8 @@ pub fn drivesync_read_last(sync_dir: &Path) -> Option<LastSync> {
             "error" => out.error = val.to_string(),
             "needs_update" => out.needs_update = val == "1" || val.eq_ignore_ascii_case("true"),
             "conflict_nb" => out.conflict_nb = val.to_string(),
+            "failed_nb" => out.failed_nb = val.to_string(),
+            "failed_count" => out.failed_count = val.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -634,6 +641,12 @@ fn last_from_result(res: &RunResult, now: i64) -> LastSync {
         error: error_tag(&res.error),
         needs_update: res.needs_update,
         conflict_nb: res.conflict_notebooks.first().cloned().unwrap_or_default(),
+        failed_nb: res
+            .failed_notebooks
+            .first()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default(),
+        failed_count: res.failed_notebooks.len() as u32,
     }
 }
 
@@ -680,13 +693,14 @@ pub fn drivesync_run_with(
 
     let _ = drivesync_write_last(sync_dir, &last);
     qlog!(
-        "drivesync: done up=%u down=%u merged=%u conflicts=%u trashed=%u busy=%u err=%s update=%d",
+        "drivesync: done up=%u down=%u merged=%u conflicts=%u trashed=%u busy=%u failed=%u err=%s update=%d",
         last.uploaded,
         last.downloaded,
         last.merged,
         last.conflicts,
         last.trashed,
         last.skipped_busy,
+        last.failed_count,
         if last.error.is_empty() { "none" } else { last.error.as_str() },
         if last.needs_update { 1 } else { 0 }
     );
@@ -765,6 +779,15 @@ pub fn drivesync_notebook_name(root: &Path, nb_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// "Couldn't sync 2 notebooks", for the toast and the Sync sheet.
+pub fn drivesync_failed_line(count: u32) -> String {
+    cformat!(
+        // TRANSLATORS: a toast and the Drive Sync sheet's error line (about 1400 px at 44 px) when some notebooks could not be synced and the others were; %d is how many.
+        ng_("Couldn't sync %d notebook", "Couldn't sync %d notebooks", count as i64),
+        count as i32
+    )
 }
 
 /// Computes the toast message for a completed Drive sync, or `None` when silent.
@@ -848,6 +871,10 @@ pub fn drivesync_result_message(
 
     if !manual {
         return None;
+    }
+
+    if last.failed_count > 0 {
+        return Some(drivesync_failed_line(last.failed_count));
     }
 
     let total = last.uploaded + last.downloaded + last.merged + last.trashed;
