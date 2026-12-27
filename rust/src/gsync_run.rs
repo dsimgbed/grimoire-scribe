@@ -1704,7 +1704,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         }
 
         if !effective_big_ok {
-            let dup_rf = match self.drive.stat(&dup_id) {
+            let dup_rf = match self.drive.stat(dup_id) {
                 Ok(rf) => rf,
                 Err(DriveError::Http(404, _)) => return Ok(()),
                 Err(e) => return Err(e),
@@ -1828,7 +1828,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     }
                 } else {
                     match self.write_non_page_conflict_gated(
-                        &rel,
+                        rel,
                         &self.o.root.join(rel),
                         &dup_bytes,
                         None,
@@ -1859,7 +1859,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     if merged.as_bytes() != chosen_bytes.as_slice() {
                         let chosen_md5 = md5_of(&chosen_bytes);
                         match self.upload_bytes_to_drive_target(
-                            &rel,
+                            rel,
                             merged.as_bytes(),
                             Some(&chosen_rf.id),
                             Some(&chosen_md5),
@@ -1878,7 +1878,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     }
                 } else {
                     match self.write_non_page_conflict_gated(
-                        &rel,
+                        rel,
                         &self.o.root.join(rel),
                         &dup_bytes,
                         None,
@@ -1907,7 +1907,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         };
         if !identical {
             match self.write_non_page_conflict_gated(
-                &rel,
+                rel,
                 &self.o.root.join(rel),
                 &dup_bytes,
                 None,
