@@ -7837,3 +7837,195 @@ msgstr "Skopiowano"
 
 #~ msgid "Clock and battery: bottom left corner of page"
 #~ msgstr "Zegar i bateria: lewy dolny narożnik strony"
+
+#. TRANSLATORS: a toast when Google Drive's sync.ini has a newer sync version than this Grimoire build.
+#. TRANSLATORS: error line on the Drive Sync sheet when Drive's sync.ini requires a newer Grimoire build.
+#: rust/src/drivesync_job.rs rust/src/drivesync_sheet.rs
+msgid "Update Grimoire to keep syncing"
+msgstr ""
+
+#. TRANSLATORS: a toast when Google Drive OAuth credentials are missing, expired or revoked.
+#. TRANSLATORS: error line on the Drive Sync sheet when OAuth credentials are invalid or revoked.
+#: rust/src/drivesync_job.rs rust/src/drivesync_sheet.rs
+msgid "Sync needs sign-in"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync failed because the Kindle is offline.
+#: rust/src/drivesync_job.rs
+msgid "Sync failed: no network"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync failed because Google Drive storage is full.
+#: rust/src/drivesync_job.rs
+msgid "Sync failed: Google Drive is full"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync got an HTTP error from Google Drive.
+#: rust/src/drivesync_job.rs
+msgid "Sync failed: Drive error"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync failed for another reason; grimoire.log is a file name.
+#: rust/src/drivesync_job.rs
+msgid "Sync failed: see grimoire.log"
+msgstr ""
+
+#. TRANSLATORS: a toast when Drive sync created conflict copy pages because both devices edited the same page; %d is how many.
+#: rust/src/drivesync_job.rs
+#, c-format
+msgid "Sync: %d conflict copy"
+msgid_plural "Sync: %d conflict copies"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#. TRANSLATORS: a toast after a manual Drive sync uploaded or downloaded changes.
+#: rust/src/drivesync_job.rs
+msgid "Synced with Drive"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync skipped the notebook currently open in the editor.
+#: rust/src/drivesync_job.rs
+msgid "Sync complete (open notebook skipped)"
+msgstr ""
+
+#. TRANSLATORS: a toast after a manual Drive sync found no changes to transfer.
+#: rust/src/drivesync_job.rs
+msgid "Already up to date"
+msgstr ""
+
+#. TRANSLATORS: a toast while Grimoire syncs notebooks with Google Drive.
+#: rust/src/drivesync_job.rs
+msgid "Syncing with Drive..."
+msgstr ""
+
+#. TRANSLATORS: the Drive Sync sheet's status line (about 1500 px at 44 px) before any sync has run.
+#: rust/src/drivesync_sheet.rs
+msgid "Last sync: never"
+msgstr ""
+
+#. TRANSLATORS: the Drive Sync sheet's status line (about 1500 px at 44 px) when the last sync was under a minute ago.
+#: rust/src/drivesync_sheet.rs
+msgid "Last sync: just now"
+msgstr ""
+
+#. TRANSLATORS: the Drive Sync sheet's status line (about 1500 px at 44 px): %d is how many minutes ago the last sync ran.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Last sync: %d minute ago"
+msgid_plural "Last sync: %d minutes ago"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#. TRANSLATORS: the Drive Sync sheet's status line (about 1500 px at 44 px): %d is how many hours ago the last sync ran.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Last sync: %d hour ago"
+msgid_plural "Last sync: %d hours ago"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#. TRANSLATORS: the Drive Sync sheet's status line (about 1500 px at 44 px): %d is how many days ago the last sync ran.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Last sync: %d day ago"
+msgid_plural "Last sync: %d days ago"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#. TRANSLATORS: part of the Drive Sync sheet's counts line: how many files were uploaded to Google Drive.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Uploaded %d"
+msgstr ""
+
+#. TRANSLATORS: part of the Drive Sync sheet's counts line: how many files were downloaded from Google Drive.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Downloaded %d"
+msgstr ""
+
+#. TRANSLATORS: part of the Drive Sync sheet's counts line: how many files were merged between Kindle and phone.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Merged %d"
+msgstr ""
+
+#. TRANSLATORS: part of the Drive Sync sheet's counts line: how many conflict copies were created.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "%d conflict"
+msgid_plural "%d conflicts"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+
+#. TRANSLATORS: part of the Drive Sync sheet's counts line: how many deleted files were moved to trash.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "Trashed %d"
+msgstr ""
+
+#. TRANSLATORS: the Drive Sync sheet's counts line when no files transferred and the open notebook was skipped.
+#: rust/src/drivesync_sheet.rs
+msgid "Open notebook skipped"
+msgstr ""
+
+#. TRANSLATORS: the Drive Sync sheet's counts line when the last sync found nothing to upload or download.
+#: rust/src/drivesync_sheet.rs
+msgid "Up to date"
+msgstr ""
+
+#. TRANSLATORS: error line on the Drive Sync sheet when the Kindle had no network connection.
+#: rust/src/drivesync_sheet.rs
+msgid "No network"
+msgstr ""
+
+#. TRANSLATORS: error line on the Drive Sync sheet when Google Drive storage quota is full.
+#: rust/src/drivesync_sheet.rs
+msgid "Google Drive storage full"
+msgstr ""
+
+#. TRANSLATORS: error line on the Drive Sync sheet when Google Drive returned an HTTP error.
+#: rust/src/drivesync_sheet.rs
+msgid "Google Drive error"
+msgstr ""
+
+#. TRANSLATORS: error line on the Drive Sync sheet for any other sync failure; grimoire.log is a file name.
+#: rust/src/drivesync_sheet.rs
+msgid "Sync failed (see grimoire.log)"
+msgstr ""
+
+#. TRANSLATORS: title of the Phone sign-in QR sheet (about 1400 px at 56 px).
+#. TRANSLATORS: row on the Drive Sync sheet (about 1400 px at 44 px): opens the full-width QR code to sign in on the Android companion app.
+#: rust/src/drivesync_sheet.rs
+msgid "Phone sign-in"
+msgstr ""
+
+#. TRANSLATORS: shown instead of a QR code when sync/google.ini is missing or invalid.
+#: rust/src/drivesync_sheet.rs
+msgid "Google Drive credentials not found"
+msgstr ""
+
+#. TRANSLATORS: one-line hint below the full-width Phone sign-in QR code (about 1500 px at 44 px).
+#: rust/src/drivesync_sheet.rs
+msgid "Scan with Grimoire on your phone"
+msgstr ""
+
+#. TRANSLATORS: status line on the Drive Sync sheet while a sync job is running.
+#: rust/src/drivesync_sheet.rs
+msgid "Syncing..."
+msgstr ""
+
+#. TRANSLATORS: title of the Google Drive Sync sheet (about 1400 px at 56 px).
+#: rust/src/drivesync_sheet.rs rust/src/library.rs
+msgid "Sync with Drive"
+msgstr ""
+
+#. TRANSLATORS: primary button on the Drive Sync sheet (about 700 px at 44 px): starts an immediate sync with Google Drive.
+#: rust/src/drivesync_sheet.rs
+msgid "Sync now"
+msgstr ""

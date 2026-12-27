@@ -165,6 +165,8 @@ pub mod gsync_state; // Drive sync: scope, local scan, state store and per-file 
 pub mod gsync_http; // Drive sync: HTTP trait and curl_run-backed implementation // fork: Drive sync
 pub mod gsync_drive; // Drive sync: Google Drive v3 client over Http // fork: Drive sync
 pub mod gsync_run; // Drive sync: one end-to-end sync run // fork: Drive sync
+pub mod drivesync_job; // Drive sync: background job, cadence, Wi-Fi gate, last.ini, QR payload // fork: Drive sync
+pub mod drivesync_sheet; // Drive sync: the Library's Sync with Drive sheet and Phone sign-in QR // fork: Drive sync
 pub mod notebookpicker;
 pub mod page;
 pub mod paper;

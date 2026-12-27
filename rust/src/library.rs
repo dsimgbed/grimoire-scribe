@@ -68,6 +68,7 @@ enum Modal {
     Send = 399, // fork: Send to GitHub (send_sheet.rs)
     Vocab = 396, // fork: Vocab — the vocabulary review screen (vocab_review.rs)
     Anki = 394, // fork: Anki — sign-in, deck list and full-sync choice (anki_decks.rs)
+    DriveSync = 393, // fork: Drive sync (drivesync_sheet.rs)
     /// Settings > Pen > Ink edges (2.3, #320, Rust only; a number of its own, beside Darker lines'): Smooth or Solid, as
     /// the eraser's list
     InkEdges = 386,
@@ -667,6 +668,7 @@ pub struct LibraryState {
     pub send: SendSheet, // fork: Send to GitHub (Modal::Send)
     pub vocab: crate::vocab_review::VocabReview, // fork: Vocab (Modal::Vocab)
     pub anki: crate::anki_decks::AnkiDecks, // fork: Anki (Modal::Anki)
+    pub drivesync: crate::drivesync_sheet::DriveSyncSheet, // fork: Drive sync (Modal::DriveSync)
     /// A picture came from the worker (an installed app's bundled icon: appicon.rs; a Package Store picture:
     /// packagestore.rs; 2.3, issue #236) and the screen that shows it has not been drawn again yet (a press was
     /// held: its lift comes first).
@@ -7983,6 +7985,8 @@ fn draw_add(a: &mut App) {
     ];
     // TRANSLATORS: the + menu (1470 px at 44 px in bold): downloads new PDFs from the GitHub repo into the Library. // fork: Two-way GitHub
     if crate::github_fetch::fetch_offered(&crate::send_job::send_env().send_dir) { rows.insert(3, menu_row(IconKind::Download, tr("Fetch from GitHub"), H_ADD_ACTION, 3, ButtonStyle::Plain)); } // fork: Two-way GitHub
+    // TRANSLATORS: the + menu (1470 px at 44 px in bold): opens the Google Drive sync sheet. // fork: Drive sync
+    if crate::drivesync_job::drivesync_offered(&crate::drivesync_job::drivesync_env().sync_dir) { rows.insert(rows.len() - 1, menu_row(IconKind::Update, tr("Sync with Drive"), H_ADD_ACTION, 4, ButtonStyle::Plain)); } // fork: Drive sync
     draw_popup_menu(a, tr("Create"), fab_rect(aw, ah), &rows);
 }
 
@@ -8750,6 +8754,7 @@ fn draw_modal(a: &mut App) {
         Modal::Send => { let mut ss = std::mem::take(&mut lib(a).send); send_sheet_draw(&mut ss, a, Rect::new(0, 0, a.w, a.h)); lib(a).send = ss; } // fork: Send to GitHub
         Modal::Vocab => { let mut vr = std::mem::take(&mut lib(a).vocab); crate::vocab_review::review_draw(&mut vr, a); lib(a).vocab = vr; } // fork: Vocab
         Modal::Anki => { let mut ad = std::mem::take(&mut lib(a).anki); crate::anki_decks::anki_decks_draw(&mut ad, a); lib(a).anki = ad; } // fork: Anki
+        Modal::DriveSync => { let mut ds = std::mem::take(&mut lib(a).drivesync); crate::drivesync_sheet::drivesync_sheet_draw(&mut ds, a, Rect::new(0, 0, a.w, a.h)); lib(a).drivesync = ds; } // fork: Drive sync
         Modal::None => {}
     }
 }
@@ -9130,6 +9135,7 @@ fn close_modal(a: &mut App) {
     if was == Modal::Send { lib(a).send.open = false; } // fork: Send to GitHub
     if was == Modal::Vocab { lib(a).vocab.open = false; } // fork: Vocab
     if was == Modal::Anki { crate::anki_decks::anki_decks_close(&mut lib(a).anki); } // fork: Anki
+    if was == Modal::DriveSync { crate::drivesync_sheet::drivesync_sheet_close(&mut lib(a).drivesync); } // fork: Drive sync
     if was == Modal::Store {
         crate::packagestore::store_leave(a);
     }
@@ -9700,6 +9706,7 @@ fn act(a: &mut App, h: &Hit) {
                 1 => act(a, &Hit { id: H_NEWFOLDER, ..Default::default() }),
                 2 => share_open(a),
                 3 => crate::github_fetch::fetch_manual(a), // fork: Two-way GitHub
+                4 => { crate::drivesync_sheet::drivesync_sheet_open(&mut lib(a).drivesync); open_modal(a, Modal::DriveSync); } // fork: Drive sync
                 _ => {}
             }
         }
@@ -11731,6 +11738,7 @@ pub fn library_back(a: &mut App) -> bool {
         Modal::Send => close_modal(a), // fork: Send to GitHub
         Modal::Vocab => close_modal(a), // fork: Vocab
         Modal::Anki => close_modal(a), // fork: Anki
+        Modal::DriveSync => match crate::drivesync_sheet::drivesync_sheet_back(&mut lib(a).drivesync) { crate::drivesync_sheet::DsResult::Changed => redraw(a, RefreshMode::Ui), _ => close_modal(a) }, // fork: Drive sync
         Modal::Store => crate::packagestore::store_back(a),
         Modal::New | Modal::Settings | Modal::More | Modal::FolderMore | Modal::Move | Modal::Delete
         | Modal::Exit | Modal::Merge | Modal::FilesMore | Modal::Apps | Modal::Add | Modal::Sort => close_modal(a),
@@ -11791,6 +11799,7 @@ pub fn library_modal_key(a: &mut App, code: i32) -> bool {
             }
             true
         }
+        Modal::DriveSync => { if code == 1 { library_back(a); } true } // fork: Drive sync
         _ => false,
     }
 }
@@ -11819,6 +11828,20 @@ fn graph_tick(a: &mut App, now: u32) {
 
 /// Opens the Anki deck list (the Home row's Anki, and the review's Back to decks). // fork: Anki
 pub fn library_open_anki_decks(a: &mut App) { lib(a).modal = Modal::None; crate::anki_decks::anki_decks_open(&mut lib(a).anki); open_modal(a, Modal::Anki); } // fork: Anki
+/// Refreshes the Sync sheet (if open) and Library list (if notebooks changed) after a Drive sync finishes. // fork: Drive sync
+pub fn library_drivesync_updated(a: &mut App, notebooks_changed: bool) {
+    let sheet_open = a.lib.as_deref().is_some_and(|s| s.modal == Modal::DriveSync && s.drivesync.open);
+    if sheet_open {
+        crate::drivesync_sheet::drivesync_sheet_refresh(&mut lib(a).drivesync);
+    }
+    if a.scr == ScreenId::Library && !a.asleep {
+        if notebooks_changed {
+            app_redraw_mode(a, RefreshMode::Ui);
+        } else if sheet_open {
+            redraw(a, RefreshMode::Ui);
+        }
+    }
+}
 
 /// A notebook the Graph opened is closing back to it (editor.rs: Back with nothing before it, or the Library
 /// button): the Library shows the Graph again as it enters.
@@ -11904,6 +11927,7 @@ pub fn library_enter(a: &mut App) {
     let reopen_settings = std::mem::take(&mut s.reopen_settings);
     if !relayout {
         zotero_view_close(&mut s.zotero);
+        crate::drivesync_sheet::drivesync_sheet_close(&mut s.drivesync); // fork: Drive sync
         s.modal = Modal::None;
         s.settings_return_editor = false;
         s.share_wifi_return = false;
@@ -12261,6 +12285,19 @@ fn library_event_in(a: &mut App, ev: &InEvent) {
         let label = send_sheet_label(&ss);
         lib(a).send = ss;
         match r { SsResult::Close => close_modal(a), SsResult::Changed => redraw(a, RefreshMode::Ui), SsResult::Send(req) => { close_modal(a); send_sheet_submit(a, &req, &label); } SsResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); } }
+        return;
+    }
+    if modal == Modal::DriveSync { // fork: Drive sync
+        use crate::drivesync_sheet::*;
+        let (mut d, mut ds) = (Rect::default(), std::mem::take(&mut lib(a).drivesync));
+        let r = drivesync_sheet_pointer(&mut ds, a, ev, &mut d);
+        lib(a).drivesync = ds;
+        match r {
+            DsResult::Close => close_modal(a),
+            DsResult::Changed => redraw(a, RefreshMode::Ui),
+            DsResult::SyncNow => { crate::drivesync_job::drivesync_manual(a); redraw(a, RefreshMode::Ui); }
+            DsResult::None => if !rect_is_empty(d) { app_invalidate(a, d, RefreshMode::Ui); }
+        }
         return;
     }
     if modal == Modal::Kb {
@@ -13074,6 +13111,8 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
     } else if key == "sheet" && s.modal == Modal::Zotero {
         csnprintf!(out, cap, "zotero");
     } else if key == "sheet" && s.modal == Modal::Send { csnprintf!(out, cap, "send"); // fork: Send to GitHub
+    } else if key == "sheet" && s.modal == Modal::DriveSync { csnprintf!(out, cap, "drive-sync"); // fork: Drive sync
+    } else if let Some(k) = key.strip_prefix("sync.") { csnprintf!(out, cap, "%s", &crate::drivesync_sheet::drivesync_sheet_probe(&s.drivesync, k).unwrap_or_default()); // fork: Drive sync
     } else if let Some(k) = key.strip_prefix("send.") { csnprintf!(out, cap, "%s", &send_sheet_probe(&s.send, k).unwrap_or_default()); // fork: Send to GitHub
     } else if key == "sheet" && s.modal == Modal::Anki { csnprintf!(out, cap, "anki"); // fork: Anki
     } else if let Some(k) = key.strip_prefix("anki.") { csnprintf!(out, cap, "%s", &crate::anki_decks::anki_decks_probe(&s.anki, k).unwrap_or_default()); // fork: Anki
@@ -13196,6 +13235,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             return 0;
         }
         if s.modal == Modal::Send { csnprintf!(out, cap, "%s", &send_sheet_hit_name(&s.send, x, y)); return 0; } // fork: Send to GitHub
+        if s.modal == Modal::DriveSync { csnprintf!(out, cap, "%s", &crate::drivesync_sheet::drivesync_sheet_hit_name(&s.drivesync, x, y)); return 0; } // fork: Drive sync
         if s.modal == Modal::Vocab { csnprintf!(out, cap, "%s", &crate::vocab_review::review_hit_name(&s.vocab, x, y)); return 0; } // fork: Vocab
         if s.modal == Modal::Anki { csnprintf!(out, cap, "%s", &crate::anki_decks::anki_decks_hit_name(&s.anki, x, y)); return 0; } // fork: Anki
         let hit = hits_find(&s.hits, x as f32, y as f32);
@@ -13318,7 +13358,7 @@ pub fn library_probe(a: &mut App, key: &str, out: &mut String, cap: usize) -> i3
             if hit.id == H_UPD_PKG { name.push_str(&hit.arg.to_string()); }
             if hit.id == H_FILTER { name.push_str(["all", "notebooks", "folders"].get(hit.arg as usize).copied().unwrap_or("")); }
             if hit.id == H_SORT_PICK { name.push_str(["name-az", "name-za", "newest", "oldest"].get(hit.arg as usize).copied().unwrap_or("")); }
-            if hit.id == H_ADD_ACTION { name.push_str(["new-notebook", "new-folder", "share", "github-fetch"].get(hit.arg as usize).copied().unwrap_or("")); }
+            if hit.id == H_ADD_ACTION { name.push_str(["new-notebook", "new-folder", "share", "github-fetch", "drive-sync"].get(hit.arg as usize).copied().unwrap_or("")); } // fork: Drive sync
             if hit.id == H_APP {
                 if hit.arg >= H_APP_PKG_BASE {
                     if let Some(it) = crate::apppkg::app_package_list().get((hit.arg - H_APP_PKG_BASE) as usize) {
@@ -17947,6 +17987,7 @@ pub fn library_control_point(a:&mut App,name:&str)->Option<(f32,f32)> {
     if let Some(n) = name.strip_prefix("vocab.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Vocab).then(||crate::vocab_review::review_control_point(&s.vocab,n)).flatten();} // fork: Vocab
     if name.starts_with("anki.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Anki).then(||crate::anki_decks::anki_decks_point(&s.anki,name).map(|(x,y)|(x as f32,y as f32))).flatten();} // fork: Anki
     if name.starts_with("send.") {let s=a.lib.as_deref()?;return (s.modal==Modal::Send && !s.files.open).then(||send_sheet_control_point(&s.send,name)).flatten();} // fork: Send to GitHub
+    if name.starts_with("sync.") {let s=a.lib.as_deref()?;return (s.modal==Modal::DriveSync && !s.files.open).then(||crate::drivesync_sheet::drivesync_sheet_control_point(&s.drivesync,name)).flatten();} // fork: Drive sync
     // Its From a notebook... pick (issue #195), named as the editor's pick of a notebook's pages: elsewhere.book.ID,
     // elsewhere.page.N, elsewhere.back, ...
     {

@@ -7702,6 +7702,7 @@ fn close_notebook(a: &mut App) {
     s.open = false;
     store_take_restored_count(); // (page 1, read for the thumbnail above, was drawn as it is now)
     bgimage_forget(None); // the notebook's pictures (up to 3 pages' worth) and its failures
+    crate::drivesync_job::drivesync_on_notebook_close(a); // fork: Drive sync
 }
 
 /// A finished Ask for notebook `id`: its answer put into it when it is the one open and nothing is under way
@@ -7714,6 +7715,11 @@ pub fn editor_ask_apply(a: &mut App, id: &str) -> Option<Result<u32, String>> { 
 /// the editor's to write then.
 pub fn editor_has_open(a: &App, id: &str) -> bool {
     a.ed.as_deref().is_some_and(|s| s.open && s.nb.id.as_str() == id)
+}
+
+/// The id of the notebook currently open in the editor, if any. // fork: Drive sync
+pub fn editor_open_id(a: &App) -> Option<String> {
+    a.ed.as_deref().filter(|s| s.open && !s.nb.id.is_empty()).map(|s| s.nb.id.as_str().to_string())
 }
 
 /// loads, switches to SCR_EDITOR
@@ -7799,6 +7805,7 @@ pub fn editor_open_notebook(a: &mut App, id: &str) {
     snip::card_relayout(a); // fork: Snip
     feedback::feedback_on_open(a); // fork: Coach
     crate::session_ui::on_open(a); // fork: Sessions
+    crate::drivesync_job::drivesync_note_open(a); // fork: Drive sync
     nav_jumped(a);
 }
 

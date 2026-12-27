@@ -1,0 +1,845 @@
+//! Google Drive sync background job, cadence, Wi-Fi gating, `last.ini`, phone QR payload and toasts. // fork: Drive sync
+//!
+//! Runs `crate::gsync_run::sync_run` in a forked low-priority background child (`BgKind::DriveSync`),
+//! queues automatically on notebook close and at most every 15 minutes while Wi-Fi is already up
+//! (never turns Wi-Fi on), skips the notebook currently open in the editor, writes `<root>/sync/last.ini`
+//! atomically, refreshes the Library after local changes, and emits user toasts for manual runs,
+//! conflicts, and sign-in/update state changes.
+
+use crate::gsync_drive::{load_creds, DriveError, GoogleCreds};
+use crate::gsync_http::{CurlHttp, Http};
+use crate::gsync_run::{sync_run, RunOpts, RunResult};
+use crate::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Automatic Drive sync runs at most this often (seconds).
+pub const DRIVESYNC_INTERVAL_S: i64 = 15 * 60;
+/// How long an automatic sync waits for a Wi-Fi status answer before giving up for now.
+pub const DRIVESYNC_STATUS_WAIT_MS: u32 = 30_000;
+/// After a Wi-Fi check saw offline, wait this long before checking Wi-Fi again (seconds).
+pub const DRIVESYNC_OFFLINE_RETRY_S: i64 = 120;
+
+const GOOGLE_INI_FILE: &str = "google.ini";
+const LAST_INI_FILE: &str = "last.ini";
+const BUSY_FILE: &str = "busy";
+const PHONE_PAYLOAD_PREFIX: &str = "grimoire-sync:1:";
+
+pub struct DriveSyncEnv {
+    pub root: PathBuf,
+    pub sync_dir: PathBuf,
+    pub curl: String,
+}
+
+/// Summary of the last Drive sync run, persisted atomically to `<root>/sync/last.ini`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastSync {
+    pub time: i64,
+    pub uploaded: u32,
+    pub downloaded: u32,
+    pub merged: u32,
+    pub conflicts: u32,
+    pub trashed: u32,
+    pub skipped_busy: u32,
+    pub deferred_big: u32,
+    /// One of `""`, `"NeedsSignIn"`, `"NoNetwork"`, `"Quota"`, `"Http"`, `"Other"`.
+    pub error: String,
+    pub needs_update: bool,
+}
+
+impl LastSync {
+    pub fn local_changed(&self) -> bool {
+        self.downloaded > 0 || self.merged > 0 || self.conflicts > 0 || self.trashed > 0
+    }
+}
+
+/// Where the automatic sync check is: idle, or waiting since `now_ms` for the Wi-Fi status it asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriveSyncGate {
+    #[default]
+    Idle,
+    Asked(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveSyncStep {
+    /// Nothing to do this tick.
+    Wait,
+    /// Ask the Wi-Fi helper for a fresh status (never turns Wi-Fi on).
+    AskStatus,
+    /// Fresh status says connected: queue the sync job.
+    Queue,
+    /// Offline or timed out: try again later.
+    Skip,
+}
+
+/// Tracks one-shot error toasts so `NeedsSignIn` and `needs_update` toast once per state change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveSyncToastState {
+    pub warned_needs_signin: bool,
+    pub warned_needs_update: bool,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn curl_from_env() -> String {
+    env_nonempty("GRIMOIRE_SYNC_CURL")
+        .unwrap_or_else(|| if cfg!(feature = "kindle") { "/usr/bin/curl" } else { "" }.to_string())
+}
+
+/// Current Drive sync environment (`<store_root()>/sync`, curl binary).
+pub fn drivesync_env() -> DriveSyncEnv {
+    let root = PathBuf::from(store_root());
+    let sync_dir = env_nonempty("GRIMOIRE_SYNC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("sync"));
+    DriveSyncEnv { root, sync_dir, curl: curl_from_env() }
+}
+
+/// Whether Drive sync is configured (`<sync_dir>/google.ini` exists).
+pub fn drivesync_offered(sync_dir: &Path) -> bool {
+    sync_dir.join(GOOGLE_INI_FILE).is_file()
+}
+
+// ---- pure cadence & Wi-Fi gating ----
+
+/// Whether an automatic Drive sync is due: no sync queued or running, and either a notebook was
+/// just closed (`on_close_pending`) or 15 minutes have passed since `last` (a clock that went
+/// backward counts as due). Wi-Fi is checked afterwards (`drivesync_tick_step`).
+pub fn drivesync_due(now: i64, last: Option<i64>, on_close_pending: bool, busy: bool) -> bool {
+    if busy {
+        return false;
+    }
+    if on_close_pending {
+        return true;
+    }
+    last.is_none_or(|l| now < l || now - l >= DRIVESYNC_INTERVAL_S)
+}
+
+/// Next step of the Wi-Fi status gate (same state machine as `github_fetch::fetch_tick_step`).
+pub fn drivesync_tick_step(
+    due: bool,
+    gate: DriveSyncGate,
+    wifi_busy: bool,
+    connected: Option<bool>,
+    now_ms: u32,
+) -> DriveSyncStep {
+    match gate {
+        DriveSyncGate::Idle if due => DriveSyncStep::AskStatus,
+        DriveSyncGate::Idle => DriveSyncStep::Wait,
+        DriveSyncGate::Asked(at) if wifi_busy && now_ms.wrapping_sub(at) < DRIVESYNC_STATUS_WAIT_MS => {
+            DriveSyncStep::Wait
+        }
+        DriveSyncGate::Asked(_) if connected == Some(true) => DriveSyncStep::Queue,
+        DriveSyncGate::Asked(_) => DriveSyncStep::Skip,
+    }
+}
+
+// ---- job argument & busy-notebook coordination ----
+
+/// Packs `sync_dir` and an optional busy notebook id into `bg_queue`'s path argument (`FixedStr<600>`).
+pub fn drivesync_encode_arg(sync_dir: &Path, busy_nb: Option<&str>) -> String {
+    let base = sync_dir.to_string_lossy();
+    match busy_nb.filter(|s| !s.is_empty() && !s.contains('\n')) {
+        Some(id) => format!("{base}\n{id}"),
+        None => base.into_owned(),
+    }
+}
+
+/// Unpacks `drivesync_job_run`'s `sync_dir` argument back into `(sync_dir, optional busy notebook id)`.
+pub fn drivesync_decode_arg(arg: &str) -> (PathBuf, Option<String>) {
+    match arg.split_once('\n') {
+        Some((dir, busy)) if !busy.trim().is_empty() => {
+            (PathBuf::from(dir), Some(busy.trim().to_string()))
+        }
+        Some((dir, _)) => (PathBuf::from(dir), None),
+        None => (PathBuf::from(arg), None),
+    }
+}
+
+/// Records or clears the currently open notebook id in `<sync_dir>/busy` so a queued sync child
+/// also skips a notebook opened after the job was queued.
+pub fn drivesync_mark_busy(sync_dir: &Path, nb_id: Option<&str>) {
+    let path = sync_dir.join(BUSY_FILE);
+    match nb_id.filter(|s| !s.is_empty()) {
+        Some(id) => {
+            if sync_dir.is_dir() {
+                let text = format!("{id}\n");
+                let _ = write_file_atomic(&path.to_string_lossy(), text.as_bytes());
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Reads any notebook ids marked busy by the parent in `<sync_dir>/busy`.
+pub fn drivesync_read_busy(sync_dir: &Path) -> Vec<String> {
+    let Some(bytes) = read_file_max(&sync_dir.join(BUSY_FILE).to_string_lossy(), 4096) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+// ---- last.ini persistence ----
+
+fn error_tag(err: &Option<DriveError>) -> String {
+    match err {
+        None => String::new(),
+        Some(DriveError::NeedsSignIn) => "NeedsSignIn".to_string(),
+        Some(DriveError::NoNetwork) => "NoNetwork".to_string(),
+        Some(DriveError::Quota) => "Quota".to_string(),
+        Some(DriveError::Http(_, _)) => "Http".to_string(),
+        Some(DriveError::Other(_)) => "Other".to_string(),
+    }
+}
+
+/// Formats `LastSync` as `last.ini` lines.
+pub fn format_last_ini(last: &LastSync) -> String {
+    format!(
+        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\ndeferred_big={}\nerror={}\nneeds_update={}\n",
+        last.time,
+        last.uploaded,
+        last.downloaded,
+        last.merged,
+        last.conflicts,
+        last.trashed,
+        last.skipped_busy,
+        last.deferred_big,
+        last.error,
+        if last.needs_update { 1 } else { 0 },
+    )
+}
+
+/// Atomically writes `<sync_dir>/last.ini`. Returns `0` on success.
+pub fn drivesync_write_last(sync_dir: &Path, last: &LastSync) -> i32 {
+    if mkdir_p(&sync_dir.to_string_lossy()) != 0 {
+        return -1;
+    }
+    let text = format_last_ini(last);
+    write_file_atomic(&sync_dir.join(LAST_INI_FILE).to_string_lossy(), text.as_bytes())
+}
+
+/// Reads `<sync_dir>/last.ini`, returning `None` if absent or unreadable.
+pub fn drivesync_read_last(sync_dir: &Path) -> Option<LastSync> {
+    let bytes = read_file_max(&sync_dir.join(LAST_INI_FILE).to_string_lossy(), 1 << 16)?;
+    let mut out = LastSync::default();
+    for raw in String::from_utf8_lossy(&bytes).lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "time" => out.time = val.parse().unwrap_or(0),
+            "uploaded" => out.uploaded = val.parse().unwrap_or(0),
+            "downloaded" => out.downloaded = val.parse().unwrap_or(0),
+            "merged" => out.merged = val.parse().unwrap_or(0),
+            "conflicts" => out.conflicts = val.parse().unwrap_or(0),
+            "trashed" => out.trashed = val.parse().unwrap_or(0),
+            "skipped_busy" => out.skipped_busy = val.parse().unwrap_or(0),
+            "deferred_big" => out.deferred_big = val.parse().unwrap_or(0),
+            "error" => out.error = val.to_string(),
+            "needs_update" => out.needs_update = val == "1" || val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+// ---- Phone sign-in QR payload ----
+
+fn base64_encode_bytes(data: &[u8]) -> String {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let mut cursor = std::io::Cursor::new(data);
+    if crate::net_curl::base64_encode_to(&mut cursor, &mut out).is_err() {
+        return String::new();
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn base64_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let raw = s.trim().as_bytes();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity((raw.len() / 4) * 3 + 3);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut saw_pad = false;
+    for &b in raw {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Builds the QR text for phone sign-in from `<sync_dir>/google.ini`.
+///
+/// **Wire format (for the Android phone scanner):**
+/// - Prefix: `grimoire-sync:1:`
+/// - Body: standard RFC 4648 base64 of UTF-8 text.
+/// - Primary form: raw `google.ini` body (`client_id=...`, `client_secret=...`, `refresh_token=...`).
+/// - Compact fallback: when the primary form does not fit `crate::qr::ui_qr` (QR Version 10,
+///   ECC M — checked via `ui_qr_modules`), encodes `client_id\nclient_secret\nrefresh_token`
+///   instead (3 newline-separated lines with no keys or comments).
+/// - The phone parser MUST accept both forms after base64-decoding: if the decoded text parses as
+///   INI with `client_id=`, `client_secret=`, `refresh_token=`, use those; otherwise split into
+///   exactly 3 non-empty lines `(client_id, client_secret, refresh_token)`.
+///
+/// SECURITY: The returned string contains OAuth secrets — never log it.
+pub fn drivesync_phone_payload(sync_dir: &Path) -> Option<String> {
+    let path = sync_dir.join(GOOGLE_INI_FILE);
+    let creds = load_creds(&path)?;
+    let raw = read_file_max(&path.to_string_lossy(), 1 << 16)?;
+    let full = format!("{PHONE_PAYLOAD_PREFIX}{}", base64_encode_bytes(&raw));
+    if crate::qr::ui_qr_modules(&full) > 0 {
+        return Some(full);
+    }
+    let compact = format!(
+        "{}\n{}\n{}",
+        creds.client_id, creds.client_secret, creds.refresh_token
+    );
+    Some(format!(
+        "{PHONE_PAYLOAD_PREFIX}{}",
+        base64_encode_bytes(compact.as_bytes())
+    ))
+}
+
+/// Parses a `grimoire-sync:1:<base64>` phone sign-in payload (either full `google.ini` form or
+/// compact `client_id\nclient_secret\nrefresh_token` form).
+pub fn drivesync_parse_phone_payload(payload: &str) -> Option<GoogleCreds> {
+    let b64 = payload.strip_prefix(PHONE_PAYLOAD_PREFIX)?;
+    let bytes = base64_decode_bytes(b64)?;
+    let text = String::from_utf8(bytes).ok()?;
+    let bad = |s: &str| s.is_empty() || s.chars().any(|c| c.is_control());
+
+    // 1. Try INI form (`client_id=`, `client_secret=`, `refresh_token=`).
+    let (mut cid, mut csec, mut rtok) = (String::new(), String::new(), String::new());
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || (line.starts_with('[') && line.ends_with(']'))
+        {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim();
+            match k.trim() {
+                "client_id" => cid = val.to_string(),
+                "client_secret" => csec = val.to_string(),
+                "refresh_token" => rtok = val.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if !bad(&cid) && !bad(&csec) && !bad(&rtok) {
+        return Some(GoogleCreds {
+            client_id: cid,
+            client_secret: csec,
+            refresh_token: rtok,
+        });
+    }
+
+    // 2. Compact 3-line form (`client_id\nclient_secret\nrefresh_token`).
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.len() == 3 && lines.iter().all(|l| !bad(l)) {
+        return Some(GoogleCreds {
+            client_id: lines[0].to_string(),
+            client_secret: lines[1].to_string(),
+            refresh_token: lines[2].to_string(),
+        });
+    }
+    None
+}
+
+// ---- child execution ----
+
+fn utc_today(now: i64) -> String {
+    let iso = crate::send_record::send_utc_iso(now);
+    iso.get(..10).unwrap_or("1970-01-01").to_string()
+}
+
+fn sync_root_for(sync_dir: &Path) -> PathBuf {
+    if sync_dir.file_name().is_some_and(|n| n == "sync") {
+        if let Some(parent) = sync_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(store_root())
+}
+
+type NbSnapshot = BTreeMap<String, Vec<(String, u64, i64, i64)>>;
+
+fn snapshot_notebooks(root: &Path) -> NbSnapshot {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = NbSnapshot::new();
+    let nbs = root.join("notebooks");
+    let Ok(rd) = std::fs::read_dir(&nbs) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let mut files = Vec::new();
+        if let Ok(inner) = std::fs::read_dir(entry.path()) {
+            for f in inner.flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if name == "thumb.pgm" || name.starts_with('.') || name.ends_with(".tmp") {
+                    continue;
+                }
+                if let Ok(m) = f.metadata() {
+                    if m.is_file() {
+                        files.push((name, m.len(), m.mtime(), m.mtime_nsec()));
+                    }
+                }
+            }
+        }
+        files.sort();
+        out.insert(id, files);
+    }
+    out
+}
+
+fn regenerate_changed_notebooks(root: &Path, before: &NbSnapshot, busy: &[String]) {
+    let store_path = PathBuf::from(store_root());
+    if root != store_path.as_path() {
+        return;
+    }
+    let after = snapshot_notebooks(root);
+    let busy_set: BTreeSet<&str> = busy.iter().map(String::as_str).collect();
+    for (id, files) in &after {
+        if busy_set.contains(id.as_str()) {
+            continue;
+        }
+        if before.get(id) == Some(files) {
+            continue;
+        }
+        // Invalidate cached page previews so the Pages view regenerates them fresh.
+        store_invalidate_page_previews(id);
+        // Regenerate the Library thumbnail (thumb.pgm) from the notebook's landing page.
+        let mut nb = NotebookInfo::default();
+        if store_load_info(id, &mut nb) == 0 && !nb.page_ids.is_empty() {
+            let at = nb.last_page.clamp(0, nb.page_ids.len() as i32 - 1);
+            let mut p0: Option<Box<Page>> = None;
+            if store_read_page(&nb, at, &mut p0) == 0 {
+                if let Some(p) = p0 {
+                    let (mut pw, mut ph) = (0, 0);
+                    store_notebook_page_size(&nb, &mut pw, &mut ph);
+                    let mut thumb = Canvas::default();
+                    if canvas_init(&mut thumb, pw / 3, ph / 3) == 0 {
+                        page_render_thumb(&mut thumb, &p, 300.0);
+                        store_save_thumb(id, &thumb);
+                        canvas_free(&mut thumb);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn last_from_result(res: &RunResult, now: i64) -> LastSync {
+    LastSync {
+        time: now,
+        uploaded: res.uploaded,
+        downloaded: res.downloaded,
+        merged: res.merged,
+        conflicts: res.conflicts,
+        trashed: res.trashed,
+        skipped_busy: res.skipped_busy,
+        deferred_big: res.deferred_big,
+        error: error_tag(&res.error),
+        needs_update: res.needs_update,
+    }
+}
+
+/// Core sync execution using an injected `Http` client (used by both `drivesync_job_run` and tests).
+/// Writes `<sync_dir>/last.ini` atomically and regenerates thumbnails/previews for changed notebooks.
+pub fn drivesync_run_with(
+    http: &dyn Http,
+    root: &Path,
+    sync_dir: &Path,
+    busy: &[String],
+    now: i64,
+) -> LastSync {
+    let Some(creds) = load_creds(&sync_dir.join(GOOGLE_INI_FILE)) else {
+        let last = LastSync {
+            time: now,
+            error: "NeedsSignIn".to_string(),
+            ..Default::default()
+        };
+        let _ = drivesync_write_last(sync_dir, &last);
+        qlog!("drivesync: missing or invalid google.ini");
+        return last;
+    };
+
+    let before = snapshot_notebooks(root);
+    let today = utc_today(now);
+    let state_dir = sync_dir.join("state");
+    let opts = RunOpts {
+        root,
+        state_dir: &state_dir,
+        device: "kindle",
+        busy,
+        big_files_ok: true,
+        only: None,
+        today: &today,
+    };
+    let res = sync_run(http, creds, &opts);
+    let last = last_from_result(&res, now);
+
+    if last.local_changed() {
+        regenerate_changed_notebooks(root, &before, busy);
+    }
+
+    let _ = drivesync_write_last(sync_dir, &last);
+    qlog!(
+        "drivesync: done up=%u down=%u merged=%u conflicts=%u trashed=%u busy=%u err=%s update=%d",
+        last.uploaded,
+        last.downloaded,
+        last.merged,
+        last.conflicts,
+        last.trashed,
+        last.skipped_busy,
+        if last.error.is_empty() { "none" } else { last.error.as_str() },
+        if last.needs_update { 1 } else { 0 }
+    );
+    last
+}
+
+/// The `bgjob` entry point (runs in the forked, `nice(10)` child): 0 on success, 1 on error/needs_update.
+pub fn drivesync_job_run(_mode: &str, sync_dir_arg: &str) -> i32 {
+    let (sync_dir, arg_busy) = drivesync_decode_arg(sync_dir_arg);
+    let root = sync_root_for(&sync_dir);
+    let now = wall_time();
+
+    let mut busy = Vec::new();
+    if let Some(id) = arg_busy {
+        busy.push(id);
+    }
+    for id in drivesync_read_busy(&sync_dir) {
+        if !busy.contains(&id) {
+            busy.push(id);
+        }
+    }
+
+    let curl = curl_from_env();
+    if curl.is_empty() {
+        let last = LastSync {
+            time: now,
+            error: "Other".to_string(),
+            ..Default::default()
+        };
+        let _ = drivesync_write_last(&sync_dir, &last);
+        qlog!("drivesync: curl not configured");
+        return 1;
+    }
+
+    let http = CurlHttp {
+        curl,
+        work_dir: sync_dir.join("work"),
+    };
+    let last = drivesync_run_with(&http, &root, &sync_dir, &busy, now);
+    if last.error.is_empty() && !last.needs_update {
+        0
+    } else {
+        1
+    }
+}
+
+// ---- result toasts ----
+
+/// Computes the toast message for a completed Drive sync, or `None` when silent.
+///
+/// Rules:
+/// - `needs_update`: toasts once per state change (and always on manual runs).
+/// - `NeedsSignIn`: toasts once per state change (and always on manual runs).
+/// - Conflicts: always toasts (manual and automatic).
+/// - Other errors and normal completion: toast only for manual runs.
+pub fn drivesync_result_message(
+    last: &LastSync,
+    manual: bool,
+    state: &mut DriveSyncToastState,
+) -> Option<String> {
+    if last.needs_update {
+        let first = !state.warned_needs_update;
+        state.warned_needs_update = true;
+        if manual || first {
+            // TRANSLATORS: a toast when Google Drive's sync.ini has a newer sync version than this Grimoire build.
+            return Some(tr("Update Grimoire to keep syncing").to_string());
+        }
+        return None;
+    }
+    if last.error.is_empty() {
+        state.warned_needs_update = false;
+    }
+
+    if last.error == "NeedsSignIn" {
+        let first = !state.warned_needs_signin;
+        state.warned_needs_signin = true;
+        if manual || first {
+            // TRANSLATORS: a toast when Google Drive OAuth credentials are missing, expired or revoked.
+            return Some(tr("Sync needs sign-in").to_string());
+        }
+        return None;
+    }
+    if last.error.is_empty() {
+        state.warned_needs_signin = false;
+    }
+
+    if !last.error.is_empty() {
+        if !manual {
+            return None;
+        }
+        let msg = match last.error.as_str() {
+            // TRANSLATORS: a toast after a manual Drive sync failed because the Kindle is offline.
+            "NoNetwork" => tr("Sync failed: no network"),
+            // TRANSLATORS: a toast after a manual Drive sync failed because Google Drive storage is full.
+            "Quota" => tr("Sync failed: Google Drive is full"),
+            // TRANSLATORS: a toast after a manual Drive sync got an HTTP error from Google Drive.
+            "Http" => tr("Sync failed: Drive error"),
+            // TRANSLATORS: a toast after a manual Drive sync failed for another reason; grimoire.log is a file name.
+            _ => tr("Sync failed: see grimoire.log"),
+        };
+        return Some(msg.to_string());
+    }
+
+    if last.conflicts > 0 {
+        return Some(cformat!(
+            // TRANSLATORS: a toast when Drive sync created conflict copy pages because both devices edited the same page; %d is how many.
+            ng_("Sync: %d conflict copy", "Sync: %d conflict copies", last.conflicts as i64),
+            last.conflicts as i32
+        ));
+    }
+
+    if !manual {
+        return None;
+    }
+
+    let total = last.uploaded + last.downloaded + last.merged + last.trashed;
+    if total > 0 {
+        // TRANSLATORS: a toast after a manual Drive sync uploaded or downloaded changes.
+        Some(tr("Synced with Drive").to_string())
+    } else if last.skipped_busy > 0 {
+        // TRANSLATORS: a toast after a manual Drive sync skipped the notebook currently open in the editor.
+        Some(tr("Sync complete (open notebook skipped)").to_string())
+    } else {
+        // TRANSLATORS: a toast after a manual Drive sync found no changes to transfer.
+        Some(tr("Already up to date").to_string())
+    }
+}
+
+// ---- queueing & main-loop integration ----
+
+/// Queues a `BgKind::DriveSync` job if none is currently queued or running.
+pub fn drivesync_queue_with(env: &DriveSyncEnv, manual: bool, busy_nb: Option<&str>) -> bool {
+    if bg_kind_count(BgKind::DriveSync) > 0 {
+        return false;
+    }
+    let mode = if manual { "manual" } else { "auto" };
+    let arg = drivesync_encode_arg(&env.sync_dir, busy_nb);
+    bg_queue(BgKind::DriveSync, Some(mode), Some(&arg), 0.0, manual);
+    true
+}
+
+/// Queues a Drive sync job with the current environment (`manual`: user-triggered vs automatic).
+pub fn drivesync_queue(manual: bool) {
+    let env = drivesync_env();
+    let busy = drivesync_read_busy(&env.sync_dir).into_iter().next();
+    let _ = drivesync_queue_with(&env, manual, busy.as_deref());
+}
+
+#[derive(Default)]
+struct UiState {
+    loaded: bool,
+    last: Option<i64>,
+    on_close_pending: bool,
+    gate: DriveSyncGate,
+    not_before: i64,
+    toast: DriveSyncToastState,
+}
+
+thread_local! {
+    static UI: std::cell::RefCell<UiState> = std::cell::RefCell::new(UiState::default());
+}
+
+fn ui<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
+    UI.with(|cell| {
+        let mut u = cell.borrow_mut();
+        if !u.loaded {
+            u.loaded = true;
+            let env = drivesync_env();
+            if let Some(last) = drivesync_read_last(&env.sync_dir) {
+                if last.time > 0 {
+                    u.last = Some(last.time);
+                }
+            }
+        }
+        f(&mut u)
+    })
+}
+
+/// Called when a notebook is opened in the editor so any Drive sync skips it.
+pub fn drivesync_note_open(a: &App) {
+    let env = drivesync_env();
+    if drivesync_offered(&env.sync_dir) {
+        let open_id = crate::editor::editor_open_id(a);
+        drivesync_mark_busy(&env.sync_dir, open_id.as_deref());
+    }
+}
+
+/// Called when a notebook closes in the editor: clears its busy marker and schedules a sync
+/// (still gated on Wi-Fi already being up; never turns Wi-Fi on).
+pub fn drivesync_on_notebook_close(a: &mut App) {
+    let env = drivesync_env();
+    drivesync_mark_busy(&env.sync_dir, None);
+    if !a.running || !drivesync_offered(&env.sync_dir) {
+        return;
+    }
+    ui(|u| {
+        u.on_close_pending = true;
+        u.not_before = 0;
+    });
+    drivesync_tick(a);
+}
+
+/// Triggered by the Sync sheet's "Sync now" button: queues a manual sync immediately.
+pub fn drivesync_manual(a: &mut App) {
+    let env = drivesync_env();
+    let now = wall_time();
+    ui(|u| {
+        u.last = Some(now);
+        u.on_close_pending = false;
+        u.gate = DriveSyncGate::Idle;
+    });
+    let open_id = crate::editor::editor_open_id(a);
+    drivesync_mark_busy(&env.sync_dir, open_id.as_deref());
+    if drivesync_queue_with(&env, true, open_id.as_deref()) {
+        // TRANSLATORS: a toast while Grimoire syncs notebooks with Google Drive.
+        app_toast(a, tr("Syncing with Drive..."), 4000);
+    }
+}
+
+/// Main-loop tick (next to `github_fetch_tick`): when an automatic sync is due (every 15 min or
+/// after closing a notebook), checks Wi-Fi status without turning Wi-Fi on and queues the job
+/// if connected.
+pub fn drivesync_tick(a: &mut App) {
+    if a.asleep {
+        ui(|u| u.gate = DriveSyncGate::Idle);
+        return;
+    }
+    let now = wall_time();
+    let (gate, last, on_close, not_before) =
+        ui(|u| (u.gate, u.last, u.on_close_pending, u.not_before));
+    let due = gate == DriveSyncGate::Idle
+        && now >= not_before
+        && drivesync_due(now, last, on_close, bg_kind_count(BgKind::DriveSync) > 0);
+    if gate == DriveSyncGate::Idle && !due {
+        return;
+    }
+    if gate == DriveSyncGate::Idle {
+        let env = drivesync_env();
+        if !drivesync_offered(&env.sync_dir) {
+            ui(|u| {
+                u.not_before = now + 60;
+                u.on_close_pending = false;
+            });
+            return;
+        }
+    }
+    let connected = wifi_status().and_then(|s| s.connected);
+    match drivesync_tick_step(due, gate, wifi_busy(), connected, now_ms()) {
+        DriveSyncStep::Wait => {}
+        DriveSyncStep::AskStatus => {
+            let _ = wifi_request(WifiAction::Status);
+            ui(|u| u.gate = DriveSyncGate::Asked(now_ms()));
+        }
+        DriveSyncStep::Skip => ui(|u| {
+            u.gate = DriveSyncGate::Idle;
+            u.not_before = now + DRIVESYNC_OFFLINE_RETRY_S;
+        }),
+        DriveSyncStep::Queue => {
+            ui(|u| {
+                u.gate = DriveSyncGate::Idle;
+                u.last = Some(now);
+                u.on_close_pending = false;
+            });
+            let env = drivesync_env();
+            if env.curl.is_empty() || !drivesync_offered(&env.sync_dir) {
+                return;
+            }
+            let open_id = crate::editor::editor_open_id(a);
+            drivesync_mark_busy(&env.sync_dir, open_id.as_deref());
+            qlog!("drivesync: automatic sync");
+            let _ = drivesync_queue_with(&env, false, open_id.as_deref());
+        }
+    }
+}
+
+/// Called by `app.rs::poll_jobs` when a `BgKind::DriveSync` child finishes.
+pub fn drivesync_job_finished(a: &mut App, mode: &str) {
+    let manual = mode == "manual";
+    let env = drivesync_env();
+    let now = wall_time();
+    let last = drivesync_read_last(&env.sync_dir);
+
+    // Record completion time so a failed run waits a full 15-min slot before retrying.
+    ui(|u| {
+        u.last = Some(last.as_ref().map_or(now, |l| l.time.max(now)));
+    });
+
+    let changed = last.as_ref().is_some_and(LastSync::local_changed);
+    if changed {
+        bgimage_retry_missing();
+    }
+    crate::library::library_drivesync_updated(a, changed);
+
+    let msg = match last {
+        Some(ref l) => ui(|u| drivesync_result_message(l, manual, &mut u.toast)),
+        None if manual => Some(tr("Sync failed: see grimoire.log").to_string()),
+        None => None,
+    };
+    if let Some(m) = msg {
+        app_toast(a, &m, 6000);
+    }
+}
