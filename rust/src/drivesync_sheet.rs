@@ -127,7 +127,7 @@ pub fn drivesync_counts_line(last: &LastSync) -> String {
         // TRANSLATORS: the Drive Sync sheet's counts line when no files transferred and the open notebook was skipped.
         return tr("Open notebook skipped").to_string();
     }
-    if last.error.is_empty() && !last.needs_update && last.time > 0 {
+    if last.error.is_empty() && last.failed_count == 0 && !last.needs_update && last.time > 0 {
         // TRANSLATORS: the Drive Sync sheet's counts line when the last sync found nothing to upload or download.
         return tr("Up to date").to_string();
     }

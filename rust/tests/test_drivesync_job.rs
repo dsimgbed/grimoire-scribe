@@ -1047,6 +1047,19 @@ fn failed_notebooks_reach_last_ini_toast_and_sheet() {
         drivesync_error_line(&one),
         Some("Couldn't sync 1 notebook".to_string())
     );
+
+    // Nothing moved and a notebook was left behind: not "Up to date".
+    let stuck = LastSync {
+        time: 1_766_790_000,
+        failed_count: 1,
+        ..Default::default()
+    };
+    assert_eq!(drivesync_counts_line(&stuck), "");
+    let clean = LastSync {
+        failed_count: 0,
+        ..stuck
+    };
+    assert_eq!(drivesync_counts_line(&clean), "Up to date");
 }
 
 #[test]
