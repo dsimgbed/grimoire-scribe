@@ -3611,3 +3611,75 @@ fn missing_base_text_keeps_the_union() {
     assert!(d.b_state.path().join("base").join(NAV).is_file());
     assert!(d.b_state.path().join("base/folders.ini").is_file());
 }
+
+// ---- root files changed mid-run (M3) ----
+
+/// The fake Drive, running `f` once when the content of file `id` is fetched: something that
+/// happens on this device in the middle of a run.
+struct OnDownload<'a, F: Fn()> {
+    inner: &'a FakeDrive,
+    id: String,
+    f: std::cell::RefCell<Option<F>>,
+}
+
+impl<F: Fn()> grimoire::gsync_http::Http for OnDownload<'_, F> {
+    fn call(
+        &self,
+        r: &grimoire::gsync_http::HttpReq,
+    ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
+        let res = self.inner.call(r);
+        if r.url.contains(&format!("/files/{}?alt=media", self.id)) {
+            if let Some(f) = self.f.borrow_mut().take() {
+                f();
+            }
+        }
+        res
+    }
+}
+
+#[test]
+fn folders_ini_changed_mid_run_not_overwritten() {
+    for merge in [false, true] {
+        let d = TwoDevices::new(if merge { "m3_merge" } else { "m3_dl" });
+        write_file(d.a.path(), "folders.ini", b"Work\nHome\nFrom A\n");
+        d.sync_a();
+        let path = d.b.path().join("folders.ini");
+        if merge {
+            fs::write(&path, b"Work\nHome\nFrom B\n").unwrap();
+        }
+        let during = path.clone();
+        let http = OnDownload {
+            inner: &d.drive,
+            id: d.drive.files_at("folders.ini")[0].clone(),
+            f: std::cell::RefCell::new(Some(move || {
+                fs::write(&during, b"Work\nHome\nMade mid-run\n").unwrap();
+            })),
+        };
+        let r = sync_run(&http, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "phone"));
+        assert_eq!(r.error, None, "merge={merge}");
+        assert_eq!(r.skipped_changed, 1, "merge={merge}");
+        assert_eq!(fs::read(&path).unwrap(), b"Work\nHome\nMade mid-run\n", "merge={merge}");
+
+        // The next run merges both.
+        let text = d.converge("folders.ini");
+        assert!(text.contains("From A") && text.contains("Made mid-run"), "{text}");
+    }
+}
+
+#[test]
+fn folders_ini_made_mid_run_is_not_replaced_by_the_download() {
+    let drive = FakeDrive::new();
+    let id = drive.put_file("folders.ini", b"On Drive\n");
+    let root = TempDir::new("m3_new");
+    let state = TempDir::new("m3_new_s");
+    let path = root.path().join("folders.ini");
+    let during = path.clone();
+    let http = OnDownload {
+        inner: &drive,
+        id,
+        f: std::cell::RefCell::new(Some(move || fs::write(&during, b"Here\n").unwrap())),
+    };
+    let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!((r.error, r.skipped_changed, r.downloaded), (None, 1, 0));
+    assert_eq!(fs::read(&path).unwrap(), b"Here\n");
+}

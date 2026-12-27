@@ -832,7 +832,7 @@ fn storage_prefix_for_root(root: &Path) -> String {
 /// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
 ///   (`FORMAT.md` "The trash").
 ///
-/// Re-checks `expected` inside the commit closure for files under `notebooks/<id>/`.
+/// Re-checks `expected` inside the commit closure.
 fn trash_local_file_gated(
     root: &Path,
     rel: &str,
@@ -921,7 +921,7 @@ fn trash_local_file_gated(
     let dst = wrapper.join(file_name);
     let mut changed = false;
     let mut do_move = || -> io::Result<()> {
-        if nb_opt.is_some() && !local_matches_expected(&src, expected)? {
+        if !local_matches_expected(&src, expected)? {
             changed = true;
             return Ok(());
         }
@@ -986,12 +986,10 @@ fn write_non_page_conflict_copy_gated(
     let nb_opt = notebook_id_of(rel);
     let mut changed = false;
     let mut do_commit = || -> io::Result<()> {
-        if nb_opt.is_some() {
-            if let Some(exp) = expected_source {
-                if !local_matches_expected(path, exp)? {
-                    changed = true;
-                    return Ok(());
-                }
+        if let Some(exp) = expected_source {
+            if !local_matches_expected(path, exp)? {
+                changed = true;
+                return Ok(());
             }
         }
         for n in 0u32..1000 {
@@ -1218,8 +1216,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         let nb_opt = notebook_id_of(rel);
         let mut changed = false;
         let mut written_snap = ExpectedLocal::Stale;
+        // Root files have no notebook gate, but are re-checked all the same.
         let mut do_rename = || -> io::Result<()> {
-            if nb_opt.is_some() && !local_matches_expected(abs, expected)? {
+            if !local_matches_expected(abs, expected)? {
                 changed = true;
                 return Ok(());
             }
@@ -1229,13 +1228,11 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     let _ = dir.sync_all();
                 }
             }
-            if nb_opt.is_some() {
-                if let Ok(meta) = fs::symlink_metadata(abs) {
-                    if let Ok(mtime) = meta.modified() {
-                        let size = bytes.len() as u64;
-                        let md5 = (size <= LOCAL_CHECK_MD5_LIMIT).then(|| md5_of(bytes));
-                        written_snap = ExpectedLocal::Present(LocalFileSnap { size, mtime, md5 });
-                    }
+            if let Ok(meta) = fs::symlink_metadata(abs) {
+                if let Ok(mtime) = meta.modified() {
+                    let size = bytes.len() as u64;
+                    let md5 = (size <= LOCAL_CHECK_MD5_LIMIT).then(|| md5_of(bytes));
+                    written_snap = ExpectedLocal::Present(LocalFileSnap { size, mtime, md5 });
                 }
             }
             Ok(())
@@ -1265,48 +1262,43 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         abs: &Path,
         expected: &ExpectedLocal,
     ) -> Result<(), SyncErr> {
-        if let Some(nb_id) = notebook_id_of(rel) {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| DriveError::Other(format!("mkdir for {rel}: {e}")))?;
-            }
-            let tmp = unique_tmp_near(abs, "gsync");
-            self.drive.download(drive_id, &tmp.0)?;
-            let mut changed = false;
-            let mut do_rename = || -> io::Result<()> {
-                if !local_matches_expected(abs, expected)? {
-                    changed = true;
-                    return Ok(());
-                }
-                fs::rename(&tmp.0, abs)?;
-                if let Some(parent) = abs.parent() {
-                    if let Ok(dir) = File::open(parent) {
-                        let _ = dir.sync_all();
-                    }
-                }
-                Ok(())
-            };
-            let committed = match self.o.gate {
-                Some(g) => g
-                    .write(nb_id, &mut do_rename)
-                    .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?,
-                None => {
-                    do_rename()
-                        .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
-                    true
-                }
-            };
-            if !committed {
-                return Err(SyncErr::Busy);
-            }
-            if changed {
-                return Err(SyncErr::Changed);
-            }
-            Ok(())
-        } else {
-            self.drive.download(drive_id, abs)?;
-            Ok(())
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| DriveError::Other(format!("mkdir for {rel}: {e}")))?;
         }
+        let tmp = unique_tmp_near(abs, "gsync");
+        self.drive.download(drive_id, &tmp.0)?;
+        let mut changed = false;
+        let mut do_rename = || -> io::Result<()> {
+            if !local_matches_expected(abs, expected)? {
+                changed = true;
+                return Ok(());
+            }
+            fs::rename(&tmp.0, abs)?;
+            if let Some(parent) = abs.parent() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        };
+        let committed = match (notebook_id_of(rel), self.o.gate) {
+            (Some(nb_id), Some(g)) => g
+                .write(nb_id, &mut do_rename)
+                .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?,
+            _ => {
+                do_rename()
+                    .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
+                true
+            }
+        };
+        if !committed {
+            return Err(SyncErr::Busy);
+        }
+        if changed {
+            return Err(SyncErr::Changed);
+        }
+        Ok(())
     }
 
     fn write_non_page_conflict_gated(
@@ -4232,7 +4224,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         if o.only.is_none() {
             let mut unused_conflicts = BTreeSet::new();
             for (rel, action) in root_actions {
-                if let Err(SyncErr::Drive(e)) = ctx.apply_generic_action(
+                let applied = ctx.apply_generic_action(
                     &rel,
                     action,
                     &scan.files,
@@ -4243,7 +4235,14 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     &mut unused_conflicts,
                     None,
                     None,
-                ) {
+                );
+                // Changed here since the scan: left for the next run.
+                if matches!(applied, Err(SyncErr::Changed)) {
+                    qlog_str(&format!("gsync: {rel} changed on disk mid-run; skipping it"));
+                    ctx.res.skipped_changed += 1;
+                    forget_md5(o.state_dir, &rel);
+                }
+                if let Err(SyncErr::Drive(e)) = applied {
                     if is_global(&e) {
                         keep_list_bases(o, ctx.state, "");
                         ctx.res.error = Some(e);
