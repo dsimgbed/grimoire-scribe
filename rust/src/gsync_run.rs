@@ -4317,7 +4317,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
 
     // 8. Prune Drive trash older than 30 days once per run (errors ignored).
-    if let Err(e) = drive.prune_trash(o.today, TRASH_KEEP_DAYS) {
+    if let Err(e) = drive.prune_trash(TRASH_KEEP_DAYS) {
         qlog_str(&format!("gsync: prune_trash ignored error: {e}"));
     }
 

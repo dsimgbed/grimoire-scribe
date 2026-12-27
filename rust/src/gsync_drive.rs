@@ -168,6 +168,8 @@ pub struct Drive<'h> {
     file_parents: BTreeMap<String, String>,
     listed_parents: BTreeMap<String, String>,
     duplicates: Vec<(String, String)>,
+    /// Drive's own clock (the `Date` header) at the last list response, in unix seconds.
+    server_time: Option<i64>,
 }
 
 impl<'h> Drive<'h> {
@@ -188,6 +190,7 @@ impl<'h> Drive<'h> {
             file_parents: BTreeMap::new(),
             listed_parents: BTreeMap::new(),
             duplicates: Vec::new(),
+            server_time: None,
         }
     }
 
@@ -571,11 +574,10 @@ impl<'h> Drive<'h> {
         Ok(())
     }
 
-    /// Permanently deletes `trash/<YYYY-MM-DD>` folders strictly older than `keep_days` relative
-    /// to `today` (`YYYY-MM-DD`).
-    pub fn prune_trash(&mut self, today: &str, keep_days: u32) -> Result<(), DriveError> {
-        let today_days = parse_ymd(today)
-            .ok_or_else(|| DriveError::Other(format!("invalid today date: {today:?}")))?;
+    /// Permanently deletes the `trash/<YYYY-MM-DD>` folders that Drive created more than
+    /// `keep_days` ago, by Drive's clock. Neither the folder's name (a device with a wrong date
+    /// chose it) nor this device's clock counts; without both of Drive's times nothing goes.
+    pub fn prune_trash(&mut self, keep_days: u32) -> Result<(), DriveError> {
         let Some(trash_id) = self.find_folder_path("trash")? else {
             return Ok(());
         };
@@ -584,12 +586,21 @@ impl<'h> Drive<'h> {
             drive_q_escape(&trash_id),
             FOLDER_MIME
         );
-        let folders = self.list_query(&q, "files(id,name,mimeType),nextPageToken")?;
+        self.server_time = None;
+        let folders = self.list_query(&q, "files(id,name,mimeType,createdTime),nextPageToken")?;
+        let Some(now) = self.server_time else {
+            return Ok(());
+        };
+        let keep_secs = i64::from(keep_days) * 86_400;
         for folder in folders {
-            let Some(day_days) = parse_ymd(&folder.name) else {
+            // Only the day folders this code makes.
+            if parse_ymd(&folder.name).is_none() {
+                continue;
+            }
+            let Some((created, _)) = parse_rfc3339(&folder.created_time) else {
                 continue;
             };
-            if today_days - day_days > keep_days as i64 {
+            if now - created > keep_secs {
                 let url = format!("{DRIVE_API}/files/{}", url_encode(&folder.id));
                 let _ = self.call_api("DELETE", &url, &[], HttpBody::None, None)?;
                 let prefix = format!("trash/{}", folder.name);
@@ -825,6 +836,9 @@ impl<'h> Drive<'h> {
                 url.push_str(&url_encode(pt));
             }
             let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
+            if let Some(now) = find_header(&resp.headers, "date").and_then(parse_http_date) {
+                self.server_time = Some(now);
+            }
             let (entries, next_page) = parse_file_list(&resp.body)?;
             out.extend(entries);
             match next_page {
@@ -1391,6 +1405,30 @@ fn parse_rfc3339(s: &str) -> Option<(i64, u32)> {
     };
     let secs = days * 86_400 + hh * 3600 + mm * 60 + ss - tz_offset_secs;
     Some((secs, nanos))
+}
+
+/// Parses the `Date` header's form (`Sun, 06 Nov 1994 08:49:37 GMT`) into unix seconds.
+fn parse_http_date(s: &str) -> Option<i64> {
+    let mut parts = s.split_ascii_whitespace();
+    let (_weekday, day, month, year, clock, zone) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    if zone != "GMT" {
+        return None;
+    }
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|&m| m == month)?
+        + 1;
+    let day: u32 = day.parse().ok()?;
+    parse_rfc3339(&format!("{year}-{month:02}-{day:02}T{clock}Z")).map(|(secs, _)| secs)
 }
 
 /// Parses `YYYY-MM-DD` strictly and returns days since 1970-01-01 (Howard Hinnant's algorithm).

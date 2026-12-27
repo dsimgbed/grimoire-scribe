@@ -87,6 +87,9 @@ struct State {
     fail_after_upload: BTreeMap<String, VecDeque<u16>>,
     fail_next_call: Option<u16>,
     empty_root_searches: usize,
+    /// The server's clock as list responses' `Date` header, when a test sets it.
+    server_time: Option<i64>,
+    no_date: bool,
 }
 
 enum TrashAfterList {
@@ -137,6 +140,8 @@ impl State {
             fail_after_upload: BTreeMap::new(),
             fail_next_call: None,
             empty_root_searches: 0,
+            server_time: None,
+            no_date: false,
         }
     }
 
@@ -284,6 +289,24 @@ impl FakeDrive {
 
     pub fn root_folder_id(&self) -> String {
         self.state.lock().unwrap().ensure_sync_root()
+    }
+
+    /// Sets the clock the server reports.
+    pub fn set_server_time(&self, rfc3339: &str) {
+        let (secs, _) = parse_rfc3339(rfc3339).expect("time");
+        self.state.lock().unwrap().server_time = Some(secs);
+    }
+
+    /// Responses carry no `Date` header from now on.
+    pub fn omit_date_header(&self) {
+        self.state.lock().unwrap().no_date = true;
+    }
+
+    /// Sets the `createdTime` of the folder at `rel`.
+    pub fn set_created_time(&self, rel: &str, rfc3339: &str) {
+        let mut s = self.state.lock().unwrap();
+        let id = s.find_folder_path(rel).expect("folder");
+        s.nodes.get_mut(&id).expect("node").created_time = rfc3339.to_string();
     }
 
     /// The next search of My Drive's root comes back empty (a lagging search index).
@@ -1018,11 +1041,32 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
         body.push_str(&format!(",\"nextPageToken\":\"{nt}\""));
     }
     body.push('}');
+    let mut headers = vec![("Content-Type".into(), "application/json".into())];
+    if !s.no_date {
+        let now = s.server_time.unwrap_or(s.clock_secs);
+        headers.push(("date".into(), http_date(now)));
+    }
     Ok(HttpResp {
         status: 200,
         body: body.into_bytes(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
+        headers,
     })
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(secs: i64) -> String {
+    let iso = format_rfc3339_utc(secs);
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][iso[5..7].parse::<usize>().unwrap() - 1];
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+        [secs.div_euclid(86_400).rem_euclid(7) as usize];
+    format!(
+        "{weekday}, {} {month} {} {} GMT",
+        &iso[8..10],
+        &iso[..4],
+        &iso[11..19]
+    )
 }
 
 fn handle_create_metadata(s: &mut State, body: &[u8]) -> Result<HttpResp, NetError> {

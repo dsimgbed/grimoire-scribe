@@ -686,6 +686,10 @@ fn drive_trash_pruned_after_30_days() {
     drive.put_file("trash/2026-11-20/notebooks/old/p1.qpg", b"old"); // 36 days old
     drive.put_file("trash/2026-11-26/notebooks/edge/p1.qpg", b"edge"); // exactly 30 days old (kept)
     drive.put_file("trash/2026-12-20/notebooks/new/p1.qpg", b"new"); // 6 days old (kept)
+    for day in ["2026-11-20", "2026-11-26", "2026-12-20"] {
+        drive.set_created_time(&format!("trash/{day}"), &format!("{day}T00:00:00Z"));
+    }
+    drive.set_server_time("2026-12-26T00:00:00Z");
 
     let root_a = TempDir::new("prune_a");
     let state_a = TempDir::new("prune_sa");
@@ -3682,4 +3686,47 @@ fn folders_ini_made_mid_run_is_not_replaced_by_the_download() {
     let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
     assert_eq!((r.error, r.skipped_changed, r.downloaded), (None, 1, 0));
     assert_eq!(fs::read(&path).unwrap(), b"Here\n");
+}
+
+#[test]
+fn prune_uses_drive_created_time_not_local_clock() {
+    let drive = FakeDrive::new();
+    // Folder name, then when Drive made it.
+    let folders = [
+        ("2020-01-01", "2026-12-20T10:00:00Z"), // old name, young folder
+        ("2099-01-01", "2026-11-01T10:00:00.123Z"), // future name (a fast clock), old folder
+        ("2026-12-01", "2026-12-01T00:00:00Z"), // 25 days
+        ("2026-11-26", "2026-11-26T00:00:00Z"), // exactly 30 days
+    ];
+    for (day, _) in folders {
+        drive.put_file(&format!("trash/{day}/notebooks/x/p1.qpg"), b"x");
+    }
+    for (day, created) in folders {
+        drive.set_created_time(&format!("trash/{day}"), created);
+    }
+    drive.set_server_time("2026-12-26T00:00:00Z");
+    let root = TempDir::new("m4");
+    let state = TempDir::new("m4_s");
+    // This device's clock is decades ahead.
+    let mut opts = default_opts(root.path(), state.path(), "kindle");
+    opts.today = "2099-06-01";
+    assert_eq!(sync_run(&drive, test_creds(), &opts).error, None);
+
+    assert!(!drive.folder_exists("trash/2099-01-01"), "old on Drive");
+    for day in ["2020-01-01", "2026-12-01", "2026-11-26"] {
+        assert!(drive.folder_exists(&format!("trash/{day}")), "{day}");
+    }
+}
+
+#[test]
+fn prune_deletes_nothing_without_the_server_time() {
+    let drive = FakeDrive::new();
+    drive.put_file("trash/2020-01-01/notebooks/x/p1.qpg", b"x");
+    drive.set_created_time("trash/2020-01-01", "2020-01-01T00:00:00Z");
+    drive.omit_date_header();
+    let root = TempDir::new("m4_nodate");
+    let state = TempDir::new("m4_nodate_s");
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+    assert!(drive.folder_exists("trash/2020-01-01"));
 }

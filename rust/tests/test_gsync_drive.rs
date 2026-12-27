@@ -536,12 +536,13 @@ fn move_to_trash_and_prune_trash() {
         Some(&b"trashed-page"[..])
     );
 
-    // Prune trash older than 30 days as of 2026-12-26:
-    // 2026-11-20 is 36 days old -> deleted
-    // 2026-11-26 is 30 days old -> kept (not older than 30)
-    // 2026-12-20 is 6 days old -> kept
-    // 2026-12-26 is 0 days old -> kept
-    drive.prune_trash("2026-12-26", 30).expect("prune_trash");
+    // Prune day folders Drive made more than 30 days before its own clock:
+    // 36 days -> deleted; 30 days -> kept (not older than 30); 6 and 0 days -> kept.
+    for day in ["2026-11-20", "2026-11-26", "2026-12-20", "2026-12-26"] {
+        fd.set_created_time(&format!("trash/{day}"), &format!("{day}T00:00:00.000Z"));
+    }
+    fd.set_server_time("2026-12-26T00:00:00Z");
+    drive.prune_trash(30).expect("prune_trash");
     assert!(!fd.folder_exists("trash/2026-11-20"));
     assert!(fd.folder_exists("trash/2026-11-26"));
     assert!(fd.folder_exists("trash/2026-12-20"));
