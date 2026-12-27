@@ -27,8 +27,8 @@ use grimoire::drivesync_job::{
     DRIVESYNC_STATUS_WAIT_MS,
 };
 use grimoire::drivesync_sheet::{
-    drivesync_counts_line, drivesync_draw_qr, drivesync_error_line, drivesync_qr_matches,
-    drivesync_relative_time,
+    drivesync_counts_line, drivesync_deferred_line, drivesync_draw_qr, drivesync_error_line,
+    drivesync_qr_matches, drivesync_relative_time,
 };
 use grimoire::editor::editor_set_open_for_test;
 use grimoire::prelude::{rect_contains, rect_is_empty, Rect};
@@ -1104,4 +1104,65 @@ fn run_records_the_failed_notebook_in_last_ini() {
     fs::set_permissions(&nb, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(last.error, "");
     assert_eq!((last.failed_nb.as_str(), last.failed_count), ("nb1", 1));
+}
+
+#[test]
+fn deferred_files_shown_not_up_to_date() {
+    let clean = LastSync {
+        time: 1_766_790_000,
+        ..Default::default()
+    };
+    assert_eq!(drivesync_counts_line(&clean), "Up to date");
+    assert_eq!(drivesync_deferred_line(&clean), None);
+
+    let one = LastSync {
+        deferred_big: 1,
+        ..clean.clone()
+    };
+    assert_eq!(drivesync_counts_line(&one), "");
+    assert_eq!(drivesync_deferred_line(&one), Some("1 file waits for Sync now".to_string()));
+
+    // Other files moved: the counts stay, and the line is still there.
+    let some = LastSync {
+        uploaded: 2,
+        deferred_big: 3,
+        ..clean
+    };
+    assert_eq!(drivesync_counts_line(&some), "Uploaded 2");
+    assert_eq!(drivesync_deferred_line(&some), Some("3 files wait for Sync now".to_string()));
+}
+
+/// A drive whose downloads run out of time; everything else goes through.
+struct SlowDownloads<'a>(&'a FakeDrive);
+
+impl grimoire::gsync_http::Http for SlowDownloads<'_> {
+    fn call(
+        &self,
+        r: &grimoire::gsync_http::HttpReq,
+    ) -> Result<grimoire::gsync_http::HttpResp, NetError> {
+        if r.url.contains("alt=media") && !r.url.ends_with("sync.ini") {
+            return Err(NetError::Timeout);
+        }
+        self.0.call(r)
+    }
+}
+
+#[test]
+fn root_file_timeout_reads_as_slow_drive() {
+    let tmp = TempDir::new("root-timeout");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    let drive = FakeDrive::new();
+    drive.put_file("folders.ini", b"Work\n");
+
+    let last = drivesync_run_with(&SlowDownloads(&drive), root, &sync_dir, &[], 1_766_790_000, true);
+    assert_eq!(last.error, "Timeout");
+    assert_eq!(drivesync_read_last(&sync_dir), Some(last.clone()));
+    let want = "Drive was too slow \u{2014} will retry".to_string();
+    assert_eq!(drivesync_error_line(&last), Some(want.clone()));
+    let mut ts = DriveSyncToastState::default();
+    assert_eq!(drivesync_result_message(&last, true, &mut ts, None), Some(want));
+    assert_eq!(drivesync_result_message(&last, false, &mut ts, None), None);
+    assert_eq!(drivesync_counts_line(&last), "");
 }

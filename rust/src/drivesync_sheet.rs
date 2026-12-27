@@ -44,6 +44,7 @@ pub struct DriveSyncSheet {
     /// Last rendered status strings (for probes).
     drawn_time: String,
     drawn_counts: String,
+    drawn_deferred: String,
     drawn_error: String,
     pub rect: Rect,
     hits: HitList,
@@ -127,11 +128,27 @@ pub fn drivesync_counts_line(last: &LastSync) -> String {
         // TRANSLATORS: the Drive Sync sheet's counts line when no files transferred and the open notebook was skipped.
         return tr("Open notebook skipped").to_string();
     }
-    if last.error.is_empty() && last.failed_count == 0 && !last.needs_update && last.time > 0 {
+    if last.error.is_empty()
+        && last.failed_count == 0
+        && last.deferred_big == 0
+        && !last.needs_update
+        && last.time > 0
+    {
         // TRANSLATORS: the Drive Sync sheet's counts line when the last sync found nothing to upload or download.
         return tr("Up to date").to_string();
     }
     String::new()
+}
+
+/// The Sync sheet's line about files held back for "Sync now", or `None` when there are none.
+pub fn drivesync_deferred_line(last: &LastSync) -> Option<String> {
+    (last.deferred_big > 0).then(|| {
+        cformat!(
+            // TRANSLATORS: a line on the Drive Sync sheet (about 1400 px at 44 px): %d is how many files the last sync held back; the "Sync now" button transfers them.
+            ng_("%d file waits for Sync now", "%d files wait for Sync now", last.deferred_big as i64),
+            last.deferred_big as i32
+        )
+    })
 }
 
 /// Formats the error line for the Sync sheet, or `None` when the last run had no error.
@@ -147,6 +164,7 @@ pub fn drivesync_error_line(last: &LastSync) -> Option<String> {
         "NeedsSignIn" => Some(tr("Sync needs sign-in").to_string()),
         // TRANSLATORS: error line on the Drive Sync sheet when the Kindle had no network connection.
         "NoNetwork" => Some(tr("No network").to_string()),
+        "Timeout" => Some(crate::drivesync_job::drivesync_slow_line().to_string()),
         // TRANSLATORS: error line on the Drive Sync sheet when Google Drive storage quota is full.
         "Quota" => Some(tr("Google Drive storage full").to_string()),
         // TRANSLATORS: error line on the Drive Sync sheet when Google Drive returned an HTTP error.
@@ -185,6 +203,7 @@ pub fn drivesync_sheet_open_at(s: &mut DriveSyncSheet, sync_dir: &Path) {
     s.has_pressed = false;
     s.drawn_time.clear();
     s.drawn_counts.clear();
+    s.drawn_deferred.clear();
     s.drawn_error.clear();
 }
 
@@ -458,6 +477,11 @@ pub fn drivesync_sheet_draw(s: &mut DriveSyncSheet, a: &mut App, r: Rect) -> Rec
         .as_ref()
         .map(drivesync_counts_line)
         .unwrap_or_default();
+    let deferred_line = s
+        .last
+        .as_ref()
+        .and_then(drivesync_deferred_line)
+        .unwrap_or_default();
     let error_line = s
         .last
         .as_ref()
@@ -465,11 +489,15 @@ pub fn drivesync_sheet_draw(s: &mut DriveSyncSheet, a: &mut App, r: Rect) -> Rec
         .unwrap_or_default();
     s.drawn_time = time_line.clone();
     s.drawn_counts = counts_line.clone();
+    s.drawn_deferred = deferred_line.clone();
     s.drawn_error = error_line.clone();
 
     let line_h = ui_px(84.0);
     let mut body = line_h + gap;
     if !counts_line.is_empty() {
+        body += line_h + gap;
+    }
+    if !deferred_line.is_empty() {
         body += line_h + gap;
     }
     if !error_line.is_empty() {
@@ -508,6 +536,21 @@ pub fn drivesync_sheet_draw(s: &mut DriveSyncSheet, a: &mut App, r: Rect) -> Rec
             ui_small_size(),
             Rect::new(inner.x, y, inner.w, line_h),
             &counts_line,
+            2,
+            false,
+            0,
+        );
+        y += line_h + gap;
+    }
+
+    if !deferred_line.is_empty() {
+        ui_text(
+            c,
+            FontFace::Regular,
+            ui_text_size(),
+            ui_small_size(),
+            Rect::new(inner.x, y, inner.w, line_h),
+            &deferred_line,
             2,
             false,
             0,
@@ -633,7 +676,8 @@ pub fn drivesync_sheet_hit_name(s: &DriveSyncSheet, x: i32, y: i32) -> String {
         .map_or(String::new(), |(_, n)| (*n).to_string())
 }
 
-/// Scenario probes (`library.sync.KEY`): `mode`, `time`, `counts`, `error`, `qr`, `qr_matches`.
+/// Scenario probes (`library.sync.KEY`): `mode`, `time`, `counts`, `deferred`, `error`,
+/// `qr`, `qr_matches`.
 /// Never exposes the secret QR payload itself.
 pub fn drivesync_sheet_probe(s: &DriveSyncSheet, key: &str) -> Option<String> {
     if !s.open {
@@ -643,6 +687,7 @@ pub fn drivesync_sheet_probe(s: &DriveSyncSheet, key: &str) -> Option<String> {
         "mode" => Some(if s.show_qr { "qr" } else { "status" }.to_string()),
         "time" => Some(s.drawn_time.clone()),
         "counts" => Some(s.drawn_counts.clone()),
+        "deferred" => Some(s.drawn_deferred.clone()),
         "error" => Some(s.drawn_error.clone()),
         "qr" => Some(if s.show_qr && !rect_is_empty(s.qr_rect) { "1" } else { "0" }.to_string()),
         "qr_matches" => Some(if s.show_qr && s.qr_matches { "1" } else { "0" }.to_string()),

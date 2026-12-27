@@ -8292,3 +8292,15 @@ msgstr[0] ""
 msgid "Couldn't sync %d notebook"
 msgid_plural "Couldn't sync %d notebooks"
 msgstr[0] "%d冊のノートを同期できませんでした"
+
+#. TRANSLATORS: a toast and the Drive Sync sheet's error line (about 1400 px at 44 px) when Google Drive took too long to transfer a file; the next sync tries again.
+#: rust/src/drivesync_job.rs
+msgid "Drive was too slow — will retry"
+msgstr ""
+
+#. TRANSLATORS: a line on the Drive Sync sheet (about 1400 px at 44 px): %d is how many files the last sync held back; the "Sync now" button transfers them.
+#: rust/src/drivesync_sheet.rs
+#, c-format
+msgid "%d file waits for Sync now"
+msgid_plural "%d files wait for Sync now"
+msgstr[0] ""

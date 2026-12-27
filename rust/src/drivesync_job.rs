@@ -57,7 +57,7 @@ pub struct LastSync {
     pub skipped_busy: u32,
     pub skipped_changed: u32,
     pub deferred_big: u32,
-    /// One of `""`, `"NeedsSignIn"`, `"NoNetwork"`, `"Quota"`, `"Http"`, `"Other"`.
+    /// One of `""`, `"NeedsSignIn"`, `"NoNetwork"`, `"Timeout"`, `"Quota"`, `"Http"`, `"Other"`.
     pub error: String,
     pub needs_update: bool,
     /// First notebook id that had a conflict during this sync (empty when none).
@@ -326,8 +326,9 @@ fn error_tag(err: &Option<DriveError>) -> String {
     match err {
         None => String::new(),
         Some(DriveError::NeedsSignIn) => "NeedsSignIn".to_string(),
-        // Timeout reaches here only from a root file; the notebooks' own go to failed_nb.
-        Some(DriveError::NoNetwork | DriveError::Timeout) => "NoNetwork".to_string(),
+        Some(DriveError::NoNetwork) => "NoNetwork".to_string(),
+        // Only from a root file's transfer: the notebooks' own go to failed_nb.
+        Some(DriveError::Timeout) => "Timeout".to_string(),
         Some(DriveError::Quota) => "Quota".to_string(),
         Some(DriveError::Http(_, _)) => "Http".to_string(),
         Some(DriveError::Other(_)) => "Other".to_string(),
@@ -784,6 +785,12 @@ pub fn drivesync_notebook_name(root: &Path, nb_id: &str) -> Option<String> {
     None
 }
 
+/// The toast and the Sync sheet's error line when a transfer ran out of time.
+pub(crate) fn drivesync_slow_line() -> &'static str {
+    // TRANSLATORS: a toast and the Drive Sync sheet's error line (about 1400 px at 44 px) when Google Drive took too long to transfer a file; the next sync tries again.
+    tr("Drive was too slow — will retry")
+}
+
 /// "Couldn't sync 2 notebooks", for the toast and the Sync sheet.
 pub fn drivesync_failed_line(count: u32) -> String {
     cformat!(
@@ -839,6 +846,7 @@ pub fn drivesync_result_message(
         let msg = match last.error.as_str() {
             // TRANSLATORS: a toast after a manual Drive sync failed because the Kindle is offline.
             "NoNetwork" => tr("Sync failed: no network"),
+            "Timeout" => drivesync_slow_line(),
             // TRANSLATORS: a toast after a manual Drive sync failed because Google Drive storage is full.
             "Quota" => tr("Sync failed: Google Drive is full"),
             // TRANSLATORS: a toast after a manual Drive sync got an HTTP error from Google Drive.
