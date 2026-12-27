@@ -30,7 +30,7 @@ use crate::gsync_ini::{
 };
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
-    in_scope, plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
+    in_scope, plan, scan_local_cached, Action, BaseEntry, FileSig, Md5Cache, RemoteFile, SyncState,
 };
 use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
@@ -3004,7 +3004,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
                 next_free = next_free.saturating_add(1);
             }
-            let rescanned = scan_local(self.o.root)
+            let mut cache = Md5Cache::load(self.o.state_dir);
+            let rescanned = scan_local_cached(self.o.root, &mut cache)
                 .map_err(|e| DriveError::Other(format!("rescan after renumber: {e}")))?;
             nb.local = rescanned
                 .files
@@ -3998,6 +3999,14 @@ impl NotebookSync {
     }
 }
 
+fn forget_md5(state_dir: &Path, prefix: &str) {
+    let mut cache = Md5Cache::load(state_dir);
+    cache.forget(prefix);
+    if let Err(e) = cache.save(state_dir) {
+        qlog_str(&format!("gsync: cannot save the md5 cache: {e}"));
+    }
+}
+
 pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     let mut res = RunResult::default();
 
@@ -4084,13 +4093,23 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
 
     // 4. Scan local root and compute deterministic plan.
-    let scan = match scan_local(o.root) {
+    let mut md5_cache = Md5Cache::load(o.state_dir);
+    let scan = match scan_local_cached(o.root, &mut md5_cache) {
         Ok(s) => s,
         Err(e) => {
             res.error = Some(DriveError::Other(format!("scan_local: {e}")));
             return res;
         }
     };
+    qlog_str(&format!(
+        "gsync: read {} of {} local files",
+        md5_cache.hashed(),
+        scan.files.len()
+    ));
+    // Saved now, so that an interrupted run does not read everything again.
+    if let Err(e) = md5_cache.save(o.state_dir) {
+        qlog_str(&format!("gsync: cannot save the md5 cache: {e}"));
+    }
     let scan_snaps = capture_scan_snaps(o.root, &scan.files);
     asides.answer_settled(o.root, &state);
     let mut planned = plan(&scan.files, &scan.skipped, &state, &remote);
@@ -4187,6 +4206,8 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                         "gsync: notebook {nb_id} changed on disk mid-run; stopping"
                     ));
                     ctx.res.skipped_changed += 1;
+                    // The plan may have used a cached md5: read the notebook's files again.
+                    forget_md5(o.state_dir, &format!("notebooks/{nb_id}/"));
                 }
                 Err(SyncErr::Drive(e)) => {
                     ctx.res.error = Some(e);

@@ -21,9 +21,10 @@ use grimoire::drivesync_job::{
     drivesync_parse_phone_payload, drivesync_phone_payload, drivesync_read_busy,
     drivesync_read_last, drivesync_record_job_start, drivesync_reset_ui_for_test,
     drivesync_result_message, drivesync_run_with, drivesync_tick, drivesync_tick_step,
-    drivesync_try_run_lock, drivesync_write_last, DriveSyncGate, DriveSyncStep,
-    DriveSyncToastState, FileLockGate, LastSync, DRIVESYNC_EXIT_ALREADY_RUNNING,
-    DRIVESYNC_INTERVAL_S, DRIVESYNC_STATUS_WAIT_MS,
+    drivesync_set_last_start_for_test, drivesync_try_run_lock, drivesync_write_last,
+    DriveSyncGate, DriveSyncStep, DriveSyncToastState, FileLockGate, LastSync,
+    DRIVESYNC_CLOSE_DEBOUNCE_S, DRIVESYNC_EXIT_ALREADY_RUNNING, DRIVESYNC_INTERVAL_S,
+    DRIVESYNC_STATUS_WAIT_MS,
 };
 use grimoire::drivesync_sheet::{
     drivesync_counts_line, drivesync_draw_qr, drivesync_error_line, drivesync_qr_matches,
@@ -157,20 +158,20 @@ fn due_every_15_min_with_wifi_only() {
     assert_eq!(DRIVESYNC_INTERVAL_S, 15 * 60);
 
     // Cadence: never due while a sync job is already queued/running.
-    assert!(!drivesync_due(10_000, None, false, true));
-    assert!(!drivesync_due(10_000, None, true, true));
+    assert!(!drivesync_due(10_000, None, None, false, true));
+    assert!(!drivesync_due(10_000, None, None, true, true));
 
     // Never synced before -> due immediately.
-    assert!(drivesync_due(10_000, None, false, false));
+    assert!(drivesync_due(10_000, None, None, false, false));
 
     // Synced recently -> wait full 15 minutes.
-    assert!(!drivesync_due(10_000, Some(10_000), false, false));
-    assert!(!drivesync_due(10_899, Some(10_000), false, false));
-    assert!(drivesync_due(10_900, Some(10_000), false, false));
-    assert!(drivesync_due(12_000, Some(10_000), false, false));
+    assert!(!drivesync_due(10_000, Some(10_000), Some(10_000), false, false));
+    assert!(!drivesync_due(10_899, Some(10_000), Some(10_000), false, false));
+    assert!(drivesync_due(10_900, Some(10_000), Some(10_000), false, false));
+    assert!(drivesync_due(12_000, Some(10_000), Some(10_000), false, false));
 
     // Clock went backward -> counts as due.
-    assert!(drivesync_due(9_000, Some(10_000), false, false));
+    assert!(drivesync_due(9_000, Some(10_000), Some(10_000), false, false));
 
     // Wi-Fi gate: asks status only when due, never turns Wi-Fi on, queues only when connected.
     assert_eq!(
@@ -210,11 +211,11 @@ fn due_every_15_min_with_wifi_only() {
 #[test]
 fn queued_on_notebook_close() {
     let _g = GlobalTestGuard::acquire();
-    // Even if last sync was 5 seconds ago, closing a notebook makes sync due immediately.
-    assert!(!drivesync_due(10_005, Some(10_000), false, false));
-    assert!(drivesync_due(10_005, Some(10_000), true, false));
+    // Closing a notebook makes sync due long before the 15 minutes are up.
+    assert!(!drivesync_due(10_200, Some(10_000), Some(10_000), false, false));
+    assert!(drivesync_due(10_200, Some(10_000), Some(10_000), true, false));
     // Still blocked while a sync is already running.
-    assert!(!drivesync_due(10_005, Some(10_000), true, true));
+    assert!(!drivesync_due(10_200, Some(10_000), Some(10_000), true, true));
 
     // Verify busy file is cleared on notebook close.
     let tmp = TempDir::new("close");
@@ -228,6 +229,55 @@ fn queued_on_notebook_close() {
     // Sanity: no stray DriveSync job running/pending in test process.
     assert_eq!(bg_kind_count(BgKind::DriveSync), 0);
     assert!(!bg_pending(BgKind::DriveSync, "auto"));
+}
+
+#[test]
+fn close_triggered_runs_are_debounced() {
+    let _g = GlobalTestGuard::acquire();
+    assert_eq!(DRIVESYNC_CLOSE_DEBOUNCE_S, 3 * 60);
+    // A close within 3 minutes of the last run's start waits; after that it runs.
+    assert!(!drivesync_due(10_010, Some(10_000), Some(10_000), true, false));
+    assert!(!drivesync_due(10_179, Some(10_000), Some(10_000), true, false));
+    assert!(drivesync_due(10_180, Some(10_000), Some(10_000), true, false));
+    // Counted from the start of the run, not from when it finished.
+    assert!(drivesync_due(10_180, Some(10_170), Some(10_000), true, false));
+    // Never ran, or the clock went backward.
+    assert!(drivesync_due(10_000, None, None, true, false));
+    assert!(drivesync_due(9_000, Some(10_000), Some(10_000), true, false));
+
+    let tmp = TempDir::new("debounce");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    let wifi_sh = write_connected_wifi_helper(root);
+    wifi_init(wifi_sh.to_str());
+    std::env::set_var("GRIMOIRE_SYNC_DIR", &sync_dir);
+    std::env::set_var("GRIMOIRE_SYNC_CURL", "/bin/true");
+    // The forked child exits at once: it cannot take run.lock.
+    let _run_lock = drivesync_try_run_lock(&sync_dir).unwrap().expect("hold run.lock");
+
+    let mut app = App::default();
+    app.running = true;
+    drivesync_on_notebook_close(&mut app);
+    poll_until_queued(&mut app);
+    assert_eq!(bg_kind_count(BgKind::DriveSync), 1, "the first close runs at once");
+    assert_eq!(wait_reap_drivesync(), DRIVESYNC_EXIT_ALREADY_RUNNING);
+
+    // A second close seconds later only marks a run as pending.
+    drivesync_on_notebook_close(&mut app);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    while std::time::Instant::now() < until {
+        wifi_tick();
+        drivesync_tick(&mut app);
+        assert_eq!(bg_kind_count(BgKind::DriveSync), 0, "debounced");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Three minutes after that run started, the next tick runs the pending one.
+    drivesync_set_last_start_for_test(wall_time() - DRIVESYNC_CLOSE_DEBOUNCE_S);
+    poll_until_queued(&mut app);
+    assert_eq!(bg_kind_count(BgKind::DriveSync), 1, "pending close runs after 3 min");
+    assert_eq!(wait_reap_drivesync(), DRIVESYNC_EXIT_ALREADY_RUNNING);
 }
 
 #[test]
@@ -251,10 +301,10 @@ fn failed_run_waits_for_next_slot() {
     assert!(!sync_dir.join("last.ini.tmp").exists());
 
     // Next due is 15 minutes later — no immediate retry.
-    assert!(!drivesync_due(failed_at + 1, Some(loaded.time), false, false));
-    assert!(!drivesync_due(failed_at + 60, Some(loaded.time), false, false));
-    assert!(!drivesync_due(failed_at + DRIVESYNC_INTERVAL_S - 1, Some(loaded.time), false, false));
-    assert!(drivesync_due(failed_at + DRIVESYNC_INTERVAL_S, Some(loaded.time), false, false));
+    assert!(!drivesync_due(failed_at + 1, Some(loaded.time), Some(loaded.time), false, false));
+    assert!(!drivesync_due(failed_at + 60, Some(loaded.time), Some(loaded.time), false, false));
+    assert!(!drivesync_due(failed_at + DRIVESYNC_INTERVAL_S - 1, Some(loaded.time), Some(loaded.time), false, false));
+    assert!(drivesync_due(failed_at + DRIVESYNC_INTERVAL_S, Some(loaded.time), Some(loaded.time), false, false));
 }
 
 #[test]

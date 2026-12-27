@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use grimoire::gsync_page::{page_base, raw_serialize, PageBase, RawPage, RawStroke};
 use grimoire::gsync_state::{
-    in_scope, plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, ScanResult, SyncState,
+    in_scope, plan, scan_local, scan_local_cached, Action, BaseEntry, FileSig, Md5Cache,
+    RemoteFile, ScanResult, SyncState, MD5_CACHE_FILE,
 };
 use grimoire::md5::md5_of;
 
@@ -1264,4 +1265,117 @@ fn plan_drive_id_changed_with_unchanged_local_merges() {
         plan(&local, &[], &base, &remote),
         vec![("notebooks/nb1/p1.qpg".to_string(), Action::Merge)]
     );
+}
+
+// ---- md5 cache ----
+
+/// Gives `p` an mtime safely in the past (a just-written file is never cached).
+fn set_mtime_ago(p: &Path, secs: u64) -> SystemTime {
+    let t = SystemTime::now() - Duration::from_secs(secs);
+    set_mtime(p, t);
+    t
+}
+
+fn set_mtime(p: &Path, t: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .expect("open for mtime")
+        .set_modified(t)
+        .expect("set mtime");
+}
+
+/// One scan with the cache loaded from and saved to `state`; returns it and the files hashed.
+fn cached_scan(root: &Path, state: &Path) -> (ScanResult, usize) {
+    let mut cache = Md5Cache::load(state);
+    let scan = scan_local_cached(root, &mut cache).expect("scan");
+    cache.save(state).expect("save cache");
+    let hashed = cache.hashed();
+    (scan, hashed)
+}
+
+#[test]
+fn md5_cache_skips_unchanged_files() {
+    let root = TempDir::new("md5c-skip");
+    let state = TempDir::new("md5c-skip-state");
+    for (rel, bytes) in [
+        ("folders.ini", &b"Work\n"[..]),
+        ("notebooks/nb1/p1.qpg", b"page one"),
+        ("notebooks/nb1/bg/a b.png", b"png bytes"),
+    ] {
+        set_mtime_ago(&root.write_file(rel, bytes), 60);
+    }
+
+    let (first, hashed) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed, 3);
+    assert!(state.path().join(MD5_CACHE_FILE).is_file());
+
+    let (second, hashed) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed, 0, "nothing changed, nothing hashed");
+    assert_eq!(second, first);
+    assert_eq!(second, scan_local(root.path()).unwrap(), "same result as an uncached scan");
+}
+
+#[test]
+fn md5_cache_rehashes_on_change_same_size() {
+    let root = TempDir::new("md5c-same");
+    let state = TempDir::new("md5c-same-state");
+    let p = root.write_file("notebooks/nb1/p1.qpg", b"aaaa");
+    set_mtime_ago(&p, 120);
+    let other = root.write_file("notebooks/nb1/p2.qpg", b"kept");
+    set_mtime_ago(&other, 120);
+    assert_eq!(cached_scan(root.path(), state.path()).1, 2);
+
+    // Same size, new mtime.
+    fs::write(&p, b"bbbb").unwrap();
+    let mtime = set_mtime_ago(&p, 60);
+    let (scan, hashed) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed, 1);
+    assert_eq!(scan.files["notebooks/nb1/p1.qpg"].md5, md5_of(b"bbbb"));
+
+    // Same size and the old mtime put back: the ctime still tells.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&p, b"cccc").unwrap();
+    set_mtime(&p, mtime);
+    let (scan, hashed) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed, 1);
+    assert_eq!(scan.files["notebooks/nb1/p1.qpg"].md5, md5_of(b"cccc"));
+}
+
+#[test]
+fn md5_cache_does_not_trust_a_fresh_mtime() {
+    // FAT mtimes have 2 s steps: a file written moments ago may change again unseen.
+    let root = TempDir::new("md5c-fresh");
+    let state = TempDir::new("md5c-fresh-state");
+    root.write_file("notebooks/nb1/p1.qpg", b"just written");
+    assert_eq!(cached_scan(root.path(), state.path()).1, 1);
+    assert_eq!(cached_scan(root.path(), state.path()).1, 1);
+}
+
+#[test]
+fn corrupt_md5_cache_is_ignored() {
+    let root = TempDir::new("md5c-corrupt");
+    let state = TempDir::new("md5c-corrupt-state");
+    set_mtime_ago(&root.write_file("notebooks/nb1/p1.qpg", b"page"), 60);
+    let cache_file = state.path().join(MD5_CACHE_FILE);
+    let (want, _) = cached_scan(root.path(), state.path());
+    let good = fs::read_to_string(&cache_file).unwrap();
+    let md5 = md5_of(b"page");
+    assert!(good.contains(&md5));
+
+    let damaged: [Vec<u8>; 4] = [
+        b"\xff\xfe garbage\0".to_vec(),
+        // Cut short.
+        good.as_bytes()[..good.len() - 7].to_vec(),
+        // One md5 digit flipped: the file's own checksum no longer fits.
+        good.replace(&md5, &md5_of(b"other")).into_bytes(),
+        Vec::new(),
+    ];
+    for (i, bytes) in damaged.iter().enumerate() {
+        fs::write(&cache_file, bytes).unwrap();
+        let (scan, hashed) = cached_scan(root.path(), state.path());
+        assert_eq!(hashed, 1, "case {i}: rehash");
+        assert_eq!(scan, want, "case {i}");
+    }
+    assert_eq!(cached_scan(root.path(), state.path()).1, 0, "rewritten cleanly");
 }

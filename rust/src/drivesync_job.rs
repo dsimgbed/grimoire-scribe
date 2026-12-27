@@ -1,7 +1,8 @@
 //! Google Drive sync background job, cadence, Wi-Fi gating, `last.ini`, phone QR payload and toasts. // fork: Drive sync
 //!
 //! Runs `crate::gsync_run::sync_run` in a forked low-priority background child (`BgKind::DriveSync`),
-//! queues automatically on notebook close and at most every 15 minutes while Wi-Fi is already up
+//! queues automatically on notebook close (at most one run start per 3 minutes) and every 15
+//! minutes while Wi-Fi is already up
 //! (never turns Wi-Fi on), skips the notebook currently open in the editor, writes `<root>/sync/last.ini`
 //! atomically, refreshes the Library after local changes, and emits user toasts for manual runs,
 //! conflicts, and sign-in/update state changes.
@@ -19,6 +20,9 @@ use std::time::{Duration, Instant};
 
 /// Automatic Drive sync runs at most this often (seconds).
 pub const DRIVESYNC_INTERVAL_S: i64 = 15 * 60;
+/// A notebook close starts a run only this long after the last run started (seconds); until then
+/// the run stays pending, so that paging between notebooks does not sync every minute.
+pub const DRIVESYNC_CLOSE_DEBOUNCE_S: i64 = 3 * 60;
 /// How long an automatic sync waits for a Wi-Fi status answer before giving up for now.
 pub const DRIVESYNC_STATUS_WAIT_MS: u32 = 30_000;
 /// After a Wi-Fi check saw offline, wait this long before checking Wi-Fi again (seconds).
@@ -119,16 +123,24 @@ pub fn drivesync_offered(sync_dir: &Path) -> bool {
 // ---- pure cadence & Wi-Fi gating ----
 
 /// Whether an automatic Drive sync is due: no sync queued or running, and either a notebook was
-/// just closed (`on_close_pending`) or 15 minutes have passed since `last` (a clock that went
-/// backward counts as due). Wi-Fi is checked afterwards (`drivesync_tick_step`).
-pub fn drivesync_due(now: i64, last: Option<i64>, on_close_pending: bool, busy: bool) -> bool {
+/// closed (`on_close_pending`) and 3 minutes have passed since `last_start`, the start of the last
+/// run, or 15 minutes have passed since `last` (a clock that went backward counts as due). Wi-Fi
+/// is checked afterwards (`drivesync_tick_step`).
+pub fn drivesync_due(
+    now: i64,
+    last: Option<i64>,
+    last_start: Option<i64>,
+    on_close_pending: bool,
+    busy: bool,
+) -> bool {
     if busy {
         return false;
     }
+    let elapsed = |since: Option<i64>, wait: i64| since.is_none_or(|t| now < t || now - t >= wait);
     if on_close_pending {
-        return true;
+        return elapsed(last_start, DRIVESYNC_CLOSE_DEBOUNCE_S);
     }
-    last.is_none_or(|l| now < l || now - l >= DRIVESYNC_INTERVAL_S)
+    elapsed(last, DRIVESYNC_INTERVAL_S)
 }
 
 /// Next step of the Wi-Fi status gate (same state machine as `github_fetch::fetch_tick_step`).
@@ -861,7 +873,10 @@ pub fn drivesync_queue_with(env: &DriveSyncEnv, manual: bool, busy_nb: Option<&s
     let mode = if manual { "manual" } else { "auto" };
     let arg = drivesync_encode_arg(&env.sync_dir, busy_nb);
     let started_at = wall_time();
-    ui(|u| u.started_at = Some(started_at));
+    ui(|u| {
+        u.started_at = Some(started_at);
+        u.last_start = Some(started_at);
+    });
     bg_queue(BgKind::DriveSync, Some(mode), Some(&arg), 0.0, manual);
     true
 }
@@ -877,6 +892,8 @@ pub fn drivesync_queue(manual: bool) {
 struct UiState {
     loaded: bool,
     last: Option<i64>,
+    /// When the last run started (`last` moves on to when it finished).
+    last_start: Option<i64>,
     started_at: Option<i64>,
     on_close_pending: bool,
     gate: DriveSyncGate,
@@ -896,7 +913,9 @@ fn ui<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
             let env = drivesync_env();
             if let Some(last) = drivesync_read_last(&env.sync_dir) {
                 if last.time > 0 {
+                    // `time` is when that run started.
                     u.last = Some(last.time);
+                    u.last_start = Some(last.time);
                 }
             }
         }
@@ -998,11 +1017,11 @@ pub fn drivesync_tick(a: &mut App) {
         return;
     }
     let now = wall_time();
-    let (gate, last, on_close, not_before) =
-        ui(|u| (u.gate, u.last, u.on_close_pending, u.not_before));
+    let (gate, last, last_start, on_close, not_before) =
+        ui(|u| (u.gate, u.last, u.last_start, u.on_close_pending, u.not_before));
     let due = gate == DriveSyncGate::Idle
         && now >= not_before
-        && drivesync_due(now, last, on_close, bg_kind_count(BgKind::DriveSync) > 0);
+        && drivesync_due(now, last, last_start, on_close, bg_kind_count(BgKind::DriveSync) > 0);
     if gate == DriveSyncGate::Idle && !due {
         return;
     }
@@ -1048,6 +1067,12 @@ pub fn drivesync_tick(a: &mut App) {
 /// Records the start timestamp of an in-flight Drive sync job (used by `drivesync_queue_with` and tests).
 pub fn drivesync_record_job_start(started_at: i64) {
     ui(|u| u.started_at = Some(started_at));
+}
+
+/// Moves the start of the last run (for integration tests of the close debounce).
+#[doc(hidden)]
+pub fn drivesync_set_last_start_for_test(started_at: i64) {
+    ui(|u| u.last_start = Some(started_at));
 }
 
 /// Resets the parent-side Drive sync UI state (for integration tests).

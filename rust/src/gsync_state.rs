@@ -1,5 +1,7 @@
 //! Drive sync scope, local filesystem scanner, per-notebook state store, and three-way file plan.
 //!
+//! A scan reuses the md5 of files that have not changed (`Md5Cache`, `<state_dir>/md5cache.txt`).
+//!
 //! Sync scope matches the Global Constraints allowlist (`notebooks/<id>/**`, `folders.ini`,
 //! `folder-looks.ini`) while excluding regenerated caches, previews, temp files, damaged files,
 //! and thumbnails. All sync decisions are purely content-hash and base-state driven (no mtimes).
@@ -11,9 +13,10 @@ use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gsync_page::PageBase;
-use crate::md5::{md5_hex, Md5};
+use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
 
 const STATE_HEADER: &str = "# Grimoire Drive sync state v1";
@@ -34,6 +37,158 @@ pub struct FileSig {
 pub struct ScanResult {
     pub files: BTreeMap<String, FileSig>,
     pub skipped: Vec<String>,
+}
+
+/// The md5 cache file in the state directory.
+pub const MD5_CACHE_FILE: &str = "md5cache.txt";
+const MD5_CACHE_HEADER: &str = "# Grimoire Drive sync md5 cache v1";
+/// A file is cached only when its mtime is at least this old: FAT mtimes have 2 s steps, so a
+/// younger file could change again without its mtime moving.
+const MD5_CACHE_SETTLE_S: i64 = 3;
+
+/// What tells one version of a file from another without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    ino: u64,
+}
+
+impl FileId {
+    /// `None` when the file system leaves a field out: such a file is always hashed.
+    #[cfg(unix)]
+    fn of(m: &fs::Metadata) -> Option<FileId> {
+        use std::os::unix::fs::MetadataExt;
+        let id = FileId {
+            size: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            ino: m.ino(),
+        };
+        (id.mtime.0 != 0 && id.ctime.0 != 0 && id.ino != 0).then_some(id)
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> Option<FileId> {
+        None
+    }
+}
+
+/// The md5 of local files by relative path, reused while the file's identity (size, mtime, ctime,
+/// inode) is unchanged, so that a run does not read the whole tree. It feeds the plan only: the
+/// write gate reads the file again before anything replaces it.
+#[derive(Debug, Default)]
+pub struct Md5Cache {
+    entries: BTreeMap<String, (FileId, String)>,
+    hashed: usize,
+}
+
+impl Md5Cache {
+    /// Loads the cache of `state_dir`. Missing or damaged (its last line holds the md5 of the
+    /// rest) gives an empty cache, which hashes everything again.
+    pub fn load(state_dir: &Path) -> Md5Cache {
+        let mut cache = Md5Cache::default();
+        let Ok(text) = fs::read_to_string(state_dir.join(MD5_CACHE_FILE)) else {
+            return cache;
+        };
+        let Some((body, end)) = text
+            .strip_suffix('\n')
+            .and_then(|t| t.rfind('\n').map(|i| t.split_at(i + 1)))
+        else {
+            return cache;
+        };
+        if end.strip_prefix("end ") != Some(md5_of(body.as_bytes()).as_str()) {
+            qlog_str("gsync: the md5 cache is damaged; hashing everything again");
+            return cache;
+        }
+        let mut lines = body.lines();
+        if lines.next() != Some(MD5_CACHE_HEADER) {
+            return cache;
+        }
+        for line in lines {
+            if let Some((rel, entry)) = parse_cache_line(line) {
+                cache.entries.insert(rel, entry);
+            }
+        }
+        cache
+    }
+
+    /// Writes the cache to `state_dir`, atomically and only when it changed.
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let mut out = format!("{MD5_CACHE_HEADER}\n");
+        for (rel, (id, md5)) in &self.entries {
+            let _ = writeln!(
+                out,
+                "{md5} {} {} {} {} {} {} {rel}",
+                id.size, id.mtime.0, id.mtime.1, id.ctime.0, id.ctime.1, id.ino
+            );
+        }
+        let end = md5_of(out.as_bytes());
+        let _ = writeln!(out, "end {end}");
+        fs::create_dir_all(state_dir)?;
+        write_if_changed_atomic(&state_dir.join(MD5_CACHE_FILE), out.as_bytes())
+    }
+
+    /// How many files the scans with this cache have had to read.
+    pub fn hashed(&self) -> usize {
+        self.hashed
+    }
+
+    /// Drops the entries under `prefix`, so those files are read again.
+    pub fn forget(&mut self, prefix: &str) {
+        self.entries.retain(|rel, _| !rel.starts_with(prefix));
+    }
+
+    /// The signature of the file at `path`: from the cache, else read from disk.
+    fn sig(&mut self, rel: &str, path: &Path) -> io::Result<FileSig> {
+        let meta = fs::symlink_metadata(path)?;
+        let id = meta.file_type().is_file().then(|| FileId::of(&meta)).flatten();
+        if let (Some(id), Some((known, md5))) = (id, self.entries.get(rel)) {
+            if *known == id {
+                return Ok(FileSig {
+                    md5: md5.clone(),
+                    size: id.size,
+                });
+            }
+        }
+        self.entries.remove(rel);
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let sig = hash_file_nofollow(path)?;
+        self.hashed += 1;
+        // Cached only if it held still while it was read, and has not just been written.
+        let after = fs::symlink_metadata(path).ok().and_then(|m| FileId::of(&m));
+        if let Some(id) = id {
+            if after == Some(id) && id.size == sig.size && id.mtime.0 <= started - MD5_CACHE_SETTLE_S
+            {
+                self.entries.insert(rel.to_string(), (id, sig.md5.clone()));
+            }
+        }
+        Ok(sig)
+    }
+}
+
+fn parse_cache_line(line: &str) -> Option<(String, (FileId, String))> {
+    let mut p = line.splitn(8, ' ');
+    let md5 = p.next()?;
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = p.next()?.parse().ok()?;
+    let mtime = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    let ctime = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    let ino = p.next()?.parse().ok()?;
+    let rel = p.next()?;
+    let id = FileId {
+        size,
+        mtime,
+        ctime,
+        ino,
+    };
+    Some((rel.to_string(), (id, md5.to_string())))
 }
 
 /// Last-synced base state for one tracked relative path.
@@ -186,6 +341,7 @@ fn hash_file_nofollow(path: &Path) -> io::Result<FileSig> {
 fn walk_notebook_dir(
     dir: &Path,
     rel_prefix: &str,
+    cache: &mut Md5Cache,
     out: &mut BTreeMap<String, FileSig>,
     skipped: &mut Vec<String>,
 ) {
@@ -255,13 +411,13 @@ fn walk_notebook_dir(
                 continue;
             }
             let sub_rel = format!("{rel_prefix}/{name}");
-            walk_notebook_dir(&path, &sub_rel, out, skipped);
+            walk_notebook_dir(&path, &sub_rel, cache, out, skipped);
         } else if ft.is_file() {
             let rel = format!("{rel_prefix}/{name}");
             if !in_scope(&rel) {
                 continue;
             }
-            match hash_file_nofollow(&path) {
+            match cache.sig(&rel, &path) {
                 Ok(sig) => {
                     out.insert(rel, sig);
                 }
@@ -282,6 +438,12 @@ fn walk_notebook_dir(
 /// or directories (ending with `/`) in `ScanResult::skipped`, and returning `/` relative keys
 /// mapped to their MD5 and byte size.
 pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
+    scan_local_cached(root, &mut Md5Cache::default())
+}
+
+/// `scan_local`, reading only the files `cache` does not already know. Entries of files that are
+/// gone are dropped from the cache.
+pub fn scan_local_cached(root: &Path, cache: &mut Md5Cache) -> io::Result<ScanResult> {
     let root_meta = fs::metadata(root)?;
     if !root_meta.is_dir() {
         return Err(io::Error::new(
@@ -296,7 +458,7 @@ pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
     for top_rel in ["folders.ini", "folder-looks.ini"] {
         let p = root.join(top_rel);
         match fs::symlink_metadata(&p) {
-            Ok(meta) if meta.file_type().is_file() => match hash_file_nofollow(&p) {
+            Ok(meta) if meta.file_type().is_file() => match cache.sig(top_rel, &p) {
                 Ok(sig) => {
                     out.insert(top_rel.to_string(), sig);
                 }
@@ -382,7 +544,7 @@ pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
                     continue;
                 }
                 let rel_prefix = format!("notebooks/{nb_id}");
-                walk_notebook_dir(&entry.path(), &rel_prefix, &mut out, &mut skipped);
+                walk_notebook_dir(&entry.path(), &rel_prefix, cache, &mut out, &mut skipped);
             }
         }
         Ok(_) => {}
@@ -390,6 +552,7 @@ pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
         Err(e) => return Err(e),
     }
 
+    cache.entries.retain(|rel, _| out.contains_key(rel));
     skipped.sort();
     skipped.dedup();
     Ok(ScanResult {

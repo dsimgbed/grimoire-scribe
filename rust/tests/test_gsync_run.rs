@@ -3101,3 +3101,110 @@ fn deferred_big_files_name_their_notebooks() {
     assert_eq!(res.deferred_big, 1);
     assert_eq!(res.deferred_notebooks, vec!["nb1".to_string()]);
 }
+
+#[test]
+fn sync_run_keeps_the_md5_cache_in_the_state_dir() {
+    use grimoire::gsync_state::{scan_local_cached, Md5Cache};
+    let drive = FakeDrive::new();
+    let root = TempDir::new("md5run");
+    let state = TempDir::new("md5run_s");
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1", 2));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    for rel in ["notebooks/nb1/notebook.ini", "notebooks/nb1/p1.qpg"] {
+        set_mtime_ago(&root.path().join(rel), 60);
+    }
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+
+    let mut cache = Md5Cache::load(state.path());
+    scan_local_cached(root.path(), &mut cache).expect("scan");
+    assert_eq!(cache.hashed(), 0, "the run left a usable cache");
+}
+
+fn set_mtime_ago(p: &Path, secs: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .expect("open for mtime")
+        .set_modified(t)
+        .expect("set mtime");
+}
+
+#[test]
+fn gate_mismatch_drops_the_cached_md5() {
+    // A cache entry that is wrong must not block the file for ever: the write gate notices and the
+    // entry goes, so the next run hashes again.
+    use grimoire::gsync_state::MD5_CACHE_FILE;
+    use grimoire::md5::md5_of;
+    let drive = FakeDrive::new();
+    let root = TempDir::new("md5gate");
+    let state = TempDir::new("md5gate_s");
+    let base = make_stroke(0, 1, 1.0, &[(1.0, 1.0), (2.0, 2.0)]);
+    let mine = make_stroke(0, 2, 1.0, &[(3.0, 3.0), (4.0, 4.0)]);
+    let theirs = make_stroke(0, 3, 1.0, &[(5.0, 5.0), (6.0, 6.0)]);
+    let p_base = build_page(&[base.clone()]);
+    let rel = "notebooks/nb1/p1.qpg";
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1", 2));
+    write_file(root.path(), rel, &p_base);
+    let opts = default_opts(root.path(), state.path(), "kindle");
+    assert_eq!(sync_run(&drive, test_creds(), &opts).error, None);
+
+    // A local edit of the same size, then a cache that still claims the old bytes.
+    let p_mine = build_page(&[mine.clone()]);
+    assert_eq!(p_mine.len(), p_base.len());
+    write_file(root.path(), rel, &p_mine);
+    set_mtime_ago(&root.path().join(rel), 60);
+    assert!(forge_cached_md5(
+        &state.path().join(MD5_CACHE_FILE),
+        rel,
+        &root.path().join(rel),
+        &md5_of(&p_base),
+    ));
+    drive.put_file(rel, &build_page(&[base.clone(), theirs.clone()]));
+
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1, "the gate saw other bytes than the plan did");
+    assert_eq!(fs::read(root.path().join(rel)).unwrap(), p_mine);
+
+    let r2 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.skipped_changed, 0, "rehashed, not stuck");
+    let on_drive: BTreeSet<u64> = [rel, "notebooks/nb1/p2.qpg"]
+        .iter()
+        .filter_map(|r| drive.file(r))
+        .flat_map(|b| stroke_hashes(&b))
+        .collect();
+    assert!(on_drive.contains(&theirs.hash()));
+    assert!(on_drive.contains(&mine.hash()), "my ink is kept");
+}
+
+/// Rewrites the cache file so that `rel`, as it is on disk now, carries `md5`.
+fn forge_cached_md5(cache: &Path, rel: &str, file: &Path, md5: &str) -> bool {
+    use grimoire::md5::md5_of;
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(file).unwrap();
+    let line = format!(
+        "{md5} {} {} {} {} {} {} {rel}",
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.ino()
+    );
+    let text = fs::read_to_string(cache).unwrap_or_default();
+    let mut body = String::new();
+    for l in text.lines() {
+        if l.starts_with("end ") || l.ends_with(&format!(" {rel}")) {
+            continue;
+        }
+        body.push_str(l);
+        body.push('\n');
+    }
+    body.push_str(&line);
+    body.push('\n');
+    let end = format!("end {}\n", md5_of(body.as_bytes()));
+    fs::write(cache, body + &end).is_ok()
+}
