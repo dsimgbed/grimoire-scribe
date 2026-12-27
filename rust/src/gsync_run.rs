@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::gsync_aside::Asides;
 use crate::gsync_drive::{sweep_temp, Drive, DriveError, GoogleCreds};
 use crate::gsync_http::Http;
 use crate::gsync_ini::{
@@ -84,6 +85,8 @@ pub struct RunResult {
     pub skipped_busy: u32,
     pub skipped_changed: u32,
     pub deferred_big: u32,
+    /// Notebooks that still have big files waiting for an unmetered network.
+    pub deferred_notebooks: Vec<String>,
     pub error: Option<DriveError>,
     pub needs_update: bool,
 }
@@ -1116,12 +1119,22 @@ struct SyncCtx<'a, 'h> {
     remote: &'a mut BTreeMap<String, RemoteFile>,
     o: &'a RunOpts<'a>,
     res: &'a mut RunResult,
+    asides: &'a Asides,
 }
 
 impl<'a, 'h> SyncCtx<'a, 'h> {
     fn is_nb_busy(&self, nb_id: &str) -> bool {
         self.o.busy.iter().any(|b| b == nb_id)
             || self.o.gate.is_some_and(|g| g.is_busy(nb_id))
+    }
+
+    fn record_deferred(&mut self, rel: &str) {
+        self.res.deferred_big += 1;
+        if let Some(id) = notebook_id_of(rel) {
+            if !self.res.deferred_notebooks.iter().any(|x| x == id) {
+                self.res.deferred_notebooks.push(id.to_string());
+            }
+        }
     }
 
     fn record_conflict(&mut self, nb_id: Option<&str>) {
@@ -1648,7 +1661,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         "gsync: deferring big duplicate {dup_id} for {rel} (dup={}B, chosen={}B)",
                         dup_rf.size, chosen_rf.size
                     ));
-                    self.res.deferred_big += 1;
+                    self.record_deferred(&rel);
                     continue;
                 }
             }
@@ -2566,7 +2579,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     return Ok(());
                 };
                 if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-                    self.res.deferred_big += 1;
+                    self.record_deferred(rel);
                     return Ok(());
                 }
                 let expected = expected_from_scan(local_snaps, rel);
@@ -2652,7 +2665,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         if is_zotero_file(rel) {
             if self.o.device != "kindle" {
                 if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-                    self.res.deferred_big += 1;
+                    self.record_deferred(rel);
                     return Ok(());
                 }
                 let expected = expected_from_scan(local_snaps, rel);
@@ -2686,7 +2699,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         }
 
         if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-            self.res.deferred_big += 1;
+            self.record_deferred(rel);
             return Ok(());
         }
 
@@ -3017,6 +3030,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
             }
             nb.actions = plan(&nb.local, &nb.skipped, &nb_base, &nb_remote);
+            self.asides.apply(&mut nb.actions, self.state, &nb_remote);
         }
 
         Ok(true)
@@ -3346,7 +3360,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
                     let nav_expected = nb.expected_from_scan(&nb.nav_rel);
                     if !big_files_ok && rf.size > BIG_FILE_LIMIT {
-                        self.res.deferred_big += 1;
+                        self.record_deferred(&nb.nav_rel);
                     } else if has_conflicts {
                         let remote_bytes = self.download_to_vec(&rf.id)?;
                         let base_text = String::from_utf8_lossy(&remote_bytes);
@@ -4005,7 +4019,20 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             return res;
         }
     };
+    // Another folder id (another account or OAuth client, or the folder was removed) means the
+    // saved base describes files that are not there: forget it, so that an empty or different
+    // tree is never read as "everything was deleted".
+    let replaced = !state.folder_id.is_empty() && state.folder_id != root_id;
     state.folder_id = root_id.clone();
+    if replaced {
+        qlog_str("gsync: the Drive folder changed; starting from no sync base");
+        state.files.clear();
+        state.changes_token.clear();
+        if let Err(e) = state.save(o.state_dir) {
+            res.error = Some(DriveError::Other(format!("save state: {e}")));
+            return res;
+        }
+    }
 
     // 2. Sync version guard (`sync.ini`) — must run BEFORE any write!
     match drive.read_small(SYNC_INI_REL) {
@@ -4038,6 +4065,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     };
     let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
+    let mut asides = Asides::load(o.root, o.state_dir);
     if !duplicates.is_empty() {
         let mut ctx = SyncCtx {
             drive: &mut drive,
@@ -4045,6 +4073,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             remote: &mut remote,
             o,
             res: &mut res,
+            asides: &asides,
         };
         if let Err(e) = ctx.resolve_drive_duplicates(duplicates) {
             ctx.res.error = Some(e);
@@ -4061,7 +4090,9 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     };
     let scan_snaps = capture_scan_snaps(o.root, &scan.files);
-    let planned = plan(&scan.files, &scan.skipped, &state, &remote);
+    asides.answer_settled(o.root, &state);
+    let mut planned = plan(&scan.files, &scan.skipped, &state, &remote);
+    asides.apply(&mut planned, &mut state, &remote);
 
     // 5. Partition planned actions into root-level files and per-notebook groups.
     let mut root_actions: Vec<(String, Action)> = Vec::new();
@@ -4085,6 +4116,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             remote: &mut remote,
             o,
             res: &mut res,
+            asides: &asides,
         };
 
         if o.only.is_none() {
@@ -4171,6 +4203,11 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     // 9. Final full state save.
     if let Err(e) = state.save(o.state_dir) {
         res.error = Some(DriveError::Other(format!("save state: {e}")));
+    }
+    // A run cut short answers its asides at the start of the next one.
+    asides.answer_settled(o.root, &state);
+    if let Err(e) = asides.save() {
+        qlog_str(&format!("gsync: cannot save the answered asides: {e}"));
     }
 
     res

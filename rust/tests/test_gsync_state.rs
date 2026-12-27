@@ -156,6 +156,9 @@ fn scope_matches_spec_list() {
         "thumb.pgm",
         "notebooks/nb1/thumb.pgm",
         "notebooks/nb1/sub/thumb.pgm",
+        // Says which page the (unsynced) thumbnail was drawn from: a cache too.
+        "notebooks/nb1/thumb.src",
+        "notebooks/nb1/thumb.src.4711",
         // Work-in-progress dot-folders and malformed paths
         "notebooks/.import-nb1/p1.qpg",
         "notebooks/.annotate-nb1/p1.qpg",

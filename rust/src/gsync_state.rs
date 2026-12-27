@@ -150,7 +150,8 @@ pub fn in_scope(rel: &str) -> bool {
     let Some(filename) = last else {
         return false;
     };
-    filename != "thumb.pgm"
+    // thumb.src (and its per-process temp) only says what the unsynced thumbnail was drawn from.
+    filename != "thumb.pgm" && !filename.starts_with("thumb.src")
 }
 
 fn hash_file_nofollow(path: &Path) -> io::Result<FileSig> {

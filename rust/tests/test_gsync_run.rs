@@ -2744,3 +2744,136 @@ fn edit_after_scan_blocks_planned_download_with_gate_none() {
     assert_eq!(r1.skipped_changed, 1, "check must still run when gate is None");
     assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), local_edit);
 }
+
+// ---- set-aside pages (T9-R4) and base-invalidation guards ----
+
+fn set_aside_fixture(tag: &str) -> (FakeDrive, TempDir, TempDir, Vec<u8>, Vec<u8>) {
+    let drive = FakeDrive::new();
+    let root = TempDir::new(&format!("{tag}_r"));
+    let state = TempDir::new(&format!("{tag}_s"));
+    let p1 = build_page(&[make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 200.0)])]);
+    let p2 = build_page(&[make_stroke(0, 2, 1.0, &[(300.0, 300.0), (400.0, 400.0)])]);
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Notes", "1,2", 3));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &p1);
+    write_file(root.path(), "notebooks/nb1/p2.qpg", &p2);
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    (drive, root, state, p1, p2)
+}
+
+/// The core's set-aside: the unreadable file is renamed to `<file>.damaged-<time>`.
+fn set_aside(root: &Path, rel: &str, damaged: &[u8]) -> PathBuf {
+    let abs = root.join(rel);
+    let aside = root.join(format!("{rel}.damaged-1800000000"));
+    fs::rename(&abs, &aside).expect("set aside");
+    fs::write(&aside, damaged).expect("damage aside");
+    aside
+}
+
+#[test]
+fn set_aside_page_is_restored_not_deleted() {
+    let (drive, root, state, p1, _p2) = set_aside_fixture("aside");
+    let aside = set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.trashed, 0, "a set-aside page is never a delete");
+    assert_eq!(res.downloaded, 1);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1.clone()));
+    // The damaged file is out of scope: untouched and never uploaded.
+    assert_eq!(fs::read(&aside).unwrap(), b"garbage-bytes");
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg.damaged-1800000000"), None);
+
+    // Once restored, a deliberate delete of that page is a normal delete again.
+    fs::remove_file(root.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Notes", "2", 3));
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.trashed, 1);
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), None);
+    assert!(!root.path().join("notebooks/nb1/p1.qpg").exists());
+}
+
+#[test]
+fn set_aside_non_page_file_is_restored() {
+    let (drive, root, state, _p1, _p2) = set_aside_fixture("aside_np");
+    write_file(root.path(), "notebooks/nb1/links.ini", b"a=1\n");
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    set_aside(root.path(), "notebooks/nb1/links.ini", b"\0\0");
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.trashed, 0);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/links.ini")).unwrap(), b"a=1\n");
+}
+
+#[test]
+fn page_written_over_a_set_aside_page_keeps_drive_ink() {
+    // The core shows a set-aside page as blank paper; drawing on it saves a new p1.qpg that
+    // holds none of the old ink. That must not replace the good copy on Drive.
+    let (drive, root, state, p1, _p2) = set_aside_fixture("aside_blank");
+    set_aside(root.path(), "notebooks/nb1/p1.qpg", b"garbage-bytes");
+    let fresh = build_page(&[make_stroke(0, 9, 1.0, &[(500.0, 500.0), (600.0, 600.0)])]);
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &fresh);
+
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 1, "both versions are kept");
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1.clone()));
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert_eq!(drive.file("notebooks/nb1/p3.qpg"), Some(fresh.clone()));
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p3.qpg")).unwrap(), fresh);
+
+    // Answered: a later edit of the restored page is an ordinary upload.
+    let edited = build_page(&[
+        make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 200.0)]),
+        make_stroke(0, 11, 1.0, &[(10.0, 10.0), (20.0, 20.0)]),
+    ]);
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &edited);
+    let res = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.conflicts, 0);
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(edited));
+}
+
+#[test]
+fn replaced_drive_folder_never_trashes_local_files() {
+    // Another account, another OAuth client (drive.file scope) or a removed "Grimoire Sync"
+    // folder gives an empty tree with another folder id: that is not "everything was deleted".
+    let (_old_drive, root, state, p1, p2) = set_aside_fixture("folder");
+    let mut st = SyncState::load(state.path());
+    st.folder_id = "a-folder-from-another-sign-in".to_string();
+    st.save(state.path()).expect("save state");
+
+    let new_drive = FakeDrive::new();
+    let res = sync_run(&new_drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(res.error, None);
+    assert_eq!(res.trashed, 0);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2);
+    assert_eq!(new_drive.file("notebooks/nb1/p1.qpg"), Some(p1));
+    assert_eq!(new_drive.file("notebooks/nb1/p2.qpg"), Some(p2));
+}
+
+#[test]
+fn deferred_big_files_name_their_notebooks() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("def_a");
+    let state_a = TempDir::new("def_sa");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Notes", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    write_file(root_a.path(), "notebooks/nb1/bg/1.png", &vec![7u8; 5 * 1024 * 1024 + 1]);
+    let res = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle"));
+    assert_eq!(res.error, None);
+
+    let root_b = TempDir::new("def_b");
+    let state_b = TempDir::new("def_sb");
+    let mut o = default_opts(root_b.path(), state_b.path(), "phone");
+    o.big_files_ok = false;
+    let res = sync_run(&drive, test_creds(), &o);
+    assert_eq!(res.error, None);
+    assert_eq!(res.deferred_big, 1);
+    assert_eq!(res.deferred_notebooks, vec!["nb1".to_string()]);
+}

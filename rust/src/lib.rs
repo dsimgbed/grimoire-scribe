@@ -160,6 +160,7 @@ pub mod session_bar; // fork: Sessions
 pub mod session_ui; // fork: Sessions
 pub mod audio_stream; // fork: Sessions
 pub mod gsync_page; // Drive sync: raw QPG1 page codec and three-way stroke merge // fork: Drive sync
+pub mod gsync_aside; // Drive sync: pages the core set aside are restored, never deleted // fork: Drive sync
 pub mod gsync_ini; // Drive sync: notebook.ini/list-file merges and page id renumbering // fork: Drive sync
 pub mod gsync_state; // Drive sync: scope, local scan, state store and per-file plan // fork: Drive sync
 pub mod gsync_http; // Drive sync: HTTP trait and curl_run-backed implementation // fork: Drive sync
