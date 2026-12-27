@@ -23,11 +23,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::gsync_drive::{sweep_temp, Drive, DriveError, GoogleCreds};
 use crate::gsync_http::Http;
 use crate::gsync_ini::{
-    clashing_pages, merge_lines, merge_notebook_ini, renumber_page_with, unique_gsync_tmp_near,
+    clashing_pages, local_matches_expected, merge_lines, merge_notebook_ini, read_local_with_snap,
+    renumber_page_with, unique_gsync_tmp_near, ExpectedLocal, LocalFileSnap, RenumberOutcome,
+    LOCAL_CHECK_MD5_LIMIT,
 };
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
-    plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
+    in_scope, plan, scan_local, Action, BaseEntry, FileSig, RemoteFile, SyncState,
 };
 use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
@@ -80,6 +82,7 @@ pub struct RunResult {
     pub conflict_notebooks: Vec<String>,
     pub trashed: u32,
     pub skipped_busy: u32,
+    pub skipped_changed: u32,
     pub deferred_big: u32,
     pub error: Option<DriveError>,
     pub needs_update: bool,
@@ -308,7 +311,36 @@ fn parse_sync_version(bytes: &[u8]) -> Option<u32> {
     None
 }
 
-fn read_notebook_ini_checked(path: &Path) -> Result<String, String> {
+fn capture_scan_snaps(
+    root: &Path,
+    files: &BTreeMap<String, FileSig>,
+) -> BTreeMap<String, ExpectedLocal> {
+    let mut out = BTreeMap::new();
+    for (rel, sig) in files {
+        let abs = root.join(rel);
+        let snap = match fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_file() && meta.len() == sig.size => {
+                match meta.modified() {
+                    Ok(mtime) => ExpectedLocal::Present(LocalFileSnap {
+                        size: sig.size,
+                        mtime,
+                        md5: (sig.size <= LOCAL_CHECK_MD5_LIMIT).then(|| sig.md5.clone()),
+                    }),
+                    Err(_) => ExpectedLocal::Stale,
+                }
+            }
+            _ => ExpectedLocal::Stale,
+        };
+        out.insert(rel.clone(), snap);
+    }
+    out
+}
+
+fn expected_from_scan(snaps: &BTreeMap<String, ExpectedLocal>, rel: &str) -> ExpectedLocal {
+    snaps.get(rel).cloned().unwrap_or(ExpectedLocal::Absent)
+}
+
+fn read_notebook_ini_checked_with_snap(path: &Path) -> Result<(String, ExpectedLocal), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
@@ -321,15 +353,32 @@ fn read_notebook_ini_checked(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    let bytes =
-        fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (bytes, snap) = read_local_with_snap(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > NOTEBOOK_INI_MAX {
         return Err(format!("notebook.ini exceeds 1 MiB: {}", path.display()));
     }
     if bytes.contains(&0) {
         return Err(format!("notebook.ini contains NUL: {}", path.display()));
     }
-    String::from_utf8(bytes).map_err(|e| format!("notebook.ini invalid UTF-8: {e}"))
+    let text = String::from_utf8(bytes).map_err(|e| format!("notebook.ini invalid UTF-8: {e}"))?;
+    Ok((text, snap))
+}
+
+fn read_notebook_ini_checked(path: &Path) -> Result<String, String> {
+    read_notebook_ini_checked_with_snap(path).map(|(text, _)| text)
+}
+
+fn read_optional_string_with_snap(path: &Path) -> io::Result<(String, ExpectedLocal)> {
+    match read_local_with_snap(path) {
+        Ok((bytes, snap)) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok((text, snap))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((String::new(), ExpectedLocal::Absent)),
+        Err(e) => Err(e),
+    }
 }
 
 fn parse_ini_pages(ini: &str) -> Vec<u32> {
@@ -590,21 +639,88 @@ fn append_nav_section(existing: &str, pid: u32, title: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateCommit {
+    Committed,
+    Busy,
+    Changed,
+}
+
+fn is_excluded_dir_segment(seg: &str) -> bool {
+    seg == ".page-previews"
+        || seg == ".cache"
+        || seg.ends_with(".tmp")
+        || seg.contains(".damaged-")
+        || seg.contains(".conflict-")
+}
+
+fn walk_check_no_extra_in_scope(
+    dir: &Path,
+    rel_prefix: &str,
+    nb_snaps: &BTreeMap<String, ExpectedLocal>,
+) -> io::Result<bool> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    for entry in rd {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_excluded_dir_segment(name_str) {
+            continue;
+        }
+        let rel = format!("{rel_prefix}/{name_str}");
+        if ft.is_dir() {
+            if !walk_check_no_extra_in_scope(&entry.path(), &rel, nb_snaps)? {
+                return Ok(false);
+            }
+        } else if ft.is_file() && in_scope(&rel) && !nb_snaps.contains_key(&rel) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn notebook_dir_matches_snaps(
+    root: &Path,
+    nb_id: &str,
+    nb_snaps: &BTreeMap<String, ExpectedLocal>,
+) -> io::Result<bool> {
+    for (rel, expected) in nb_snaps {
+        if !local_matches_expected(&root.join(rel), expected)? {
+            return Ok(false);
+        }
+    }
+    let nb_dir = root.join("notebooks").join(nb_id);
+    walk_check_no_extra_in_scope(&nb_dir, &format!("notebooks/{nb_id}"), nb_snaps)
+}
+
 /// Moves a whole notebook folder `root/notebooks/<nb_id>` into `root/trash/<nb_id>-<time>`
 /// (Grimoire's `TrashKind::Notebook` format, directly restorable by Files > Trash).
-/// Returns `Ok(false)` without moving when `gate` rejects (notebook became busy).
+/// Re-checks every scanned file and ensures no new in-scope file appeared inside the gate.
 fn trash_local_notebook_gated(
     root: &Path,
     nb_id: &str,
+    nb_snaps: &BTreeMap<String, ExpectedLocal>,
     gate: Option<&dyn WriteGate>,
-) -> io::Result<bool> {
+) -> io::Result<GateCommit> {
     let src = root.join("notebooks").join(nb_id);
-    if !src.exists() {
-        return Ok(true);
-    }
     let trash_dir = root.join("trash");
     fs::create_dir_all(&trash_dir)?;
+    let mut changed = false;
     let mut do_move = || -> io::Result<()> {
+        if !notebook_dir_matches_snaps(root, nb_id, nb_snaps)? {
+            changed = true;
+            return Ok(());
+        }
         if !src.exists() {
             return Ok(());
         }
@@ -622,13 +738,20 @@ fn trash_local_notebook_gated(
         }
         Ok(())
     };
-    match gate {
-        Some(g) => g.write(nb_id, &mut do_move),
+    let committed = match gate {
+        Some(g) => g.write(nb_id, &mut do_move)?,
         None => {
             do_move()?;
-            Ok(true)
+            true
         }
+    };
+    if !committed {
+        return Ok(GateCommit::Busy);
     }
+    if changed {
+        return Ok(GateCommit::Changed);
+    }
+    Ok(GateCommit::Committed)
 }
 
 /// Derives `root`'s path relative to Grimoire's storage root (mirroring `fsview::fsview_root`
@@ -676,22 +799,29 @@ fn storage_prefix_for_root(root: &Path) -> String {
 /// - Other files use `files-<YYYYMMDD-HHMMSS>-<4 hex>/` with a `.grimoire-trash` record
 ///   (`FORMAT.md` "The trash").
 ///
-/// Returns `Ok(false)` without moving when `gate` rejects (notebook became busy).
+/// Re-checks `expected` inside the commit closure for files under `notebooks/<id>/`.
 fn trash_local_file_gated(
     root: &Path,
     rel: &str,
     today: &str,
+    expected: &ExpectedLocal,
     gate: Option<&dyn WriteGate>,
-) -> io::Result<bool> {
+) -> io::Result<GateCommit> {
     let src = root.join(rel);
-    if !src.exists() {
-        return Ok(true);
+    let nb_opt = notebook_id_of(rel);
+    if nb_opt.is_none() && !src.exists() {
+        return Ok(GateCommit::Committed);
     }
     let trash_dir = root.join("trash");
     fs::create_dir_all(&trash_dir)?;
 
     if let Some((nb_id, pid)) = page_id_of(rel) {
+        let mut changed = false;
         let mut do_move = || -> io::Result<()> {
+            if !local_matches_expected(&src, expected)? {
+                changed = true;
+                return Ok(());
+            }
             if !src.exists() {
                 return Ok(());
             }
@@ -709,13 +839,20 @@ fn trash_local_file_gated(
             }
             Ok(())
         };
-        return match gate {
-            Some(g) => g.write(nb_id, &mut do_move),
+        let committed = match gate {
+            Some(g) => g.write(nb_id, &mut do_move)?,
             None => {
                 do_move()?;
-                Ok(true)
+                true
             }
         };
+        if !committed {
+            return Ok(GateCommit::Busy);
+        }
+        if changed {
+            return Ok(GateCommit::Changed);
+        }
+        return Ok(GateCommit::Committed);
     }
 
     let stamp = format_stamp(today);
@@ -749,7 +886,12 @@ fn trash_local_file_gated(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?
         .to_os_string();
     let dst = wrapper.join(file_name);
+    let mut changed = false;
     let mut do_move = || -> io::Result<()> {
+        if nb_opt.is_some() && !local_matches_expected(&src, expected)? {
+            changed = true;
+            return Ok(());
+        }
         if !src.exists() {
             return Ok(());
         }
@@ -762,7 +904,7 @@ fn trash_local_file_gated(
         }
         Ok(())
     };
-    let committed = match (notebook_id_of(rel), gate) {
+    let committed = match (nb_opt, gate) {
         (Some(nb_id), Some(g)) => g.write(nb_id, &mut do_move)?,
         _ => {
             do_move()?;
@@ -771,22 +913,29 @@ fn trash_local_file_gated(
     };
     if !committed {
         let _ = fs::remove_dir_all(&wrapper);
+        return Ok(GateCommit::Busy);
     }
-    Ok(committed)
+    if changed {
+        let _ = fs::remove_dir_all(&wrapper);
+        return Ok(GateCommit::Changed);
+    }
+    Ok(GateCommit::Committed)
 }
 
 /// Saves `local_bytes` beside `path` as `<file>.conflict-<device>-<YYYYMMDD-HHMMSS>` (or `-N` if
 /// that name already exists). Conflict names are out of sync scope (`gsync_state::in_scope`).
 /// Prepares the temp file outside `gate` and performs the final rename inside `gate` when under
-/// `notebooks/<id>/`. Returns `Ok(None)` without modifying the directory when `gate` rejects.
+/// `notebooks/<id>/`. When `expected_source` is `Some`, re-checks `path` inside the commit
+/// closure so a modified local file aborts without leaving an orphan conflict copy.
 fn write_non_page_conflict_copy_gated(
     rel: &str,
     path: &Path,
     local_bytes: &[u8],
+    expected_source: Option<&ExpectedLocal>,
     device: &str,
     today: &str,
     gate: Option<&dyn WriteGate>,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<GateCommit> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = unique_tmp_near(path, "gsync");
@@ -801,8 +950,17 @@ fn write_non_page_conflict_copy_gated(
         .unwrap_or("file");
     let dev = sanitize_device_segment(device);
     let stamp = format_stamp(today);
-    let mut chosen: Option<PathBuf> = None;
+    let nb_opt = notebook_id_of(rel);
+    let mut changed = false;
     let mut do_commit = || -> io::Result<()> {
+        if nb_opt.is_some() {
+            if let Some(exp) = expected_source {
+                if !local_matches_expected(path, exp)? {
+                    changed = true;
+                    return Ok(());
+                }
+            }
+        }
         for n in 0u32..1000 {
             let cand_name = if n == 0 {
                 format!("{base_name}.conflict-{dev}-{stamp}")
@@ -815,7 +973,6 @@ fn write_non_page_conflict_copy_gated(
                 if let Ok(d) = File::open(parent) {
                     let _ = d.sync_all();
                 }
-                chosen = Some(cand);
                 return Ok(());
             }
         }
@@ -824,7 +981,7 @@ fn write_non_page_conflict_copy_gated(
             "cannot allocate conflict copy filename",
         ))
     };
-    let committed = match (notebook_id_of(rel), gate) {
+    let committed = match (nb_opt, gate) {
         (Some(nb_id), Some(g)) => g.write(nb_id, &mut do_commit)?,
         _ => {
             do_commit()?;
@@ -832,9 +989,12 @@ fn write_non_page_conflict_copy_gated(
         }
     };
     if !committed {
-        return Ok(None);
+        return Ok(GateCommit::Busy);
     }
-    Ok(chosen)
+    if changed {
+        return Ok(GateCommit::Changed);
+    }
+    Ok(GateCommit::Committed)
 }
 
 fn page_base_for_file(rel: &str, abs: &Path) -> Option<PageBase> {
@@ -917,6 +1077,7 @@ enum TargetUpload {
 enum SyncErr {
     Drive(DriveError),
     Busy,
+    Changed,
 }
 
 impl From<DriveError> for SyncErr {
@@ -928,6 +1089,7 @@ impl From<DriveError> for SyncErr {
 struct DeferredConflict {
     orig_pid: u32,
     new_pid: u32,
+    orig_expected: ExpectedLocal,
     local_bytes: Vec<u8>,
     remote_bytes: Vec<u8>,
     remote_rf: RemoteFile,
@@ -938,6 +1100,7 @@ enum PlannedIni {
     Merge {
         final_text: String,
         removed_pages: BTreeSet<u32>,
+        local_snap: ExpectedLocal,
     },
     Download(RemoteFile),
     Upload,
@@ -975,8 +1138,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         rel: &str,
         abs: &Path,
         bytes: &[u8],
+        expected: &ExpectedLocal,
         ctx_msg: &str,
-    ) -> Result<(), SyncErr> {
+    ) -> Result<ExpectedLocal, SyncErr> {
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?;
@@ -989,16 +1153,32 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 .and_then(|()| f.sync_all())
                 .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?;
         }
+        let nb_opt = notebook_id_of(rel);
+        let mut changed = false;
+        let mut written_snap = ExpectedLocal::Stale;
         let mut do_rename = || -> io::Result<()> {
+            if nb_opt.is_some() && !local_matches_expected(abs, expected)? {
+                changed = true;
+                return Ok(());
+            }
             fs::rename(&tmp.0, abs)?;
             if let Some(parent) = abs.parent() {
                 if let Ok(dir) = File::open(parent) {
                     let _ = dir.sync_all();
                 }
             }
+            if nb_opt.is_some() {
+                if let Ok(meta) = fs::symlink_metadata(abs) {
+                    if let Ok(mtime) = meta.modified() {
+                        let size = bytes.len() as u64;
+                        let md5 = (size <= LOCAL_CHECK_MD5_LIMIT).then(|| md5_of(bytes));
+                        written_snap = ExpectedLocal::Present(LocalFileSnap { size, mtime, md5 });
+                    }
+                }
+            }
             Ok(())
         };
-        let committed = match (notebook_id_of(rel), self.o.gate) {
+        let committed = match (nb_opt, self.o.gate) {
             (Some(nb_id), Some(g)) => g
                 .write(nb_id, &mut do_rename)
                 .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?,
@@ -1010,7 +1190,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         if !committed {
             return Err(SyncErr::Busy);
         }
-        Ok(())
+        if changed {
+            return Err(SyncErr::Changed);
+        }
+        Ok(written_snap)
     }
 
     fn download_gated(
@@ -1018,15 +1201,21 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         rel: &str,
         drive_id: &str,
         abs: &Path,
+        expected: &ExpectedLocal,
     ) -> Result<(), SyncErr> {
-        if let (Some(nb_id), Some(g)) = (notebook_id_of(rel), self.o.gate) {
+        if let Some(nb_id) = notebook_id_of(rel) {
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| DriveError::Other(format!("mkdir for {rel}: {e}")))?;
             }
             let tmp = unique_tmp_near(abs, "gsync");
             self.drive.download(drive_id, &tmp.0)?;
+            let mut changed = false;
             let mut do_rename = || -> io::Result<()> {
+                if !local_matches_expected(abs, expected)? {
+                    changed = true;
+                    return Ok(());
+                }
                 fs::rename(&tmp.0, abs)?;
                 if let Some(parent) = abs.parent() {
                     if let Ok(dir) = File::open(parent) {
@@ -1035,11 +1224,21 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
                 Ok(())
             };
-            let committed = g
-                .write(nb_id, &mut do_rename)
-                .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
+            let committed = match self.o.gate {
+                Some(g) => g
+                    .write(nb_id, &mut do_rename)
+                    .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?,
+                None => {
+                    do_rename()
+                        .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
+                    true
+                }
+            };
             if !committed {
                 return Err(SyncErr::Busy);
+            }
+            if changed {
+                return Err(SyncErr::Changed);
             }
             Ok(())
         } else {
@@ -1053,30 +1252,39 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         rel: &str,
         abs: &Path,
         local_bytes: &[u8],
+        expected_source: Option<&ExpectedLocal>,
         ctx_msg: &str,
     ) -> Result<(), SyncErr> {
-        let res = write_non_page_conflict_copy_gated(
+        match write_non_page_conflict_copy_gated(
             rel,
             abs,
             local_bytes,
+            expected_source,
             self.o.device,
             self.o.today,
             self.o.gate,
         )
-        .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?;
-        if res.is_none() {
-            return Err(SyncErr::Busy);
+        .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?
+        {
+            GateCommit::Committed => Ok(()),
+            GateCommit::Busy => Err(SyncErr::Busy),
+            GateCommit::Changed => Err(SyncErr::Changed),
         }
-        Ok(())
     }
 
-    fn trash_local_file_checked(&self, rel: &str, ctx_msg: &str) -> Result<(), SyncErr> {
-        let ok = trash_local_file_gated(self.o.root, rel, self.o.today, self.o.gate)
-            .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?;
-        if !ok {
-            return Err(SyncErr::Busy);
+    fn trash_local_file_checked(
+        &self,
+        rel: &str,
+        expected: &ExpectedLocal,
+        ctx_msg: &str,
+    ) -> Result<(), SyncErr> {
+        match trash_local_file_gated(self.o.root, rel, self.o.today, expected, self.o.gate)
+            .map_err(|e| DriveError::Other(format!("{ctx_msg}: {e}")))?
+        {
+            GateCommit::Committed => Ok(()),
+            GateCommit::Busy => Err(SyncErr::Busy),
+            GateCommit::Changed => Err(SyncErr::Changed),
         }
-        Ok(())
     }
     fn download_to_vec(&mut self, id: &str) -> Result<Vec<u8>, DriveError> {
         let tmp = unique_state_tmp(self.o.state_dir, "dl")
@@ -1306,12 +1514,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         } else {
             let ini_abs = self.o.root.join(&ini_rel);
             if ini_abs.exists() {
-                if let Ok(l_ini) = read_notebook_ini_checked(&ini_abs) {
+                if let Ok((l_ini, ini_snap)) = read_notebook_ini_checked_with_snap(&ini_abs) {
                     let updated_ini = insert_page_in_notebook_ini(&l_ini, orig_pid, new_pid);
                     self.write_atomic_gated(
                         &ini_rel,
                         &ini_abs,
                         updated_ini.as_bytes(),
+                        &ini_snap,
                         "write conflict notebook.ini",
                     )?;
                 }
@@ -1487,6 +1696,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             ) {
                                 Ok(_) => self.record_conflict(Some(nb_id)),
                                 Err(SyncErr::Busy) => continue,
+                                Err(SyncErr::Changed) => {
+                                    self.res.skipped_changed += 1;
+                                    continue;
+                                }
                                 Err(SyncErr::Drive(e)) => return Err(e),
                             }
                         }
@@ -1546,10 +1759,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &rel,
                             &self.o.root.join(&rel),
                             &dup_bytes,
+                            None,
                             &format!("write duplicate conflict {rel}"),
                         ) {
                             Ok(()) => self.record_conflict(notebook_id_of(&rel)),
                             Err(SyncErr::Busy) => continue,
+                            Err(SyncErr::Changed) => {
+                                self.res.skipped_changed += 1;
+                                continue;
+                            }
                             Err(SyncErr::Drive(e)) => return Err(e),
                         }
                     }
@@ -1591,10 +1809,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &rel,
                             &self.o.root.join(&rel),
                             &dup_bytes,
+                            None,
                             &format!("write duplicate conflict {rel}"),
                         ) {
                             Ok(()) => self.record_conflict(notebook_id_of(&rel)),
                             Err(SyncErr::Busy) => continue,
+                            Err(SyncErr::Changed) => {
+                                self.res.skipped_changed += 1;
+                                continue;
+                            }
                             Err(SyncErr::Drive(e)) => return Err(e),
                         }
                     }
@@ -1615,10 +1838,15 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     &rel,
                     &self.o.root.join(&rel),
                     &dup_bytes,
+                    None,
                     &format!("write duplicate conflict {rel}"),
                 ) {
                     Ok(()) => self.record_conflict(notebook_id_of(&rel)),
                     Err(SyncErr::Busy) => continue,
+                    Err(SyncErr::Changed) => {
+                        self.res.skipped_changed += 1;
+                        continue;
+                    }
                     Err(SyncErr::Drive(e)) => return Err(e),
                 }
             }
@@ -1636,6 +1864,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         &mut self,
         nb_id: &str,
         orig_pid: u32,
+        orig_expected: ExpectedLocal,
         local_bytes: &[u8],
         remote_bytes: &[u8],
         remote_rf: &RemoteFile,
@@ -1655,12 +1884,14 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             &new_rel,
             &new_abs,
             local_bytes,
+            &ExpectedLocal::Absent,
             &format!("write conflict page {new_rel}"),
         )?;
 
         deferred_conflicts.push(DeferredConflict {
             orig_pid,
             new_pid,
+            orig_expected,
             local_bytes: local_bytes.to_vec(),
             remote_bytes: remote_bytes.to_vec(),
             remote_rf: remote_rf.clone(),
@@ -1695,7 +1926,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         cached_remote_ini: Option<&str>,
         mut deferred_conflicts: Option<&mut Vec<DeferredConflict>>,
     ) -> Result<UploadOutcome, SyncErr> {
-        let mut our_bytes = fs::read(abs)
+        let (mut our_bytes, mut cur_local_snap) = read_local_with_snap(abs)
             .map_err(|e| DriveError::Other(format!("read {rel} for upload: {e}")))?;
         let mut sent_md5 = md5_of(&our_bytes);
         let mut cur_existing = existing.map(str::to_string);
@@ -1825,6 +2056,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         rel,
                         abs,
                         &our_bytes,
+                        &cur_local_snap,
                         &format!("write kindle zotero {rel}"),
                     )?;
                     let rf = self.drive.upload(rel, abs, cur_existing.as_deref())?;
@@ -1834,6 +2066,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 return self.finish_race_conflict(
                     rel,
                     abs,
+                    &cur_local_snap,
                     &our_bytes,
                     &r_bytes,
                     &st_actual,
@@ -1849,6 +2082,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             match self.remerge_race_bytes(
                 rel,
                 abs,
+                &mut cur_local_snap,
                 &our_bytes,
                 &r_bytes,
                 &st_actual,
@@ -1874,6 +2108,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         &mut self,
         rel: &str,
         abs: &Path,
+        cur_local_snap: &mut ExpectedLocal,
         our_bytes: &[u8],
         r_bytes: &[u8],
         st: &RemoteFile,
@@ -1891,10 +2126,11 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 .unwrap_or(PageMerge::Conflict);
             return match merged {
                 PageMerge::Merged(m_bytes) => {
-                    self.write_atomic_gated(
+                    *cur_local_snap = self.write_atomic_gated(
                         rel,
                         abs,
                         &m_bytes,
+                        cur_local_snap,
                         &format!("write remerged {rel}"),
                     )?;
                     if md5_of(&m_bytes).eq_ignore_ascii_case(&st.md5) {
@@ -1914,6 +2150,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     let new_pid = self.stage_page_conflict_copy(
                         nb_id,
                         orig_pid,
+                        cur_local_snap.clone(),
                         our_bytes,
                         r_bytes,
                         st,
@@ -1932,6 +2169,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(
                         rel,
                         abs,
+                        cur_local_snap,
                         our_bytes,
                         r_bytes,
                         st,
@@ -1946,6 +2184,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(
                         rel,
                         abs,
+                        cur_local_snap,
                         our_bytes,
                         r_bytes,
                         st,
@@ -1962,6 +2201,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(
                         rel,
                         abs,
+                        cur_local_snap,
                         our_bytes,
                         r_bytes,
                         st,
@@ -1986,10 +2226,11 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     for line in &im.log {
                         qlog_str(&format!("gsync: {line}"));
                     }
-                    self.write_atomic_gated(
+                    *cur_local_snap = self.write_atomic_gated(
                         rel,
                         abs,
                         im.text.as_bytes(),
+                        cur_local_snap,
                         &format!("write remerged {rel}"),
                     )?;
                     let m_bytes = im.text.into_bytes();
@@ -2004,6 +2245,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(
                         rel,
                         abs,
+                        cur_local_snap,
                         our_bytes,
                         r_bytes,
                         st,
@@ -2023,6 +2265,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .finish_race_conflict(
                         rel,
                         abs,
+                        cur_local_snap,
                         our_bytes,
                         r_bytes,
                         st,
@@ -2033,10 +2276,11 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     .map(RaceMergeStep::Done);
             };
             let merged = merge_lines("", our_text, r_text);
-            self.write_atomic_gated(
+            *cur_local_snap = self.write_atomic_gated(
                 rel,
                 abs,
                 merged.as_bytes(),
+                cur_local_snap,
                 &format!("write remerged {rel}"),
             )?;
             let m_bytes = merged.into_bytes();
@@ -2054,6 +2298,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         self.finish_race_conflict(
             rel,
             abs,
+            cur_local_snap,
             our_bytes,
             r_bytes,
             st,
@@ -2068,6 +2313,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         &mut self,
         rel: &str,
         abs: &Path,
+        cur_local_snap: &ExpectedLocal,
         our_bytes: &[u8],
         remote_bytes: &[u8],
         remote_rf: &RemoteFile,
@@ -2085,6 +2331,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             let new_pid = self.stage_page_conflict_copy(
                 nb_id,
                 orig_pid,
+                cur_local_snap.clone(),
                 our_bytes,
                 remote_bytes,
                 remote_rf,
@@ -2099,12 +2346,14 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             rel,
             abs,
             our_bytes,
+            Some(cur_local_snap),
             &format!("write conflict copy for {rel}"),
         )?;
         self.write_atomic_gated(
             rel,
             abs,
             remote_bytes,
+            cur_local_snap,
             &format!("write remote {rel}"),
         )?;
         self.remote.insert(rel.to_string(), remote_rf.clone());
@@ -2256,6 +2505,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         rel: &str,
         action: Action,
         local: &BTreeMap<String, FileSig>,
+        local_snaps: &BTreeMap<String, ExpectedLocal>,
         skipped: &[String],
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
@@ -2319,7 +2569,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     self.res.deferred_big += 1;
                     return Ok(());
                 }
-                self.download_gated(rel, &rf.id, &abs)?;
+                let expected = expected_from_scan(local_snaps, rel);
+                self.download_gated(rel, &rf.id, &abs, &expected)?;
                 let actual_md5 = md5_of_file(&abs)
                     .map_err(|e| DriveError::Other(format!("hash downloaded {rel}: {e}")))?;
                 let pb = page_base_for_file(rel, &abs);
@@ -2343,7 +2594,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 {
                     return Ok(());
                 }
-                self.trash_local_file_checked(rel, &format!("trash local {rel}"))?;
+                let expected = expected_from_scan(local_snaps, rel);
+                self.trash_local_file_checked(rel, &expected, &format!("trash local {rel}"))?;
                 self.state.files.remove(rel);
                 self.res.trashed += 1;
             }
@@ -2364,6 +2616,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     rel,
                     &abs,
                     local,
+                    local_snaps,
                     skipped,
                     big_files_ok,
                     next_conflict_pid,
@@ -2382,6 +2635,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         rel: &str,
         abs: &Path,
         local: &BTreeMap<String, FileSig>,
+        local_snaps: &BTreeMap<String, ExpectedLocal>,
         skipped: &[String],
         big_files_ok: bool,
         mut next_conflict_pid: Option<&mut u32>,
@@ -2401,7 +2655,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     self.res.deferred_big += 1;
                     return Ok(());
                 }
-                self.download_gated(rel, &rf.id, abs)?;
+                let expected = expected_from_scan(local_snaps, rel);
+                self.download_gated(rel, &rf.id, abs, &expected)?;
                 let actual_md5 = md5_of_file(abs)
                     .map_err(|e| DriveError::Other(format!("hash downloaded {rel}: {e}")))?;
                 self.state.files.insert(
@@ -2419,6 +2674,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     rel,
                     Action::Upload,
                     local,
+                    local_snaps,
                     skipped,
                     big_files_ok,
                     next_conflict_pid,
@@ -2436,7 +2692,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         // Page merge (.qpg).
         if let Some((nb_id, orig_pid)) = page_id_of(rel) {
-            let local_bytes = fs::read(abs)
+            let (local_bytes, local_snap) = read_local_with_snap(abs)
                 .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
             let remote_bytes = self.download_to_vec(&rf.id)?;
             if local_bytes == remote_bytes {
@@ -2465,7 +2721,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 .unwrap_or(PageMerge::Conflict);
             match merged {
                 PageMerge::Merged(m_bytes) => {
-                    self.write_atomic_gated(rel, abs, &m_bytes, &format!("write merged {rel}"))?;
+                    self.write_atomic_gated(
+                        rel,
+                        abs,
+                        &m_bytes,
+                        &local_snap,
+                        &format!("write merged {rel}"),
+                    )?;
                     let m_md5 = md5_of(&m_bytes);
                     if m_md5.eq_ignore_ascii_case(&r_md5) {
                         let pb = page_base(&m_bytes);
@@ -2505,6 +2767,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     let new_pid = self.stage_page_conflict_copy(
                         nb_id,
                         orig_pid,
+                        local_snap,
                         &local_bytes,
                         &remote_bytes,
                         &rf,
@@ -2521,7 +2784,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         // List file merge (union via merge_lines with base = "").
         if is_list_file(rel) {
-            let local_bytes = fs::read(abs)
+            let (local_bytes, local_snap) = read_local_with_snap(abs)
                 .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
             let remote_bytes = self.download_to_vec(&rf.id)?;
             if let (Ok(lt), Ok(rt)) =
@@ -2533,6 +2796,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     rel,
                     abs,
                     merged.as_bytes(),
+                    &local_snap,
                     &format!("write merged list {rel}"),
                 )?;
                 if md5_of(merged.as_bytes()).eq_ignore_ascii_case(&r_md5) {
@@ -2567,19 +2831,21 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         // Any other non-page, non-list file: remote wins, local saved beside it as
         // `<file>.conflict-<device>-<YYYYMMDD-HHMMSS>`.
-        let local_bytes = fs::read(abs)
+        let (local_bytes, local_snap) = read_local_with_snap(abs)
             .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
         let remote_bytes = self.download_to_vec(&rf.id)?;
         self.write_non_page_conflict_gated(
             rel,
             abs,
             &local_bytes,
+            Some(&local_snap),
             &format!("write conflict copy for {rel}"),
         )?;
         self.write_atomic_gated(
             rel,
             abs,
             &remote_bytes,
+            &local_snap,
             &format!("write remote {rel}"),
         )?;
         self.state.files.insert(
@@ -2711,8 +2977,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         Ok(true)
                     }
                 }) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(SyncErr::Busy),
+                    Ok(RenumberOutcome::Committed) => {}
+                    Ok(RenumberOutcome::Busy) => return Err(SyncErr::Busy),
+                    Ok(RenumberOutcome::Changed) => return Err(SyncErr::Changed),
                     Err(e) => {
                         qlog_str(&format!(
                             "gsync: skip notebook {}: renumber p{old_id} -> p{next_free} failed: {e}",
@@ -2731,6 +2998,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 .into_iter()
                 .filter(|(k, _)| k.starts_with(&nb.prefix))
                 .collect();
+            nb.local_snaps = capture_scan_snaps(self.o.root, &nb.local);
             nb.skipped = rescanned
                 .skipped
                 .into_iter()
@@ -2867,9 +3135,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         nb.planned_ini = match effective_action {
             Some(Action::Merge) => {
-                let effective_local_ini =
-                    match read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
-                        Ok(s) => s,
+                let (effective_local_ini, local_ini_snap) =
+                    match read_notebook_ini_checked_with_snap(&nb.dir.join("notebook.ini")) {
+                        Ok(pair) => pair,
                         Err(e) => {
                             qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
                             self.record_conflict(Some(&nb.id));
@@ -2952,6 +3220,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 PlannedIni::Merge {
                     final_text,
                     removed_pages: removed_set,
+                    local_snap: local_ini_snap,
                 }
             }
             Some(Action::Download) => {
@@ -3018,6 +3287,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 rel,
                 *action,
                 &nb.local,
+                &nb.local_snaps,
                 &nb.skipped,
                 big_files_ok,
                 Some(&mut next_conflict_pid),
@@ -3050,6 +3320,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 rel,
                 *action,
                 &nb.local,
+                &nb.local_snaps,
                 &nb.skipped,
                 big_files_ok,
                 None,
@@ -3073,6 +3344,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         match nb.action_for(&nb.nav_rel) {
             Some(Action::Download) => {
                 if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                    let nav_expected = nb.expected_from_scan(&nb.nav_rel);
                     if !big_files_ok && rf.size > BIG_FILE_LIMIT {
                         self.res.deferred_big += 1;
                     } else if has_conflicts {
@@ -3084,12 +3356,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &nb.nav_rel,
                             &nav_abs,
                             updated.as_bytes(),
+                            &nav_expected,
                             &format!("write conflict {}", nb.nav_rel),
                         )?;
                         nb.nav_needs_upload = true;
                     } else {
                         let nav_abs = nb.dir.join("nav.ini");
-                        self.download_gated(&nb.nav_rel, &rf.id, &nav_abs)?;
+                        self.download_gated(&nb.nav_rel, &rf.id, &nav_abs, &nav_expected)?;
                         let actual_md5 = md5_of_file(&nav_abs).map_err(|e| {
                             DriveError::Other(format!("hash downloaded {}: {e}", nb.nav_rel))
                         })?;
@@ -3108,7 +3381,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             Some(Action::Merge) => {
                 if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
                     let abs = nb.dir.join("nav.ini");
-                    let local_bytes = fs::read(&abs).map_err(|e| {
+                    let (local_bytes, local_snap) = read_local_with_snap(&abs).map_err(|e| {
                         DriveError::Other(format!("read local {}: {e}", nb.nav_rel))
                     })?;
                     let remote_bytes = self.download_to_vec(&rf.id)?;
@@ -3127,6 +3400,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &nb.nav_rel,
                             &abs,
                             merged.as_bytes(),
+                            &local_snap,
                             &format!("write merged {}", nb.nav_rel),
                         )?;
                         nb.nav_needs_upload = true;
@@ -3136,6 +3410,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &nb.nav_rel,
                             &abs,
                             &local_bytes,
+                            Some(&local_snap),
                             &format!("conflict copy {}", nb.nav_rel),
                         )?;
                         if has_conflicts {
@@ -3145,6 +3420,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                 &nb.nav_rel,
                                 &abs,
                                 updated.as_bytes(),
+                                &local_snap,
                                 &format!("write conflict {}", nb.nav_rel),
                             )?;
                             nb.nav_needs_upload = true;
@@ -3153,6 +3429,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                 &nb.nav_rel,
                                 &abs,
                                 &remote_bytes,
+                                &local_snap,
                                 &format!("write remote {}", nb.nav_rel),
                             )?;
                             self.state.files.insert(
@@ -3171,22 +3448,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             Some(Action::Upload) => {
                 if has_conflicts {
                     let nav_abs = nb.dir.join("nav.ini");
-                    let nav_text = match fs::read_to_string(&nav_abs) {
-                        Ok(s) => s,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-                        Err(e) => {
-                            return Err(DriveError::Other(format!(
+                    let (nav_text, nav_snap) = read_optional_string_with_snap(&nav_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
                                 "read nav.ini for conflict copy in {}: {e}",
                                 nb.id
                             ))
-                            .into());
-                        }
-                    };
+                        })?;
                     let updated = append_conflicts(&nav_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.nav_rel,
                         &nav_abs,
                         updated.as_bytes(),
+                        &nav_snap,
                         "write conflict nav.ini",
                     )?;
                 }
@@ -3195,22 +3469,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             Some(Action::Noop) => {
                 if has_conflicts {
                     let nav_abs = nb.dir.join("nav.ini");
-                    let nav_text = match fs::read_to_string(&nav_abs) {
-                        Ok(s) => s,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-                        Err(e) => {
-                            return Err(DriveError::Other(format!(
+                    let (nav_text, nav_snap) = read_optional_string_with_snap(&nav_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
                                 "read nav.ini for conflict copy in {}: {e}",
                                 nb.id
                             ))
-                            .into());
-                        }
-                    };
+                        })?;
                     let updated = append_conflicts(&nav_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.nav_rel,
                         &nav_abs,
                         updated.as_bytes(),
+                        &nav_snap,
                         "write conflict nav.ini",
                     )?;
                     nb.nav_needs_upload = true;
@@ -3222,11 +3493,13 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.state.files.remove(&nb.nav_rel);
                 if has_conflicts {
                     let nav_abs = nb.dir.join("nav.ini");
+                    let nav_expected = nb.expected_from_scan(&nb.nav_rel);
                     let updated = append_conflicts("", &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.nav_rel,
                         &nav_abs,
                         updated.as_bytes(),
+                        &nav_expected,
                         "write conflict nav.ini",
                     )?;
                     nb.nav_needs_upload = true;
@@ -3235,22 +3508,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             Some(Action::TrashLocal) | Some(Action::TrashRemote) | None => {
                 if has_conflicts {
                     let nav_abs = nb.dir.join("nav.ini");
-                    let nav_text = match fs::read_to_string(&nav_abs) {
-                        Ok(s) => s,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-                        Err(e) => {
-                            return Err(DriveError::Other(format!(
+                    let (nav_text, nav_snap) = read_optional_string_with_snap(&nav_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
                                 "read nav.ini for conflict copy in {}: {e}",
                                 nb.id
                             ))
-                            .into());
-                        }
-                    };
+                        })?;
                     let updated = append_conflicts(&nav_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.nav_rel,
                         &nav_abs,
                         updated.as_bytes(),
+                        &nav_snap,
                         "write conflict nav.ini",
                     )?;
                     nb.nav_needs_upload = true;
@@ -3277,6 +3547,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             PlannedIni::Merge {
                 final_text,
                 removed_pages,
+                local_snap,
             } => {
                 let text = if has_conflicts {
                     insert_conflicts(&final_text, &nb.deferred_conflicts)
@@ -3287,6 +3558,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     &nb.ini_rel,
                     &ini_abs,
                     text.as_bytes(),
+                    &local_snap,
                     "write merged notebook.ini",
                 )?;
                 for pid in removed_pages {
@@ -3296,6 +3568,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 nb.ini_was_merged = true;
             }
             PlannedIni::Download(rf) => {
+                let ini_expected = nb.expected_from_scan(&nb.ini_rel);
                 if has_conflicts {
                     let remote_text = if let Some(ref cached) = nb.remote_ini_cache {
                         cached.clone()
@@ -3310,6 +3583,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         &nb.ini_rel,
                         &ini_abs,
                         text.as_bytes(),
+                        &ini_expected,
                         "write conflict notebook.ini",
                     )?;
                     nb.ini_needs_upload = true;
@@ -3319,11 +3593,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &nb.ini_rel,
                             &ini_abs,
                             cached.as_bytes(),
+                            &ini_expected,
                             &format!("write downloaded {}", nb.ini_rel),
                         )?;
                         md5_of(cached.as_bytes())
                     } else {
-                        self.download_gated(&nb.ini_rel, &rf.id, &ini_abs)?;
+                        self.download_gated(&nb.ini_rel, &rf.id, &ini_abs, &ini_expected)?;
                         md5_of_file(&ini_abs).map_err(|e| {
                             DriveError::Other(format!("hash downloaded {}: {e}", nb.ini_rel))
                         })?
@@ -3341,17 +3616,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             PlannedIni::Upload => {
                 if has_conflicts {
-                    let ini_text = read_notebook_ini_checked(&ini_abs).map_err(|e| {
-                        DriveError::Other(format!(
-                            "read notebook.ini for conflict copy in {}: {e}",
-                            nb.id
-                        ))
-                    })?;
+                    let (ini_text, ini_snap) = read_notebook_ini_checked_with_snap(&ini_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
+                                "read notebook.ini for conflict copy in {}: {e}",
+                                nb.id
+                            ))
+                        })?;
                     let updated = insert_conflicts(&ini_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.ini_rel,
                         &ini_abs,
                         updated.as_bytes(),
+                        &ini_snap,
                         "write conflict notebook.ini",
                     )?;
                 }
@@ -3359,17 +3636,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             PlannedIni::Noop => {
                 if has_conflicts {
-                    let ini_text = read_notebook_ini_checked(&ini_abs).map_err(|e| {
-                        DriveError::Other(format!(
-                            "read notebook.ini for conflict copy in {}: {e}",
-                            nb.id
-                        ))
-                    })?;
+                    let (ini_text, ini_snap) = read_notebook_ini_checked_with_snap(&ini_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
+                                "read notebook.ini for conflict copy in {}: {e}",
+                                nb.id
+                            ))
+                        })?;
                     let updated = insert_conflicts(&ini_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.ini_rel,
                         &ini_abs,
                         updated.as_bytes(),
+                        &ini_snap,
                         "write conflict notebook.ini",
                     )?;
                     nb.ini_needs_upload = true;
@@ -3378,7 +3657,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
             }
             PlannedIni::TrashLocal => {
-                self.trash_local_file_checked(&nb.ini_rel, &format!("trash local {}", nb.ini_rel))?;
+                let ini_expected = nb.expected_from_scan(&nb.ini_rel);
+                self.trash_local_file_checked(
+                    &nb.ini_rel,
+                    &ini_expected,
+                    &format!("trash local {}", nb.ini_rel),
+                )?;
                 self.state.files.remove(&nb.ini_rel);
                 self.res.trashed += 1;
             }
@@ -3395,17 +3679,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             PlannedIni::None => {
                 if has_conflicts {
-                    let ini_text = read_notebook_ini_checked(&ini_abs).map_err(|e| {
-                        DriveError::Other(format!(
-                            "read notebook.ini for conflict copy in {}: {e}",
-                            nb.id
-                        ))
-                    })?;
+                    let (ini_text, ini_snap) = read_notebook_ini_checked_with_snap(&ini_abs)
+                        .map_err(|e| {
+                            DriveError::Other(format!(
+                                "read notebook.ini for conflict copy in {}: {e}",
+                                nb.id
+                            ))
+                        })?;
                     let updated = insert_conflicts(&ini_text, &nb.deferred_conflicts);
                     self.write_atomic_gated(
                         &nb.ini_rel,
                         &ini_abs,
                         updated.as_bytes(),
+                        &ini_snap,
                         "write conflict notebook.ini",
                     )?;
                     nb.ini_needs_upload = true;
@@ -3432,6 +3718,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 &orig_rel,
                 &orig_abs,
                 &dc.remote_bytes,
+                &dc.orig_expected,
                 &format!("write remote page {orig_rel}"),
             )?;
             let orig_md5 = md5_of(&dc.remote_bytes);
@@ -3478,6 +3765,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 rel,
                 *action,
                 &nb.local,
+                &nb.local_snaps,
                 &nb.skipped,
                 true,
                 None,
@@ -3490,8 +3778,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         if nb.created_conflicts.is_empty() {
             match nb.action_for(&nb.nav_rel) {
                 Some(Action::TrashLocal) => {
+                    let nav_expected = nb.expected_from_scan(&nb.nav_rel);
                     self.trash_local_file_checked(
                         &nb.nav_rel,
+                        &nav_expected,
                         &format!("trash local {}", nb.nav_rel),
                     )?;
                     self.state.files.remove(&nb.nav_rel);
@@ -3519,7 +3809,12 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     _ => false,
                 };
                 if !was_edited_locally {
-                    self.trash_local_file_checked(&p_rel, &format!("trash removed page {p_rel}"))?;
+                    let p_expected = nb.expected_from_scan(&p_rel);
+                    self.trash_local_file_checked(
+                        &p_rel,
+                        &p_expected,
+                        &format!("trash removed page {p_rel}"),
+                    )?;
                     self.state.files.remove(&p_rel);
                     self.res.trashed += 1;
                 }
@@ -3553,6 +3848,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         nb_id: &str,
         initial_actions: Vec<(String, Action)>,
         local_all: &BTreeMap<String, FileSig>,
+        snaps_all: &BTreeMap<String, ExpectedLocal>,
         skipped_all: &[String],
         big_files_ok: bool,
     ) -> Result<(), SyncErr> {
@@ -3564,12 +3860,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 .iter()
                 .all(|(_, a)| matches!(a, Action::TrashLocal | Action::ForgetBase))
         {
-            let ok = trash_local_notebook_gated(self.o.root, nb_id, self.o.gate)
-                .map_err(|e| DriveError::Other(format!("trash local notebook {nb_id}: {e}")))?;
-            if !ok {
-                return Err(SyncErr::Busy);
-            }
             let prefix = format!("notebooks/{nb_id}/");
+            let nb_snaps: BTreeMap<String, ExpectedLocal> = snaps_all
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match trash_local_notebook_gated(self.o.root, nb_id, &nb_snaps, self.o.gate)
+                .map_err(|e| DriveError::Other(format!("trash local notebook {nb_id}: {e}")))?
+            {
+                GateCommit::Committed => {}
+                GateCommit::Busy => return Err(SyncErr::Busy),
+                GateCommit::Changed => return Err(SyncErr::Changed),
+            }
             self.state.files.retain(|k, _| !k.starts_with(&prefix));
             self.res.trashed += 1;
             return Ok(());
@@ -3580,6 +3883,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             nb_id,
             initial_actions,
             local_all,
+            snaps_all,
             skipped_all,
         );
 
@@ -3607,6 +3911,7 @@ struct NotebookSync {
     nav_rel: String,
     prefix: String,
     local: BTreeMap<String, FileSig>,
+    local_snaps: BTreeMap<String, ExpectedLocal>,
     skipped: Vec<String>,
     actions: Vec<(String, Action)>,
     planned_ini: PlannedIni,
@@ -3626,10 +3931,16 @@ impl NotebookSync {
         nb_id: &str,
         actions: Vec<(String, Action)>,
         local_all: &BTreeMap<String, FileSig>,
+        snaps_all: &BTreeMap<String, ExpectedLocal>,
         skipped_all: &[String],
     ) -> Self {
         let prefix = format!("notebooks/{nb_id}/");
         let local = local_all
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let local_snaps = snaps_all
             .iter()
             .filter(|(k, _)| k.starts_with(&prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -3646,6 +3957,7 @@ impl NotebookSync {
             nav_rel: format!("notebooks/{nb_id}/nav.ini"),
             prefix,
             local,
+            local_snaps,
             skipped,
             actions,
             planned_ini: PlannedIni::None,
@@ -3665,6 +3977,10 @@ impl NotebookSync {
             .iter()
             .find(|(r, _)| r == rel)
             .map(|(_, a)| *a)
+    }
+
+    fn expected_from_scan(&self, rel: &str) -> ExpectedLocal {
+        expected_from_scan(&self.local_snaps, rel)
     }
 }
 
@@ -3744,6 +4060,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             return res;
         }
     };
+    let scan_snaps = capture_scan_snaps(o.root, &scan.files);
     let planned = plan(&scan.files, &scan.skipped, &state, &remote);
 
     // 5. Partition planned actions into root-level files and per-notebook groups.
@@ -3777,6 +4094,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     &rel,
                     action,
                     &scan.files,
+                    &scan_snaps,
                     &scan.skipped,
                     o.big_files_ok,
                     None,
@@ -3808,6 +4126,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 &nb_id,
                 nb_actions,
                 &scan.files,
+                &scan_snaps,
                 &scan.skipped,
                 effective_big_ok,
             );
@@ -3828,6 +4147,12 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                         "gsync: notebook {nb_id} became busy mid-run; stopping"
                     ));
                     ctx.res.skipped_busy += 1;
+                }
+                Err(SyncErr::Changed) => {
+                    qlog_str(&format!(
+                        "gsync: notebook {nb_id} changed on disk mid-run; stopping"
+                    ));
+                    ctx.res.skipped_changed += 1;
                 }
                 Err(SyncErr::Drive(e)) => {
                     ctx.res.error = Some(e);

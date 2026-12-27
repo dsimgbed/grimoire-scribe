@@ -51,6 +51,7 @@ pub struct LastSync {
     pub conflicts: u32,
     pub trashed: u32,
     pub skipped_busy: u32,
+    pub skipped_changed: u32,
     pub deferred_big: u32,
     /// One of `""`, `"NeedsSignIn"`, `"NoNetwork"`, `"Quota"`, `"Http"`, `"Other"`.
     pub error: String,
@@ -320,7 +321,7 @@ fn error_tag(err: &Option<DriveError>) -> String {
 /// Formats `LastSync` as `last.ini` lines.
 pub fn format_last_ini(last: &LastSync) -> String {
     format!(
-        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\ndeferred_big={}\nerror={}\nneeds_update={}\nconflict_nb={}\n",
+        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\nskipped_changed={}\ndeferred_big={}\nerror={}\nneeds_update={}\nconflict_nb={}\n",
         last.time,
         last.uploaded,
         last.downloaded,
@@ -328,6 +329,7 @@ pub fn format_last_ini(last: &LastSync) -> String {
         last.conflicts,
         last.trashed,
         last.skipped_busy,
+        last.skipped_changed,
         last.deferred_big,
         last.error,
         if last.needs_update { 1 } else { 0 },
@@ -365,6 +367,7 @@ pub fn drivesync_read_last(sync_dir: &Path) -> Option<LastSync> {
             "conflicts" => out.conflicts = val.parse().unwrap_or(0),
             "trashed" => out.trashed = val.parse().unwrap_or(0),
             "skipped_busy" => out.skipped_busy = val.parse().unwrap_or(0),
+            "skipped_changed" => out.skipped_changed = val.parse().unwrap_or(0),
             "deferred_big" => out.deferred_big = val.parse().unwrap_or(0),
             "error" => out.error = val.to_string(),
             "needs_update" => out.needs_update = val == "1" || val.eq_ignore_ascii_case("true"),
@@ -614,6 +617,7 @@ fn last_from_result(res: &RunResult, now: i64) -> LastSync {
         conflicts: res.conflicts,
         trashed: res.trashed,
         skipped_busy: res.skipped_busy,
+        skipped_changed: res.skipped_changed,
         deferred_big: res.deferred_big,
         error: error_tag(&res.error),
         needs_update: res.needs_update,

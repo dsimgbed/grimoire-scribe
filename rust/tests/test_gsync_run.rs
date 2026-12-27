@@ -2291,3 +2291,456 @@ fn conflict_notebooks_populated_on_conflict() {
     assert_eq!(r.conflicts, 1);
     assert_eq!(r.conflict_notebooks, vec!["nb1".to_string()]);
 }
+
+
+struct MutateAtCommitGate<F: Fn(usize) + Send + Sync> {
+    target_nb: String,
+    calls: std::sync::atomic::AtomicUsize,
+    on_write: F,
+}
+
+impl<F: Fn(usize) + Send + Sync> WriteGate for MutateAtCommitGate<F> {
+    fn write(
+        &self,
+        nb_id: &str,
+        commit: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        if nb_id == self.target_nb {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.on_write)(idx);
+        }
+        commit()?;
+        Ok(true)
+    }
+}
+
+#[test]
+fn edit_after_scan_blocks_planned_download() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_dl_a");
+    let state_a = TempDir::new("g1_dl_sa");
+    let root_b = TempDir::new("g1_dl_b");
+    let state_b = TempDir::new("g1_dl_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_remote = make_stroke(0, 2, 1.0, &[(300.0, 100.0), (400.0, 100.0)]);
+    let s_local = make_stroke(0, 3, 1.0, &[(500.0, 100.0), (600.0, 100.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("First", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("Second", "1", 2));
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &build_page(&[s_base.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote edits both nb1/p1 and nb2/p1.
+    let remote_page = build_page(&[s_base.clone(), s_remote.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &remote_page);
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &remote_page);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // B's scan plans Download for nb1/p1 and nb2/p1, but user edits nb1/p1 before commit.
+    let local_edit = build_page(&[s_base.clone(), s_local.clone()]);
+    let nb1_p1 = root_b.path().join("notebooks/nb1/p1.qpg");
+    let local_edit_c = local_edit.clone();
+    let gate = MutateAtCommitGate {
+        target_nb: "nb1".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_write: move |idx| {
+            if idx == 0 {
+                fs::write(&nb1_p1, &local_edit_c).unwrap();
+            }
+        },
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1, "nb1 must be counted in skipped_changed");
+    assert_eq!(r1.skipped_busy, 0);
+
+    // nb1/p1 kept user's edit; nb2/p1 still downloaded normally.
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(),
+        local_edit,
+        "local edit after scan must not be overwritten"
+    );
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb2/p1.qpg")).unwrap(),
+        remote_page,
+        "other notebooks must continue syncing"
+    );
+
+    // Next run re-scans and merges both sides' strokes cleanly.
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.skipped_changed, 0);
+    assert_eq!(r2.merged, 1);
+    let merged_bytes = fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let hashes: BTreeSet<u64> = stroke_hashes(&merged_bytes).into_iter().collect();
+    assert_eq!(hashes.len(), 3);
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_remote.hash()));
+    assert!(hashes.contains(&s_local.hash()));
+}
+
+#[test]
+fn edit_after_read_blocks_merged_write() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_merge_a");
+    let state_a = TempDir::new("g1_merge_sa");
+    let root_b = TempDir::new("g1_merge_b");
+    let state_b = TempDir::new("g1_merge_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_remote = make_stroke(0, 2, 1.0, &[(300.0, 100.0), (400.0, 100.0)]);
+    let s_local1 = make_stroke(0, 3, 1.0, &[(500.0, 100.0), (600.0, 100.0)]);
+    let s_local2 = make_stroke(0, 4, 1.0, &[(700.0, 100.0), (800.0, 100.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Merge", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Both sides edit offline -> plan on B is Action::Merge.
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_remote.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_local1.clone()]));
+
+    // After B reads p1.qpg for merge and before committing the merged write, user adds s_local2.
+    let late_local = build_page(&[s_base.clone(), s_local1.clone(), s_local2.clone()]);
+    let nb1_p1 = root_b.path().join("notebooks/nb1/p1.qpg");
+    let late_local_c = late_local.clone();
+    let gate = MutateAtCommitGate {
+        target_nb: "nb1".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_write: move |idx| {
+            if idx == 0 {
+                fs::write(&nb1_p1, &late_local_c).unwrap();
+            }
+        },
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1);
+    assert_eq!(r1.merged, 0);
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(),
+        late_local,
+        "merged write must not overwrite edit made after read"
+    );
+
+    // Next run merges all 4 strokes.
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone"));
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.skipped_changed, 0);
+    assert_eq!(r2.merged, 1);
+    let merged_bytes = fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let hashes: BTreeSet<u64> = stroke_hashes(&merged_bytes).into_iter().collect();
+    assert_eq!(hashes.len(), 4);
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_remote.hash()));
+    assert!(hashes.contains(&s_local1.hash()));
+    assert!(hashes.contains(&s_local2.hash()));
+}
+
+#[test]
+fn new_local_file_after_scan_not_overwritten() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_new_a");
+    let state_a = TempDir::new("g1_new_sa");
+    let root_b = TempDir::new("g1_new_b");
+    let state_b = TempDir::new("g1_new_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_remote = make_stroke(0, 2, 1.0, &[(300.0, 100.0), (400.0, 100.0)]);
+    let s_local = make_stroke(0, 3, 1.0, &[(500.0, 100.0), (600.0, 100.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Pages", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote adds p2.qpg; on B, p2.qpg is absent at scan time.
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Pages", "1,2", 3));
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &build_page(&[s_remote.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // User creates p2.qpg locally after B's scan and before commit.
+    let local_p2 = build_page(&[s_local.clone()]);
+    let nb1_p2 = root_b.path().join("notebooks/nb1/p2.qpg");
+    let local_p2_c = local_p2.clone();
+    let gate = MutateAtCommitGate {
+        target_nb: "nb1".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_write: move |idx| {
+            if idx == 0 {
+                fs::write(&nb1_p2, &local_p2_c).unwrap();
+            }
+        },
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1);
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(),
+        local_p2,
+        "newly created local file after scan must not be overwritten"
+    );
+}
+
+#[test]
+fn same_size_same_mtime_edit_detected() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_md5_a");
+    let state_a = TempDir::new("g1_md5_sa");
+    let root_b = TempDir::new("g1_md5_b");
+    let state_b = TempDir::new("g1_md5_sb");
+
+    let s_base = make_stroke(0, 100, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_same_size = make_stroke(0, 200, 1.0, &[(150.0, 150.0), (250.0, 150.0)]);
+    let s_remote = make_stroke(0, 300, 1.0, &[(300.0, 300.0), (400.0, 300.0), (500.0, 300.0)]);
+
+    let base_page = build_page(&[s_base]);
+    let edited_same_size = build_page(&[s_same_size]);
+    assert_eq!(
+        base_page.len(),
+        edited_same_size.len(),
+        "test fixture requires identical byte sizes"
+    );
+    assert_ne!(base_page, edited_same_size);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("FatMtime", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &base_page);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote edits p1.qpg -> B plans Download.
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_remote]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Record exact mtime and size before run; gate rewrites with identical size AND identical mtime.
+    let nb1_p1 = root_b.path().join("notebooks/nb1/p1.qpg");
+    let orig_meta = fs::metadata(&nb1_p1).unwrap();
+    let orig_mtime = orig_meta.modified().unwrap();
+    let orig_len = orig_meta.len();
+    let edited_c = edited_same_size.clone();
+    let gate = MutateAtCommitGate {
+        target_nb: "nb1".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_write: move |idx| {
+            if idx == 0 {
+                fs::write(&nb1_p1, &edited_c).unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&nb1_p1)
+                    .unwrap()
+                    .set_modified(orig_mtime)
+                    .unwrap();
+                let m = fs::metadata(&nb1_p1).unwrap();
+                assert_eq!(m.len(), orig_len);
+                assert_eq!(m.modified().unwrap(), orig_mtime);
+            }
+        },
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1, "same-size same-mtime edit must be detected via md5");
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(),
+        edited_same_size
+    );
+}
+
+#[test]
+fn edit_after_scan_blocks_local_trash() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_trash_a");
+    let state_a = TempDir::new("g1_trash_sa");
+    let root_b = TempDir::new("g1_trash_b");
+    let state_b = TempDir::new("g1_trash_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(300.0, 100.0), (400.0, 100.0)]);
+    let s_edit = make_stroke(0, 3, 1.0, &[(500.0, 100.0), (600.0, 100.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("PageDel", "1,2", 3));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &build_page(&[s2.clone()]));
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("NbDel", "1", 2));
+    write_file(root_a.path(), "notebooks/nb2/p1.qpg", &build_page(&[s1.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    // Remote deletes p2 in nb1 and deletes all of nb2.
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("PageDel", "1", 3));
+    fs::remove_file(root_a.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    fs::remove_dir_all(root_a.path().join("notebooks/nb2")).unwrap();
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Part 1: nb1/p2.qpg edited before its trash commit (commit idx 1, after notebook.ini commits at idx 0).
+    let edited_p2 = build_page(&[s2, s_edit.clone()]);
+    let nb1_p2 = root_b.path().join("notebooks/nb1/p2.qpg");
+    let edited_p2_c = edited_p2.clone();
+    let nb2_p1 = root_b.path().join("notebooks/nb2/p1.qpg");
+    let edited_nb2 = build_page(&[s1, s_edit]);
+    let edited_nb2_c = edited_nb2.clone();
+
+    struct TrashMutateGate {
+        nb1_calls: std::sync::atomic::AtomicUsize,
+        nb2_calls: std::sync::atomic::AtomicUsize,
+        nb1_p2: PathBuf,
+        edited_p2: Vec<u8>,
+        nb2_p1: PathBuf,
+        edited_nb2: Vec<u8>,
+    }
+    impl WriteGate for TrashMutateGate {
+        fn write(
+            &self,
+            nb_id: &str,
+            commit: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<bool> {
+            if nb_id == "nb1" {
+                let idx = self.nb1_calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 1 {
+                    fs::write(&self.nb1_p2, &self.edited_p2).unwrap();
+                }
+            } else if nb_id == "nb2" {
+                let idx = self.nb2_calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    fs::write(&self.nb2_p1, &self.edited_nb2).unwrap();
+                }
+            }
+            commit()?;
+            Ok(true)
+        }
+    }
+
+    let gate = TrashMutateGate {
+        nb1_calls: std::sync::atomic::AtomicUsize::new(0),
+        nb2_calls: std::sync::atomic::AtomicUsize::new(0),
+        nb1_p2,
+        edited_p2: edited_p2_c,
+        nb2_p1,
+        edited_nb2: edited_nb2_c,
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 2, "both nb1 and nb2 trash moves must be blocked");
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), edited_p2);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb2/p1.qpg")).unwrap(), edited_nb2);
+}
+
+#[test]
+fn edit_after_read_blocks_deferred_conflict_overwrite() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_def_a");
+    let state_a = TempDir::new("g1_def_sa");
+    let root_b = TempDir::new("g1_def_b");
+    let state_b = TempDir::new("g1_def_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_ink = make_stroke(0, 2, 1.5, &[(300.0, 300.0), (400.0, 300.0)]);
+    let s_erase = make_stroke(3, 3, 4.0, &[(320.0, 300.0), (380.0, 300.0)]);
+    let s_late = make_stroke(0, 4, 1.0, &[(600.0, 600.0), (700.0, 600.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Def", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_ink]));
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_erase.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    // Commits for nb1 on conflict: 0=p2.qpg, 1=nav.ini, 2=notebook.ini, 3=deferred overwrite of p1.qpg.
+    let late_p1 = build_page(&[s_base, s_erase, s_late]);
+    let nb1_p1 = root_b.path().join("notebooks/nb1/p1.qpg");
+    let late_p1_c = late_p1.clone();
+    let gate = MutateAtCommitGate {
+        target_nb: "nb1".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        on_write: move |idx| {
+            if idx == 3 {
+                fs::write(&nb1_p1, &late_p1_c).unwrap();
+            }
+        },
+    };
+    let mut opts = default_opts(root_b.path(), state_b.path(), "phone");
+    opts.gate = Some(&gate);
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1);
+    assert_eq!(
+        fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(),
+        late_p1,
+        "deferred p<orig> overwrite must not overwrite late user edit"
+    );
+}
+
+#[test]
+fn edit_after_scan_blocks_planned_download_with_gate_none() {
+    struct MutateOnDownloadHttp<'a> {
+        inner: &'a FakeDrive,
+        target: PathBuf,
+        bytes: Vec<u8>,
+        did_mutate: std::sync::atomic::AtomicBool,
+    }
+    impl grimoire::gsync_http::Http for MutateOnDownloadHttp<'_> {
+        fn call(
+            &self,
+            r: &grimoire::gsync_http::HttpReq,
+        ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
+            if r.out.is_some()
+                && r.url.contains("alt=media")
+                && !self.did_mutate.swap(true, Ordering::SeqCst)
+            {
+                fs::write(&self.target, &self.bytes).unwrap();
+            }
+            self.inner.call(r)
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("g1_nogate_a");
+    let state_a = TempDir::new("g1_nogate_sa");
+    let root_b = TempDir::new("g1_nogate_b");
+    let state_b = TempDir::new("g1_nogate_sb");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(100.0, 100.0), (200.0, 100.0)]);
+    let s_remote = make_stroke(0, 2, 1.0, &[(300.0, 100.0), (400.0, 100.0)]);
+    let s_local = make_stroke(0, 3, 1.0, &[(500.0, 100.0), (600.0, 100.0)]);
+
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("NoGate", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone()]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "phone")).error, None);
+
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s_base.clone(), s_remote]));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "kindle")).error, None);
+
+    let local_edit = build_page(&[s_base, s_local]);
+    let http = MutateOnDownloadHttp {
+        inner: &drive,
+        target: root_b.path().join("notebooks/nb1/p1.qpg"),
+        bytes: local_edit.clone(),
+        did_mutate: std::sync::atomic::AtomicBool::new(false),
+    };
+    let opts = default_opts(root_b.path(), state_b.path(), "phone");
+    assert!(opts.gate.is_none());
+    let r1 = sync_run(&http, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_changed, 1, "check must still run when gate is None");
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), local_edit);
+}

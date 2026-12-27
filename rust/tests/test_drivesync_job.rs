@@ -365,6 +365,7 @@ fn last_ini_roundtrip_and_toasts() {
         conflicts: 2,
         trashed: 1,
         skipped_busy: 1,
+        skipped_changed: 2,
         deferred_big: 0,
         error: "Quota".to_string(),
         needs_update: true,

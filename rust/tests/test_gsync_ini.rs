@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use grimoire::gsync_ini::{
     clashing_pages, merge_lines, merge_notebook_ini, renumber_page, renumber_page_with, IniMerge,
+    RenumberOutcome,
 };
 
 struct TempNbDir(PathBuf);
@@ -813,7 +814,7 @@ fn renumber_leaves_existing_dot_tmp_untouched() {
     // 1. Rejected gate path: target files untouched, pre-existing `<file>.tmp` untouched,
     //    and no `.gsync.*.tmp` files left behind.
     let rejected = renumber_page_with(dir, 7, 12, |_commit| Ok(false)).unwrap();
-    assert!(!rejected, "gate rejection must report not committed");
+    assert_eq!(rejected, RenumberOutcome::Busy, "gate rejection must report Busy");
     assert_eq!(fs::read(&nb_tmp).unwrap(), b"editor-temp-notebook");
     assert_eq!(fs::read(&nav_tmp).unwrap(), b"editor-temp-nav");
     assert_eq!(fs::read(&bg_tmp).unwrap(), b"editor-temp-bg");
@@ -826,7 +827,7 @@ fn renumber_leaves_existing_dot_tmp_untouched() {
         Ok(true)
     })
     .unwrap();
-    assert!(committed, "renumber must commit when gate allows");
+    assert_eq!(committed, RenumberOutcome::Committed, "renumber must commit when gate allows");
     assert_eq!(fs::read(&nb_tmp).unwrap(), b"editor-temp-notebook");
     assert_eq!(fs::read(&nav_tmp).unwrap(), b"editor-temp-nav");
     assert_eq!(fs::read(&bg_tmp).unwrap(), b"editor-temp-bg");
@@ -843,5 +844,85 @@ fn renumber_leaves_existing_dot_tmp_untouched() {
                 e.path().display()
             );
         }
+    }
+}
+
+
+#[test]
+fn renumber_aborts_when_file_changes_before_commit() {
+    // 1. Source page edited with identical size & identical mtime before commit -> aborts.
+    {
+        let tmp = TempNbDir::new("changed-src-md5");
+        let dir = tmp.path();
+        let src = dir.join("p7.qpg");
+        let orig = b"QPG1-page-0007";
+        let edited = b"QPG1-page-XXXX";
+        assert_eq!(orig.len(), edited.len());
+        fs::write(&src, orig).unwrap();
+        let orig_mtime = fs::metadata(&src).unwrap().modified().unwrap();
+        let ini = dir.join("notebook.ini");
+        let ini_orig = "name=Test\npages=1,7\nnext_page_id=8\n";
+        fs::write(&ini, ini_orig).unwrap();
+        fs::write(dir.join("notebook.ini.tmp"), b"keep-me").unwrap();
+
+        let out = renumber_page_with(dir, 7, 12, |commit| {
+            fs::write(&src, edited).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(orig_mtime)
+                .unwrap();
+            commit()?;
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(out, RenumberOutcome::Changed);
+        assert_eq!(fs::read(&src).unwrap(), edited, "edited p7.qpg must not be renamed");
+        assert!(!dir.join("p12.qpg").exists(), "p12.qpg must not exist after abort");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), ini_orig, "notebook.ini must not be overwritten");
+        assert_eq!(fs::read(dir.join("notebook.ini.tmp")).unwrap(), b"keep-me");
+    }
+
+    // 2. Target page p12.qpg created before commit -> aborts without overwriting p12.qpg.
+    {
+        let tmp = TempNbDir::new("changed-dst-created");
+        let dir = tmp.path();
+        fs::write(dir.join("p7.qpg"), b"QPG1-page-7").unwrap();
+        fs::write(dir.join("notebook.ini"), "name=Test\npages=1,7\nnext_page_id=8\n").unwrap();
+
+        let out = renumber_page_with(dir, 7, 12, |commit| {
+            fs::write(dir.join("p12.qpg"), b"user-new-page-12").unwrap();
+            commit()?;
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(out, RenumberOutcome::Changed);
+        assert_eq!(fs::read(dir.join("p7.qpg")).unwrap(), b"QPG1-page-7");
+        assert_eq!(fs::read(dir.join("p12.qpg")).unwrap(), b"user-new-page-12");
+    }
+
+    // 3. Metadata file (notebook.ini) edited before commit -> aborts cleanly.
+    {
+        let tmp = TempNbDir::new("changed-ini");
+        let dir = tmp.path();
+        fs::write(dir.join("p7.qpg"), b"QPG1-page-7").unwrap();
+        let ini = dir.join("notebook.ini");
+        fs::write(&ini, "name=Test\npages=1,7\nnext_page_id=8\n").unwrap();
+        let ini_edited = "name=RenamedByUser\npages=1,7\nnext_page_id=8\n";
+
+        let out = renumber_page_with(dir, 7, 12, |commit| {
+            fs::write(&ini, ini_edited).unwrap();
+            commit()?;
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(out, RenumberOutcome::Changed);
+        assert!(dir.join("p7.qpg").exists(), "p7.qpg must not be renamed when notebook.ini changed");
+        assert!(!dir.join("p12.qpg").exists());
+        assert_eq!(fs::read_to_string(&ini).unwrap(), ini_edited);
     }
 }

@@ -4,11 +4,48 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use crate::md5::{md5_hex, md5_of, Md5};
 
 static GSYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum local file size for which the inside-gate check also hashes the current bytes
+/// (Kindle `/mnt/us` is FAT with 2-second mtimes, so size+mtime alone is insufficient).
+pub(crate) const LOCAL_CHECK_MD5_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Snapshot of a local file captured when a sync or renumber decision was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalFileSnap {
+    pub size: u64,
+    pub mtime: SystemTime,
+    /// Lowercase hex MD5 when `size <= LOCAL_CHECK_MD5_LIMIT`; `None` for larger files.
+    pub md5: Option<String>,
+}
+
+/// Expected on-disk state of a local target file right before committing under the write gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpectedLocal {
+    /// The file did not exist when the decision was made.
+    Absent,
+    /// The file existed with this snapshot when the decision was made.
+    Present(LocalFileSnap),
+    /// The file existed at scan/read time but changed or could not be statted cleanly; always mismatches.
+    Stale,
+}
+
+/// Result of a gated page renumber (`renumber_page_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenumberOutcome {
+    Committed,
+    Busy,
+    Changed,
+}
 
 pub(crate) fn unique_gsync_tmp_near(path: &Path, tag: &str) -> PathBuf {
     let seq = GSYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -19,6 +56,165 @@ pub(crate) fn unique_gsync_tmp_near(path: &Path, tag: &str) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     parent.join(format!(".{name}.{tag}.{pid}.{seq}.tmp"))
+}
+
+fn open_readonly_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.open(path)
+}
+
+fn hash_file_checked_size(path: &Path, expected_size: u64) -> io::Result<Option<String>> {
+    let mut f = match open_readonly_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !f.metadata()?.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut md5 = Md5::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > expected_size {
+                    return Ok(None);
+                }
+                md5.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if total != expected_size {
+        return Ok(None);
+    }
+    Ok(Some(md5_hex(&md5.finish())))
+}
+
+/// Captures a local file's current snapshot (`Absent` if missing; size + mtime + md5 for
+/// `<= 4 MiB`, size + mtime for larger files).
+pub(crate) fn snapshot_local_file(path: &Path) -> io::Result<ExpectedLocal> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExpectedLocal::Absent),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > LOCAL_CHECK_MD5_LIMIT {
+        return Ok(ExpectedLocal::Present(LocalFileSnap {
+            size: meta.len(),
+            mtime: meta.modified()?,
+            md5: None,
+        }));
+    }
+    let mut f = match open_readonly_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExpectedLocal::Stale),
+        Err(e) => return Err(e),
+    };
+    let meta_before = f.metadata()?;
+    if !meta_before.file_type().is_file() {
+        return Ok(ExpectedLocal::Stale);
+    }
+    let mut md5 = Md5::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                md5.update(&buf[..n]);
+                size = size.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let meta_after = f.metadata()?;
+    let mtime = meta_after.modified()?;
+    if meta_before.len() != size
+        || meta_after.len() != size
+        || meta_before.modified().ok() != Some(mtime)
+    {
+        return Ok(ExpectedLocal::Stale);
+    }
+    let digest = (size <= LOCAL_CHECK_MD5_LIMIT).then(|| md5_hex(&md5.finish()));
+    Ok(ExpectedLocal::Present(LocalFileSnap {
+        size,
+        mtime,
+        md5: digest,
+    }))
+}
+
+/// Reads a local regular file into memory while capturing its exact snapshot from the same handle.
+pub(crate) fn read_local_with_snap(path: &Path) -> io::Result<(Vec<u8>, ExpectedLocal)> {
+    let mut f = open_readonly_nofollow(path)?;
+    let meta_before = f.metadata()?;
+    if !meta_before.file_type().is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::with_capacity((meta_before.len() as usize).min(1024 * 1024));
+    f.read_to_end(&mut bytes)?;
+    let meta_after = f.metadata()?;
+    let size = bytes.len() as u64;
+    let mtime = meta_after.modified()?;
+    if meta_before.len() != size
+        || meta_after.len() != size
+        || meta_before.modified().ok() != Some(mtime)
+    {
+        return Ok((bytes, ExpectedLocal::Stale));
+    }
+    let md5 = (size <= LOCAL_CHECK_MD5_LIMIT).then(|| md5_of(&bytes));
+    Ok((
+        bytes,
+        ExpectedLocal::Present(LocalFileSnap { size, mtime, md5 }),
+    ))
+}
+
+/// Re-checks `path` against `expected` (intended to run inside the write gate commit closure):
+/// - `Absent` matches iff `path` still does not exist.
+/// - `Present` matches iff `path` is still a regular file with equal size and mtime, AND (for
+///   files `<= 4 MiB`) equal MD5 of the current on-disk bytes.
+/// - `Stale` never matches.
+pub(crate) fn local_matches_expected(path: &Path, expected: &ExpectedLocal) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(matches!(expected, ExpectedLocal::Absent));
+        }
+        Err(e) => return Err(e),
+    };
+    let ExpectedLocal::Present(snap) = expected else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() || meta.len() != snap.size {
+        return Ok(false);
+    }
+    let Ok(mtime) = meta.modified() else {
+        return Ok(false);
+    };
+    if mtime != snap.mtime {
+        return Ok(false);
+    }
+    if snap.size <= LOCAL_CHECK_MD5_LIMIT {
+        let Some(exp_md5) = snap.md5.as_deref() else {
+            return Ok(false);
+        };
+        let Some(cur_md5) = hash_file_checked_size(path, snap.size)? else {
+            return Ok(false);
+        };
+        return Ok(cur_md5.eq_ignore_ascii_case(exp_md5));
+    }
+    Ok(true)
 }
 
 /// Result of three-way merging a `notebook.ini` file.
@@ -789,14 +985,6 @@ fn rewrite_erased_txt_page_id(text: &str, old: u32, new: u32) -> Option<String> 
     if changed { Some(out) } else { None }
 }
 
-fn path_exists(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Renumbers page `old` to `new` inside a notebook directory.
 ///
 /// Fails without modifying any file if `old == 0`, `new == 0`, both `p<old>.qpg` and
@@ -811,22 +999,30 @@ fn path_exists(path: &Path) -> io::Result<bool> {
 /// `bg/pages.ini`, `doclinks.ini`, `weblinks.ini`, `source.ini`, and `erased.txt` that
 /// actually reference `old` by page id.
 pub fn renumber_page(nb_dir: &Path, old: u32, new: u32) -> io::Result<()> {
-    let _ = renumber_page_with(nb_dir, old, new, |commit| {
+    match renumber_page_with(nb_dir, old, new, |commit| {
         commit()?;
         Ok(true)
-    })?;
-    Ok(())
+    })? {
+        RenumberOutcome::Committed => Ok(()),
+        RenumberOutcome::Busy => Err(io::Error::other("notebook is busy")),
+        RenumberOutcome::Changed => Err(io::Error::other("notebook changed during renumber")),
+    }
 }
 
 /// Like `renumber_page`, preparing all temporary rewritten files outside `gate_commit` and
-/// performing the final renames inside a single `gate_commit` call. Returns `Ok(false)` without
-/// modifying any target file when `gate_commit` rejects (notebook became busy).
+/// performing the final renames inside a single `gate_commit` call.
+///
+/// Inside the commit closure, re-checks `p<old>.qpg`, `p<new>.qpg`, and every metadata file to be
+/// rewritten against the snapshot captured when they were inspected/read. Returns:
+/// - `Ok(RenumberOutcome::Busy)` when `gate_commit` rejects (notebook became busy),
+/// - `Ok(RenumberOutcome::Changed)` without modifying any target file when any target changed,
+/// - `Ok(RenumberOutcome::Committed)` when all renames succeeded.
 pub fn renumber_page_with<F>(
     nb_dir: &Path,
     old: u32,
     new: u32,
     mut gate_commit: F,
-) -> io::Result<bool>
+) -> io::Result<RenumberOutcome>
 where
     F: FnMut(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
 {
@@ -837,30 +1033,33 @@ where
         ));
     }
     if old == new {
-        return Ok(true);
+        return Ok(RenumberOutcome::Committed);
     }
 
     let src = nb_dir.join(format!("p{old}.qpg"));
     let dst = nb_dir.join(format!("p{new}.qpg"));
 
-    let src_exists = path_exists(&src)?;
-    let dst_exists = path_exists(&dst)?;
+    let src_expected = snapshot_local_file(&src)?;
+    let dst_expected = snapshot_local_file(&dst)?;
 
-    let need_rename = match (src_exists, dst_exists) {
-        (true, true) => {
+    let need_rename = match (&src_expected, &dst_expected) {
+        (ExpectedLocal::Present(_), ExpectedLocal::Present(_)) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("target page file already exists: {}", dst.display()),
             ));
         }
-        (false, false) => {
+        (ExpectedLocal::Absent, ExpectedLocal::Absent) => {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("source page file not found: {}", src.display()),
             ));
         }
-        (true, false) => true,
-        (false, true) => false,
+        (ExpectedLocal::Stale, _) | (_, ExpectedLocal::Stale) => {
+            return Ok(RenumberOutcome::Changed);
+        }
+        (ExpectedLocal::Present(_), ExpectedLocal::Absent) => true,
+        (ExpectedLocal::Absent, ExpectedLocal::Present(_)) => false,
     };
 
     // Plan all text rewrites in memory before mutating disk so read failures leave no partial state.
@@ -883,12 +1082,17 @@ where
         (nb_dir.join("notebook.ini"), rewrite_notebook_ini_page_id),
     ];
 
-    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
+    let mut pending_writes: Vec<(PathBuf, String, ExpectedLocal)> = Vec::new();
     for (path, rewriter) in candidates {
-        match fs::read_to_string(&path) {
-            Ok(content) => {
+        match read_local_with_snap(&path) {
+            Ok((bytes, snap)) => {
+                let content = String::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 if let Some(updated) = rewriter(&content, old, new) {
-                    pending_writes.push((path, updated));
+                    if matches!(snap, ExpectedLocal::Stale) {
+                        return Ok(RenumberOutcome::Changed);
+                    }
+                    pending_writes.push((path, updated, snap));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -897,7 +1101,7 @@ where
     }
 
     if !need_rename && pending_writes.is_empty() {
-        return Ok(true);
+        return Ok(RenumberOutcome::Committed);
     }
 
     struct CleanupTmps(Vec<PathBuf>);
@@ -910,9 +1114,10 @@ where
     }
 
     let mut tmps = CleanupTmps(Vec::with_capacity(pending_writes.len()));
-    let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pending_writes.len());
-    for (path, updated) in &pending_writes {
-        let tmp = unique_gsync_tmp_near(path, "gsync");
+    let mut prepared: Vec<(PathBuf, PathBuf, ExpectedLocal)> =
+        Vec::with_capacity(pending_writes.len());
+    for (path, updated, expected) in pending_writes {
+        let tmp = unique_gsync_tmp_near(&path, "gsync");
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -920,15 +1125,28 @@ where
         tmps.0.push(tmp.clone());
         f.write_all(updated.as_bytes())?;
         f.sync_all()?;
-        prepared.push((tmp, path.clone()));
+        prepared.push((tmp, path, expected));
     }
 
     let wrote_any = !prepared.is_empty();
-    let committed = gate_commit(&mut || {
+    let mut changed = false;
+    let gate_ok = gate_commit(&mut || {
+        if !local_matches_expected(&src, &src_expected)?
+            || !local_matches_expected(&dst, &dst_expected)?
+        {
+            changed = true;
+            return Ok(());
+        }
+        for (_tmp, path, expected) in &prepared {
+            if !local_matches_expected(path, expected)? {
+                changed = true;
+                return Ok(());
+            }
+        }
         if need_rename {
             fs::rename(&src, &dst)?;
         }
-        for (tmp, path) in &prepared {
+        for (tmp, path, _expected) in &prepared {
             fs::rename(tmp, path)?;
             if let Some(parent) = path.parent() {
                 if let Ok(dir) = fs::File::open(parent) {
@@ -944,8 +1162,12 @@ where
         Ok(())
     })?;
 
-    if committed {
-        tmps.0.clear();
+    if !gate_ok {
+        return Ok(RenumberOutcome::Busy);
     }
-    Ok(committed)
+    if changed {
+        return Ok(RenumberOutcome::Changed);
+    }
+    tmps.0.clear();
+    Ok(RenumberOutcome::Committed)
 }
