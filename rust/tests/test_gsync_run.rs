@@ -3454,3 +3454,40 @@ fn unchecked_cached_folder_never_creates_a_new_one() {
     assert!(matches!(r.error, Some(DriveError::Http(503, _))), "{:?}", r.error);
     assert_eq!(drive.folders_named("Grimoire Sync"), vec![folder]);
 }
+
+#[test]
+fn revive_survives_renumber() {
+    // Here: page 2 is new. On Drive: the notebook was partly removed (notebook.ini and p1) while
+    // another page 2 appeared. Reviving must outlive the re-plan that renumbering does.
+    let drive = FakeDrive::new();
+    let root = TempDir::new("m1");
+    let state = TempDir::new("m1_s");
+    let p1 = build_page(&[make_stroke(0, 1, 1.0, &[(1.0, 1.0), (2.0, 2.0)])]);
+    let mine = build_page(&[make_stroke(0, 2, 1.0, &[(3.0, 3.0), (4.0, 4.0)])]);
+    let theirs = build_page(&[make_stroke(0, 3, 1.0, &[(5.0, 5.0), (6.0, 6.0)])]);
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1", 2));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &p1);
+    let opts = default_opts(root.path(), state.path(), "kindle");
+    assert_eq!(sync_run(&drive, test_creds(), &opts).error, None);
+
+    for rel in ["notebooks/nb1/notebook.ini", "notebooks/nb1/p1.qpg"] {
+        for id in drive.files_at(rel) {
+            drive.google_trash(&id);
+        }
+    }
+    drive.put_file("notebooks/nb1/p2.qpg", &theirs);
+    write_file(root.path(), "notebooks/nb1/p2.qpg", &mine);
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1,2", 3));
+
+    let r = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(r.failed_notebooks, vec![]);
+    assert_eq!(r.trashed, 0, "nothing of a revived notebook goes to the trash");
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1);
+    assert!(root.path().join("notebooks/nb1/notebook.ini").is_file());
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg"), Some(p1));
+    assert!(drive.file("notebooks/nb1/notebook.ini").is_some());
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p3.qpg")).unwrap(), mine);
+    assert_eq!(drive.file("notebooks/nb1/p3.qpg"), Some(mine));
+    assert_eq!(fs::read(root.path().join("notebooks/nb1/p2.qpg")).unwrap(), theirs);
+}

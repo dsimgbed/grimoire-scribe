@@ -3948,10 +3948,11 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             skipped_all,
         );
 
-        self.nb_step_revive_if_edited(&mut nb);
         if !self.nb_step_renumber_clashes(&mut nb)? {
             return Ok(());
         }
+        // After renumbering, which plans the actions anew.
+        self.nb_step_revive_if_edited(&mut nb);
         if !self.nb_plan_notebook_ini(&mut nb)? {
             return Ok(());
         }
