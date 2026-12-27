@@ -4069,7 +4069,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     // 1. Ensure `Grimoire Sync/` root folder exists.
     // With several folders of that name every device takes the oldest; one that had synced with
     // another moves over once, below.
-    let root_id = match drive.ensure_root(DRIVE_ROOT_NAME) {
+    let root_id = match drive.ensure_root_with_cached(DRIVE_ROOT_NAME, Some(&state.folder_id)) {
         Ok(id) => id,
         Err(e) => {
             res.error = Some(e);

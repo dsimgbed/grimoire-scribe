@@ -3380,3 +3380,77 @@ fn failing_duplicate_holds_back_its_notebook_only() {
     assert!(!root.path().join("notebooks/nb1/notebook.ini").exists());
     assert!(root.path().join("notebooks/nb2/notebook.ini").is_file());
 }
+
+// ---- the cached root folder (E4) ----
+
+/// A device that has synced one notebook: its Drive, root, state and Drive folder id.
+fn synced_device(tag: &str) -> (FakeDrive, TempDir, TempDir, String) {
+    let drive = FakeDrive::new();
+    let root = TempDir::new(tag);
+    let state = TempDir::new(&format!("{tag}_s"));
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1", 2));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+    let folder = SyncState::load(state.path()).folder_id;
+    (drive, root, state, folder)
+}
+
+#[test]
+fn empty_root_search_uses_valid_cached_folder() {
+    let (drive, root, state, folder) = synced_device("e4_empty");
+    drive.empty_next_root_search();
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+    assert_eq!((r.uploaded, r.downloaded, r.merged, r.trashed), (0, 0, 0, 0));
+    assert_eq!(drive.folders_named("Grimoire Sync"), vec![folder.clone()], "no second folder");
+    let st = SyncState::load(state.path());
+    assert_eq!(st.folder_id, folder);
+    assert!(st.files.contains_key("notebooks/nb1/p1.qpg"), "the base is kept");
+}
+
+#[test]
+fn trashed_cached_folder_is_not_used() {
+    let (drive, root, state, folder) = synced_device("e4_trash");
+    drive.google_trash(&folder);
+    let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r.error, None);
+    let folders = drive.folders_named("Grimoire Sync");
+    assert_eq!(folders.len(), 1);
+    assert_ne!(folders[0], folder);
+    assert_eq!(SyncState::load(state.path()).folder_id, folders[0]);
+    assert_eq!((r.uploaded, r.trashed), (2, 0));
+    assert!(root.path().join("notebooks/nb1/p1.qpg").is_file());
+}
+
+#[test]
+fn moved_or_renamed_cached_folder_is_not_used() {
+    for moved in [true, false] {
+        let (drive, root, state, folder) = synced_device("e4_moved");
+        if moved {
+            drive.move_into_folder(&folder, "Old things");
+        } else {
+            drive.rename(&folder, "Grimoire Sync (old)");
+        }
+        drive.empty_next_root_search();
+        let r = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+        assert_eq!(r.error, None, "moved={moved}");
+        assert_ne!(SyncState::load(state.path()).folder_id, folder, "moved={moved}");
+        assert_eq!(r.trashed, 0);
+    }
+}
+
+#[test]
+fn unchecked_cached_folder_never_creates_a_new_one() {
+    use grimoire::gsync_drive::DriveError;
+    let (drive, root, state, folder) = synced_device("e4_err");
+    drive.empty_next_root_search();
+    let http = FailingHttp {
+        inner: &drive,
+        bad: vec![folder.clone()],
+        how: Failure::Status(503, "{}"),
+    };
+    let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert!(matches!(r.error, Some(DriveError::Http(503, _))), "{:?}", r.error);
+    assert_eq!(drive.folders_named("Grimoire Sync"), vec![folder]);
+}

@@ -12,6 +12,8 @@ use grimoire::net_curl::NetError;
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const DEFAULT_ROOT_NAME: &str = "Grimoire Sync";
+/// Google accepts the alias `root` in requests but answers with the folder's real id.
+const MY_DRIVE_ID: &str = "0AFakeMyDriveRootId";
 
 #[derive(Debug, Clone)]
 pub struct RecordedReq {
@@ -84,6 +86,7 @@ struct State {
     trash_after_upload: BTreeMap<String, VecDeque<TrashAfterList>>,
     fail_after_upload: BTreeMap<String, VecDeque<u16>>,
     fail_next_call: Option<u16>,
+    empty_root_searches: usize,
 }
 
 enum TrashAfterList {
@@ -133,6 +136,7 @@ impl State {
             trash_after_upload: BTreeMap::new(),
             fail_after_upload: BTreeMap::new(),
             fail_next_call: None,
+            empty_root_searches: 0,
         }
     }
 
@@ -280,6 +284,39 @@ impl FakeDrive {
 
     pub fn root_folder_id(&self) -> String {
         self.state.lock().unwrap().ensure_sync_root()
+    }
+
+    /// The next search of My Drive's root comes back empty (a lagging search index).
+    pub fn empty_next_root_search(&self) {
+        self.state.lock().unwrap().empty_root_searches += 1;
+    }
+
+    /// Puts `id` in Google's trash.
+    pub fn google_trash(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.nodes.get_mut(id).expect("node").trashed = true;
+    }
+
+    pub fn rename(&self, id: &str, name: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.nodes.get_mut(id).expect("node").name = name.to_string();
+    }
+
+    /// Moves `id` out of My Drive's root into a new folder there.
+    pub fn move_into_folder(&self, id: &str, folder: &str) {
+        let mut s = self.state.lock().unwrap();
+        let parent = s.ensure_folder("root", folder);
+        s.nodes.get_mut(id).expect("node").parents = vec![parent];
+    }
+
+    /// Non-trashed folders called `name`, wherever they are.
+    pub fn folders_named(&self, name: &str) -> Vec<String> {
+        let s = self.state.lock().unwrap();
+        s.nodes
+            .values()
+            .filter(|n| !n.trashed && n.mime_type == FOLDER_MIME && n.name == name)
+            .map(|n| n.id.clone())
+            .collect()
     }
 
     /// Creates a second `Grimoire Sync` folder beside the first (Drive allows equal names).
@@ -877,6 +914,17 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
             });
         }
     };
+    let root_search = preds
+        .iter()
+        .any(|p| matches!(p, Pred::InParents(parent) if parent == "root"));
+    if root_search && s.empty_root_searches > 0 {
+        s.empty_root_searches -= 1;
+        return Ok(HttpResp {
+            status: 200,
+            body: b"{\"files\":[]}".to_vec(),
+            headers: Vec::new(),
+        });
+    }
     let mut matched: Vec<&Node> = s
         .nodes
         .values()
@@ -1490,9 +1538,10 @@ fn apply_race_hook(s: &mut State, id: &str) {
 }
 
 fn node_to_json(n: &Node) -> String {
-    let parents: Vec<String> = n.parents.iter().map(|p| json_quote(p)).collect();
+    let real_id = |id: &str| if id == "root" { MY_DRIVE_ID } else { id }.to_string();
+    let parents: Vec<String> = n.parents.iter().map(|p| json_quote(&real_id(p))).collect();
     let mut parts = vec![
-        format!("\"id\":{}", json_quote(&n.id)),
+        format!("\"id\":{}", json_quote(&real_id(&n.id))),
         format!("\"name\":{}", json_quote(&n.name)),
         format!("\"mimeType\":{}", json_quote(&n.mime_type)),
         format!("\"modifiedTime\":{}", json_quote(&n.modified_time)),

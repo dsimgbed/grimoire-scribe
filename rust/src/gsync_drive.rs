@@ -212,6 +212,17 @@ impl<'h> Drive<'h> {
     /// Drive allows several folders of one name: the oldest (by `createdTime`, then id) is
     /// taken, so that every device ends up in the same one.
     pub fn ensure_root(&mut self, name: &str) -> Result<String, DriveError> {
+        self.ensure_root_with_cached(name, None)
+    }
+
+    /// `ensure_root`, for a device that knows the folder it used last: a search that finds
+    /// nothing (Drive's index can lag) takes that folder if it still is one, instead of
+    /// creating a second.
+    pub fn ensure_root_with_cached(
+        &mut self,
+        name: &str,
+        cached: Option<&str>,
+    ) -> Result<String, DriveError> {
         let q = format!(
             "'root' in parents and name='{}' and mimeType='{}' and trashed=false",
             drive_q_escape(name),
@@ -221,10 +232,49 @@ impl<'h> Drive<'h> {
         let id = if let Some(best) = pick_oldest(&found) {
             best.id.clone()
         } else {
-            self.create_folder("root", name)?
+            match cached.filter(|id| !id.is_empty()) {
+                Some(id) if self.still_root_folder(id, name)? => id.to_string(),
+                _ => self.create_folder("root", name)?,
+            }
         };
         self.set_root_cache(&id);
         Ok(id)
+    }
+
+    /// Whether `id` still is a folder called `name`, not trashed, in My Drive's root. An error
+    /// other than "not found" leaves that unknown and is returned: nothing is created then.
+    fn still_root_folder(&mut self, id: &str, name: &str) -> Result<bool, DriveError> {
+        let url = format!(
+            "{DRIVE_API}/files/{}?fields={}",
+            url_encode(id),
+            url_encode("id,name,mimeType,trashed,parents")
+        );
+        let body = match self.call_api("GET", &url, &[], HttpBody::None, None) {
+            Ok(resp) => resp.body,
+            Err(DriveError::Http(404, _)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let (toks, n) = parse_json(&body)
+            .ok_or_else(|| DriveError::Other("Drive file response is not valid JSON".into()))?;
+        let toks = &toks[..n as usize];
+        if jstr(&body, toks, 0, "mimeType", 256).as_deref() != Some(FOLDER_MIME)
+            || jstr(&body, toks, 0, "name", 4096).as_deref() != Some(name)
+            || jbool(&body, toks, 0, "trashed") != Some(false)
+        {
+            return Ok(false);
+        }
+        let parents = jstr_array(&body, toks, 0, "parents");
+        // `parents` carries the root folder's real id, not the alias.
+        let url = format!("{DRIVE_API}/files/root?fields=id");
+        let root_id = match self.call_api("GET", &url, &[], HttpBody::None, None) {
+            Ok(resp) => parse_json(&resp.body)
+                .and_then(|(toks, n)| jstr(&resp.body, &toks[..n as usize], 0, "id", 512)),
+            // The app's scope may not see My Drive's root itself: the folder is then taken on
+            // its name and state alone, which is better than a second folder.
+            Err(DriveError::Http(403 | 404, _)) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(root_id.is_none_or(|root| parents.iter().any(|p| *p == root || p == "root")))
     }
 
     /// Walks all folders under `root` and returns every file keyed by `/`-joined path relative
