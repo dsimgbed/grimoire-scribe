@@ -24,13 +24,14 @@ use crate::gsync_aside::Asides;
 use crate::gsync_drive::{sweep_temp, Drive, DriveError, GoogleCreds};
 use crate::gsync_http::Http;
 use crate::gsync_ini::{
-    clashing_pages, local_matches_expected, merge_lines, merge_notebook_ini, read_local_with_snap,
-    renumber_page_with, unique_gsync_tmp_near, ExpectedLocal, LocalFileSnap, RenumberOutcome,
+    clashing_pages, line_clashes, local_matches_expected, merge_lines, merge_notebook_ini,
+    read_local_with_snap, renumber_page_with, unique_gsync_tmp_near, ExpectedLocal, LocalFileSnap, RenumberOutcome,
     LOCAL_CHECK_MD5_LIMIT,
 };
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
-    in_scope, plan, scan_local_cached, Action, BaseEntry, FileSig, Md5Cache, RemoteFile, SyncState,
+    in_scope, load_base_text, plan, scan_local_cached, store_base_text, Action, BaseEntry, FileSig,
+    Md5Cache, RemoteFile, SyncState,
 };
 use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
@@ -1173,6 +1174,25 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.res.conflict_notebooks.push(id.to_string());
             }
         }
+    }
+
+    /// Three-way merge of a list file, over the text stored from the last sync. There is none
+    /// when the state is older than those texts, or the Drive file is not the one synced then:
+    /// every line of both sides is then kept, Drive's winning a key.
+    fn merge_list(&self, rel: &str, remote_id: &str, local: &str, remote: &str) -> String {
+        let base = self
+            .state
+            .files
+            .get(rel)
+            .filter(|b| b.drive_id.is_empty() || b.drive_id == remote_id)
+            .and_then(|b| load_base_text(self.o.state_dir, rel, &b.md5))
+            .unwrap_or_default();
+        for key in line_clashes(&base, local, remote) {
+            qlog_str(&format!(
+                "gsync: {rel}: {key} changed on both sides; keeping Drive's"
+            ));
+        }
+        merge_lines(&base, local, remote)
     }
 
     fn write_atomic_gated(
@@ -2334,7 +2354,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     )
                     .map(RaceMergeStep::Done);
             };
-            let merged = merge_lines("", our_text, r_text);
+            let merged = self.merge_list(rel, &st.id, our_text, r_text);
             *cur_local_snap = self.write_atomic_gated(
                 rel,
                 abs,
@@ -2850,7 +2870,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
             {
                 let r_md5 = md5_of(&remote_bytes);
-                let merged = merge_lines("", lt, rt);
+                let merged = self.merge_list(rel, &rf.id, lt, rt);
                 self.write_atomic_gated(
                     rel,
                     abs,
@@ -3453,7 +3473,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     if let (Ok(lt), Ok(rt)) =
                         (std::str::from_utf8(&local_bytes), std::str::from_utf8(&remote_bytes))
                     {
-                        let mut merged = merge_lines("", lt, rt);
+                        let mut merged = self.merge_list(&nb.nav_rel, &rf.id, lt, rt);
                         if has_conflicts {
                             merged = append_conflicts(&merged, &nb.deferred_conflicts);
                         }
@@ -4054,6 +4074,23 @@ fn forget_md5(state_dir: &Path, prefix: &str) {
     }
 }
 
+/// Keeps the text of each in-step list file under `prefix` ("" for the two root files), for the
+/// next three-way merge. Called wherever the state is saved.
+fn keep_list_bases(o: &RunOpts, state: &SyncState, prefix: &str) {
+    for (rel, base) in &state.files {
+        let wanted = if prefix.is_empty() {
+            !rel.contains('/')
+        } else {
+            rel.starts_with(prefix)
+        };
+        if wanted && is_list_file(rel) {
+            if let Err(e) = store_base_text(o.state_dir, o.root, rel, &base.md5) {
+                qlog_str(&format!("gsync: cannot keep the base of {rel}: {e}"));
+            }
+        }
+    }
+}
+
 pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     let mut res = RunResult::default();
 
@@ -4208,6 +4245,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     None,
                 ) {
                     if is_global(&e) {
+                        keep_list_bases(o, ctx.state, "");
                         ctx.res.error = Some(e);
                         let _ = ctx.state.save(o.state_dir);
                         return res;
@@ -4243,6 +4281,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 effective_big_ok,
             );
             // Persist per-notebook progress immediately (resumable across interruptions).
+            keep_list_bases(o, ctx.state, &format!("notebooks/{nb_id}/"));
             if let Err(io_err) = ctx.state.save_notebook(o.state_dir, &nb_id) {
                 // The state directory is every notebook's: stop, with the sync error if any.
                 qlog_str(&format!("gsync: save_notebook({nb_id}) failed: {io_err}"));
@@ -4284,6 +4323,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
 
     // 9. Final full state save.
+    keep_list_bases(o, &state, "");
     res.error = root_error;
     if let Err(e) = state.save(o.state_dir) {
         res.error = Some(DriveError::Other(format!("save state: {e}")));

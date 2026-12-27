@@ -3491,3 +3491,123 @@ fn revive_survives_renumber() {
     assert_eq!(drive.file("notebooks/nb1/p3.qpg"), Some(mine));
     assert_eq!(fs::read(root.path().join("notebooks/nb1/p2.qpg")).unwrap(), theirs);
 }
+
+// ---- stored base text of list files (M2) ----
+
+/// Two devices in step on one notebook with `nav.ini`, `links.ini` and a root `folders.ini`.
+struct TwoDevices {
+    drive: FakeDrive,
+    a: TempDir,
+    a_state: TempDir,
+    b: TempDir,
+    b_state: TempDir,
+}
+
+const NAV: &str = "notebooks/nb1/nav.ini";
+const LINKS: &str = "notebooks/nb1/links.ini";
+
+impl TwoDevices {
+    fn new(tag: &str) -> Self {
+        let d = TwoDevices {
+            drive: FakeDrive::new(),
+            a: TempDir::new(&format!("{tag}_a")),
+            a_state: TempDir::new(&format!("{tag}_as")),
+            b: TempDir::new(&format!("{tag}_b")),
+            b_state: TempDir::new(&format!("{tag}_bs")),
+        };
+        write_file(d.a.path(), "notebooks/nb1/notebook.ini", &nb_ini("N", "1", 2));
+        write_file(d.a.path(), "notebooks/nb1/p1.qpg", &build_page(&[]));
+        write_file(d.a.path(), NAV, b"name.1=One\nname.2=Two\n");
+        write_file(d.a.path(), LINKS, b"link.1=11,p1\nlink.1=22,p1\n");
+        write_file(d.a.path(), "folders.ini", b"Work\nHome\n");
+        d.sync_a();
+        d.sync_b();
+        d
+    }
+
+    fn sync_a(&self) {
+        let r = sync_run(&self.drive, test_creds(), &default_opts(self.a.path(), self.a_state.path(), "kindle"));
+        assert_eq!((r.error, r.failed_notebooks), (None, vec![]));
+    }
+
+    fn sync_b(&self) {
+        let r = sync_run(&self.drive, test_creds(), &default_opts(self.b.path(), self.b_state.path(), "phone"));
+        assert_eq!((r.error, r.failed_notebooks), (None, vec![]));
+    }
+
+    /// A syncs, then B (which merges), then A again: the text every side ends on.
+    fn converge(&self, rel: &str) -> String {
+        self.sync_a();
+        self.sync_b();
+        self.sync_a();
+        let text = fs::read_to_string(self.b.path().join(rel)).unwrap();
+        assert_eq!(fs::read_to_string(self.a.path().join(rel)).unwrap(), text, "{rel}");
+        assert_eq!(self.drive.file(rel).as_deref(), Some(text.as_bytes()), "{rel}");
+        text
+    }
+}
+
+fn sorted_lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn list_line_deleted_on_one_side_propagates() {
+    let d = TwoDevices::new("m2_del");
+    for rel in [NAV, LINKS, "folders.ini"] {
+        assert!(d.b_state.path().join("base").join(rel).is_file(), "{rel}");
+    }
+    // B deletes a line of each; A adds one, so that every file has to merge.
+    write_file(d.b.path(), NAV, b"name.1=One\n");
+    write_file(d.b.path(), LINKS, b"link.1=11,p1\n");
+    write_file(d.b.path(), "folders.ini", b"Work\n");
+    write_file(d.a.path(), NAV, b"name.1=One\nname.2=Two\nname.3=Three\n");
+    write_file(d.a.path(), LINKS, b"link.1=11,p1\nlink.1=22,p1\nlink.1=33,p1\n");
+    write_file(d.a.path(), "folders.ini", b"Work\nHome\nPlay\n");
+
+    assert_eq!(sorted_lines(&d.converge(NAV)), ["name.1=One", "name.3=Three"]);
+    assert_eq!(sorted_lines(&d.converge(LINKS)), ["link.1=11,p1", "link.1=33,p1"]);
+    assert_eq!(sorted_lines(&d.converge("folders.ini")), ["Play", "Work"]);
+}
+
+#[test]
+fn keyed_line_changed_on_one_side_kept() {
+    let d = TwoDevices::new("m2_keep");
+    // B renames page 2; A only adds a name. Drive's old "Two" must not come back.
+    write_file(d.b.path(), NAV, b"name.1=One\nname.2=Renamed\n");
+    write_file(d.a.path(), NAV, b"name.1=One\nname.2=Two\nname.3=Three\n");
+    assert_eq!(
+        sorted_lines(&d.converge(NAV)),
+        ["name.1=One", "name.2=Renamed", "name.3=Three"]
+    );
+}
+
+#[test]
+fn both_sides_changed_same_key_conflict_is_remote_wins_logged() {
+    // The tie rule: a key changed on both sides since the base takes Drive's line (the engine
+    // logs the key).
+    let d = TwoDevices::new("m2_tie");
+    write_file(d.a.path(), NAV, b"name.1=From A\nname.2=Two\n");
+    write_file(d.b.path(), NAV, b"name.1=From B\nname.2=Two\n");
+    assert_eq!(sorted_lines(&d.converge(NAV)), ["name.1=From A", "name.2=Two"]);
+}
+
+#[test]
+fn missing_base_text_keeps_the_union() {
+    // State from before base texts were stored: nothing is taken as deleted.
+    let d = TwoDevices::new("m2_old");
+    fs::remove_dir_all(d.b_state.path().join("base")).unwrap();
+    write_file(d.b.path(), NAV, b"name.1=One\n");
+    write_file(d.a.path(), NAV, b"name.1=One\nname.2=Two\nname.3=Three\n");
+    assert_eq!(
+        sorted_lines(&d.converge(NAV)),
+        ["name.1=One", "name.2=Two", "name.3=Three"]
+    );
+    // A run with nothing to do stores them again.
+    fs::remove_dir_all(d.b_state.path().join("base")).unwrap();
+    d.sync_b();
+    assert!(d.b_state.path().join("base").join(NAV).is_file());
+    assert!(d.b_state.path().join("base/folders.ini").is_file());
+}

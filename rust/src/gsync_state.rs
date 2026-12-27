@@ -39,6 +39,54 @@ pub struct ScanResult {
     pub skipped: Vec<String>,
 }
 
+/// List files up to this size keep their last-synced text, for a three-way merge.
+const BASE_TEXT_MAX: u64 = 256 * 1024;
+/// Where those texts are, under the state directory, by relative path.
+const BASE_TEXT_DIR: &str = "base";
+
+/// The stored text of `rel` as it was when last in step, provided it still is the one the sync
+/// base names (`base_md5`); else `None`, as for state written before texts were kept.
+pub(crate) fn load_base_text(state_dir: &Path, rel: &str, base_md5: &str) -> Option<String> {
+    let bytes = read_small_file(&state_dir.join(BASE_TEXT_DIR).join(rel))?;
+    md5_of(&bytes)
+        .eq_ignore_ascii_case(base_md5)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
+}
+
+/// Stores the text of `root/rel` for `load_base_text` if the file is what the sync base names.
+/// A larger file, or one already changed again, keeps none.
+pub(crate) fn store_base_text(
+    state_dir: &Path,
+    root: &Path,
+    rel: &str,
+    base_md5: &str,
+) -> io::Result<()> {
+    if load_base_text(state_dir, rel, base_md5).is_some() {
+        return Ok(());
+    }
+    let Some(bytes) = read_small_file(&root.join(rel)) else {
+        return Ok(());
+    };
+    if !md5_of(&bytes).eq_ignore_ascii_case(base_md5) {
+        return Ok(());
+    }
+    let path = state_dir.join(BASE_TEXT_DIR).join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_file_atomic(&path, &bytes)
+}
+
+/// A regular file of at most `BASE_TEXT_MAX` bytes.
+fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > BASE_TEXT_MAX {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
 /// The md5 cache file in the state directory.
 pub const MD5_CACHE_FILE: &str = "md5cache.txt";
 const MD5_CACHE_HEADER: &str = "# Grimoire Drive sync md5 cache v1";

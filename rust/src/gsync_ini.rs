@@ -686,6 +686,29 @@ fn index_identified_lines<'a>(body: &[&'a str]) -> HashMap<LineId<'a>, &'a str> 
     map
 }
 
+/// The keys (sorted) that `local` and `remote` both changed, each in its own way, since `base`:
+/// `merge_lines` settles these by taking remote's line, or dropping the line if remote did.
+pub fn line_clashes(base: &str, local: &str, remote: &str) -> Vec<String> {
+    let base_id = index_identified_lines(&split_header_and_body(base).1);
+    let local_id = index_identified_lines(&split_header_and_body(local).1);
+    let remote_id = index_identified_lines(&split_header_and_body(remote).1);
+    let mut keys: Vec<String> = base_id
+        .keys()
+        .chain(local_id.keys())
+        .chain(remote_id.keys())
+        .filter(|id| {
+            let (b, l, r) = (base_id.get(id), local_id.get(id), remote_id.get(id));
+            l != r && l != b && r != b
+        })
+        .map(|id| match id {
+            LineId::Key(key) | LineId::Seeded(key, _) => key.to_string(),
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// Three-way line-level merge for independent-line files (`nav.ini`, `links.ini`,
 /// `weblinks.ini`, `doclinks.ini`, `bg/pages.ini`, `folders.ini`): remote lines in order,
 /// minus lines local removed since `base`, plus lines local added since `base`.

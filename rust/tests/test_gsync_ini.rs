@@ -926,3 +926,15 @@ fn renumber_aborts_when_file_changes_before_commit() {
         assert_eq!(fs::read_to_string(&ini).unwrap(), ini_edited);
     }
 }
+
+#[test]
+fn line_clashes_names_the_keys_changed_on_both_sides() {
+    use grimoire::gsync_ini::line_clashes;
+    let base = "name.1=One\nname.2=Two\nname.3=Three\nWork\n";
+    let local = "name.1=Mine\nname.2=Two\nname.3=Also\nWork\nmine\n";
+    let remote = "name.1=Theirs\nname.2=Changed\nWork\ntheirs\n";
+    // name.1: both renamed. name.3: renamed here, removed there. name.2: one side only.
+    assert_eq!(line_clashes(base, local, remote), ["name.1", "name.3"]);
+    assert_eq!(line_clashes(base, base, remote), Vec::<String>::new());
+    assert_eq!(merge_lines(base, local, remote), "name.1=Theirs\nname.2=Changed\nWork\ntheirs\nmine\n");
+}
