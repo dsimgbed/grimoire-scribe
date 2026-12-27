@@ -7722,6 +7722,22 @@ pub fn editor_open_id(a: &App) -> Option<String> {
     a.ed.as_deref().filter(|s| s.open && !s.nb.id.is_empty()).map(|s| s.nb.id.as_str().to_string())
 }
 
+/// Sets or clears the open notebook id on `a`'s editor state (for integration tests).
+#[doc(hidden)]
+pub fn editor_set_open_for_test(a: &mut App, id: Option<&str>) {
+    let s = a.ed.get_or_insert_with(Default::default);
+    match id {
+        Some(id) => {
+            s.open = true;
+            s.nb.id.set(id);
+        }
+        None => {
+            s.open = false;
+            s.nb.id.clear();
+        }
+    }
+}
+
 /// loads, switches to SCR_EDITOR
 pub fn editor_open_notebook(a: &mut App, id: &str) {
     // A PDF fill's pages going into this notebook now (2.2: the UI's commit, a few ticks with input held): it opens

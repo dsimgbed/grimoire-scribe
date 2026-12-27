@@ -55,6 +55,8 @@ pub struct LastSync {
     /// One of `""`, `"NeedsSignIn"`, `"NoNetwork"`, `"Quota"`, `"Http"`, `"Other"`.
     pub error: String,
     pub needs_update: bool,
+    /// First notebook id that had a conflict during this sync (empty when none).
+    pub conflict_nb: String,
 }
 
 impl LastSync {
@@ -317,7 +319,7 @@ fn error_tag(err: &Option<DriveError>) -> String {
 /// Formats `LastSync` as `last.ini` lines.
 pub fn format_last_ini(last: &LastSync) -> String {
     format!(
-        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\ndeferred_big={}\nerror={}\nneeds_update={}\n",
+        "time={}\nuploaded={}\ndownloaded={}\nmerged={}\nconflicts={}\ntrashed={}\nskipped_busy={}\ndeferred_big={}\nerror={}\nneeds_update={}\nconflict_nb={}\n",
         last.time,
         last.uploaded,
         last.downloaded,
@@ -328,6 +330,7 @@ pub fn format_last_ini(last: &LastSync) -> String {
         last.deferred_big,
         last.error,
         if last.needs_update { 1 } else { 0 },
+        last.conflict_nb,
     )
 }
 
@@ -364,6 +367,7 @@ pub fn drivesync_read_last(sync_dir: &Path) -> Option<LastSync> {
             "deferred_big" => out.deferred_big = val.parse().unwrap_or(0),
             "error" => out.error = val.to_string(),
             "needs_update" => out.needs_update = val == "1" || val.eq_ignore_ascii_case("true"),
+            "conflict_nb" => out.conflict_nb = val.to_string(),
             _ => {}
         }
     }
@@ -612,6 +616,7 @@ fn last_from_result(res: &RunResult, now: i64) -> LastSync {
         deferred_big: res.deferred_big,
         error: error_tag(&res.error),
         needs_update: res.needs_update,
+        conflict_nb: res.conflict_notebooks.first().cloned().unwrap_or_default(),
     }
 }
 
@@ -726,6 +731,25 @@ pub fn drivesync_job_run(_mode: &str, sync_dir_arg: &str) -> i32 {
 
 // ---- result toasts ----
 
+/// Looks up a notebook's display name (`name=...`) from `<root>/notebooks/<nb_id>/notebook.ini`.
+pub fn drivesync_notebook_name(root: &Path, nb_id: &str) -> Option<String> {
+    if nb_id.is_empty() || nb_id.contains('/') || nb_id.contains('\\') || nb_id == ".." {
+        return None;
+    }
+    let ini = root.join("notebooks").join(nb_id).join("notebook.ini");
+    let bytes = read_file_max(&ini.to_string_lossy(), 1 << 16)?;
+    for raw in String::from_utf8_lossy(&bytes).lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("name=") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Computes the toast message for a completed Drive sync, or `None` when silent.
 ///
 /// Rules:
@@ -737,6 +761,7 @@ pub fn drivesync_result_message(
     last: &LastSync,
     manual: bool,
     state: &mut DriveSyncToastState,
+    conflict_nb_name: Option<&str>,
 ) -> Option<String> {
     if last.needs_update {
         let first = !state.warned_needs_update;
@@ -782,6 +807,21 @@ pub fn drivesync_result_message(
     }
 
     if last.conflicts > 0 {
+        if let Some(name) = conflict_nb_name.filter(|s| !s.is_empty()) {
+            if last.conflicts == 1 {
+                return Some(cformat!(
+                    // TRANSLATORS: a toast when Drive sync created one conflict copy page because both devices edited the same page; %s is the notebook name.
+                    tr("Sync: conflict copy in %s"),
+                    name
+                ));
+            }
+            return Some(cformat!(
+                // TRANSLATORS: a toast when Drive sync created multiple conflict copy pages; %d is how many and %s is the first notebook name.
+                ng_("Sync: %d conflict copy in %s", "Sync: %d conflict copies in %s", last.conflicts as i64),
+                last.conflicts as i32,
+                name
+            ));
+        }
         return Some(cformat!(
             // TRANSLATORS: a toast when Drive sync created conflict copy pages because both devices edited the same page; %d is how many.
             ng_("Sync: %d conflict copy", "Sync: %d conflict copies", last.conflicts as i64),
@@ -815,6 +855,8 @@ pub fn drivesync_queue_with(env: &DriveSyncEnv, manual: bool, busy_nb: Option<&s
     }
     let mode = if manual { "manual" } else { "auto" };
     let arg = drivesync_encode_arg(&env.sync_dir, busy_nb);
+    let started_at = wall_time();
+    ui(|u| u.started_at = Some(started_at));
     bg_queue(BgKind::DriveSync, Some(mode), Some(&arg), 0.0, manual);
     true
 }
@@ -830,6 +872,7 @@ pub fn drivesync_queue(manual: bool) {
 struct UiState {
     loaded: bool,
     last: Option<i64>,
+    started_at: Option<i64>,
     on_close_pending: bool,
     gate: DriveSyncGate,
     not_before: i64,
@@ -997,29 +1040,76 @@ pub fn drivesync_tick(a: &mut App) {
     }
 }
 
+/// Records the start timestamp of an in-flight Drive sync job (used by `drivesync_queue_with` and tests).
+pub fn drivesync_record_job_start(started_at: i64) {
+    ui(|u| u.started_at = Some(started_at));
+}
+
+/// Resets the parent-side Drive sync UI state (for integration tests).
+#[doc(hidden)]
+pub fn drivesync_reset_ui_for_test() {
+    UI.with(|cell| {
+        *cell.borrow_mut() = UiState {
+            loaded: true,
+            ..Default::default()
+        };
+    });
+}
+
 /// Called by `app.rs::poll_jobs` when a `BgKind::DriveSync` child finishes.
 pub fn drivesync_job_finished(a: &mut App, mode: &str) {
     let manual = mode == "manual";
     let env = drivesync_env();
     let now = wall_time();
-    let last = drivesync_read_last(&env.sync_dir);
+    let started_at = ui(|u| u.started_at.take());
+    let exit_code = bg_last_exit();
 
+    if exit_code == DRIVESYNC_EXIT_ALREADY_RUNNING {
+        qlog!("drivesync: skipped (another sync already running)");
+        crate::library::library_drivesync_updated(a, false);
+        return;
+    }
+
+    let disk_last = drivesync_read_last(&env.sync_dir);
+    let fresh = exit_code >= 0
+        && disk_last
+            .as_ref()
+            .is_some_and(|l| started_at.is_none_or(|s| l.time >= s));
+
+    if !fresh {
+        qlog!("drivesync: sync stopped unexpectedly (exit=%d)", exit_code);
+        let failed = LastSync {
+            time: now,
+            error: "Other".to_string(),
+            ..Default::default()
+        };
+        let _ = drivesync_write_last(&env.sync_dir, &failed);
+        ui(|u| u.last = Some(now));
+        crate::library::library_drivesync_updated(a, false);
+        if manual {
+            // TRANSLATORS: a toast when a manual Google Drive sync child crashed or was killed before finishing.
+            app_toast(a, tr("Sync stopped unexpectedly"), 6000);
+        }
+        return;
+    }
+
+    let last = disk_last.expect("fresh implies disk_last is Some");
     // Record completion time so a failed run waits a full 15-min slot before retrying.
     ui(|u| {
-        u.last = Some(last.as_ref().map_or(now, |l| l.time.max(now)));
+        u.last = Some(last.time.max(now));
     });
 
-    let changed = last.as_ref().is_some_and(LastSync::local_changed);
+    let changed = last.local_changed();
     if changed {
         bgimage_retry_missing();
     }
     crate::library::library_drivesync_updated(a, changed);
 
-    let msg = match last {
-        Some(ref l) => ui(|u| drivesync_result_message(l, manual, &mut u.toast)),
-        None if manual => Some(tr("Sync failed: see grimoire.log").to_string()),
-        None => None,
-    };
+    let root = sync_root_for(&env.sync_dir);
+    let nb_name = (!last.conflict_nb.is_empty())
+        .then(|| drivesync_notebook_name(&root, &last.conflict_nb))
+        .flatten();
+    let msg = ui(|u| drivesync_result_message(&last, manual, &mut u.toast, nb_name.as_deref()));
     if let Some(m) = msg {
         app_toast(a, &m, 6000);
     }

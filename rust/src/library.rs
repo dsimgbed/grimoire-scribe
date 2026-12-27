@@ -11830,6 +11830,9 @@ fn graph_tick(a: &mut App, now: u32) {
 pub fn library_open_anki_decks(a: &mut App) { lib(a).modal = Modal::None; crate::anki_decks::anki_decks_open(&mut lib(a).anki); open_modal(a, Modal::Anki); } // fork: Anki
 /// Refreshes the Sync sheet (if open) and Library list (if notebooks changed) after a Drive sync finishes. // fork: Drive sync
 pub fn library_drivesync_updated(a: &mut App, notebooks_changed: bool) {
+    if a.lib.is_none() {
+        return;
+    }
     let sheet_open = a.lib.as_deref().is_some_and(|s| s.modal == Modal::DriveSync && s.drivesync.open);
     if sheet_open {
         crate::drivesync_sheet::drivesync_sheet_refresh(&mut lib(a).drivesync);

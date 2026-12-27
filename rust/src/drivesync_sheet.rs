@@ -218,16 +218,15 @@ pub fn drivesync_sheet_back(s: &mut DriveSyncSheet) -> DsResult {
     }
 }
 
-fn draw_fallback_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> Rect {
+fn encode_fallback_qr(text: &str, qr: &mut [u8; QR_FALLBACK_BUF]) -> bool {
     let bytes = text.as_bytes();
     let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let mut z = Vec::with_capacity(cut + 1);
     z.extend_from_slice(&bytes[..cut]);
     z.push(0);
     let mut tmp = [0u8; QR_FALLBACK_BUF];
-    let mut qr = [0u8; QR_FALLBACK_BUF];
     // SAFETY: z is NUL-terminated; tmp and qr have QR_FALLBACK_BUF bytes for QR_FALLBACK_MAX_VERSION.
-    let ok = unsafe {
+    unsafe {
         qrcodegen_encodeText(
             z.as_ptr() as *const libc::c_char,
             tmp.as_mut_ptr(),
@@ -238,8 +237,12 @@ fn draw_fallback_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> R
             qrcodegen_Mask_AUTO,
             true,
         )
-    };
-    if !ok {
+    }
+}
+
+fn draw_fallback_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> Rect {
+    let mut qr = [0u8; QR_FALLBACK_BUF];
+    if !encode_fallback_qr(text, &mut qr) {
         return RECT_EMPTY;
     }
     // SAFETY: qr holds a symbol produced by qrcodegen_encodeText above.
@@ -280,12 +283,52 @@ fn draw_fallback_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> R
     sym
 }
 
-fn draw_sync_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> Rect {
+/// Draws a Drive sync QR payload into `box_`, using `ui_qr` (v3-10) when it fits or the v11-25 fallback.
+pub fn drivesync_draw_qr(c: &mut Canvas, box_: Rect, text: &str, negative: bool) -> Rect {
     let sym = ui_qr(c, box_, text, negative);
     if !rect_is_empty(sym) {
         return sym;
     }
     draw_fallback_qr(c, box_, text, negative)
+}
+
+/// Verifies module-for-module (including quiet zone) that `sym` on `c` matches the QR encoding of `text`
+/// for both `ui_qr` (v3-10) and the v11-25 fallback encoder.
+pub fn drivesync_qr_matches(c: &Canvas, sym: Rect, text: &str, negative: bool) -> bool {
+    if ui_qr_modules(text) > 0 {
+        return ui_qr_matches(c, sym, text, negative);
+    }
+    let mut qr = [0u8; QR_FALLBACK_BUF];
+    if !encode_fallback_qr(text, &mut qr) {
+        return false;
+    }
+    // SAFETY: qr holds a valid symbol produced by encode_fallback_qr.
+    let n = unsafe { qrcodegen_getSize(qr.as_ptr()) };
+    let across = n + 2 * QR_FALLBACK_QUIET;
+    if sym.w != sym.h
+        || sym.w < across
+        || sym.w % across != 0
+        || sym.x < 0
+        || sym.y < 0
+        || sym.x + sym.w > c.w
+        || sym.y + sym.h > c.h
+    {
+        return false;
+    }
+    let m = sym.w / across;
+    let (light, dark): (u8, u8) = if negative { (0, 255) } else { (255, 0) };
+    for my in 0..across {
+        for mx in 0..across {
+            let (qx, qy) = (mx - QR_FALLBACK_QUIET, my - QR_FALLBACK_QUIET);
+            // SAFETY: qx and qy are checked against 0..n before calling qrcodegen_getModule.
+            let on = qx >= 0 && qy >= 0 && qx < n && qy < n && unsafe { qrcodegen_getModule(qr.as_ptr(), qx, qy) };
+            let (px, py) = (sym.x + mx * m + m / 2, sym.y + my * m + m / 2);
+            if c.px[(py * c.stride + px) as usize] != if on { dark } else { light } {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn act(s: &mut DriveSyncSheet, id: i32) -> DsResult {
@@ -349,9 +392,9 @@ pub fn drivesync_sheet_draw(s: &mut DriveSyncSheet, a: &mut App, r: Rect) -> Rec
         s.qr_matches = false;
         s.qr_rect = match s.qr_payload.as_deref() {
             Some(payload) => {
-                let sym = draw_sync_qr(c, qr_box, payload, negative);
+                let sym = drivesync_draw_qr(c, qr_box, payload, negative);
                 if !rect_is_empty(sym) {
-                    s.qr_matches = ui_qr_matches(c, sym, payload, negative);
+                    s.qr_matches = drivesync_qr_matches(c, sym, payload, negative);
                 }
                 sym
             }

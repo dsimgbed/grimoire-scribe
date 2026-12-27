@@ -296,10 +296,10 @@ done
 # documents/Grimoire.sh's archive and as app/grimoire). The fork allows more (the owner, 2026-12-08: up to 20 MB
 # binary and 10 MB zip when genuinely needed, not as room to bloat): Ask's Noto Naskh Arabic font and rustybuzz, the
 # Zotero, Send, digest, vocab and EPUB code. At the 2.4.0 merge the binary was 16.64 MB and the zip 8.50 MB, so the
-# guard is the binary under 18 MB and the zip under 9.5 MB.
+# guard was 18 MB; raised to 20 MB (owner allowance) for Drive sync + sessions.
 BIN_SIZE=$(wc -c <"$B/app/grimoire" | tr -d ' ')
 ZIP_SIZE=$(wc -c <"$ZIP" | tr -d ' ')
-check "the Kindle binary is under 18 MB ($BIN_SIZE bytes)" [ "$BIN_SIZE" -lt 18000000 ]
+check "the Kindle binary is under 20 MB ($BIN_SIZE bytes)" [ "$BIN_SIZE" -lt 20000000 ]
 check "the zip is under 9.5 MB ($ZIP_SIZE bytes)" [ "$ZIP_SIZE" -lt 9500000 ]
 
 if [ $fail = 0 ]; then

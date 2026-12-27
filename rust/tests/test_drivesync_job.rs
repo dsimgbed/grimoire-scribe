@@ -7,19 +7,96 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fake_drive::FakeDrive;
-use grimoire::bgjob::{bg_kind_count, bg_pending, BgKind};
+use std::sync::{Mutex, MutexGuard};
+
+use grimoire::app::App;
+use grimoire::bgjob::{
+    bg_job_paths, bg_kind_count, bg_last_exit, bg_pending, bg_poll_job, BgKind,
+};
+use grimoire::canvas::{canvas_free, canvas_init, Canvas};
 use grimoire::drivesync_job::{
-    drivesync_job_run, drivesync_note_open_at, drivesync_try_run_lock, FileLockGate,
-    DRIVESYNC_EXIT_ALREADY_RUNNING,
-    drivesync_decode_arg, drivesync_due, drivesync_encode_arg, drivesync_mark_busy,
-    drivesync_offered, drivesync_parse_phone_payload, drivesync_phone_payload, drivesync_read_busy,
-    drivesync_read_last, drivesync_result_message, drivesync_run_with, drivesync_tick_step,
-    drivesync_write_last, DriveSyncGate, DriveSyncStep, DriveSyncToastState, LastSync,
+    drivesync_decode_arg, drivesync_due, drivesync_encode_arg, drivesync_job_finished,
+    drivesync_job_run, drivesync_manual, drivesync_mark_busy, drivesync_note_open_at,
+    drivesync_notebook_name, drivesync_offered, drivesync_on_notebook_close,
+    drivesync_parse_phone_payload, drivesync_phone_payload, drivesync_read_busy,
+    drivesync_read_last, drivesync_record_job_start, drivesync_reset_ui_for_test,
+    drivesync_result_message, drivesync_run_with, drivesync_tick, drivesync_tick_step,
+    drivesync_try_run_lock, drivesync_write_last, DriveSyncGate, DriveSyncStep,
+    DriveSyncToastState, FileLockGate, LastSync, DRIVESYNC_EXIT_ALREADY_RUNNING,
     DRIVESYNC_INTERVAL_S, DRIVESYNC_STATUS_WAIT_MS,
 };
 use grimoire::drivesync_sheet::{
-    drivesync_counts_line, drivesync_error_line, drivesync_relative_time,
+    drivesync_counts_line, drivesync_draw_qr, drivesync_error_line, drivesync_qr_matches,
+    drivesync_relative_time,
 };
+use grimoire::editor::editor_set_open_for_test;
+use grimoire::prelude::{rect_contains, rect_is_empty, Rect};
+use grimoire::util::wall_time;
+use grimoire::wifi::{wifi_free, wifi_init, wifi_tick};
+
+/// Serializes tests that mutate process-global bgjob/wifi/env state.
+static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+
+struct GlobalTestGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl GlobalTestGuard {
+    fn acquire() -> Self {
+        let lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::drain_drivesync();
+        drivesync_reset_ui_for_test();
+        Self { _lock: lock }
+    }
+
+    fn drain_drivesync() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while bg_kind_count(BgKind::DriveSync) > 0 && std::time::Instant::now() < deadline {
+            let mut done = -1;
+            let _ = bg_poll_job(Some(&mut done), None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for GlobalTestGuard {
+    fn drop(&mut self) {
+        Self::drain_drivesync();
+        wifi_free();
+        std::env::remove_var("GRIMOIRE_SYNC_DIR");
+        std::env::remove_var("GRIMOIRE_SYNC_CURL");
+        drivesync_reset_ui_for_test();
+    }
+}
+
+fn write_connected_wifi_helper(dir: &Path) -> PathBuf {
+    let p = dir.join("wifi-helper.sh");
+    fs::write(&p, "printf 'wireless=1\nenabled=1\nconnected=1\n'
+").unwrap();
+    p
+}
+
+fn poll_until_queued(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bg_kind_count(BgKind::DriveSync) == 0 && std::time::Instant::now() < deadline {
+        wifi_tick();
+        drivesync_tick(app);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn wait_reap_drivesync() -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bg_kind_count(BgKind::DriveSync) > 0 && std::time::Instant::now() < deadline {
+        let mut done = -1;
+        let _ = bg_poll_job(Some(&mut done), None);
+        if done == BgKind::DriveSync as i32 {
+            return bg_last_exit();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    bg_last_exit()
+}
 use grimoire::gsync_drive::{DriveError, GoogleCreds};
 use grimoire::net_curl::NetError;
 use grimoire::qr::ui_qr_modules;
@@ -132,6 +209,7 @@ fn due_every_15_min_with_wifi_only() {
 
 #[test]
 fn queued_on_notebook_close() {
+    let _g = GlobalTestGuard::acquire();
     // Even if last sync was 5 seconds ago, closing a notebook makes sync due immediately.
     assert!(!drivesync_due(10_005, Some(10_000), false, false));
     assert!(drivesync_due(10_005, Some(10_000), true, false));
@@ -290,6 +368,7 @@ fn last_ini_roundtrip_and_toasts() {
         deferred_big: 0,
         error: "Quota".to_string(),
         needs_update: true,
+        conflict_nb: "nb-42".to_string(),
     };
     assert_eq!(drivesync_write_last(&sync_dir, &sample), 0);
     assert_eq!(drivesync_read_last(&sync_dir), Some(sample));
@@ -299,38 +378,38 @@ fn last_ini_roundtrip_and_toasts() {
 
     // Auto clean sync -> no toast.
     let ok = LastSync { time: 100, uploaded: 2, ..Default::default() };
-    assert_eq!(drivesync_result_message(&ok, false, &mut ts), None);
+    assert_eq!(drivesync_result_message(&ok, false, &mut ts, None), None);
     // Manual clean sync -> toast.
-    assert!(drivesync_result_message(&ok, true, &mut ts).is_some());
+    assert!(drivesync_result_message(&ok, true, &mut ts, None).is_some());
 
     // Auto transient error -> no toast; manual -> toast.
     let net_err = LastSync { time: 200, error: "NoNetwork".into(), ..Default::default() };
-    assert_eq!(drivesync_result_message(&net_err, false, &mut ts), None);
-    assert!(drivesync_result_message(&net_err, true, &mut ts).is_some());
+    assert_eq!(drivesync_result_message(&net_err, false, &mut ts, None), None);
+    assert!(drivesync_result_message(&net_err, true, &mut ts, None).is_some());
 
     // Conflicts -> toast even on auto run.
     let conf1 = LastSync { time: 300, conflicts: 1, ..Default::default() };
-    let m1 = drivesync_result_message(&conf1, false, &mut ts).expect("conflict toast");
+    let m1 = drivesync_result_message(&conf1, false, &mut ts, None).expect("conflict toast");
     assert!(m1.contains("1"));
     let conf2 = LastSync { time: 301, conflicts: 2, ..Default::default() };
-    let m2 = drivesync_result_message(&conf2, false, &mut ts).expect("conflict toast");
+    let m2 = drivesync_result_message(&conf2, false, &mut ts, None).expect("conflict toast");
     assert!(m2.contains("2"));
 
     // NeedsSignIn -> toasted once per state change on auto runs, always on manual.
     let signin = LastSync { time: 400, error: "NeedsSignIn".into(), ..Default::default() };
-    assert!(drivesync_result_message(&signin, false, &mut ts).is_some());
-    assert_eq!(drivesync_result_message(&signin, false, &mut ts), None);
-    assert!(drivesync_result_message(&signin, true, &mut ts).is_some());
+    assert!(drivesync_result_message(&signin, false, &mut ts, None).is_some());
+    assert_eq!(drivesync_result_message(&signin, false, &mut ts, None), None);
+    assert!(drivesync_result_message(&signin, true, &mut ts, None).is_some());
     // Recovery resets the state change gate.
-    assert_eq!(drivesync_result_message(&ok, false, &mut ts), None);
-    assert!(drivesync_result_message(&signin, false, &mut ts).is_some());
+    assert_eq!(drivesync_result_message(&ok, false, &mut ts, None), None);
+    assert!(drivesync_result_message(&signin, false, &mut ts, None).is_some());
 
     // needs_update -> toasted once per state change on auto runs.
     let upd = LastSync { time: 500, needs_update: true, ..Default::default() };
-    assert!(drivesync_result_message(&upd, false, &mut ts).is_some());
-    assert_eq!(drivesync_result_message(&upd, false, &mut ts), None);
-    assert_eq!(drivesync_result_message(&ok, false, &mut ts), None);
-    assert!(drivesync_result_message(&upd, false, &mut ts).is_some());
+    assert!(drivesync_result_message(&upd, false, &mut ts, None).is_some());
+    assert_eq!(drivesync_result_message(&upd, false, &mut ts, None), None);
+    assert_eq!(drivesync_result_message(&ok, false, &mut ts, None), None);
+    assert!(drivesync_result_message(&upd, false, &mut ts, None).is_some());
 
     // Sheet text helpers.
     let now = 1_000_000;
@@ -488,4 +567,393 @@ fn second_run_exits_when_run_lock_held() {
         .expect("run.lock io after drop")
         .expect("run.lock must be acquirable after release");
     drop(guard2);
+}
+
+
+#[test]
+fn stale_last_ini_after_crash_reported_as_failure() {
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("stale-last-ini");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    std::env::set_var("GRIMOIRE_SYNC_DIR", &sync_dir);
+
+    let now = wall_time();
+    // Stale last.ini from a previous successful run 10 minutes ago.
+    let old_ok = LastSync {
+        time: now - 600,
+        uploaded: 5,
+        error: String::new(),
+        ..Default::default()
+    };
+    assert_eq!(drivesync_write_last(&sync_dir, &old_ok), 0);
+
+    // Manual run starts at `now`, child crashes before updating last.ini.
+    drivesync_record_job_start(now);
+    let mut app = App::default();
+    drivesync_job_finished(&mut app, "manual");
+
+    assert!(
+        app.toast.as_str().contains("Sync stopped unexpectedly"),
+        "manual crash must toast unexpected stop, got {:?}",
+        app.toast.as_str()
+    );
+    let after = drivesync_read_last(&sync_dir).expect("last.ini written on crash");
+    assert_eq!(after.error, "Other", "sheet must show error=Other after crash");
+    assert!(after.time >= now, "failure timestamp must be current");
+    assert_eq!(after.uploaded, 0, "stale counters must not survive crash");
+
+    // Auto run crash: updates last.ini to error=Other, stays silent (no toast).
+    assert_eq!(drivesync_write_last(&sync_dir, &old_ok), 0);
+    drivesync_record_job_start(now);
+    let mut app2 = App::default();
+    drivesync_job_finished(&mut app2, "auto");
+    assert_eq!(app2.toast.as_str(), "", "auto crash should not toast");
+    let after2 = drivesync_read_last(&sync_dir).expect("last.ini written on auto crash");
+    assert_eq!(after2.error, "Other");
+
+    // Fresh last.ini (time >= start) IS trusted.
+    let fresh_ok = LastSync {
+        time: now,
+        uploaded: 2,
+        error: String::new(),
+        ..Default::default()
+    };
+    assert_eq!(drivesync_write_last(&sync_dir, &fresh_ok), 0);
+    drivesync_record_job_start(now);
+    let mut app3 = App::default();
+    drivesync_job_finished(&mut app3, "manual");
+    assert_eq!(app3.toast.as_str(), "Synced with Drive");
+    assert_eq!(drivesync_read_last(&sync_dir).unwrap().error, "");
+}
+
+#[test]
+fn conflict_toast_names_notebook() {
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("conflict-toast");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    write_file(
+        &root.join("notebooks/nb-phys/notebook.ini"),
+        b"name=Physics Notes\npages=1,2\nnext_page_id=3\n",
+    );
+    std::env::set_var("GRIMOIRE_SYNC_DIR", &sync_dir);
+
+    assert_eq!(
+        drivesync_notebook_name(root, "nb-phys"),
+        Some("Physics Notes".to_string())
+    );
+    assert_eq!(drivesync_notebook_name(root, "no-such-nb"), None);
+
+    let mut ts = DriveSyncToastState::default();
+    let one = LastSync {
+        time: wall_time(),
+        conflicts: 1,
+        conflict_nb: "nb-phys".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        drivesync_result_message(&one, false, &mut ts, Some("Physics Notes")),
+        Some("Sync: conflict copy in Physics Notes".to_string())
+    );
+
+    let many = LastSync {
+        time: wall_time(),
+        conflicts: 3,
+        conflict_nb: "nb-phys".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        drivesync_result_message(&many, false, &mut ts, Some("Physics Notes")),
+        Some("Sync: 3 conflict copies in Physics Notes".to_string())
+    );
+
+    // End-to-end through drivesync_job_finished reading last.ini and notebook.ini.
+    let now = wall_time();
+    let persisted = LastSync {
+        time: now,
+        conflicts: 1,
+        conflict_nb: "nb-phys".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(drivesync_write_last(&sync_dir, &persisted), 0);
+    drivesync_record_job_start(now);
+    let mut app = App::default();
+    drivesync_job_finished(&mut app, "auto");
+    assert_eq!(app.toast.as_str(), "Sync: conflict copy in Physics Notes");
+}
+
+#[test]
+fn close_notebook_queues_sync_with_busy_cleared() {
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("close-nb-queue");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+    drivesync_mark_busy(&sync_dir, Some("nb-open"));
+    assert_eq!(drivesync_read_busy(&sync_dir), vec!["nb-open".to_string()]);
+
+    let wifi_sh = write_connected_wifi_helper(root);
+    wifi_init(wifi_sh.to_str());
+    std::env::set_var("GRIMOIRE_SYNC_DIR", &sync_dir);
+    std::env::set_var("GRIMOIRE_SYNC_CURL", "/bin/true");
+
+    // Hold run.lock so the forked child exits immediately with code 2 without touching disk/net.
+    let _run_lock = drivesync_try_run_lock(&sync_dir)
+        .unwrap()
+        .expect("hold run.lock");
+
+    let mut app = App::default();
+    app.running = true;
+    drivesync_on_notebook_close(&mut app);
+
+    // Busy marker is cleared immediately on close.
+    assert!(
+        drivesync_read_busy(&sync_dir).is_empty(),
+        "busy marker must be cleared on notebook close"
+    );
+
+    poll_until_queued(&mut app);
+    assert_eq!(
+        bg_kind_count(BgKind::DriveSync),
+        1,
+        "closing a notebook must queue a DriveSync job once Wi-Fi status confirms connected"
+    );
+    let paths = bg_job_paths(&[BgKind::DriveSync]);
+    assert_eq!(paths.len(), 1);
+    let (decoded_dir, decoded_busy) = drivesync_decode_arg(&paths[0]);
+    assert_eq!(decoded_dir, sync_dir);
+    assert_eq!(decoded_busy, None, "closed notebook must not be passed as busy");
+
+    let exit_code = wait_reap_drivesync();
+    assert_eq!(exit_code, DRIVESYNC_EXIT_ALREADY_RUNNING);
+}
+
+#[test]
+fn manual_and_tick_pass_open_notebook_as_busy() {
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("manual-tick-busy");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+
+    let wifi_sh = write_connected_wifi_helper(root);
+    wifi_init(wifi_sh.to_str());
+    std::env::set_var("GRIMOIRE_SYNC_DIR", &sync_dir);
+    std::env::set_var("GRIMOIRE_SYNC_CURL", "/bin/true");
+
+    let _run_lock = drivesync_try_run_lock(&sync_dir)
+        .unwrap()
+        .expect("hold run.lock");
+
+    let mut app = App::default();
+    app.running = true;
+    editor_set_open_for_test(&mut app, Some("nb-editing"));
+
+    // 1. Manual sync passes the open notebook as busy in both job arg and busy marker.
+    drivesync_manual(&mut app);
+    assert_eq!(bg_kind_count(BgKind::DriveSync), 1);
+    let paths = bg_job_paths(&[BgKind::DriveSync]);
+    assert_eq!(paths.len(), 1);
+    let (dir1, busy1) = drivesync_decode_arg(&paths[0]);
+    assert_eq!(dir1, sync_dir);
+    assert_eq!(busy1.as_deref(), Some("nb-editing"));
+    assert_eq!(drivesync_read_busy(&sync_dir), vec!["nb-editing".to_string()]);
+    assert_eq!(wait_reap_drivesync(), DRIVESYNC_EXIT_ALREADY_RUNNING);
+
+    // 2. Automatic tick sync also passes the open notebook as busy in both job arg and marker.
+    drivesync_mark_busy(&sync_dir, None);
+    drivesync_reset_ui_for_test();
+    poll_until_queued(&mut app);
+    assert_eq!(bg_kind_count(BgKind::DriveSync), 1);
+    let paths2 = bg_job_paths(&[BgKind::DriveSync]);
+    assert_eq!(paths2.len(), 1);
+    let (dir2, busy2) = drivesync_decode_arg(&paths2[0]);
+    assert_eq!(dir2, sync_dir);
+    assert_eq!(busy2.as_deref(), Some("nb-editing"));
+    assert_eq!(drivesync_read_busy(&sync_dir), vec!["nb-editing".to_string()]);
+    assert_eq!(wait_reap_drivesync(), DRIVESYNC_EXIT_ALREADY_RUNNING);
+}
+
+#[test]
+fn job_run_merges_marker_into_busy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _g = GlobalTestGuard::acquire();
+    let tmp = TempDir::new("job-run-merge-busy");
+    let root = tmp.path();
+    let sync_dir = root.join("sync");
+    write_google_ini(&sync_dir, &sample_creds());
+
+    // Local notebooks: nb-arg (passed via job arg), nb-marker (in <sync>/busy), nb-free (synced).
+    write_file(
+        &root.join("notebooks/nb-arg/notebook.ini"),
+        b"name=Local Arg\npages=1\nnext_page_id=2\n",
+    );
+    write_file(
+        &root.join("notebooks/nb-marker/notebook.ini"),
+        b"name=Local Marker\npages=1\nnext_page_id=2\n",
+    );
+    drivesync_mark_busy(&sync_dir, Some("nb-marker"));
+
+    // Local fake curl script (zero network): serves token + Drive list + downloads.
+    let fake_curl = root.join("fake-curl.py");
+    let script = r#"#!/usr/bin/env python3
+import hashlib, json, sys, urllib.parse
+
+args = sys.argv[1:]
+out_file = None
+hdr_file = None
+url = args[-1]
+i = 0
+while i < len(args):
+    if args[i] == "-o" and i + 1 < len(args):
+        out_file = args[i + 1]; i += 2
+    elif args[i] == "-D" and i + 1 < len(args):
+        hdr_file = args[i + 1]; i += 2
+    else:
+        i += 1
+
+FILES = {
+    "id_sync_ini": b"sync_version=1\n",
+    "id_arg_ini": b"name=Remote Arg\npages=1\nnext_page_id=2\n",
+    "id_marker_ini": b"name=Remote Marker\npages=1\nnext_page_id=2\n",
+    "id_free_ini": b"name=Remote Free\npages=1\nnext_page_id=2\n",
+}
+
+def md5(b): return hashlib.md5(b).hexdigest()
+
+FOLDER = "application/vnd.google-apps.folder"
+TREE = [
+    {"id": "id_sync_ini", "name": "sync.ini", "mimeType": "text/plain", "parents": ["id_root"], "md5Checksum": md5(FILES["id_sync_ini"]), "size": str(len(FILES["id_sync_ini"]))},
+    {"id": "id_notebooks", "name": "notebooks", "mimeType": FOLDER, "parents": ["id_root"]},
+    {"id": "id_nb_arg", "name": "nb-arg", "mimeType": FOLDER, "parents": ["id_notebooks"]},
+    {"id": "id_nb_marker", "name": "nb-marker", "mimeType": FOLDER, "parents": ["id_notebooks"]},
+    {"id": "id_nb_free", "name": "nb-free", "mimeType": FOLDER, "parents": ["id_notebooks"]},
+    {"id": "id_arg_ini", "name": "notebook.ini", "mimeType": "text/plain", "parents": ["id_nb_arg"], "md5Checksum": md5(FILES["id_arg_ini"]), "size": str(len(FILES["id_arg_ini"]))},
+    {"id": "id_marker_ini", "name": "notebook.ini", "mimeType": "text/plain", "parents": ["id_nb_marker"], "md5Checksum": md5(FILES["id_marker_ini"]), "size": str(len(FILES["id_marker_ini"]))},
+    {"id": "id_free_ini", "name": "notebook.ini", "mimeType": "text/plain", "parents": ["id_nb_free"], "md5Checksum": md5(FILES["id_free_ini"]), "size": str(len(FILES["id_free_ini"]))},
+]
+
+body = b"{}"
+if "oauth2.googleapis.com/token" in url:
+    body = json.dumps({"access_token": "tok", "expires_in": 3600}).encode()
+elif "/drive/v3/files?" in url:
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    q = qs.get("q", [""])[0]
+    if "Grimoire Sync" in q:
+        body = json.dumps({"files": [{"id": "id_root", "name": "Grimoire Sync", "mimeType": FOLDER}]}).encode()
+    elif "trashed = true" in q or "trashed=true" in q:
+        body = json.dumps({"files": []}).encode()
+    else:
+        import re
+        m = re.search(r"'([^']+)' in parents", q)
+        if m:
+            pid = m.group(1)
+            matched = [f for f in TREE if pid in f.get("parents", [])]
+        else:
+            matched = TREE
+        body = json.dumps({"files": matched}).encode()
+elif "/drive/v3/files/" in url:
+    fid = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
+    if "alt=media" in url:
+        body = FILES[fid]
+    else:
+        meta = next(f for f in TREE if f["id"] == fid)
+        body = json.dumps(meta).encode()
+
+if hdr_file:
+    open(hdr_file, "wb").write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+if out_file:
+    open(out_file, "wb").write(body)
+sys.stdout.write("200")
+"#;
+    fs::write(&fake_curl, script).unwrap();
+    fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("GRIMOIRE_SYNC_CURL", &fake_curl);
+
+    let arg = drivesync_encode_arg(&sync_dir, Some("nb-arg"));
+    let rc = drivesync_job_run("auto", &arg);
+    assert_eq!(rc, 0, "drivesync_job_run should succeed");
+
+    let last = drivesync_read_last(&sync_dir).expect("last.ini written");
+    assert_eq!(last.error, "");
+    assert_eq!(last.skipped_busy, 2, "both arg busy and marker busy must be skipped");
+    assert!(last.downloaded >= 1, "unbusy notebook must download");
+
+    assert!(fs::read_to_string(root.join("notebooks/nb-arg/notebook.ini")).unwrap().contains("Local Arg"));
+    assert!(fs::read_to_string(root.join("notebooks/nb-marker/notebook.ini")).unwrap().contains("Local Marker"));
+    assert!(fs::read_to_string(root.join("notebooks/nb-free/notebook.ini")).unwrap().contains("Remote Free"));
+}
+
+#[test]
+fn realistic_length_qr_payload_matches_drawn_code() {
+    let tmp = TempDir::new("qr-realistic");
+    let sync_dir = tmp.path().join("sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+
+    // Realistic Google OAuth lengths: 72 / 35 / 103 chars of random-looking ASCII.
+    let creds = GoogleCreds {
+        client_id: concat!("123456789012", "-aBcDeFgHiJk", "LmNoPqRsTuVw", "XyZ012345.ap", "ps.googleuse", "rcontent.com").to_string(),
+        client_secret: concat!("GOCSPX-k9mP2", "xQ7vL4nR8wT1", "yB6cF3hJ5dA").to_string(),
+        refresh_token: concat!("1//04gK9mP2x", "Q7vL4nR8wT1y", "B6cF3hJ5dA8z", "N2pV6rW9sX1q", "M4bC7eF0hJ3k", "L6nP9rT2vW5y", "Z8aB1cD4eG7i", "K0mN3pQ6sU9w", "Y2zA5bC").to_string(),
+    };
+    assert_eq!(creds.client_id.len(), 72);
+    assert_eq!(creds.client_secret.len(), 35);
+    assert_eq!(creds.refresh_token.len(), 103);
+
+    write_google_ini(&sync_dir, &creds);
+    let payload = drivesync_phone_payload(&sync_dir).expect("realistic payload produced");
+    assert!(payload.starts_with("grimoire-sync:1:"));
+    assert_eq!(
+        drivesync_parse_phone_payload(&payload),
+        Some(creds),
+        "realistic payload must roundtrip back to exact credentials"
+    );
+    // Confirm this realistic payload exceeds ui_qr's v10 cap and exercises draw_fallback_qr.
+    assert_eq!(
+        ui_qr_modules(&payload),
+        0,
+        "realistic OAuth payload (~300 B) should exercise the v11-25 fallback encoder"
+    );
+
+    const MARK: u8 = 128;
+    for negative in [false, true] {
+        let mut c = Canvas::default();
+        assert_eq!(canvas_init(&mut c, 1200, 1200), 0);
+        c.px.fill(MARK);
+        let box_ = Rect::new(50, 50, 1100, 1100);
+        let sym = drivesync_draw_qr(&mut c, box_, &payload, negative);
+        assert!(!rect_is_empty(sym), "fallback QR must draw cleanly in 1100x1100 box");
+        assert_eq!(sym.w, sym.h);
+        assert_eq!(sym.x - box_.x, (box_.w - sym.w) / 2);
+        assert_eq!(sym.y - box_.y, (box_.h - sym.h) / 2);
+
+        // Pure black/white inside sym, untouched outside.
+        for y in 0..c.h {
+            for x in 0..c.w {
+                let px = c.px[(y * c.stride + x) as usize];
+                if rect_contains(sym, x, y) {
+                    assert!(px == 0 || px == 255, "non-bw pixel {px} inside QR at ({x},{y})");
+                } else {
+                    assert_eq!(px, MARK, "touched pixel outside QR at ({x},{y})");
+                }
+            }
+        }
+
+        // Drawn modules must match the encoder's output for the exact payload (and fail if mutated).
+        assert!(
+            drivesync_qr_matches(&c, sym, &payload, negative),
+            "drawn QR (negative={negative}) must match payload module-for-module"
+        );
+        let mut mutated = payload.clone();
+        mutated.push('X');
+        assert!(
+            !drivesync_qr_matches(&c, sym, &mutated, negative),
+            "mutated payload must not match drawn QR"
+        );
+        canvas_free(&mut c);
+    }
 }

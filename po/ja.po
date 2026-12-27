@@ -8267,3 +8267,21 @@ msgstr ""
 #: rust/src/drivesync_sheet.rs
 msgid "Sync now"
 msgstr ""
+
+#. TRANSLATORS: a toast when a manual Google Drive sync child crashed or was killed before finishing.
+#: rust/src/drivesync_job.rs
+msgid "Sync stopped unexpectedly"
+msgstr ""
+
+#. TRANSLATORS: a toast when Drive sync created one conflict copy page because both devices edited the same page; %s is the notebook name.
+#: rust/src/drivesync_job.rs
+#, c-format
+msgid "Sync: conflict copy in %s"
+msgstr ""
+
+#. TRANSLATORS: a toast when Drive sync created multiple conflict copy pages; %d is how many and %s is the first notebook name.
+#: rust/src/drivesync_job.rs
+#, c-format
+msgid "Sync: %d conflict copy in %s"
+msgid_plural "Sync: %d conflict copies in %s"
+msgstr[0] ""
