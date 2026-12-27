@@ -41,6 +41,8 @@ expect toast is Syncing with Drive...
 waitbg
 expect toast is Sync needs sign-in
 expect library.sync.error is Sync needs sign-in
+# A run that failed never reads "Up to date".
+expect library.sync.counts is
 shot 05-sheet-error
 tap library sync.close
 expect library.sheet is none
