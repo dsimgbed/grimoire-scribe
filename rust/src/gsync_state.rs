@@ -145,18 +145,20 @@ impl SlowFiles {
 
 /// The md5 cache file in the state directory.
 pub const MD5_CACHE_FILE: &str = "md5cache.txt";
-const MD5_CACHE_HEADER: &str = "# Grimoire Drive sync md5 cache v1";
+const MD5_CACHE_HEADER: &str = "# Grimoire Drive sync md5 cache v2";
 /// A file is cached only when its mtime is at least this old: FAT mtimes have 2 s steps, so a
 /// younger file could change again without its mtime moving.
 const MD5_CACHE_SETTLE_S: i64 = 3;
 
 /// What tells one version of a file from another without reading it.
+///
+/// Inode numbers are omitted on purpose: the Kindle's `/mnt/us` (`fsp` FUSE) rotates synthetic
+/// inodes between scans while keeping `size`, `mtime` (ns), and `ctime` (ns) stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
-    ino: u64,
 }
 
 impl FileId {
@@ -168,9 +170,8 @@ impl FileId {
             size: m.len(),
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
-            ino: m.ino(),
         };
-        (id.mtime.0 != 0 && id.ctime.0 != 0 && id.ino != 0).then_some(id)
+        (id.mtime.0 != 0 && id.ctime.0 != 0).then_some(id)
     }
 
     #[cfg(not(unix))]
@@ -179,9 +180,9 @@ impl FileId {
     }
 }
 
-/// The md5 of local files by relative path, reused while the file's identity (size, mtime, ctime,
-/// inode) is unchanged, so that a run does not read the whole tree. It feeds the plan only: the
-/// write gate reads the file again before anything replaces it.
+/// The md5 of local files by relative path, reused while the file's identity (size, mtime, ctime)
+/// is unchanged, so that a run does not read the whole tree. It feeds the plan only: the write
+/// gate reads the file again before anything replaces it.
 #[derive(Debug, Default)]
 pub struct Md5Cache {
     entries: BTreeMap<String, (FileId, String)>,
@@ -224,8 +225,8 @@ impl Md5Cache {
         for (rel, (id, md5)) in &self.entries {
             let _ = writeln!(
                 out,
-                "{md5} {} {} {} {} {} {} {rel}",
-                id.size, id.mtime.0, id.mtime.1, id.ctime.0, id.ctime.1, id.ino
+                "{md5} {} {} {} {} {} {rel}",
+                id.size, id.mtime.0, id.mtime.1, id.ctime.0, id.ctime.1
             );
         }
         let end = md5_of(out.as_bytes());
@@ -276,7 +277,7 @@ impl Md5Cache {
 }
 
 fn parse_cache_line(line: &str) -> Option<(String, (FileId, String))> {
-    let mut p = line.splitn(8, ' ');
+    let mut p = line.splitn(7, ' ');
     let md5 = p.next()?;
     if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -284,14 +285,8 @@ fn parse_cache_line(line: &str) -> Option<(String, (FileId, String))> {
     let size = p.next()?.parse().ok()?;
     let mtime = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
     let ctime = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
-    let ino = p.next()?.parse().ok()?;
     let rel = p.next()?;
-    let id = FileId {
-        size,
-        mtime,
-        ctime,
-        ino,
-    };
+    let id = FileId { size, mtime, ctime };
     Some((rel.to_string(), (id, md5.to_string())))
 }
 

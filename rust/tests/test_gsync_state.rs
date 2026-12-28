@@ -1379,3 +1379,43 @@ fn corrupt_md5_cache_is_ignored() {
     }
     assert_eq!(cached_scan(root.path(), state.path()).1, 0, "rewritten cleanly");
 }
+
+#[test]
+fn md5_cache_v2_omits_inode_and_upgrades_v1() {
+    use std::os::unix::fs::MetadataExt;
+    let root = TempDir::new("md5c-v2");
+    let state = TempDir::new("md5c-v2-state");
+    let p = root.write_file("notebooks/nb1/p1.qpg", b"page bytes");
+    set_mtime_ago(&p, 60);
+    let m = fs::metadata(&p).unwrap();
+
+    // A legacy v1 cache with an inode column is cleanly ignored and upgraded to v2.
+    let v1_body = format!(
+        "# Grimoire Drive sync md5 cache v1\n{} {} {} {} {} {} {} notebooks/nb1/p1.qpg\n",
+        md5_of(b"page bytes"),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.ino() + 999
+    );
+    let v1 = format!("{v1_body}end {}\n", md5_of(v1_body.as_bytes()));
+    let cache_file = state.path().join(MD5_CACHE_FILE);
+    fs::write(&cache_file, v1).unwrap();
+
+    let (_, hashed1) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed1, 1, "v1 cache ignored and hashed once");
+
+    let v2 = fs::read_to_string(&cache_file).unwrap();
+    let mut lines = v2.lines();
+    assert_eq!(lines.next(), Some("# Grimoire Drive sync md5 cache v2"));
+    let entry = lines.next().expect("entry line");
+    // Format: md5 size mtime_s mtime_ns ctime_s ctime_ns rel (no inode column).
+    let parts: Vec<&str> = entry.splitn(7, ' ').collect();
+    assert_eq!(parts.len(), 7);
+    assert_eq!(parts[6], "notebooks/nb1/p1.qpg");
+
+    let (_, hashed2) = cached_scan(root.path(), state.path());
+    assert_eq!(hashed2, 0, "v2 cache hits on second scan");
+}

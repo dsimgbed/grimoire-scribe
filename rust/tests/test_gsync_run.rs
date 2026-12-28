@@ -3192,13 +3192,12 @@ fn forge_cached_md5(cache: &Path, rel: &str, file: &Path, md5: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(file).unwrap();
     let line = format!(
-        "{md5} {} {} {} {} {} {} {rel}",
+        "{md5} {} {} {} {} {} {rel}",
         m.len(),
         m.mtime(),
         m.mtime_nsec(),
         m.ctime(),
-        m.ctime_nsec(),
-        m.ino()
+        m.ctime_nsec()
     );
     let text = fs::read_to_string(cache).unwrap_or_default();
     let mut body = String::new();
