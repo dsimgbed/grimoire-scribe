@@ -17,11 +17,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gsync_aside::Asides;
-use crate::gsync_drive::{sweep_temp, Drive, DriveError, GoogleCreds};
+use crate::gsync_drive::{
+    sweep_temp, Drive, DriveChange, DriveError, GoogleCreds, WorkerDriveError,
+};
 use crate::gsync_http::Http;
 use crate::gsync_ini::{
     clashing_pages, line_clashes, local_matches_expected, merge_lines, merge_notebook_ini,
@@ -64,6 +67,24 @@ pub trait WriteGate {
     ) -> io::Result<bool>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPhase {
+    CheckingDrive,
+    ListingDrive,
+    ScanningLocal,
+    Downloading,
+    Uploading,
+    Finalizing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncProgress {
+    pub phase: SyncPhase,
+    pub done: u32,
+    pub total: u32,
+    pub nb_name: String,
+}
+
 pub struct RunOpts<'a> {
     pub root: &'a Path,
     pub state_dir: &'a Path,
@@ -76,6 +97,11 @@ pub struct RunOpts<'a> {
     pub only: Option<&'a str>,
     pub today: &'a str,
     pub gate: Option<&'a dyn WriteGate>,
+    /// Maximum concurrent HTTP requests for listing and file transfers.
+    /// `0` uses `http.max_concurrency().max(1)`; `1` forces sequential execution.
+    pub concurrency: usize,
+    /// Optional live progress callback invoked as sync phases and file transfers advance.
+    pub progress: Option<&'a (dyn Fn(&SyncProgress) + Sync)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -441,6 +467,135 @@ fn parse_ini_next_page_id(ini: &str) -> u32 {
         }
     }
     0
+}
+
+fn parse_ini_name(ini: &str) -> Option<String> {
+    for raw in ini.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(val) = line.strip_prefix("name=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn notebook_display_name(root: &Path, nb_id: &str) -> String {
+    let ini = root.join("notebooks").join(nb_id).join("notebook.ini");
+    if let Ok(text) = fs::read_to_string(&ini) {
+        if let Some(name) = parse_ini_name(&text) {
+            return name;
+        }
+    }
+    nb_id.to_string()
+}
+
+fn emit_progress(o: &RunOpts, phase: SyncPhase, done: u32, total: u32, nb_name: &str) {
+    if let Some(cb) = o.progress {
+        cb(&SyncProgress {
+            phase,
+            done,
+            total,
+            nb_name: nb_name.to_string(),
+        });
+    }
+}
+
+fn has_all_parent_folders(state: &SyncState) -> bool {
+    for rel in state.files.keys() {
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if !state.folders.contains_key(parent) {
+                return false;
+            }
+            cur = parent;
+        }
+    }
+    true
+}
+
+fn change_is_relevant(
+    change: &DriveChange,
+    root_id: &str,
+    known_file_ids: &HashSet<&str>,
+    known_folder_ids: &HashSet<&str>,
+) -> bool {
+    if !change.file_id.is_empty()
+        && (change.file_id == root_id
+            || known_file_ids.contains(change.file_id.as_str())
+            || known_folder_ids.contains(change.file_id.as_str()))
+    {
+        return true;
+    }
+    if let Some(f) = &change.file {
+        if f.id == root_id
+            || known_file_ids.contains(f.id.as_str())
+            || known_folder_ids.contains(f.id.as_str())
+        {
+            return true;
+        }
+        if f.name == DRIVE_ROOT_NAME || f.name == SYNC_INI_REL {
+            return true;
+        }
+        if f.parents.iter().any(|p| known_folder_ids.contains(p.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sync_state_folders_from_drive(state: &mut SyncState, drive: &Drive) {
+    state.folders.clear();
+    for (rel_dir, fid) in drive.folder_ids() {
+        if rel_dir.is_empty()
+            || rel_dir == "trash"
+            || rel_dir.starts_with("trash/")
+            || fid.is_empty()
+        {
+            continue;
+        }
+        state.folders.insert(rel_dir.clone(), fid.clone());
+    }
+}
+
+fn count_planned_transfers(
+    root_actions: &[(String, Action)],
+    nb_groups: &BTreeMap<String, Vec<(String, Action)>>,
+    o: &RunOpts,
+) -> (u32, u32) {
+    let mut dl = 0u32;
+    let mut ul = 0u32;
+    let mut count_one = |rel: &str, act: Action| match act {
+        Action::Download => dl = dl.saturating_add(1),
+        Action::Upload if !(is_zotero_file(rel) && o.device != "kindle") => {
+            ul = ul.saturating_add(1);
+        }
+        _ => {}
+    };
+    if o.only.is_none() {
+        for (rel, act) in root_actions {
+            count_one(rel, *act);
+        }
+    }
+    for (nb_id, actions) in nb_groups {
+        if let Some(only_id) = o.only {
+            if nb_id != only_id {
+                continue;
+            }
+        }
+        if o.busy.iter().any(|b| b == nb_id) || o.gate.is_some_and(|g| g.is_busy(nb_id)) {
+            continue;
+        }
+        for (rel, act) in actions {
+            count_one(rel, *act);
+        }
+    }
+    (dl, ul)
 }
 
 fn format_pages_csv(pages: &[u32]) -> String {
@@ -1152,12 +1307,63 @@ struct SyncCtx<'a, 'h> {
     res: &'a mut RunResult,
     asides: &'a Asides,
     slow: &'a SlowFiles,
+    effective_concurrency: usize,
+    dl_done: u32,
+    dl_total: u32,
+    ul_done: u32,
+    ul_total: u32,
+    nb_names: BTreeMap<String, String>,
+    state_diverged_from_remote: bool,
 }
 
 impl<'a, 'h> SyncCtx<'a, 'h> {
     fn is_nb_busy(&self, nb_id: &str) -> bool {
         self.o.busy.iter().any(|b| b == nb_id)
             || self.o.gate.is_some_and(|g| g.is_busy(nb_id))
+    }
+
+    fn nb_name_for_rel(&mut self, rel: &str) -> String {
+        let Some(nb_id) = notebook_id_of(rel) else {
+            return String::new();
+        };
+        if let Some(cached) = self.nb_names.get(nb_id) {
+            return cached.clone();
+        }
+        let name = notebook_display_name(self.o.root, nb_id);
+        self.nb_names.insert(nb_id.to_string(), name.clone());
+        name
+    }
+
+    fn cache_nb_name_from_ini(&mut self, nb_id: &str, ini: &str) {
+        if let Some(name) = parse_ini_name(ini) {
+            self.nb_names.insert(nb_id.to_string(), name);
+        }
+    }
+
+    fn report_download_done(&mut self, rel: &str) {
+        let nb_name = self.nb_name_for_rel(rel);
+        self.dl_done = self.dl_done.saturating_add(1);
+        self.dl_total = self.dl_total.max(self.dl_done);
+        emit_progress(
+            self.o,
+            SyncPhase::Downloading,
+            self.dl_done,
+            self.dl_total,
+            &nb_name,
+        );
+    }
+
+    fn report_upload_done(&mut self, rel: &str) {
+        let nb_name = self.nb_name_for_rel(rel);
+        self.ul_done = self.ul_done.saturating_add(1);
+        self.ul_total = self.ul_total.max(self.ul_done);
+        emit_progress(
+            self.o,
+            SyncPhase::Uploading,
+            self.ul_done,
+            self.ul_total,
+            &nb_name,
+        );
     }
 
     fn record_deferred(&mut self, rel: &str) {
@@ -1280,6 +1486,16 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         Ok(written_snap)
     }
 
+    fn commit_tmp_gated(
+        &self,
+        rel: &str,
+        tmp: &Path,
+        abs: &Path,
+        expected: &ExpectedLocal,
+    ) -> Result<(), SyncErr> {
+        commit_tmp_gated_with(self.o.gate, rel, tmp, abs, expected)
+    }
+
     fn download_gated(
         &mut self,
         rel: &str,
@@ -1293,37 +1509,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         }
         let tmp = unique_tmp_near(abs, "gsync");
         self.drive.download(drive_id, &tmp.0)?;
-        let mut changed = false;
-        let mut do_rename = || -> io::Result<()> {
-            if !local_matches_expected(abs, expected)? {
-                changed = true;
-                return Ok(());
-            }
-            fs::rename(&tmp.0, abs)?;
-            if let Some(parent) = abs.parent() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(())
-        };
-        let committed = match (notebook_id_of(rel), self.o.gate) {
-            (Some(nb_id), Some(g)) => g
-                .write(nb_id, &mut do_rename)
-                .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?,
-            _ => {
-                do_rename()
-                    .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
-                true
-            }
-        };
-        if !committed {
-            return Err(SyncErr::Busy);
-        }
-        if changed {
-            return Err(SyncErr::Changed);
-        }
-        Ok(())
+        self.commit_tmp_gated(rel, &tmp.0, abs, expected)
     }
 
     fn write_non_page_conflict_gated(
@@ -2517,6 +2703,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 } else {
                     self.res.uploaded += 1;
                 }
+                self.report_upload_done(rel);
             }
             UploadOutcome::Remerged(rf) => {
                 let pb = page_base_for_file(rel, abs);
@@ -2529,6 +2716,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     },
                 );
                 self.res.merged += 1;
+                self.report_upload_done(rel);
             }
             UploadOutcome::ConflictCopy(new_pid) => {
                 if let Some(copies) = created_conflicts {
@@ -2638,6 +2826,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             .get(rel)
                             .map(|r| r.id.clone())
                             .unwrap_or_default();
+                        if !drive_id.is_empty() {
+                            self.state_diverged_from_remote = true;
+                        }
                         self.state.files.insert(
                             rel.to_string(),
                             BaseEntry {
@@ -2690,6 +2881,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     },
                 );
                 self.res.downloaded += 1;
+                self.report_download_done(rel);
             }
             Action::TrashLocal => {
                 if zotero_non_kindle
@@ -2708,6 +2900,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
             Action::TrashRemote => {
                 if zotero_non_kindle {
+                    if self.remote.contains_key(rel) {
+                        self.state_diverged_from_remote = true;
+                    }
                     self.state.files.remove(rel);
                     return Ok(());
                 }
@@ -2775,6 +2970,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     },
                 );
                 self.res.downloaded += 1;
+                self.report_download_done(rel);
                 return Ok(());
             } else {
                 return self.apply_generic_action(
@@ -3371,6 +3567,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         nb: &mut NotebookSync,
         big_files_ok: bool,
     ) -> Result<(), SyncErr> {
+        if let Some(ref r_ini) = nb.remote_ini_cache {
+            self.cache_nb_name_from_ini(&nb.id, r_ini);
+        }
         let planned_ini_text = match &nb.planned_ini {
             PlannedIni::Merge { final_text, .. } => Some(final_text.as_str()),
             _ => None,
@@ -3388,10 +3587,149 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         .max(1);
 
         let actions = nb.actions.clone();
+        if self.effective_concurrency <= 1 {
+            for (rel, action) in &actions {
+                if rel == &nb.ini_rel || is_list_file(rel) || *action == Action::TrashLocal {
+                    continue;
+                }
+                self.apply_generic_action(
+                    rel,
+                    *action,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(&mut next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
+            return Ok(());
+        }
+
+        let mut dl_tasks: Vec<ParallelDownloadTask> = Vec::new();
+        let mut ul_tasks: Vec<ParallelUploadTask> = Vec::new();
+        let mut serial_after: Vec<(String, Action)> = Vec::new();
+
         for (rel, action) in &actions {
             if rel == &nb.ini_rel || is_list_file(rel) || *action == Action::TrashLocal {
                 continue;
             }
+            match *action {
+                Action::Noop | Action::ForgetBase => {
+                    self.apply_generic_action(
+                        rel,
+                        *action,
+                        &nb.local,
+                        &nb.local_snaps,
+                        &nb.skipped,
+                        big_files_ok,
+                        Some(&mut next_conflict_pid),
+                        &mut nb.created_conflicts,
+                        nb.remote_ini_cache.as_deref(),
+                        Some(&mut nb.deferred_conflicts),
+                    )?;
+                }
+                Action::Download => {
+                    if self.defer_slow(rel) {
+                        continue;
+                    }
+                    let Some(rf) = self.remote.get(rel).cloned() else {
+                        continue;
+                    };
+                    if !big_files_ok && rf.size > BIG_FILE_LIMIT {
+                        self.record_deferred(rel);
+                        continue;
+                    }
+                    dl_tasks.push(ParallelDownloadTask {
+                        rel: rel.clone(),
+                        abs: self.o.root.join(rel),
+                        rf,
+                        expected: nb.expected_from_scan(rel),
+                    });
+                }
+                Action::Upload => {
+                    if self.defer_slow(rel) {
+                        continue;
+                    }
+                    if is_zotero_file(rel) && self.o.device != "kindle" {
+                        self.apply_generic_action(
+                            rel,
+                            Action::Upload,
+                            &nb.local,
+                            &nb.local_snaps,
+                            &nb.skipped,
+                            big_files_ok,
+                            Some(&mut next_conflict_pid),
+                            &mut nb.created_conflicts,
+                            nb.remote_ini_cache.as_deref(),
+                            Some(&mut nb.deferred_conflicts),
+                        )?;
+                        continue;
+                    }
+                    let (dir, name) = match rel.rsplit_once('/') {
+                        Some((d, n)) => (d.to_string(), n.to_string()),
+                        None => (String::new(), rel.clone()),
+                    };
+                    let remote_rf = self.remote.get(rel).cloned();
+                    ul_tasks.push(ParallelUploadTask {
+                        rel: rel.clone(),
+                        abs: self.o.root.join(rel),
+                        dir,
+                        name,
+                        parent_id: String::new(),
+                        existing: remote_rf.as_ref().map(|r| r.id.clone()),
+                        expected_md5: remote_rf.as_ref().map(|r| r.md5.clone()),
+                        expected_parent: self.drive.listed_parent(rel).map(str::to_string),
+                    });
+                }
+                Action::Merge | Action::TrashRemote => {
+                    serial_after.push((rel.clone(), *action));
+                }
+                Action::TrashLocal => {}
+            }
+        }
+
+        if dl_tasks.len() <= 1 {
+            for task in dl_tasks {
+                self.apply_generic_action(
+                    &task.rel,
+                    Action::Download,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(&mut next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
+        } else {
+            self.nb_parallel_downloads(&dl_tasks, nb, big_files_ok, &mut next_conflict_pid)?;
+        }
+
+        if ul_tasks.len() <= 1 {
+            for task in ul_tasks {
+                self.apply_generic_action(
+                    &task.rel,
+                    Action::Upload,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(&mut next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
+        } else {
+            self.nb_parallel_uploads(&mut ul_tasks, nb, big_files_ok, &mut next_conflict_pid)?;
+        }
+
+        for (rel, action) in &serial_after {
             self.apply_generic_action(
                 rel,
                 *action,
@@ -3404,6 +3742,385 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 nb.remote_ini_cache.as_deref(),
                 Some(&mut nb.deferred_conflicts),
             )?;
+        }
+        Ok(())
+    }
+
+    fn nb_parallel_downloads(
+        &mut self,
+        tasks: &[ParallelDownloadTask],
+        nb: &mut NotebookSync,
+        big_files_ok: bool,
+        next_conflict_pid: &mut u32,
+    ) -> Result<(), SyncErr> {
+        let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for task in tasks {
+            if let Some(parent) = task.abs.parent() {
+                parent_dirs.insert(parent.to_path_buf());
+            }
+        }
+        for dir in parent_dirs {
+            fs::create_dir_all(&dir)
+                .map_err(|e| DriveError::Other(format!("mkdir {}: {e}", dir.display())))?;
+        }
+
+        let token = self.drive.ensure_access_token()?;
+        let concurrency = self.effective_concurrency.min(tasks.len()).max(1);
+        let mut unauthorized_indices: Vec<usize> = Vec::new();
+        let mut first_err: Option<SyncErr> = None;
+
+        let mut completed_commits: Vec<usize> = Vec::new();
+        let mut timed_out_indices: Vec<usize> = Vec::new();
+        {
+            let worker = self.drive.worker(&token);
+            let o = self.o;
+            let state = &mut *self.state;
+            let res = &mut *self.res;
+            let dl_done = &mut self.dl_done;
+            let dl_total = &mut self.dl_total;
+            let nb_names = &mut self.nb_names;
+            let next_idx = AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = mpsc::channel::<ParallelDownloadMsg>();
+
+            // Collect results incrementally on the main thread while workers download concurrently.
+            std::thread::scope(|s| {
+                for _ in 0..concurrency {
+                    let tx_w = tx.clone();
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    s.spawn(move || loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let task = &tasks[idx];
+                        let tmp = unique_gsync_tmp_near(&task.abs, "gsync");
+                        let outcome = match worker.download_to_tmp(&task.rf.id, &tmp) {
+                            Ok(()) => match md5_of_file(&tmp) {
+                                Ok(md5) => {
+                                    let pb = page_base_for_file(&task.rel, &tmp);
+                                    Ok((tmp, md5, pb))
+                                }
+                                Err(e) => {
+                                    let _ = fs::remove_file(&tmp);
+                                    Err(WorkerDriveError::Err(DriveError::Other(format!(
+                                        "hash downloaded {}: {e}",
+                                        task.rel
+                                    ))))
+                                }
+                            },
+                            Err(e) => {
+                                let _ = fs::remove_file(&tmp);
+                                Err(e)
+                            }
+                        };
+                        if matches!(outcome, Err(WorkerDriveError::Err(_))) {
+                            cancel_ref.store(true, Ordering::Release);
+                        }
+                        if tx_w.send(ParallelDownloadMsg { idx, outcome }).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(tx);
+
+                for msg in rx {
+                    let task = &tasks[msg.idx];
+                    if first_err.is_some() {
+                        if let Ok((tmp, _, _)) = msg.outcome {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                        continue;
+                    }
+                    match msg.outcome {
+                        Ok((tmp, actual_md5, pb)) => {
+                            let _tmp_guard = TempPath(tmp.clone());
+                            match commit_tmp_gated_with(
+                                o.gate,
+                                &task.rel,
+                                &tmp,
+                                &task.abs,
+                                &task.expected,
+                            ) {
+                                Ok(()) => {
+                                    state.files.insert(
+                                        task.rel.clone(),
+                                        BaseEntry {
+                                            md5: actual_md5,
+                                            drive_id: task.rf.id.clone(),
+                                            page: pb,
+                                        },
+                                    );
+                                    res.downloaded += 1;
+                                    completed_commits.push(msg.idx);
+                                    let nb_name = nb_name_cached(nb_names, o.root, &task.rel);
+                                    *dl_done = dl_done.saturating_add(1);
+                                    *dl_total = (*dl_total).max(*dl_done);
+                                    emit_progress(
+                                        o,
+                                        SyncPhase::Downloading,
+                                        *dl_done,
+                                        *dl_total,
+                                        &nb_name,
+                                    );
+                                }
+                                Err(err) => {
+                                    cancel.store(true, Ordering::Release);
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                        Err(WorkerDriveError::Unauthorized) => {
+                            unauthorized_indices.push(msg.idx);
+                        }
+                        Err(WorkerDriveError::Err(e)) => {
+                            if matches!(e, DriveError::Timeout) {
+                                timed_out_indices.push(msg.idx);
+                            }
+                            cancel.store(true, Ordering::Release);
+                            first_err = Some(SyncErr::Drive(e));
+                        }
+                    }
+                }
+            });
+        }
+        for idx in completed_commits {
+            self.drive.record_transfer_result(&tasks[idx].rel, true, false);
+        }
+        for idx in timed_out_indices {
+            self.drive.record_transfer_result(&tasks[idx].rel, false, true);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        if !unauthorized_indices.is_empty() {
+            unauthorized_indices.sort_unstable();
+            self.drive.force_refresh_token()?;
+            for idx in unauthorized_indices {
+                self.apply_generic_action(
+                    &tasks[idx].rel,
+                    Action::Download,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn nb_parallel_uploads(
+        &mut self,
+        tasks: &mut [ParallelUploadTask],
+        nb: &mut NotebookSync,
+        big_files_ok: bool,
+        next_conflict_pid: &mut u32,
+    ) -> Result<(), SyncErr> {
+        // Pre-create parent folders sequentially so concurrent uploads never create duplicate folders.
+        let mut distinct_dirs: BTreeSet<String> = BTreeSet::new();
+        for task in tasks.iter() {
+            distinct_dirs.insert(task.dir.clone());
+        }
+        for dir in distinct_dirs {
+            self.drive.ensure_folder(&dir)?;
+        }
+        for task in tasks.iter_mut() {
+            task.parent_id = self
+                .drive
+                .folder_id_for(&task.dir)
+                .ok_or_else(|| DriveError::Other(format!("missing folder id for {}", task.dir)))?
+                .to_string();
+        }
+
+        let token = self.drive.ensure_access_token()?;
+        let concurrency = self.effective_concurrency.min(tasks.len()).max(1);
+        let mut unauthorized_indices: Vec<usize> = Vec::new();
+        let mut serial_fallbacks: Vec<(usize, Option<RemoteFile>)> = Vec::new();
+        let mut uploaded_records: Vec<(usize, RemoteFile, Option<String>)> = Vec::new();
+        let mut timed_out_indices: Vec<usize> = Vec::new();
+        let mut first_err: Option<SyncErr> = None;
+
+        {
+            let worker = self.drive.worker(&token);
+            let o = self.o;
+            let state = &mut *self.state;
+            let remote = &mut *self.remote;
+            let res = &mut *self.res;
+            let ul_done = &mut self.ul_done;
+            let ul_total = &mut self.ul_total;
+            let nb_names = &mut self.nb_names;
+            let tasks_ref: &[ParallelUploadTask] = tasks;
+            let next_idx = AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = mpsc::channel::<ParallelUploadMsg>();
+
+            std::thread::scope(|s| {
+                for _ in 0..concurrency {
+                    let tx_w = tx.clone();
+                    let next_ref = &next_idx;
+                    let cancel_ref = &cancel;
+                    s.spawn(move || loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks_ref.len() {
+                            break;
+                        }
+                        let task = &tasks_ref[idx];
+                        let outcome = run_parallel_upload_task(&worker, task);
+                        if matches!(outcome, ParallelUploadWorkerOutcome::Err(WorkerDriveError::Err(_)))
+                        {
+                            cancel_ref.store(true, Ordering::Release);
+                        }
+                        if tx_w.send(ParallelUploadMsg { idx, outcome }).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(tx);
+
+                for msg in rx {
+                    let task = &tasks_ref[msg.idx];
+                    if first_err.is_some() {
+                        continue;
+                    }
+                    match msg.outcome {
+                        ParallelUploadWorkerOutcome::Clean {
+                            rf,
+                            parents,
+                            pb,
+                            created,
+                        } => {
+                            let pid = if created {
+                                Some(task.parent_id.clone())
+                            } else {
+                                parents.into_iter().next()
+                            };
+                            remote.insert(task.rel.clone(), rf.clone());
+                            state.files.insert(
+                                task.rel.clone(),
+                                BaseEntry {
+                                    md5: rf.md5.clone(),
+                                    drive_id: rf.id.clone(),
+                                    page: pb,
+                                },
+                            );
+                            res.uploaded += 1;
+                            uploaded_records.push((msg.idx, rf, pid));
+                            let nb_name = nb_name_cached(nb_names, o.root, &task.rel);
+                            *ul_done = ul_done.saturating_add(1);
+                            *ul_total = (*ul_total).max(*ul_done);
+                            emit_progress(
+                                o,
+                                SyncPhase::Uploading,
+                                *ul_done,
+                                *ul_total,
+                                &nb_name,
+                            );
+                        }
+                        ParallelUploadWorkerOutcome::RemoteChanged { rf } => {
+                            serial_fallbacks.push((msg.idx, Some(rf)));
+                        }
+                        ParallelUploadWorkerOutcome::NeedsSerial => {
+                            serial_fallbacks.push((msg.idx, None));
+                        }
+                        ParallelUploadWorkerOutcome::Err(WorkerDriveError::Unauthorized) => {
+                            unauthorized_indices.push(msg.idx);
+                        }
+                        ParallelUploadWorkerOutcome::Err(WorkerDriveError::Err(e)) => {
+                            if matches!(e, DriveError::Timeout) {
+                                timed_out_indices.push(msg.idx);
+                            }
+                            cancel.store(true, Ordering::Release);
+                            first_err = Some(SyncErr::Drive(e));
+                        }
+                    }
+                }
+            });
+        }
+
+        for (idx, rf, pid) in uploaded_records {
+            self.drive
+                .record_uploaded_file(&tasks[idx].rel, &rf, pid.as_deref());
+            self.drive.record_transfer_result(&tasks[idx].rel, true, false);
+        }
+        for idx in timed_out_indices {
+            self.drive.record_transfer_result(&tasks[idx].rel, false, true);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        if !unauthorized_indices.is_empty() {
+            unauthorized_indices.sort_unstable();
+            self.drive.force_refresh_token()?;
+            for idx in unauthorized_indices {
+                self.apply_generic_action(
+                    &tasks[idx].rel,
+                    Action::Upload,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
+        }
+
+        serial_fallbacks.sort_by_key(|(idx, _)| *idx);
+        for (idx, raced_rf) in serial_fallbacks {
+            let task = &tasks[idx];
+            if let Some(rf) = raced_rf {
+                let base_pb = self.state.files.get(&task.rel).and_then(|b| b.page.clone());
+                let outcome = self.upload_verified(
+                    &task.rel,
+                    &task.abs,
+                    Some(&rf.id),
+                    None,
+                    base_pb.as_ref(),
+                    None,
+                    None,
+                    None,
+                    Some(next_conflict_pid),
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+                self.record_upload_outcome(
+                    &task.rel,
+                    &task.abs,
+                    outcome,
+                    false,
+                    Some(&mut nb.created_conflicts),
+                );
+            } else {
+                self.apply_generic_action(
+                    &task.rel,
+                    Action::Upload,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    big_files_ok,
+                    Some(next_conflict_pid),
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    Some(&mut nb.deferred_conflicts),
+                )?;
+            }
         }
         Ok(())
     }
@@ -3484,6 +4201,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             },
                         );
                         self.res.downloaded += 1;
+                        self.report_download_done(&nb.nav_rel);
                     }
                 }
             }
@@ -3721,6 +4439,8 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         },
                     );
                     self.res.downloaded += 1;
+                    self.nb_names.remove(&nb.id);
+                    self.report_download_done(&nb.ini_rel);
                 }
             }
             PlannedIni::Upload => {
@@ -4119,6 +4839,225 @@ fn keep_list_bases(o: &RunOpts, state: &SyncState, prefix: &str) {
     }
 }
 
+fn commit_tmp_gated_with(
+    gate: Option<&dyn WriteGate>,
+    rel: &str,
+    tmp: &Path,
+    abs: &Path,
+    expected: &ExpectedLocal,
+) -> Result<(), SyncErr> {
+    let mut changed = false;
+    let mut do_rename = || -> io::Result<()> {
+        if !local_matches_expected(abs, expected)? {
+            changed = true;
+            return Ok(());
+        }
+        fs::rename(tmp, abs)?;
+        if let Some(parent) = abs.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    };
+    let committed = match (notebook_id_of(rel), gate) {
+        (Some(nb_id), Some(g)) => g
+            .write(nb_id, &mut do_rename)
+            .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?,
+        _ => {
+            do_rename()
+                .map_err(|e| DriveError::Other(format!("commit downloaded {rel}: {e}")))?;
+            true
+        }
+    };
+    if !committed {
+        return Err(SyncErr::Busy);
+    }
+    if changed {
+        return Err(SyncErr::Changed);
+    }
+    Ok(())
+}
+
+fn nb_name_cached(nb_names: &mut BTreeMap<String, String>, root: &Path, rel: &str) -> String {
+    let Some(nb_id) = notebook_id_of(rel) else {
+        return String::new();
+    };
+    if let Some(cached) = nb_names.get(nb_id) {
+        return cached.clone();
+    }
+    let name = notebook_display_name(root, nb_id);
+    nb_names.insert(nb_id.to_string(), name.clone());
+    name
+}
+
+struct ParallelDownloadTask {
+    rel: String,
+    abs: PathBuf,
+    rf: RemoteFile,
+    expected: ExpectedLocal,
+}
+
+struct ParallelDownloadMsg {
+    idx: usize,
+    outcome: Result<(PathBuf, String, Option<PageBase>), WorkerDriveError>,
+}
+
+struct ParallelUploadTask {
+    rel: String,
+    abs: PathBuf,
+    dir: String,
+    name: String,
+    parent_id: String,
+    existing: Option<String>,
+    expected_md5: Option<String>,
+    expected_parent: Option<String>,
+}
+
+enum ParallelUploadWorkerOutcome {
+    Clean {
+        rf: RemoteFile,
+        parents: Vec<String>,
+        pb: Option<PageBase>,
+        created: bool,
+    },
+    RemoteChanged {
+        rf: RemoteFile,
+    },
+    NeedsSerial,
+    Err(WorkerDriveError),
+}
+
+struct ParallelUploadMsg {
+    idx: usize,
+    outcome: ParallelUploadWorkerOutcome,
+}
+
+fn run_parallel_upload_task(
+    worker: &crate::gsync_drive::DriveWorker<'_>,
+    task: &ParallelUploadTask,
+) -> ParallelUploadWorkerOutcome {
+    let sent_md5 = match md5_of_file(&task.abs) {
+        Ok(m) => m,
+        Err(e) => {
+            return ParallelUploadWorkerOutcome::Err(WorkerDriveError::Err(DriveError::Other(
+                format!("read {} for upload: {e}", task.rel),
+            )));
+        }
+    };
+
+    if let Some(ref ex_id) = task.existing {
+        match worker.stat_meta(ex_id) {
+            Ok(pre) => {
+                let parent_ok = task
+                    .expected_parent
+                    .as_deref()
+                    .is_none_or(|exp| pre.parents.iter().any(|p| p == exp));
+                let md5_ok = task
+                    .expected_md5
+                    .as_deref()
+                    .is_some_and(|exp| pre.file.md5.eq_ignore_ascii_case(exp));
+                if pre.trashed || !parent_ok || !md5_ok {
+                    return ParallelUploadWorkerOutcome::NeedsSerial;
+                }
+            }
+            Err(WorkerDriveError::Err(DriveError::Http(404, _))) => {
+                return ParallelUploadWorkerOutcome::NeedsSerial;
+            }
+            Err(e) => return ParallelUploadWorkerOutcome::Err(e),
+        }
+    }
+
+    let created = task.existing.is_none();
+    let (rf, uploaded_parents) = match worker.upload_file(
+        &task.name,
+        if created { Some(&task.parent_id) } else { None },
+        task.existing.as_deref(),
+        &task.abs,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return ParallelUploadWorkerOutcome::Err(e),
+    };
+
+    let st_meta = match worker.stat_meta(&rf.id) {
+        Ok(meta) => meta,
+        Err(WorkerDriveError::Err(DriveError::Http(404, _))) => {
+            return ParallelUploadWorkerOutcome::NeedsSerial;
+        }
+        Err(e) => return ParallelUploadWorkerOutcome::Err(e),
+    };
+
+    let expected_parent = if created {
+        Some(task.parent_id.as_str())
+    } else {
+        task.expected_parent.as_deref()
+    };
+    let parent_ok = expected_parent.is_none_or(|exp| st_meta.parents.iter().any(|p| p == exp));
+    if st_meta.trashed || !parent_ok {
+        return ParallelUploadWorkerOutcome::NeedsSerial;
+    }
+
+    if rf.md5.eq_ignore_ascii_case(&sent_md5) && st_meta.file.md5.eq_ignore_ascii_case(&sent_md5) {
+        let pb = page_base_for_file(&task.rel, &task.abs);
+        ParallelUploadWorkerOutcome::Clean {
+            rf: st_meta.file,
+            parents: uploaded_parents,
+            pb,
+            created,
+        }
+    } else {
+        ParallelUploadWorkerOutcome::RemoteChanged { rf: st_meta.file }
+    }
+}
+
+struct PreparedRun {
+    remote: BTreeMap<String, RemoteFile>,
+    scan: crate::gsync_state::ScanResult,
+    scan_snaps: BTreeMap<String, ExpectedLocal>,
+    asides: Asides,
+    slow: SlowFiles,
+    planned: Vec<(String, Action)>,
+    root_error: Option<DriveError>,
+    candidate_token: String,
+}
+
+struct ScanPlan {
+    scan: crate::gsync_state::ScanResult,
+    scan_snaps: BTreeMap<String, ExpectedLocal>,
+    asides: Asides,
+    planned: Vec<(String, Action)>,
+}
+
+fn scan_and_plan(
+    o: &RunOpts,
+    state: &mut SyncState,
+    remote: &BTreeMap<String, RemoteFile>,
+    mut asides: Asides,
+) -> Result<ScanPlan, DriveError> {
+    emit_progress(o, SyncPhase::ScanningLocal, 0, 0, "");
+    let mut md5_cache = Md5Cache::load(o.state_dir);
+    let scan = scan_local_cached(o.root, &mut md5_cache)
+        .map_err(|e| DriveError::Other(format!("scan_local: {e}")))?;
+    qlog_str(&format!(
+        "gsync: read {} of {} local files",
+        md5_cache.hashed(),
+        scan.files.len()
+    ));
+    if let Err(e) = md5_cache.save(o.state_dir) {
+        qlog_str(&format!("gsync: cannot save the md5 cache: {e}"));
+    }
+    let scan_snaps = capture_scan_snaps(o.root, &scan.files);
+    asides.answer_settled(o.root, state);
+    let mut planned = plan(&scan.files, &scan.skipped, state, remote);
+    asides.apply(&mut planned, state, remote);
+    Ok(ScanPlan {
+        scan,
+        scan_snaps,
+        asides,
+        planned,
+    })
+}
+
 pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     let mut res = RunResult::default();
 
@@ -4126,6 +5065,14 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         sweep_temp(wd);
     }
     sweep_local_gsync_tmp(o.root, o.busy, o.gate);
+
+    emit_progress(o, SyncPhase::CheckingDrive, 0, 0, "");
+
+    let effective_concurrency = if o.concurrency == 0 {
+        http.max_concurrency().max(1)
+    } else {
+        o.concurrency
+    };
 
     let mut state = SyncState::load(o.state_dir);
     state.device = o.device.to_string();
@@ -4150,91 +5097,280 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     if replaced {
         qlog_str("gsync: the Drive folder changed; starting from no sync base");
         state.files.clear();
-        state.changes_token.clear();
+        state.clear_changes_token();
         if let Err(e) = state.save(o.state_dir) {
             res.error = Some(DriveError::Other(format!("save state: {e}")));
             return res;
         }
     }
 
-    // 2. Sync version guard (`sync.ini`) — must run BEFORE any write!
-    match drive.read_small(SYNC_INI_REL) {
-        Ok(Some(bytes)) => match parse_sync_version(&bytes) {
-            Some(ver) if ver <= SYNC_VERSION => {}
-            _ => {
-                res.needs_update = true;
-                return res;
+    // 2. Fast incremental path via Google Drive `changes.list` when a valid changes_token and
+    //    folder map are persisted.
+    let mut prepared: Option<PreparedRun> = None;
+    let fast_eligible = !state.changes_token.is_empty()
+        && !replaced
+        && o.only.is_none()
+        && !state.has_unloadable()
+        && has_all_parent_folders(&state);
+
+    if fast_eligible {
+        match drive.list_changes(&state.changes_token) {
+            Ok(change_list) => {
+                let known_file_ids: HashSet<&str> = state
+                    .files
+                    .values()
+                    .map(|e| e.drive_id.as_str())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                let mut known_folder_ids: HashSet<&str> = state
+                    .folders
+                    .values()
+                    .map(String::as_str)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                known_folder_ids.insert(root_id.as_str());
+
+                let has_relevant_change = change_list
+                    .changes
+                    .iter()
+                    .any(|c| change_is_relevant(c, &root_id, &known_file_ids, &known_folder_ids));
+
+                if !has_relevant_change {
+                    let remote_from_state: BTreeMap<String, RemoteFile> = state
+                        .files
+                        .iter()
+                        .filter(|(_, entry)| !entry.drive_id.is_empty())
+                        .map(|(rel, entry)| {
+                            (
+                                rel.clone(),
+                                RemoteFile {
+                                    id: entry.drive_id.clone(),
+                                    md5: entry.md5.clone(),
+                                    size: 0,
+                                },
+                            )
+                        })
+                        .collect();
+                    let asides = Asides::load(o.root, o.state_dir);
+                    let slow = SlowFiles::load(o.state_dir);
+                    let ScanPlan {
+                        scan,
+                        scan_snaps,
+                        mut asides,
+                        planned,
+                    } = match scan_and_plan(o, &mut state, &remote_from_state, asides) {
+                        Ok(sp) => sp,
+                        Err(e) => {
+                            res.error = Some(e);
+                            return res;
+                        }
+                    };
+
+                    let needs_full_for_asides = planned
+                        .iter()
+                        .any(|(_, a)| matches!(a, Action::Download | Action::Merge));
+
+                    if !needs_full_for_asides {
+                        let has_local_work = planned.iter().any(|(_, a)| *a != Action::Noop)
+                            || state
+                                .files
+                                .iter()
+                                .any(|(rel, b)| page_id_of(rel).is_some() && b.page.is_none());
+                        let any_nb_busy = planned.iter().any(|(rel, _)| {
+                            notebook_id_of(rel).is_some_and(|nb_id| {
+                                o.busy.iter().any(|b| b == nb_id)
+                                    || o.gate.is_some_and(|g| g.is_busy(nb_id))
+                            })
+                        });
+
+                        if !has_local_work
+                            && !any_nb_busy
+                            && scan.skipped.is_empty()
+                            && slow.is_empty()
+                        {
+                            emit_progress(o, SyncPhase::Finalizing, 0, 0, "");
+                            keep_list_bases(o, &state, "");
+                            let nb_ids: BTreeSet<String> = state
+                                .files
+                                .keys()
+                                .filter_map(|rel| notebook_id_of(rel).map(str::to_string))
+                                .collect();
+                            for nb_id in nb_ids {
+                                keep_list_bases(o, &state, &format!("notebooks/{nb_id}/"));
+                            }
+                            if !change_list.new_start_page_token.is_empty() {
+                                state.changes_token = change_list.new_start_page_token;
+                            }
+                            if let Err(e) = state.save(o.state_dir) {
+                                res.error = Some(DriveError::Other(format!("save state: {e}")));
+                            }
+                            asides.answer_settled(o.root, &state);
+                            if let Err(e) = asides.save() {
+                                qlog_str(&format!(
+                                    "gsync: cannot save the answered asides: {e}"
+                                ));
+                            }
+                            return res;
+                        }
+
+                        // Local-only changes with zero remote changes: hydrate Drive caches and
+                        // skip list_tree!
+                        drive.hydrate_from_state(&root_id, &state.folders, &state.files);
+                        prepared = Some(PreparedRun {
+                            remote: remote_from_state,
+                            scan,
+                            scan_snaps,
+                            asides,
+                            slow,
+                            planned,
+                            root_error: None,
+                            candidate_token: change_list.new_start_page_token,
+                        });
+                    }
+                }
             }
-        },
-        Ok(None) => {
-            let init = format!("sync_version={SYNC_VERSION}\n");
-            if let Err(e) = drive.write_small(SYNC_INI_REL, init.as_bytes()) {
+            Err(DriveError::Http(400 | 404 | 410, _)) => {
+                qlog_str("gsync: Drive changes token expired or invalid; falling back to full listing");
+                state.clear_changes_token();
+            }
+            Err(e) => {
                 res.error = Some(e);
                 return res;
             }
         }
-        Err(e) => {
-            res.error = Some(e);
-            return res;
-        }
     }
 
-    // 3. List remote tree and merge/preserve any duplicate Drive files before moving them to Drive trash.
-    let mut remote = match drive.list_tree(&root_id) {
-        Ok(tree) => tree,
-        Err(e) => {
-            res.error = Some(e);
-            return res;
-        }
-    };
-    let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
-    let mut asides = Asides::load(o.root, o.state_dir);
-    let slow = SlowFiles::load(o.state_dir);
-    // A root file's own failure does not hold up the notebooks; it is reported at the end.
-    let mut root_error = None;
-    if !duplicates.is_empty() {
-        let mut ctx = SyncCtx {
-            drive: &mut drive,
-            state: &mut state,
-            remote: &mut remote,
-            o,
-            res: &mut res,
-            asides: &asides,
-            slow: &slow,
-        };
-        let resolved = ctx.resolve_drive_duplicates(duplicates);
-        ctx.save_slow();
-        match resolved {
-            Ok(failed) => root_error = failed,
-            Err(e) => {
-                ctx.res.error = Some(e);
-                return res;
+    // 3. Full listing path when no fast path was taken (first run, relevant remote change,
+    //    expired token, `o.only`, unloadable state, or unanswered aside needing download/merge).
+    let PreparedRun {
+        mut remote,
+        scan,
+        scan_snaps,
+        mut asides,
+        slow,
+        planned,
+        mut root_error,
+        candidate_token,
+    } = match prepared {
+        Some(p) => p,
+        None => {
+            // 3a. Sync version guard (`sync.ini`) — must run BEFORE any write!
+            match drive.read_small(SYNC_INI_REL) {
+                Ok(Some(bytes)) => match parse_sync_version(&bytes) {
+                    Some(ver) if ver <= SYNC_VERSION => {}
+                    _ => {
+                        res.needs_update = true;
+                        return res;
+                    }
+                },
+                Ok(None) => {
+                    let init = format!("sync_version={SYNC_VERSION}\n");
+                    if let Err(e) = drive.write_small(SYNC_INI_REL, init.as_bytes()) {
+                        res.error = Some(e);
+                        return res;
+                    }
+                }
+                Err(e) => {
+                    res.error = Some(e);
+                    return res;
+                }
+            }
+
+            // 3b. Capture `startPageToken` BEFORE calling `list_tree` so no remote change
+            //     occurring during or after listing can ever be skipped.
+            let candidate_token = match drive.get_start_page_token() {
+                Ok(tok) => tok,
+                Err(e) if is_global(&e) => {
+                    res.error = Some(e);
+                    return res;
+                }
+                Err(e) => {
+                    qlog_str(&format!("gsync: getStartPageToken ignored error: {e}"));
+                    String::new()
+                }
+            };
+
+            // 3c. List remote tree (bounded parallel BFS when concurrency > 1) and merge/preserve
+            //     any duplicate Drive files before moving them to Drive trash.
+            let progress_cb = o.progress;
+            let list_cb = |done: u32, total: u32| {
+                if let Some(cb) = progress_cb {
+                    cb(&SyncProgress {
+                        phase: SyncPhase::ListingDrive,
+                        done,
+                        total,
+                        nb_name: String::new(),
+                    });
+                }
+            };
+            let mut remote = match drive.list_tree_ex(
+                &root_id,
+                effective_concurrency,
+                progress_cb.map(|_| &list_cb as &(dyn Fn(u32, u32) + Sync)),
+            ) {
+                Ok(tree) => tree,
+                Err(e) => {
+                    res.error = Some(e);
+                    return res;
+                }
+            };
+            let duplicates: Vec<(String, String)> = drive.duplicates().to_vec();
+            let asides = Asides::load(o.root, o.state_dir);
+            let slow = SlowFiles::load(o.state_dir);
+            // A root file's own failure does not hold up the notebooks; it is reported at the end.
+            let mut root_error = None;
+            if !duplicates.is_empty() {
+                let mut ctx = SyncCtx {
+                    drive: &mut drive,
+                    state: &mut state,
+                    remote: &mut remote,
+                    o,
+                    res: &mut res,
+                    asides: &asides,
+                    slow: &slow,
+                    effective_concurrency,
+                    dl_done: 0,
+                    dl_total: 0,
+                    ul_done: 0,
+                    ul_total: 0,
+                    nb_names: BTreeMap::new(),
+                    state_diverged_from_remote: false,
+                };
+                let resolved = ctx.resolve_drive_duplicates(duplicates);
+                ctx.save_slow();
+                match resolved {
+                    Ok(failed) => root_error = failed,
+                    Err(e) => {
+                        ctx.res.error = Some(e);
+                        return res;
+                    }
+                }
+            }
+
+            let ScanPlan {
+                scan,
+                scan_snaps,
+                asides,
+                planned,
+            } = match scan_and_plan(o, &mut state, &remote, asides) {
+                Ok(sp) => sp,
+                Err(e) => {
+                    res.error = Some(e);
+                    return res;
+                }
+            };
+            PreparedRun {
+                remote,
+                scan,
+                scan_snaps,
+                asides,
+                slow,
+                planned,
+                root_error,
+                candidate_token,
             }
         }
-    }
-
-    // 4. Scan local root and compute deterministic plan.
-    let mut md5_cache = Md5Cache::load(o.state_dir);
-    let scan = match scan_local_cached(o.root, &mut md5_cache) {
-        Ok(s) => s,
-        Err(e) => {
-            res.error = Some(DriveError::Other(format!("scan_local: {e}")));
-            return res;
-        }
     };
-    qlog_str(&format!(
-        "gsync: read {} of {} local files",
-        md5_cache.hashed(),
-        scan.files.len()
-    ));
-    // Saved now, so that an interrupted run does not read everything again.
-    if let Err(e) = md5_cache.save(o.state_dir) {
-        qlog_str(&format!("gsync: cannot save the md5 cache: {e}"));
-    }
-    let scan_snaps = capture_scan_snaps(o.root, &scan.files);
-    asides.answer_settled(o.root, &state);
-    let mut planned = plan(&scan.files, &scan.skipped, &state, &remote);
-    asides.apply(&mut planned, &mut state, &remote);
 
     // 5. Partition planned actions into root-level files and per-notebook groups.
     let mut root_actions: Vec<(String, Action)> = Vec::new();
@@ -4249,8 +5385,10 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             root_actions.push((rel, action));
         }
     }
+    let (dl_total, ul_total) = count_planned_transfers(&root_actions, &nb_groups, o);
 
     // 6. Apply root-level files (unless `o.only` targets a single notebook).
+    let state_diverged_from_remote;
     {
         let mut ctx = SyncCtx {
             drive: &mut drive,
@@ -4260,6 +5398,13 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             res: &mut res,
             asides: &asides,
             slow: &slow,
+            effective_concurrency,
+            dl_done: 0,
+            dl_total,
+            ul_done: 0,
+            ul_total,
+            nb_names: BTreeMap::new(),
+            state_diverged_from_remote: false,
         };
 
         if o.only.is_none() {
@@ -4357,7 +5502,10 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 Err(SyncErr::Drive(e)) => record_failed(ctx.res, &nb_id, &e),
             }
         }
+        state_diverged_from_remote = ctx.state_diverged_from_remote;
     }
+
+    emit_progress(o, SyncPhase::Finalizing, 0, 0, "");
 
     // 8. Prune Drive trash older than 30 days once per run (errors ignored).
     if let Err(e) = drive.prune_trash(TRASH_KEEP_DAYS) {
@@ -4367,6 +5515,28 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     // 9. Final full state save.
     keep_list_bases(o, &state, "");
     res.error = root_error;
+    if state_diverged_from_remote {
+        state.clear_changes_token();
+    }
+    let can_advance = !state_diverged_from_remote
+        && res.error.is_none()
+        && !res.needs_update
+        && res.failed_notebooks.is_empty()
+        && res.skipped_busy == 0
+        && res.skipped_changed == 0
+        && res.deferred_big == 0
+        && o.only.is_none()
+        && scan.skipped.is_empty()
+        && slow.is_empty()
+        && !state.has_unloadable();
+    if can_advance && !candidate_token.is_empty() {
+        state.changes_token = candidate_token;
+    }
+    if state.changes_token.is_empty() {
+        state.folders.clear();
+    } else {
+        sync_state_folders_from_drive(&mut state, &drive);
+    }
     if let Err(e) = state.save(o.state_dir) {
         res.error = Some(DriveError::Other(format!("save state: {e}")));
     }

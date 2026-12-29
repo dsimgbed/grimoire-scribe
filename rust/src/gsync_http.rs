@@ -53,11 +53,15 @@ pub struct HttpResp {
     pub headers: Vec<(String, String)>,
 }
 
-pub trait Http {
+pub trait Http: Sync {
     fn call(&self, r: &HttpReq) -> Result<HttpResp, NetError>;
 
     fn work_dir(&self) -> Option<&Path> {
         None
+    }
+
+    fn max_concurrency(&self) -> usize {
+        1
     }
 }
 

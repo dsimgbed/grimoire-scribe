@@ -687,6 +687,8 @@ pub fn drivesync_run_with(
         only: None,
         today: &today,
         gate: Some(&gate),
+        concurrency: 1,
+        progress: None,
     };
     let res = sync_run(http, creds, &opts);
     let last = last_from_result(&res, now);

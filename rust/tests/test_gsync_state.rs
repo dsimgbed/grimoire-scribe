@@ -1419,3 +1419,49 @@ fn md5_cache_v2_omits_inode_and_upgrades_v1() {
     let (_, hashed2) = cached_scan(root.path(), state.path());
     assert_eq!(hashed2, 0, "v2 cache hits on second scan");
 }
+
+#[test]
+fn folders_txt_roundtrips_and_clears_with_changes_token() {
+    use grimoire::gsync_state::{SlowFiles, FOLDERS_FILE};
+
+    let tmp = TempDir::new("folders-txt");
+    let state_dir = tmp.path().join("state");
+
+    let mut state = SyncState::default();
+    state.device = "phone".to_string();
+    state.folder_id = "drv-root".to_string();
+    state.changes_token = "42".to_string();
+    state.folders.insert("notebooks".to_string(), "fld-nbs".to_string());
+    state.folders.insert("notebooks/nb 1".to_string(), "fld-nb1".to_string());
+    state.folders.insert("notebooks/nb 1/bg".to_string(), "fld-nb1-bg".to_string());
+    state.save(&state_dir).expect("save with folders");
+
+    let folders_path = state_dir.join(FOLDERS_FILE);
+    assert!(folders_path.is_file(), "folders.txt must be written");
+    let raw = fs::read_to_string(&folders_path).unwrap();
+    assert!(raw.starts_with("# Grimoire Drive sync folders v1\n"));
+    assert!(raw.contains("d fld-nb1 notebooks/nb 1\n"));
+
+    let loaded = SyncState::load(&state_dir);
+    assert_eq!(loaded, state);
+    assert!(!loaded.has_unloadable());
+
+    // Garbled lines in folders.txt are skipped without dropping valid ones.
+    let mut with_garbled = raw;
+    with_garbled.push_str("bad-line\nd missing_rel\n");
+    fs::write(&folders_path, with_garbled).unwrap();
+    let loaded_garbled = SyncState::load(&state_dir);
+    assert_eq!(loaded_garbled.folders, state.folders);
+
+    // Clearing changes_token clears folders and removes folders.txt on save.
+    state.clear_changes_token();
+    assert!(state.changes_token.is_empty());
+    assert!(state.folders.is_empty());
+    state.save(&state_dir).expect("save cleared");
+    assert!(!folders_path.exists(), "folders.txt must be removed when folders is empty");
+
+    // SlowFiles::is_empty reflects whether any files are tracked at run start.
+    let slow = SlowFiles::load(&state_dir);
+    assert!(slow.is_empty());
+}
+

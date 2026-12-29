@@ -1289,3 +1289,146 @@ fn root_tie_broken_by_id() {
     let mut drive = Drive::new(&drive_fake, test_creds());
     assert_eq!(drive.ensure_root("Grimoire Sync").expect("ensure_root"), first);
 }
+
+#[test]
+fn changes_api_start_token_pagination_and_expiry() {
+    let fd = FakeDrive::new();
+    let mut drive = Drive::new(&fd, test_creds());
+    let _root = drive.ensure_root("Grimoire Sync").expect("ensure_root");
+
+    let tok1 = drive.get_start_page_token().expect("start token");
+    assert!(!tok1.is_empty());
+
+    // No changes since tok1.
+    let cl0 = drive.list_changes(&tok1).expect("empty changes");
+    assert!(cl0.changes.is_empty());
+    assert_eq!(cl0.new_start_page_token, tok1);
+
+    // Mutate several files and force pagination (page_size=2).
+    let id1 = fd.put_file("notebooks/nb1/p1.qpg", b"v1");
+    let id2 = fd.put_file("notebooks/nb1/p2.qpg", b"v2");
+    let id3 = fd.put_file("folders.ini", b"Work\n");
+    fd.google_trash(&id2);
+    fd.set_page_size(2);
+
+    let cl1 = drive.list_changes(&tok1).expect("paginated changes");
+    assert!(cl1.changes.len() >= 4, "expected paginated changes, got {}", cl1.changes.len());
+    assert_ne!(cl1.new_start_page_token, tok1);
+    assert!(cl1.changes.iter().any(|c| c.file_id == id1 && !c.removed));
+    assert!(cl1.changes.iter().any(|c| {
+        c.file_id == id2 && c.file.as_ref().is_some_and(|f| f.trashed)
+    }));
+    assert!(cl1.changes.iter().any(|c| c.file_id == id3));
+
+    // Following up from new_start_page_token returns empty.
+    let cl2 = drive
+        .list_changes(&cl1.new_start_page_token)
+        .expect("caught up");
+    assert!(cl2.changes.is_empty());
+
+    // Expiring tokens returns HTTP 410.
+    fd.expire_changes_tokens();
+    let err = drive.list_changes(&tok1).unwrap_err();
+    assert!(matches!(err, DriveError::Http(410, _)), "expected 410, got {err:?}");
+}
+
+#[test]
+fn list_tree_parallel_matches_serial_and_overlaps_requests() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct OverlapHttp<'a> {
+        inner: &'a FakeDrive,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+    impl Http for OverlapHttp<'_> {
+        fn call(&self, r: &HttpReq) -> Result<HttpResp, NetError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            if r.url.contains("/drive/v3/files?q=") {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let res = self.inner.call(r);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+    }
+
+    let fd = FakeDrive::new();
+    for i in 1..=6 {
+        fd.put_file(&format!("notebooks/nb{i}/notebook.ini"), format!("name=NB {i}\n").as_bytes());
+        fd.put_file(&format!("notebooks/nb{i}/p1.qpg"), format!("page-{i}").as_bytes());
+        fd.put_file(&format!("notebooks/nb{i}/bg/001.png"), b"png");
+    }
+    fd.put_duplicate("notebooks/nb1/p1.qpg", b"newer-dup", "2026-12-27T00:00:00Z");
+
+    let mut serial_drive = Drive::new(&fd, test_creds());
+    let root = serial_drive.ensure_root("Grimoire Sync").expect("root");
+    let serial_tree = serial_drive.list_tree(&root).expect("serial list_tree");
+    let serial_dups = serial_drive.duplicates().to_vec();
+
+    let http = OverlapHttp {
+        inner: &fd,
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+    };
+    let mut par_drive = Drive::new(&http, test_creds());
+    let root2 = par_drive.ensure_root("Grimoire Sync").expect("root2");
+    let events: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let cb = |done: u32, total: u32| {
+        events.lock().unwrap().push((done, total));
+    };
+    let par_tree = par_drive
+        .list_tree_ex(&root2, 4, Some(&cb))
+        .expect("parallel list_tree_ex");
+
+    assert_eq!(par_tree, serial_tree);
+    assert_eq!(par_drive.duplicates(), serial_dups.as_slice());
+    assert!(
+        http.max_in_flight.load(Ordering::SeqCst) > 1,
+        "expected concurrent folder listing requests"
+    );
+
+    let evs = events.into_inner().unwrap();
+    assert!(!evs.is_empty());
+    let mut prev_done = 0;
+    for &(done, total) in &evs {
+        assert!(done >= prev_done, "done must be non-decreasing: {evs:?}");
+        assert!(done <= total, "done must not exceed total: {evs:?}");
+        prev_done = done;
+    }
+    let last = *evs.last().unwrap();
+    assert_eq!(last.0, last.1, "final folder progress must reach done == total: {evs:?}");
+}
+
+#[test]
+fn list_tree_parallel_401_refreshes_once_and_retries() {
+    let fd = FakeDrive::new();
+    for i in 1..=4 {
+        fd.put_file(&format!("notebooks/nb{i}/p1.qpg"), b"data");
+    }
+
+    let mut drive = Drive::new(&fd, test_creds());
+    let root = drive.ensure_root("Grimoire Sync").expect("root");
+    // Next calls during list_tree_ex:
+    // +1: list root (serial, 1 item)
+    // +2: list notebooks (serial, 1 item)
+    // +3..+6: parallel list of nb1..nb4 -> inject 401 on +4!
+    let base = fd.calls().len();
+    fd.fail_call(base + 4, 401);
+
+    let tree = drive
+        .list_tree_ex(&root, 4, None)
+        .expect("parallel 401 should refresh and retry");
+    assert_eq!(tree.len(), 4);
+
+    let token_calls = fd
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("POST https://oauth2.googleapis.com/token"))
+        .count();
+    assert_eq!(token_calls, 2, "expected initial token + exactly one refresh");
+}
+

@@ -61,6 +61,12 @@ struct UploadSession {
     completed_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ChangeRecord {
+    file_id: String,
+    removed: bool,
+}
+
 struct State {
     root_name: String,
     next_id: u64,
@@ -90,6 +96,10 @@ struct State {
     /// The server's clock as list responses' `Date` header, when a test sets it.
     server_time: Option<i64>,
     no_date: bool,
+    change_log: Vec<ChangeRecord>,
+    change_token_base: usize,
+    changes_token_expired_before: usize,
+    max_concurrency: usize,
 }
 
 enum TrashAfterList {
@@ -142,7 +152,18 @@ impl State {
             empty_root_searches: 0,
             server_time: None,
             no_date: false,
+            change_log: Vec::new(),
+            change_token_base: 1,
+            changes_token_expired_before: 0,
+            max_concurrency: 1,
         }
+    }
+
+    fn record_change(&mut self, file_id: &str, removed: bool) {
+        self.change_log.push(ChangeRecord {
+            file_id: file_id.to_string(),
+            removed,
+        });
     }
 
     fn alloc_id(&mut self) -> String {
@@ -194,6 +215,7 @@ impl State {
                 trashed: false,
             },
         );
+        self.record_change(&id, false);
         id
     }
 
@@ -270,6 +292,7 @@ impl State {
             .map(|n| n.id.clone())
             .collect();
         self.nodes.remove(id);
+        self.record_change(id, true);
         for c in children {
             self.delete_recursive(&c);
         }
@@ -318,11 +341,13 @@ impl FakeDrive {
     pub fn google_trash(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
         s.nodes.get_mut(id).expect("node").trashed = true;
+        s.record_change(id, false);
     }
 
     pub fn rename(&self, id: &str, name: &str) {
         let mut s = self.state.lock().unwrap();
         s.nodes.get_mut(id).expect("node").name = name.to_string();
+        s.record_change(id, false);
     }
 
     /// Moves `id` out of My Drive's root into a new folder there.
@@ -330,6 +355,61 @@ impl FakeDrive {
         let mut s = self.state.lock().unwrap();
         let parent = s.ensure_folder("root", folder);
         s.nodes.get_mut(id).expect("node").parents = vec![parent];
+        s.record_change(id, false);
+    }
+
+    /// Creates or updates a file directly under My Drive (outside `Grimoire Sync`).
+    pub fn put_unrelated_file(&self, name: &str, bytes: &[u8]) -> String {
+        let mut s = self.state.lock().unwrap();
+        let mtime = s.next_mtime();
+        if let Some(existing_id) = s
+            .nodes
+            .values()
+            .find(|n| {
+                !n.trashed
+                    && n.mime_type != FOLDER_MIME
+                    && n.name == name
+                    && n.parents.iter().any(|p| p == "root")
+            })
+            .map(|n| n.id.clone())
+        {
+            let node = s.nodes.get_mut(&existing_id).unwrap();
+            node.data = bytes.to_vec();
+            node.md5 = md5_of(bytes);
+            node.modified_time = mtime;
+            s.record_change(&existing_id, false);
+            return existing_id;
+        }
+        let id = s.alloc_id();
+        s.nodes.insert(
+            id.clone(),
+            Node {
+                id: id.clone(),
+                name: name.to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                parents: vec!["root".to_string()],
+                data: bytes.to_vec(),
+                md5: md5_of(bytes),
+                created_time: mtime.clone(),
+                modified_time: mtime,
+                trashed: false,
+            },
+        );
+        s.record_change(&id, false);
+        id
+    }
+
+    /// Marks all currently issued `changes` tokens as expired (future calls return HTTP 410).
+    /// Fresh tokens returned by subsequent `getStartPageToken` calls remain valid.
+    pub fn expire_changes_tokens(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.change_token_base += 1;
+        s.changes_token_expired_before = s.change_token_base + s.change_log.len();
+    }
+
+    /// Sets the value returned by `Http::max_concurrency`.
+    pub fn set_max_concurrency(&self, n: usize) {
+        self.state.lock().unwrap().max_concurrency = n.max(1);
     }
 
     /// Non-trashed folders called `name`, wherever they are.
@@ -362,6 +442,7 @@ impl FakeDrive {
                 trashed: false,
             },
         );
+        s.record_change(&id, false);
         id
     }
 
@@ -413,6 +494,7 @@ impl FakeDrive {
                 node.data = bytes.to_vec();
                 node.md5 = md5_of(bytes);
                 node.modified_time = mtime.to_string();
+                s.record_change(&existing_id, false);
                 return existing_id;
             }
         }
@@ -431,6 +513,7 @@ impl FakeDrive {
                 trashed: false,
             },
         );
+        s.record_change(&id, false);
         id
     }
 
@@ -704,6 +787,7 @@ impl FakeDrive {
             .collect();
         for oid in old_ids {
             s.nodes.remove(&oid);
+            s.record_change(&oid, true);
         }
         let mtime = s.next_mtime();
         Self::put_file_inner(&mut s, rel, bytes, &mtime, true)
@@ -790,6 +874,10 @@ impl Http for FakeDrive {
         }
 
         res
+    }
+
+    fn max_concurrency(&self) -> usize {
+        self.state.lock().unwrap().max_concurrency
     }
 }
 
@@ -918,11 +1006,162 @@ fn dispatch_request(
             }
         }
 
+        // Drive v3 changes endpoints.
+        if base_url == "https://www.googleapis.com/drive/v3/changes/startPageToken"
+            && r.method == "GET"
+        {
+            return handle_changes_start_token(s);
+        }
+        if base_url == "https://www.googleapis.com/drive/v3/changes" && r.method == "GET" {
+            return handle_changes_list(s, &params);
+        }
+
         Ok(HttpResp {
             status: 404,
             body: format!("unmatched fake_drive route: {} {}", r.method, r.url).into_bytes(),
             headers: Vec::new(),
         })
+}
+
+fn handle_changes_start_token(s: &State) -> Result<HttpResp, NetError> {
+    let tok = s.change_token_base + s.change_log.len();
+    let body = format!("{{\"startPageToken\":\"{tok}\"}}");
+    Ok(HttpResp {
+        status: 200,
+        body: body.into_bytes(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+    })
+}
+
+fn handle_changes_list(
+    s: &mut State,
+    params: &BTreeMap<String, String>,
+) -> Result<HttpResp, NetError> {
+    let tok_str = params.get("pageToken").map(String::as_str).unwrap_or("");
+    let Ok(tok) = tok_str.parse::<usize>() else {
+        return Ok(HttpResp {
+            status: 400,
+            body: br#"{"error":{"code":400,"message":"Invalid pageToken"}}"#.to_vec(),
+            headers: Vec::new(),
+        });
+    };
+    if tok < s.change_token_base || tok < s.changes_token_expired_before {
+        return Ok(HttpResp {
+            status: 410,
+            body: br#"{"error":{"code":410,"message":"Expired pageToken"}}"#.to_vec(),
+            headers: Vec::new(),
+        });
+    }
+
+    let total = s.change_log.len();
+    let start_idx = (tok - s.change_token_base).min(total);
+    let req_page = params
+        .get("pageSize")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1000);
+    let limit = req_page.min(s.page_size);
+    let end_idx = (start_idx + limit).min(total);
+
+    let mut items = Vec::with_capacity(end_idx - start_idx);
+    for rec in &s.change_log[start_idx..end_idx] {
+        if rec.removed || !s.nodes.contains_key(&rec.file_id) {
+            items.push(format!(
+                "{{\"fileId\":{},\"removed\":true}}",
+                json_quote(&rec.file_id)
+            ));
+        } else if let Some(node) = s.nodes.get(&rec.file_id) {
+            items.push(format!(
+                "{{\"fileId\":{},\"removed\":false,\"file\":{}}}",
+                json_quote(&rec.file_id),
+                node_to_json(node)
+            ));
+        }
+    }
+
+    let mut body = format!("{{\"changes\":[{}]", items.join(","));
+    if end_idx < total {
+        body.push_str(&format!(
+            ",\"nextPageToken\":\"{}\"",
+            s.change_token_base + end_idx
+        ));
+    } else {
+        body.push_str(&format!(
+            ",\"newStartPageToken\":\"{}\"",
+            s.change_token_base + total
+        ));
+    }
+    body.push('}');
+
+    // If no remote changes were returned, fire any `*_after_list` hooks now since the caller
+    // will skip `list_tree` and act directly on the cached tree.
+    if start_idx == total && (!s.mutate_after_list.is_empty() || !s.trash_after_list.is_empty()) {
+        let node_ids: Vec<String> = s
+            .nodes
+            .values()
+            .filter(|n| !n.trashed && n.mime_type != FOLDER_MIME)
+            .map(|n| n.id.clone())
+            .collect();
+        for lid in node_ids {
+            if let Some(rel) = s.rel_path_of(&lid) {
+                let pending = s
+                    .mutate_after_list
+                    .get_mut(&rel)
+                    .and_then(|q| q.pop_front());
+                if let Some(new_bytes) = pending {
+                    let mtime = s.next_mtime();
+                    if let Some(node) = s.nodes.get_mut(&lid) {
+                        node.md5 = md5_of(&new_bytes);
+                        node.data = new_bytes;
+                        node.modified_time = mtime;
+                    }
+                    s.record_change(&lid, false);
+                }
+                let pending_trash = s
+                    .trash_after_list
+                    .get_mut(&rel)
+                    .and_then(|q| q.pop_front());
+                if let Some(action) = pending_trash {
+                    let mtime = s.next_mtime();
+                    match action {
+                        TrashAfterList::MoveToDriveTrash(day) => {
+                            let rel_dir = match rel.rsplit_once('/') {
+                                Some((d, _)) => d,
+                                None => "",
+                            };
+                            let trash_dir = if rel_dir.is_empty() {
+                                format!("trash/{day}")
+                            } else {
+                                format!("trash/{day}/{rel_dir}")
+                            };
+                            let dst_parent = s.ensure_folder_path(&trash_dir);
+                            if let Some(node) = s.nodes.get_mut(&lid) {
+                                node.parents = vec![dst_parent];
+                                node.modified_time = mtime;
+                            }
+                        }
+                        TrashAfterList::GoogleTrash => {
+                            if let Some(node) = s.nodes.get_mut(&lid) {
+                                node.trashed = true;
+                                node.modified_time = mtime;
+                            }
+                        }
+                    }
+                    s.record_change(&lid, false);
+                }
+            }
+        }
+    }
+
+    let mut headers = vec![("Content-Type".into(), "application/json".into())];
+    if !s.no_date {
+        let now = s.server_time.unwrap_or(s.clock_secs);
+        headers.push(("date".into(), http_date(now)));
+    }
+    Ok(HttpResp {
+        status: 200,
+        body: body.into_bytes(),
+        headers,
+    })
 }
 
 fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpResp, NetError> {
@@ -1003,6 +1242,7 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
                     node.data = new_bytes;
                     node.modified_time = mtime;
                 }
+                s.record_change(&lid, false);
             }
             let pending_trash = s
                 .trash_after_list
@@ -1034,6 +1274,7 @@ fn handle_list(s: &mut State, params: &BTreeMap<String, String>) -> Result<HttpR
                         }
                     }
                 }
+                s.record_change(&lid, false);
             }
         }
     }
@@ -1094,7 +1335,8 @@ fn handle_create_metadata(s: &mut State, body: &[u8]) -> Result<HttpResp, NetErr
         trashed: false,
     };
     let json = node_to_json(&node);
-    s.nodes.insert(id, node);
+    s.nodes.insert(id.clone(), node);
+    s.record_change(&id, false);
     Ok(HttpResp {
         status: 200,
         body: json.into_bytes(),
@@ -1153,6 +1395,7 @@ fn handle_download(
             node.data = new_bytes;
             node.modified_time = mtime;
         }
+        s.record_change(id, false);
     }
     Ok(resp)
 }
@@ -1216,6 +1459,7 @@ fn handle_patch(
     }
     node.modified_time = mtime;
     let json = node_to_json(node);
+    s.record_change(id, false);
     Ok(HttpResp {
         status: 200,
         body: json.into_bytes(),
@@ -1500,6 +1744,7 @@ fn upsert_file_node(
         node.md5 = md5;
         node.modified_time = mtime;
         let json = node_to_json(node);
+        s.record_change(id, false);
         apply_race_hook(s, id);
         return Ok(json);
     }
@@ -1521,6 +1766,7 @@ fn upsert_file_node(
     };
     let json = node_to_json(&node);
     s.nodes.insert(id.clone(), node);
+    s.record_change(&id, false);
     apply_race_hook(s, &id);
     Ok(json)
 }
@@ -1540,6 +1786,7 @@ fn apply_race_hook(s: &mut State, id: &str) {
             node.data = racer_bytes;
             node.modified_time = mtime;
         }
+        s.record_change(id, false);
     }
     let pending_trash = s
         .trash_after_upload
@@ -1571,6 +1818,7 @@ fn apply_race_hook(s: &mut State, id: &str) {
                 }
             }
         }
+        s.record_change(id, false);
     }
     let fail_status = s
         .fail_after_upload

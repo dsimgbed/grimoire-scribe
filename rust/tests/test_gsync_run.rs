@@ -141,6 +141,8 @@ fn default_opts<'a>(root: &'a Path, state_dir: &'a Path, device: &'a str) -> Run
         only: None,
         today: "2026-12-26",
         gate: None,
+        concurrency: 1,
+        progress: None,
     }
 }
 
@@ -3787,20 +3789,20 @@ fn missing_base_text_keeps_the_union() {
 
 /// The fake Drive, running `f` once when the content of file `id` is fetched: something that
 /// happens on this device in the middle of a run.
-struct OnDownload<'a, F: Fn()> {
+struct OnDownload<'a, F: Fn() + Send> {
     inner: &'a FakeDrive,
     id: String,
-    f: std::cell::RefCell<Option<F>>,
+    f: std::sync::Mutex<Option<F>>,
 }
 
-impl<F: Fn()> grimoire::gsync_http::Http for OnDownload<'_, F> {
+impl<F: Fn() + Send> grimoire::gsync_http::Http for OnDownload<'_, F> {
     fn call(
         &self,
         r: &grimoire::gsync_http::HttpReq,
     ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
         let res = self.inner.call(r);
         if r.url.contains(&format!("/files/{}?alt=media", self.id)) {
-            if let Some(f) = self.f.borrow_mut().take() {
+            if let Some(f) = self.f.lock().unwrap().take() {
                 f();
             }
         }
@@ -3822,7 +3824,7 @@ fn folders_ini_changed_mid_run_not_overwritten() {
         let http = OnDownload {
             inner: &d.drive,
             id: d.drive.files_at("folders.ini")[0].clone(),
-            f: std::cell::RefCell::new(Some(move || {
+            f: std::sync::Mutex::new(Some(move || {
                 fs::write(&during, b"Work\nHome\nMade mid-run\n").unwrap();
             })),
         };
@@ -3848,7 +3850,7 @@ fn folders_ini_made_mid_run_is_not_replaced_by_the_download() {
     let http = OnDownload {
         inner: &drive,
         id,
-        f: std::cell::RefCell::new(Some(move || fs::write(&during, b"Here\n").unwrap())),
+        f: std::sync::Mutex::new(Some(move || fs::write(&during, b"Here\n").unwrap())),
     };
     let r = sync_run(&http, test_creds(), &default_opts(root.path(), state.path(), "phone"));
     assert_eq!((r.error, r.skipped_changed, r.downloaded), (None, 1, 0));
@@ -3897,3 +3899,547 @@ fn prune_deletes_nothing_without_the_server_time() {
     assert_eq!(r.error, None);
     assert!(drive.folder_exists("trash/2020-01-01"));
 }
+
+// ---- Phase 1: fast sync (changes.list), bounded parallelism, and live progress ----
+
+#[test]
+fn fast_sync_zero_changes_skips_list_tree_and_ignores_unrelated_changes() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("fast_zero_r");
+    let state = TempDir::new("fast_zero_s");
+
+    write_file(root.path(), "folders.ini", b"Work\n");
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Diary", "1", 2));
+    write_file(root.path(), "notebooks/nb1/p1.qpg", &build_page(&[make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]));
+
+    // Run 1: initial upload (captures startPageToken before uploading).
+    let r1 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.uploaded, 3);
+    let st1 = SyncState::load(state.path());
+    assert!(!st1.changes_token.is_empty());
+    assert!(st1.folders.contains_key("notebooks"));
+    assert!(st1.folders.contains_key("notebooks/nb1"));
+
+    // Run 2: catches up token past Run 1's own uploads.
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!(r2.error, None);
+    assert_eq!((r2.uploaded, r2.downloaded), (0, 0));
+
+    // Unrelated changes in My Drive outside `Grimoire Sync/` must be ignored.
+    drive.put_unrelated_file("OtherDocument.docx", b"not grimoire");
+
+    // Run 3: warm steady-state sync MUST take zero-change fast path!
+    let calls_before = drive.calls().len();
+    let r3 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone"));
+    assert_eq!(r3.error, None);
+    assert_eq!((r3.uploaded, r3.downloaded, r3.merged, r3.trashed), (0, 0, 0, 0));
+
+    let calls_r3 = &drive.calls()[calls_before..];
+    assert!(
+        calls_r3.iter().any(|c| c.contains("/drive/v3/changes?")),
+        "expected changes.list call, got: {calls_r3:?}"
+    );
+    assert!(
+        !calls_r3.iter().any(|c| c.contains("sync.ini")),
+        "zero-change fast path must not read sync.ini, got: {calls_r3:?}"
+    );
+    let non_root_list_calls: Vec<&String> = calls_r3
+        .iter()
+        .filter(|c| c.contains("/drive/v3/files?q=") && !c.contains("Grimoire%20Sync"))
+        .collect();
+    assert!(
+        non_root_list_calls.is_empty(),
+        "zero-change fast path must not list any subfolders, got: {non_root_list_calls:?}"
+    );
+    // Token + ensure_root_with_cached + changes.list = 3 HTTP calls (2 Drive API calls).
+    assert_eq!(calls_r3.len(), 3, "expected exactly 3 HTTP calls on warm no-op sync: {calls_r3:?}");
+}
+
+#[test]
+fn fast_sync_local_only_edit_uploads_without_list_tree() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("fast_local_a");
+    let state_a = TempDir::new("fast_local_sa");
+    let root_b = TempDir::new("fast_local_b");
+    let state_b = TempDir::new("fast_local_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)]);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Sketch", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+    // Catch up token past Run 1's uploads.
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+
+    // Local edits p1.qpg and adds p2.qpg in existing notebook nb1.
+    let p1_v2 = build_page(&[s1, s2.clone()]);
+    let p2_v1 = build_page(&[s2]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &p1_v2);
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &p2_v1);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Sketch", "1,2", 3));
+
+    let calls_before = drive.calls().len();
+    let r = sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone"));
+    assert_eq!(r.error, None);
+    assert_eq!(r.uploaded, 3);
+
+    let calls = &drive.calls()[calls_before..];
+    assert!(
+        calls.iter().any(|c| c.contains("/drive/v3/changes?")),
+        "expected changes.list call: {calls:?}"
+    );
+    // No folder listing queries for notebooks/nb1 or root tree!
+    // (prune_trash may query for 'trash' folder once, which is fine — verify no notebooks folder listing.)
+    let nb_folder_id = SyncState::load(state_a.path()).folders["notebooks/nb1"].clone();
+    assert!(
+        !calls.iter().any(|c| c.contains(&nb_folder_id) && c.contains("/drive/v3/files?q=")),
+        "local-only fast path must not list_tree notebooks/nb1: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("sync.ini")),
+        "local-only fast path must skip sync.ini check: {calls:?}"
+    );
+
+    // Second device downloads everything cleanly.
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "kindle"));
+    assert_eq!(rb.error, None);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), p1_v2);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_v1);
+}
+
+#[test]
+fn fast_sync_relevant_remote_change_and_expired_token_fall_back_to_full_list() {
+    let d = TwoDevices::new("fast_fallback");
+    // Catch up B's changes_token so B is in steady state.
+    d.sync_b();
+
+    // 1. A adds a new notebook -> B's changes.list sees a relevant change under `notebooks` and falls back to full list.
+    let p_new = build_page(&[make_stroke(0, 7, 1.0, &[(50.0, 50.0), (60.0, 60.0)])]);
+    write_file(d.a.path(), "notebooks/nb2/notebook.ini", &nb_ini("Second", "1", 2));
+    write_file(d.a.path(), "notebooks/nb2/p1.qpg", &p_new);
+    d.sync_a();
+
+    let rb = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "phone"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.downloaded, 2);
+    assert_eq!(fs::read(d.b.path().join("notebooks/nb2/p1.qpg")).unwrap(), p_new);
+
+    // 2. Expire all Drive changes tokens (HTTP 410) -> B falls back cleanly and saves a fresh token.
+    d.drive.expire_changes_tokens();
+    let rb_expired = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "phone"));
+    assert_eq!(rb_expired.error, None);
+    let st_fresh = SyncState::load(d.b_state.path());
+    assert!(!st_fresh.changes_token.is_empty());
+
+    // Subsequent run uses the fresh token on the fast path.
+    let calls_before = d.drive.calls().len();
+    let rb_fast = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "phone"));
+    assert_eq!(rb_fast.error, None);
+    let calls_fast = &d.drive.calls()[calls_before..];
+    assert_eq!(calls_fast.len(), 3, "expected fast path after 410 recovery: {calls_fast:?}");
+}
+
+#[test]
+fn changes_token_does_not_advance_on_busy_deferred_or_only() {
+    let d = TwoDevices::new("tok_guard");
+    d.sync_b();
+    let tok_steady = SyncState::load(d.b_state.path()).changes_token;
+    assert!(!tok_steady.is_empty());
+
+    // A updates nb1 and creates nb2 with a >5 MiB attachment.
+    let p1_new = build_page(&[make_stroke(0, 9, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]);
+    write_file(d.a.path(), "notebooks/nb1/p1.qpg", &p1_new);
+    write_file(d.a.path(), "notebooks/nb2/notebook.ini", &nb_ini("BigNB", "1", 2));
+    write_file(d.a.path(), "notebooks/nb2/p1.qpg", &p1_new);
+    let big_blob = vec![0xABu8; 5 * 1024 * 1024 + 128];
+    write_file(d.a.path(), "notebooks/nb2/bg/000001.png", &big_blob);
+    d.sync_a();
+
+    // 1. Run with `only = Some("nb1")` -> nb1 syncs, but changes_token must NOT advance so nb2 is not missed.
+    let mut opts_only = default_opts(d.b.path(), d.b_state.path(), "phone");
+    opts_only.only = Some("nb1");
+    let r_only = sync_run(&d.drive, test_creds(), &opts_only);
+    assert_eq!(r_only.error, None);
+    assert_eq!(SyncState::load(d.b_state.path()).changes_token, tok_steady);
+
+    // 2. Run with `nb2` busy -> skipped_busy == 1, changes_token must NOT advance.
+    let busy = vec!["nb2".to_string()];
+    let mut opts_busy = default_opts(d.b.path(), d.b_state.path(), "phone");
+    opts_busy.busy = &busy;
+    let r_busy = sync_run(&d.drive, test_creds(), &opts_busy);
+    assert_eq!(r_busy.error, None);
+    assert_eq!(r_busy.skipped_busy, 1);
+    assert_eq!(SyncState::load(d.b_state.path()).changes_token, tok_steady);
+
+    // 3. Run with `big_files_ok = false` -> big file deferred (deferred_big == 1), changes_token must NOT advance.
+    let mut opts_nobig = default_opts(d.b.path(), d.b_state.path(), "phone");
+    opts_nobig.big_files_ok = false;
+    let r_nobig = sync_run(&d.drive, test_creds(), &opts_nobig);
+    assert_eq!(r_nobig.error, None);
+    assert_eq!(r_nobig.deferred_big, 1);
+    assert_eq!(SyncState::load(d.b_state.path()).changes_token, tok_steady);
+
+    // 4. Full run with `big_files_ok = true` -> downloads the deferred big file and advances token!
+    let r_full = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "phone"));
+    assert_eq!(r_full.error, None);
+    assert_eq!(r_full.deferred_big, 0);
+    assert_eq!(r_full.downloaded, 1);
+    assert_eq!(fs::read(d.b.path().join("notebooks/nb2/bg/000001.png")).unwrap(), big_blob);
+    let tok_after = SyncState::load(d.b_state.path()).changes_token;
+    assert_ne!(tok_after, tok_steady);
+}
+
+#[test]
+fn parallel_uploads_and_downloads_overlap_and_preserve_atomicity() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct SlowTransferHttp<'a> {
+        inner: &'a FakeDrive,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        max_conc: usize,
+    }
+    impl grimoire::gsync_http::Http for SlowTransferHttp<'_> {
+        fn call(
+            &self,
+            r: &grimoire::gsync_http::HttpReq,
+        ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
+            let is_transfer = r.url.contains("alt=media") || r.url.contains("uploadType=");
+            if is_transfer {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let res = self.inner.call(r);
+            if is_transfer {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            res
+        }
+        fn max_concurrency(&self) -> usize {
+            self.max_conc
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("par_a");
+    let state_a = TempDir::new("par_sa");
+    let root_b = TempDir::new("par_b");
+    let state_b = TempDir::new("par_sb");
+
+    let pages_csv = (1..=10).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Parallel Book", &pages_csv, 11));
+    for i in 1..=10 {
+        let p = build_page(&[make_stroke(0, i, 1.0, &[(i as f32 * 10.0, 10.0), (20.0, 20.0)])]);
+        write_file(root_a.path(), &format!("notebooks/nb1/p{i}.qpg"), &p);
+    }
+    for i in 1..=3 {
+        write_file(root_a.path(), &format!("notebooks/nb1/bg/{i:06}.png"), format!("png-{i}").as_bytes());
+    }
+
+    // Parallel upload using explicit `concurrency: 4`.
+    let http_up = SlowTransferHttp {
+        inner: &drive,
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        max_conc: 1,
+    };
+    let mut opts_a = default_opts(root_a.path(), state_a.path(), "phone");
+    opts_a.concurrency = 4;
+    let ra = sync_run(&http_up, test_creds(), &opts_a);
+    assert_eq!(ra.error, None);
+    assert_eq!(ra.uploaded, 14);
+    assert!(
+        http_up.max_in_flight.load(Ordering::SeqCst) > 1,
+        "expected concurrent uploads with concurrency=4"
+    );
+    // Parent folders must never be duplicated by concurrent uploads.
+    assert_eq!(drive.folders_named("notebooks").len(), 1);
+    assert_eq!(drive.folders_named("nb1").len(), 1);
+    assert_eq!(drive.folders_named("bg").len(), 1);
+
+    // Parallel download using `concurrency: 0` (inherits `http.max_concurrency() == 4`).
+    let http_dl = SlowTransferHttp {
+        inner: &drive,
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        max_conc: 4,
+    };
+    let mut opts_b = default_opts(root_b.path(), state_b.path(), "kindle");
+    opts_b.concurrency = 0;
+    let rb = sync_run(&http_dl, test_creds(), &opts_b);
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.downloaded, 14);
+    assert!(
+        http_dl.max_in_flight.load(Ordering::SeqCst) > 1,
+        "expected concurrent downloads with concurrency=0 and http.max_concurrency()=4"
+    );
+
+    for i in 1..=10 {
+        assert_eq!(
+            fs::read(root_b.path().join(format!("notebooks/nb1/p{i}.qpg"))).unwrap(),
+            fs::read(root_a.path().join(format!("notebooks/nb1/p{i}.qpg"))).unwrap()
+        );
+    }
+    for i in 1..=3 {
+        assert_eq!(
+            fs::read(root_b.path().join(format!("notebooks/nb1/bg/{i:06}.png"))).unwrap(),
+            format!("png-{i}").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn parallel_upload_race_falls_back_to_merge() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("par_race_r");
+    let state = TempDir::new("par_race_s");
+
+    let s_base = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s_local = make_stroke(0, 2, 1.0, &[(30.0, 30.0), (40.0, 40.0)]);
+    let s_racer = make_stroke(0, 3, 1.0, &[(50.0, 50.0), (60.0, 60.0)]);
+
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("RacePar", "1,2,3", 4));
+    for i in 1..=3 {
+        write_file(root.path(), &format!("notebooks/nb1/p{i}.qpg"), &build_page(&[s_base.clone()]));
+    }
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "phone")).error, None);
+
+    // Edit all 3 pages locally and inject a racing upload on p2.
+    for i in 1..=3 {
+        write_file(
+            root.path(),
+            &format!("notebooks/nb1/p{i}.qpg"),
+            &build_page(&[s_base.clone(), s_local.clone()]),
+        );
+    }
+    drive.race_after_next_upload(
+        "notebooks/nb1/p2.qpg",
+        build_page(&[s_base.clone(), s_racer.clone()]),
+    );
+
+    let mut opts = default_opts(root.path(), state.path(), "phone");
+    opts.concurrency = 3;
+    let r = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(r.conflicts, 0);
+
+    let p2_final = fs::read(root.path().join("notebooks/nb1/p2.qpg")).unwrap();
+    assert_eq!(drive.file("notebooks/nb1/p2.qpg").as_deref(), Some(p2_final.as_slice()));
+    let hashes: BTreeSet<u64> = stroke_hashes(&p2_final).into_iter().collect();
+    assert_eq!(hashes.len(), 3, "parallel upload race must merge all 3 strokes");
+    assert!(hashes.contains(&s_base.hash()));
+    assert!(hashes.contains(&s_local.hash()));
+    assert!(hashes.contains(&s_racer.hash()));
+}
+
+#[test]
+fn parallel_download_busy_gate_cancels_cleanly_and_resumes() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct BusyAfterTwoGate {
+        writes: AtomicUsize,
+    }
+    impl WriteGate for BusyAfterTwoGate {
+        fn is_busy(&self, _nb_id: &str) -> bool {
+            false
+        }
+        fn write(
+            &self,
+            _nb_id: &str,
+            commit: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<bool> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst);
+            if n >= 2 {
+                return Ok(false);
+            }
+            commit()?;
+            Ok(true)
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let pages_csv = (1..=8).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("BusyPar", &pages_csv, 9));
+    for i in 1..=8 {
+        drive.put_file(
+            &format!("notebooks/nb1/p{i}.qpg"),
+            &build_page(&[make_stroke(0, i, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]),
+        );
+    }
+
+    let root = TempDir::new("par_busy_r");
+    let state = TempDir::new("par_busy_s");
+    let gate = BusyAfterTwoGate {
+        writes: AtomicUsize::new(0),
+    };
+    let mut opts = default_opts(root.path(), state.path(), "phone");
+    opts.concurrency = 4;
+    opts.gate = Some(&gate);
+
+    let r1 = sync_run(&drive, test_creds(), &opts);
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.skipped_busy, 1);
+    assert_eq!(r1.downloaded, 2);
+    // Changes token must NOT be persisted while a notebook was skipped busy.
+    assert!(SyncState::load(state.path()).changes_token.is_empty());
+
+    // No stray `.gsync-*.tmp` files left in notebooks/nb1.
+    let nb_dir = root.path().join("notebooks/nb1");
+    for entry in fs::read_dir(&nb_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp"), "stray temp file left behind: {name}");
+    }
+
+    // Resume without busy gate -> remaining 6 pages + notebook.ini download cleanly.
+    let mut opts2 = default_opts(root.path(), state.path(), "phone");
+    opts2.concurrency = 4;
+    let r2 = sync_run(&drive, test_creds(), &opts2);
+    assert_eq!(r2.error, None);
+    assert_eq!(r2.skipped_busy, 0);
+    assert_eq!(r2.downloaded, 7);
+    for i in 1..=8 {
+        assert!(nb_dir.join(format!("p{i}.qpg")).is_file());
+    }
+    assert!(nb_dir.join("notebook.ini").is_file());
+}
+
+#[test]
+fn sync_progress_callback_reports_phases_and_friendly_notebook_names() {
+    use grimoire::gsync_run::{SyncPhase, SyncProgress};
+    use std::sync::Mutex;
+
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("prog_a");
+    let state_a = TempDir::new("prog_sa");
+    let root_b = TempDir::new("prog_b");
+    let state_b = TempDir::new("prog_sb");
+
+    write_file(root_a.path(), "folders.ini", b"Work\n");
+    write_file(root_a.path(), "notebooks/nb_id_1/notebook.ini", &nb_ini("Field Notes", "1,2,3", 4));
+    for i in 1..=3 {
+        write_file(
+            root_a.path(),
+            &format!("notebooks/nb_id_1/p{i}.qpg"),
+            &build_page(&[make_stroke(0, i, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]),
+        );
+    }
+
+    // 1. Upload progress events on A.
+    let up_events: Mutex<Vec<SyncProgress>> = Mutex::new(Vec::new());
+    let up_cb = |p: &SyncProgress| up_events.lock().unwrap().push(p.clone());
+    let mut opts_a = default_opts(root_a.path(), state_a.path(), "phone");
+    opts_a.concurrency = 3;
+    opts_a.progress = Some(&up_cb);
+    let ra = sync_run(&drive, test_creds(), &opts_a);
+    assert_eq!(ra.error, None);
+    assert_eq!(ra.uploaded, 5);
+
+    let uev = up_events.into_inner().unwrap();
+    assert_eq!(uev.first().map(|p| p.phase), Some(SyncPhase::CheckingDrive));
+    assert!(uev.iter().any(|p| p.phase == SyncPhase::ListingDrive));
+    assert!(uev.iter().any(|p| p.phase == SyncPhase::ScanningLocal));
+    assert_eq!(uev.last().map(|p| p.phase), Some(SyncPhase::Finalizing));
+    let ul_only: Vec<&SyncProgress> = uev.iter().filter(|p| p.phase == SyncPhase::Uploading).collect();
+    assert_eq!(ul_only.len(), 5);
+    assert!(ul_only.iter().any(|p| p.nb_name == "Field Notes"), "expected friendly notebook name: {ul_only:?}");
+    for (i, p) in ul_only.iter().enumerate() {
+        assert_eq!(p.done, (i + 1) as u32);
+        assert!(p.done <= p.total);
+    }
+
+    // 2. Download progress events on B (friendly name read from remote notebook.ini!).
+    let dl_events: Mutex<Vec<SyncProgress>> = Mutex::new(Vec::new());
+    let dl_cb = |p: &SyncProgress| dl_events.lock().unwrap().push(p.clone());
+    let mut opts_b = default_opts(root_b.path(), state_b.path(), "kindle");
+    opts_b.concurrency = 3;
+    opts_b.progress = Some(&dl_cb);
+    let rb = sync_run(&drive, test_creds(), &opts_b);
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.downloaded, 5);
+
+    let dev = dl_events.into_inner().unwrap();
+    let dl_only: Vec<&SyncProgress> = dev.iter().filter(|p| p.phase == SyncPhase::Downloading).collect();
+    assert_eq!(dl_only.len(), 5);
+    assert!(
+        dl_only.iter().any(|p| p.nb_name == "Field Notes"),
+        "expected friendly notebook name on download: {dl_only:?}"
+    );
+    for (i, p) in dl_only.iter().enumerate() {
+        assert_eq!(p.done, (i + 1) as u32);
+        assert!(p.done <= p.total);
+    }
+
+    // 3. Zero-change fast-path progress events on B: CheckingDrive -> ScanningLocal -> Finalizing (no ListingDrive).
+    let fast_events: Mutex<Vec<SyncProgress>> = Mutex::new(Vec::new());
+    let fast_cb = |p: &SyncProgress| fast_events.lock().unwrap().push(p.clone());
+    let mut opts_fast = default_opts(root_b.path(), state_b.path(), "kindle");
+    opts_fast.progress = Some(&fast_cb);
+    let rf = sync_run(&drive, test_creds(), &opts_fast);
+    assert_eq!(rf.error, None);
+    let phases: Vec<SyncPhase> = fast_events.into_inner().unwrap().into_iter().map(|p| p.phase).collect();
+    assert_eq!(
+        phases,
+        vec![SyncPhase::CheckingDrive, SyncPhase::ScanningLocal, SyncPhase::Finalizing]
+    );
+}
+
+#[test]
+fn parallel_download_401_refreshes_once_and_completes() {
+    use std::sync::atomic::AtomicBool;
+
+    struct One401OnDownload<'a> {
+        inner: &'a FakeDrive,
+        fired: AtomicBool,
+    }
+    impl grimoire::gsync_http::Http for One401OnDownload<'_> {
+        fn call(
+            &self,
+            r: &grimoire::gsync_http::HttpReq,
+        ) -> Result<grimoire::gsync_http::HttpResp, grimoire::net_curl::NetError> {
+            if r.url.contains("alt=media")
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                return Ok(grimoire::gsync_http::HttpResp {
+                    status: 401,
+                    body: br#"{"error":{"code":401,"message":"Expired"}}"#.to_vec(),
+                    headers: Vec::new(),
+                });
+            }
+            self.inner.call(r)
+        }
+    }
+
+    let drive = FakeDrive::new();
+    let pages_csv = (1..=6).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    drive.put_file("notebooks/nb1/notebook.ini", &nb_ini("AuthPar", &pages_csv, 7));
+    for i in 1..=6 {
+        drive.put_file(
+            &format!("notebooks/nb1/p{i}.qpg"),
+            &build_page(&[make_stroke(0, i, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]),
+        );
+    }
+
+    let root = TempDir::new("par_401_r");
+    let state = TempDir::new("par_401_s");
+    let http = One401OnDownload {
+        inner: &drive,
+        fired: AtomicBool::new(false),
+    };
+    let mut opts = default_opts(root.path(), state.path(), "phone");
+    opts.concurrency = 4;
+    let r = sync_run(&http, test_creds(), &opts);
+    assert_eq!(r.error, None);
+    assert_eq!(r.downloaded, 7);
+    let token_calls = drive
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("POST https://oauth2.googleapis.com/token"))
+        .count();
+    assert_eq!(token_calls, 2, "expected initial token + single refresh on 401");
+}
+
+

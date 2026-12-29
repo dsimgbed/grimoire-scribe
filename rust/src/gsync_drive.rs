@@ -7,17 +7,18 @@
 //! every error message.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use crate::gsync_http::sweep_temp;
 use crate::gsync_http::{Http, HttpBody, HttpReq, HttpResp};
-use crate::gsync_state::RemoteFile;
+use crate::gsync_state::{BaseEntry, RemoteFile};
 use crate::json_min::{json_get, json_item, json_parse, json_string, JsonTok, JsonType};
 use crate::net_curl::{scrub, NetError};
 
@@ -158,6 +159,47 @@ pub struct FileStat {
     pub trashed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveChangeFile {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub md5: String,
+    pub size: u64,
+    pub modified_time: String,
+    pub parents: Vec<String>,
+    pub trashed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveChange {
+    pub file_id: String,
+    pub removed: bool,
+    pub file: Option<DriveChangeFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeList {
+    pub changes: Vec<DriveChange>,
+    pub new_start_page_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerDriveError {
+    Unauthorized,
+    Err(DriveError),
+}
+
+/// Stateless, `Sync` Drive worker handle sharing an already-fetched OAuth bearer token.
+/// Used by bounded parallel listing and content transfers via `std::thread::scope`.
+#[derive(Clone, Copy)]
+pub struct DriveWorker<'a> {
+    http: &'a dyn Http,
+    creds: &'a GoogleCreds,
+    token: &'a str,
+    seen_tokens: &'a [String],
+}
+
 pub struct Drive<'h> {
     http: &'h dyn Http,
     creds: GoogleCreds,
@@ -242,6 +284,148 @@ impl<'h> Drive<'h> {
         self.listed_parents.remove(rel);
     }
 
+    /// Cached Drive folder IDs keyed by relative directory path (`""` is the sync root).
+    pub fn folder_ids(&self) -> &BTreeMap<String, String> {
+        &self.folder_ids
+    }
+
+    /// Cached Drive folder ID for `dir` (`""` is the sync root).
+    pub fn folder_id_for(&self, dir: &str) -> Option<&str> {
+        self.folder_ids.get(dir).map(String::as_str)
+    }
+
+    /// Ensures the folder path `dir` exists under the sync root and returns its Drive folder ID.
+    pub fn ensure_folder(&mut self, dir: &str) -> Result<String, DriveError> {
+        self.ensure_folder_path(dir)
+    }
+
+    /// Hydrates cached folder and file IDs from persisted `SyncState` so local-only uploads and
+    /// moves can run without a full `list_tree`.
+    pub fn hydrate_from_state(
+        &mut self,
+        root_id: &str,
+        folders: &BTreeMap<String, String>,
+        files: &BTreeMap<String, BaseEntry>,
+    ) {
+        self.root_id = Some(root_id.to_string());
+        self.tree_listed = false;
+        self.folder_ids.clear();
+        self.file_ids.clear();
+        self.file_parents.clear();
+        self.listed_parents.clear();
+        self.duplicates.clear();
+        self.folder_ids.insert(String::new(), root_id.to_string());
+        for (rel_dir, fid) in folders {
+            if !rel_dir.is_empty() && !fid.is_empty() {
+                self.folder_ids.insert(rel_dir.clone(), fid.clone());
+            }
+        }
+        for (rel, entry) in files {
+            if entry.drive_id.is_empty() {
+                continue;
+            }
+            self.file_ids.insert(rel.clone(), entry.drive_id.clone());
+            let dir = match rel.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            if let Some(pid) = self.folder_ids.get(dir).cloned() {
+                self.file_parents.insert(entry.drive_id.clone(), pid.clone());
+                self.listed_parents.insert(rel.clone(), pid);
+            }
+        }
+    }
+
+    /// Ensures a non-expired OAuth access token is cached and returns it.
+    pub fn ensure_access_token(&mut self) -> Result<String, DriveError> {
+        self.ensure_token()
+    }
+
+    /// Forces an OAuth access token refresh (used when a parallel worker receives HTTP 401).
+    pub fn force_refresh_token(&mut self) -> Result<String, DriveError> {
+        self.token_refresh_at = None;
+        self.refresh_token()
+    }
+
+    /// Creates a `Sync` worker handle bound to a pre-fetched bearer `token`.
+    pub fn worker<'a>(&'a self, token: &'a str) -> DriveWorker<'a> {
+        DriveWorker {
+            http: self.http,
+            creds: &self.creds,
+            token,
+            seen_tokens: &self.seen_tokens,
+        }
+    }
+
+    /// Records the outcome of a parallel transfer in the same `SlowFiles` tracking sets used by
+    /// `download` / `upload`.
+    pub fn record_transfer_result(&mut self, rel: &str, ok: bool, timed_out: bool) {
+        if ok {
+            self.transferred.insert(rel.to_string());
+        } else if timed_out {
+            self.timed_out.insert(rel.to_string());
+        }
+    }
+
+    /// Updates Drive's internal file-ID and parent caches after a parallel worker uploads `rel`.
+    pub fn record_uploaded_file(&mut self, rel: &str, rf: &RemoteFile, parent_id: Option<&str>) {
+        self.file_ids.insert(rel.to_string(), rf.id.clone());
+        if let Some(pid) = parent_id {
+            self.file_parents.insert(rf.id.clone(), pid.to_string());
+            self.listed_parents.insert(rel.to_string(), pid.to_string());
+        }
+    }
+
+    /// Fetches the current Google Drive changes startPageToken (`GET /drive/v3/changes/startPageToken`).
+    /// Returns `Ok(String::new())` if the JSON response omits or leaves `startPageToken` empty.
+    pub fn get_start_page_token(&mut self) -> Result<String, DriveError> {
+        let url = format!("{DRIVE_API}/changes/startPageToken");
+        let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
+        let (toks, n) = parse_json(&resp.body).ok_or_else(|| {
+            DriveError::Other("Drive startPageToken response is not valid JSON".into())
+        })?;
+        let tok = jstr(&resp.body, &toks[..n as usize], 0, "startPageToken", 4096)
+            .unwrap_or_default();
+        Ok(tok)
+    }
+
+    /// Lists all Google Drive changes since `page_token`, following pagination until
+    /// `newStartPageToken` is returned.
+    pub fn list_changes(&mut self, page_token: &str) -> Result<ChangeList, DriveError> {
+        let fields = "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,md5Checksum,size,modifiedTime,parents,trashed))";
+        let mut cur_token = page_token.to_string();
+        let mut all_changes = Vec::new();
+        loop {
+            let url = format!(
+                "{DRIVE_API}/changes?pageToken={}&pageSize=1000&includeRemoved=true&fields={}",
+                url_encode(&cur_token),
+                url_encode(fields)
+            );
+            let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
+            if let Some(now) = find_header(&resp.headers, "date").and_then(parse_http_date) {
+                self.server_time = Some(now);
+            }
+            let (changes, next_page, new_start) = parse_changes_page(&resp.body)?;
+            all_changes.extend(changes);
+            match next_page {
+                Some(tok) if !tok.is_empty() => cur_token = tok,
+                _ => {
+                    let new_start_page_token = new_start
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            DriveError::Other(
+                                "Drive changes response missing newStartPageToken".into(),
+                            )
+                        })?;
+                    return Ok(ChangeList {
+                        changes: all_changes,
+                        new_start_page_token,
+                    });
+                }
+            }
+        }
+    }
+
     /// Finds or creates the named sync root folder directly under Google Drive's `'root'`.
     /// Drive allows several folders of one name: the oldest (by `createdTime`, then id) is
     /// taken, so that every device ends up in the same one.
@@ -315,6 +499,17 @@ impl<'h> Drive<'h> {
     /// to `root`. Folders are excluded from the returned map. Duplicate same-name files keep the
     /// newest by `modifiedTime` and record the others in `duplicates()`.
     pub fn list_tree(&mut self, root: &str) -> Result<BTreeMap<String, RemoteFile>, DriveError> {
+        self.list_tree_ex(root, 1, None)
+    }
+
+    /// Like [`Self::list_tree`], with bounded per-BFS-level concurrency and an optional per-folder
+    /// progress callback `(folders_done, folders_total)`.
+    pub fn list_tree_ex(
+        &mut self,
+        root: &str,
+        concurrency: usize,
+        on_folder: Option<&(dyn Fn(u32, u32) + Sync)>,
+    ) -> Result<BTreeMap<String, RemoteFile>, DriveError> {
         self.root_id = Some(root.to_string());
         self.folder_ids.clear();
         self.file_ids.clear();
@@ -323,80 +518,112 @@ impl<'h> Drive<'h> {
         self.duplicates.clear();
         self.folder_ids.insert(String::new(), root.to_string());
 
+        let concurrency = concurrency.max(1);
         let fields = "files(id,name,mimeType,md5Checksum,size,modifiedTime,parents),nextPageToken";
-        let mut queue: VecDeque<(String, String)> = VecDeque::new();
+        let mut current_level: Vec<(String, String)> = vec![(String::new(), root.to_string())];
         let mut visited: BTreeSet<String> = BTreeSet::new();
-        queue.push_back((String::new(), root.to_string()));
         visited.insert(root.to_string());
 
         let mut folder_best: BTreeMap<String, (String, String)> = BTreeMap::new();
         let mut file_best: BTreeMap<String, (RemoteFile, String, String)> = BTreeMap::new();
+        let mut folders_done: u32 = 0;
+        let mut folders_total: u32 = 1;
 
-        while let Some((prefix, folder_id)) = queue.pop_front() {
-            let q = format!("'{}' in parents and trashed=false", drive_q_escape(&folder_id));
-            let entries = self.list_query(&q, fields)?;
-            for entry in entries {
-                if entry.id.is_empty()
-                    || entry.name.is_empty()
-                    || entry.name.contains('/')
-                    || entry.name == "."
-                    || entry.name == ".."
-                {
-                    continue;
+        while !current_level.is_empty() {
+            let level_entries = if concurrency <= 1 || current_level.len() == 1 {
+                let mut out = Vec::with_capacity(current_level.len());
+                for (_, folder_id) in &current_level {
+                    let q = format!("'{}' in parents and trashed=false", drive_q_escape(folder_id));
+                    let entries = self.list_query(&q, fields)?;
+                    folders_done += 1;
+                    if let Some(cb) = on_folder {
+                        cb(folders_done, folders_total);
+                    }
+                    out.push(entries);
                 }
-                let rel = if prefix.is_empty() {
-                    entry.name.clone()
-                } else {
-                    format!("{prefix}/{}", entry.name)
-                };
-                if entry.mime_type == FOLDER_MIME {
-                    let replace = match folder_best.get(&rel) {
-                        None => true,
-                        Some((cur_id, cur_mt)) => {
-                            cmp_rfc3339(&entry.modified_time, cur_mt)
-                                .then_with(|| entry.id.cmp(cur_id))
-                                == Ordering::Greater
-                        }
-                    };
-                    if replace {
-                        folder_best.insert(rel.clone(), (entry.id.clone(), entry.modified_time.clone()));
-                    }
-                    if !(prefix.is_empty() && entry.name == "trash")
-                        && visited.insert(entry.id.clone())
+                out
+            } else {
+                let (entries, new_done) = self.list_level_parallel(
+                    &current_level,
+                    fields,
+                    concurrency,
+                    folders_done,
+                    folders_total,
+                    on_folder,
+                )?;
+                folders_done = new_done;
+                entries
+            };
+
+            let mut next_level: Vec<(String, String)> = Vec::new();
+            for ((prefix, folder_id), entries) in current_level.into_iter().zip(level_entries) {
+                for entry in entries {
+                    if entry.id.is_empty()
+                        || entry.name.is_empty()
+                        || entry.name.contains('/')
+                        || entry.name == "."
+                        || entry.name == ".."
                     {
-                        queue.push_back((rel, entry.id));
+                        continue;
                     }
-                } else {
-                    let parent = entry
-                        .parents
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| folder_id.clone());
-                    self.file_parents.insert(entry.id.clone(), parent);
-                    let rf = RemoteFile {
-                        id: entry.id.clone(),
-                        md5: entry.md5,
-                        size: entry.size,
+                    let rel = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{prefix}/{}", entry.name)
                     };
-                    match file_best.get(&rel) {
-                        None => {
-                            file_best.insert(rel, (rf, entry.modified_time, folder_id.clone()));
+                    if entry.mime_type == FOLDER_MIME {
+                        let replace = match folder_best.get(&rel) {
+                            None => true,
+                            Some((cur_id, cur_mt)) => {
+                                cmp_rfc3339(&entry.modified_time, cur_mt)
+                                    .then_with(|| entry.id.cmp(cur_id))
+                                    == Ordering::Greater
+                            }
+                        };
+                        if replace {
+                            folder_best
+                                .insert(rel.clone(), (entry.id.clone(), entry.modified_time.clone()));
                         }
-                        Some((cur_rf, cur_mt, _)) => {
-                            let newer = cmp_rfc3339(&entry.modified_time, cur_mt)
-                                .then_with(|| rf.id.cmp(&cur_rf.id))
-                                == Ordering::Greater;
-                            if newer {
-                                let old_id = cur_rf.id.clone();
-                                self.duplicates.push((rel.clone(), old_id));
+                        if !(prefix.is_empty() && entry.name == "trash")
+                            && visited.insert(entry.id.clone())
+                        {
+                            folders_total += 1;
+                            next_level.push((rel, entry.id));
+                        }
+                    } else {
+                        let parent = entry
+                            .parents
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| folder_id.clone());
+                        self.file_parents.insert(entry.id.clone(), parent);
+                        let rf = RemoteFile {
+                            id: entry.id.clone(),
+                            md5: entry.md5,
+                            size: entry.size,
+                        };
+                        match file_best.get(&rel) {
+                            None => {
                                 file_best.insert(rel, (rf, entry.modified_time, folder_id.clone()));
-                            } else {
-                                self.duplicates.push((rel, rf.id));
+                            }
+                            Some((cur_rf, cur_mt, _)) => {
+                                let newer = cmp_rfc3339(&entry.modified_time, cur_mt)
+                                    .then_with(|| rf.id.cmp(&cur_rf.id))
+                                    == Ordering::Greater;
+                                if newer {
+                                    let old_id = cur_rf.id.clone();
+                                    self.duplicates.push((rel.clone(), old_id));
+                                    file_best
+                                        .insert(rel, (rf, entry.modified_time, folder_id.clone()));
+                                } else {
+                                    self.duplicates.push((rel, rf.id));
+                                }
                             }
                         }
                     }
                 }
             }
+            current_level = next_level;
         }
 
         for (rel_dir, (id, _)) in folder_best {
@@ -411,6 +638,112 @@ impl<'h> Drive<'h> {
         }
         self.tree_listed = true;
         Ok(result)
+    }
+
+    fn list_level_parallel(
+        &mut self,
+        level: &[(String, String)],
+        fields: &str,
+        concurrency: usize,
+        folders_done: u32,
+        folders_total: u32,
+        on_folder: Option<&(dyn Fn(u32, u32) + Sync)>,
+    ) -> Result<(Vec<Vec<DriveEntry>>, u32), DriveError> {
+        let mut token = self.ensure_token()?;
+        let mut slots: Vec<Option<Vec<DriveEntry>>> = vec![None; level.len()];
+        let mut pending: Vec<usize> = (0..level.len()).collect();
+        let done_counter = AtomicU32::new(folders_done);
+        let mut refreshed = false;
+
+        loop {
+            type ListBatchOutcome = (usize, Result<(Vec<DriveEntry>, Option<i64>), WorkerDriveError>);
+            let worker = self.worker(&token);
+            let next_pos = AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let outcomes: Mutex<Vec<ListBatchOutcome>> =
+                Mutex::new(Vec::with_capacity(pending.len()));
+            let worker_count = concurrency.min(pending.len()).max(1);
+
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let pending_ref = &pending;
+                    let next_ref = &next_pos;
+                    let cancel_ref = &cancel;
+                    let outcomes_ref = &outcomes;
+                    let done_ref = &done_counter;
+                    s.spawn(move || loop {
+                        if cancel_ref.load(AtomicOrdering::Acquire) {
+                            break;
+                        }
+                        let pos = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                        if pos >= pending_ref.len() {
+                            break;
+                        }
+                        let idx = pending_ref[pos];
+                        let folder_id = &level[idx].1;
+                        let q = format!(
+                            "'{}' in parents and trashed=false",
+                            drive_q_escape(folder_id)
+                        );
+                        let res = worker.list_query(&q, fields);
+                        match &res {
+                            Ok(_) => {
+                                let d = done_ref.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                                if let Some(cb) = on_folder {
+                                    cb(d, folders_total);
+                                }
+                            }
+                            Err(WorkerDriveError::Unauthorized) => {}
+                            Err(WorkerDriveError::Err(_)) => {
+                                cancel_ref.store(true, AtomicOrdering::Release);
+                            }
+                        }
+                        outcomes_ref.lock().unwrap().push((idx, res));
+                    });
+                }
+            });
+
+            let batch = outcomes.into_inner().unwrap();
+            let mut retry_indices = Vec::new();
+            let mut first_err: Option<DriveError> = None;
+            for (idx, res) in batch {
+                match res {
+                    Ok((entries, srv_time)) => {
+                        if let Some(t) = srv_time {
+                            self.server_time = Some(t);
+                        }
+                        slots[idx] = Some(entries);
+                    }
+                    Err(WorkerDriveError::Unauthorized) => {
+                        retry_indices.push(idx);
+                    }
+                    Err(WorkerDriveError::Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            if retry_indices.is_empty() {
+                break;
+            }
+            if refreshed {
+                return Err(DriveError::NeedsSignIn);
+            }
+            refreshed = true;
+            retry_indices.sort_unstable();
+            token = self.force_refresh_token()?;
+            pending = retry_indices;
+        }
+
+        let mut out = Vec::with_capacity(level.len());
+        for slot in slots {
+            out.push(slot.unwrap_or_default());
+        }
+        Ok((out, done_counter.load(AtomicOrdering::Relaxed)))
     }
 
     /// Downloads file `id` atomically to `to` (writes to a sibling `.tmp`, fsyncs, then renames).
@@ -1266,6 +1599,464 @@ impl<'h> Drive<'h> {
     }
 }
 
+impl<'a> DriveWorker<'a> {
+    fn scrub_and_cut(&self, text: &str) -> String {
+        let mut s = scrub_secret(text.to_string(), &self.creds.client_secret);
+        s = scrub_secret(s, &self.creds.refresh_token);
+        s = scrub_secret(s, self.token);
+        for tok in self.seen_tokens {
+            s = scrub_secret(s, tok);
+        }
+        let mut end = s.len().min(ERR_BODY_CUT);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_string()
+    }
+
+    fn map_http_error(&self, status: u16, body: &[u8]) -> DriveError {
+        if status == 403 && is_quota_exceeded(body) {
+            return DriveError::Quota;
+        }
+        let text = String::from_utf8_lossy(body);
+        DriveError::Http(status, self.scrub_and_cut(&text))
+    }
+
+    fn call_raw(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: HttpBody<'_>,
+        out: Option<&Path>,
+        timeout_s: u32,
+    ) -> Result<HttpResp, WorkerDriveError> {
+        let req = HttpReq {
+            method,
+            url: url.to_string(),
+            bearer: Some(self.token),
+            headers: headers.to_vec(),
+            body,
+            out,
+            timeout_s,
+        };
+        let resp = match self.http.call(&req) {
+            Ok(r) => r,
+            Err(NetError::NoNetwork) => return Err(WorkerDriveError::Err(DriveError::NoNetwork)),
+            Err(NetError::Timeout) => return Err(WorkerDriveError::Err(DriveError::Timeout)),
+            Err(NetError::Http(status, msg)) => HttpResp {
+                status,
+                body: msg.into_bytes(),
+                headers: Vec::new(),
+            },
+            Err(NetError::Setup(msg)) => {
+                return Err(WorkerDriveError::Err(DriveError::Other(
+                    self.scrub_and_cut(&msg),
+                )));
+            }
+        };
+        if resp.status == 401 {
+            if let Some(p) = out {
+                let _ = fs::remove_file(p);
+            }
+            return Err(WorkerDriveError::Unauthorized);
+        }
+        if resp.status == 403 && is_quota_exceeded(&resp.body) {
+            return Err(WorkerDriveError::Err(DriveError::Quota));
+        }
+        Ok(resp)
+    }
+
+    fn call_api_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: HttpBody<'_>,
+        out: Option<&Path>,
+        timeout_s: u32,
+    ) -> Result<HttpResp, WorkerDriveError> {
+        let resp = self.call_raw(method, url, headers, body, out, timeout_s)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(WorkerDriveError::Err(
+                self.map_http_error(resp.status, &resp.body),
+            ));
+        }
+        Ok(resp)
+    }
+
+    fn call_api(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: HttpBody<'_>,
+        out: Option<&Path>,
+    ) -> Result<HttpResp, WorkerDriveError> {
+        self.call_api_with_timeout(method, url, headers, body, out, API_TIMEOUT_S)
+            .map_err(|e| match e {
+                WorkerDriveError::Unauthorized => WorkerDriveError::Unauthorized,
+                WorkerDriveError::Err(de) => WorkerDriveError::Err(network_timeout(de)),
+            })
+    }
+
+    fn list_query(
+        &self,
+        q: &str,
+        fields: &str,
+    ) -> Result<(Vec<DriveEntry>, Option<i64>), WorkerDriveError> {
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut srv_time: Option<i64> = None;
+        loop {
+            let mut url = format!(
+                "{DRIVE_API}/files?q={}&fields={}&pageSize=1000",
+                url_encode(q),
+                url_encode(fields)
+            );
+            if let Some(pt) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(&url_encode(pt));
+            }
+            let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
+            if let Some(now) = find_header(&resp.headers, "date").and_then(parse_http_date) {
+                srv_time = Some(now);
+            }
+            let (entries, next_page) = parse_file_list(&resp.body).map_err(WorkerDriveError::Err)?;
+            out.extend(entries);
+            match next_page {
+                Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                _ => break,
+            }
+        }
+        Ok((out, srv_time))
+    }
+
+    /// Downloads file `id` to the caller-provided unique temp path `tmp` and `fsync`s it.
+    pub fn download_to_tmp(&self, id: &str, tmp: &Path) -> Result<(), WorkerDriveError> {
+        let _ = fs::remove_file(tmp);
+        let mut guard = DownloadTmpGuard::new(tmp.to_path_buf());
+        let url = format!("{DRIVE_API}/files/{}?alt=media", url_encode(id));
+        let resp = self.call_api_with_timeout(
+            "GET",
+            &url,
+            &[],
+            HttpBody::None,
+            Some(tmp),
+            TRANSFER_TIMEOUT_S,
+        )?;
+        if !resp.body.is_empty() || !tmp.exists() {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(tmp)
+                .map_err(|e| {
+                    WorkerDriveError::Err(DriveError::Other(format!("cannot create tmp file: {e}")))
+                })?;
+            f.write_all(&resp.body).map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!("cannot write tmp file: {e}")))
+            })?;
+            f.sync_all().map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!("cannot fsync tmp file: {e}")))
+            })?;
+        } else {
+            let f = File::open(tmp).map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!("cannot open tmp file: {e}")))
+            })?;
+            f.sync_all().map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!("cannot fsync tmp file: {e}")))
+            })?;
+        }
+        guard.disarm();
+        Ok(())
+    }
+
+    /// Fetches metadata (`id`, `md5`, `size`, `parents`, `trashed`) for `id`.
+    pub fn stat_meta(&self, id: &str) -> Result<FileStat, WorkerDriveError> {
+        let url = format!(
+            "{DRIVE_API}/files/{}?fields={}",
+            url_encode(id),
+            url_encode("id,md5Checksum,size,parents,trashed")
+        );
+        let resp = self.call_api("GET", &url, &[], HttpBody::None, None)?;
+        parse_file_stat(&resp.body).map_err(WorkerDriveError::Err)
+    }
+
+    /// Uploads `from` as `name` (updating `target_id` if `Some`, else creating under `parent_id`).
+    pub fn upload_file(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        target_id: Option<&str>,
+        from: &Path,
+    ) -> Result<(RemoteFile, Vec<String>), WorkerDriveError> {
+        let meta = fs::metadata(from).map_err(|e| {
+            WorkerDriveError::Err(DriveError::Other(format!(
+                "cannot stat {}: {e}",
+                from.display()
+            )))
+        })?;
+        let total_size = meta.len();
+        if total_size <= MULTIPART_LIMIT {
+            let data = fs::read(from).map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!(
+                    "cannot read {}: {e}",
+                    from.display()
+                )))
+            })?;
+            self.upload_multipart(name, parent_id, target_id, &data)
+        } else {
+            self.upload_resumable(name, parent_id, target_id, from, total_size)
+        }
+    }
+
+    fn upload_multipart(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        target_id: Option<&str>,
+        data: &[u8],
+    ) -> Result<(RemoteFile, Vec<String>), WorkerDriveError> {
+        let (method, url, meta_json) = match target_id {
+            Some(id) => (
+                "PATCH",
+                format!(
+                    "{DRIVE_UPLOAD_API}/files/{}?uploadType=multipart&fields={}",
+                    url_encode(id),
+                    url_encode("id,md5Checksum,size,parents")
+                ),
+                format!("{{\"name\":{}}}", json_quote(name)),
+            ),
+            None => {
+                let pid = parent_id.ok_or_else(|| {
+                    WorkerDriveError::Err(DriveError::Other("missing parent_id for create".into()))
+                })?;
+                (
+                    "POST",
+                    format!(
+                        "{DRIVE_UPLOAD_API}/files?uploadType=multipart&fields={}",
+                        url_encode("id,md5Checksum,size,parents")
+                    ),
+                    format!(
+                        "{{\"name\":{},\"parents\":[{}]}}",
+                        json_quote(name),
+                        json_quote(pid)
+                    ),
+                )
+            }
+        };
+
+        let boundary = choose_boundary(data);
+        let mut body = Vec::with_capacity(meta_json.len() + data.len() + 256);
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+        body.extend_from_slice(meta_json.as_bytes());
+        body.extend_from_slice(b"\r\n--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"--\r\n");
+
+        let headers = vec![format!("Content-Type: multipart/related; boundary={boundary}")];
+        let resp = self.call_api_with_timeout(
+            method,
+            &url,
+            &headers,
+            HttpBody::Bytes(&body),
+            None,
+            API_TIMEOUT_S,
+        )?;
+        parse_remote_file(&resp.body).map_err(WorkerDriveError::Err)
+    }
+
+    fn upload_resumable(
+        &self,
+        name: &str,
+        parent_id: Option<&str>,
+        target_id: Option<&str>,
+        from: &Path,
+        total_size: u64,
+    ) -> Result<(RemoteFile, Vec<String>), WorkerDriveError> {
+        let (method, url, meta_json) = match target_id {
+            Some(id) => (
+                "PATCH",
+                format!(
+                    "{DRIVE_UPLOAD_API}/files/{}?uploadType=resumable&fields={}",
+                    url_encode(id),
+                    url_encode("id,md5Checksum,size,parents")
+                ),
+                format!("{{\"name\":{}}}", json_quote(name)),
+            ),
+            None => {
+                let pid = parent_id.ok_or_else(|| {
+                    WorkerDriveError::Err(DriveError::Other("missing parent_id for create".into()))
+                })?;
+                (
+                    "POST",
+                    format!(
+                        "{DRIVE_UPLOAD_API}/files?uploadType=resumable&fields={}",
+                        url_encode("id,md5Checksum,size,parents")
+                    ),
+                    format!(
+                        "{{\"name\":{},\"parents\":[{}]}}",
+                        json_quote(name),
+                        json_quote(pid)
+                    ),
+                )
+            }
+        };
+
+        let init_headers = vec![
+            "Content-Type: application/json; charset=UTF-8".to_string(),
+            "X-Upload-Content-Type: application/octet-stream".to_string(),
+            format!("X-Upload-Content-Length: {total_size}"),
+        ];
+        let init_resp = self.call_api_with_timeout(
+            method,
+            &url,
+            &init_headers,
+            HttpBody::Bytes(meta_json.as_bytes()),
+            None,
+            API_TIMEOUT_S,
+        )?;
+        let session_uri = find_header(&init_resp.headers, "location")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkerDriveError::Err(DriveError::Other(
+                    "resumable upload missing Location header".into(),
+                ))
+            })?
+            .to_string();
+
+        let mut file = File::open(from).map_err(|e| {
+            WorkerDriveError::Err(DriveError::Other(format!(
+                "cannot open {}: {e}",
+                from.display()
+            )))
+        })?;
+        let mut buf = vec![0u8; RESUMABLE_CHUNK];
+        let mut offset: u64 = 0;
+        let mut retries: u32 = 0;
+
+        while offset < total_size {
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!(
+                    "cannot seek {}: {e}",
+                    from.display()
+                )))
+            })?;
+            let want = (total_size - offset).min(RESUMABLE_CHUNK as u64) as usize;
+            let got = read_exact_or_eof(&mut file, &mut buf[..want]).map_err(|e| {
+                WorkerDriveError::Err(DriveError::Other(format!(
+                    "cannot read {}: {e}",
+                    from.display()
+                )))
+            })?;
+            if got == 0 {
+                return Err(WorkerDriveError::Err(DriveError::Other(format!(
+                    "unexpected EOF reading {} at offset {offset}",
+                    from.display()
+                ))));
+            }
+            let end = offset + got as u64 - 1;
+            let chunk_headers = vec![
+                format!("Content-Range: bytes {offset}-{end}/{total_size}"),
+                "Content-Type: application/octet-stream".to_string(),
+            ];
+
+            let call_res = self.call_raw(
+                "PUT",
+                &session_uri,
+                &chunk_headers,
+                HttpBody::Bytes(&buf[..got]),
+                None,
+                TRANSFER_TIMEOUT_S,
+            );
+            let transient_err = match call_res {
+                Ok(resp) if resp.status == 200 || resp.status == 201 => {
+                    return parse_remote_file(&resp.body).map_err(WorkerDriveError::Err);
+                }
+                Ok(resp) if resp.status == 308 => {
+                    let next = parse_range_next_offset(&resp.headers).unwrap_or(0);
+                    if next > total_size {
+                        return Err(WorkerDriveError::Err(DriveError::Other(format!(
+                            "resumable upload Range exceeded total size ({next} > {total_size})"
+                        ))));
+                    }
+                    if next > offset {
+                        offset = next;
+                        retries = 0;
+                    } else {
+                        if retries >= MAX_RESUMABLE_RETRIES {
+                            return Err(WorkerDriveError::Err(DriveError::Other(format!(
+                                "resumable upload made no progress at offset {offset}"
+                            ))));
+                        }
+                        retries += 1;
+                        offset = next;
+                    }
+                    continue;
+                }
+                Ok(resp) if (500..600).contains(&resp.status) => {
+                    self.map_http_error(resp.status, &resp.body)
+                }
+                Ok(resp) => {
+                    return Err(WorkerDriveError::Err(
+                        self.map_http_error(resp.status, &resp.body),
+                    ));
+                }
+                Err(WorkerDriveError::Err(e @ (DriveError::NoNetwork | DriveError::Timeout))) => e,
+                Err(e) => return Err(e),
+            };
+
+            if retries >= MAX_RESUMABLE_RETRIES {
+                return Err(WorkerDriveError::Err(transient_err));
+            }
+            retries += 1;
+
+            let query_headers = vec![
+                format!("Content-Range: bytes */{total_size}"),
+                "Content-Length: 0".to_string(),
+            ];
+            let q_resp = self.call_raw(
+                "PUT",
+                &session_uri,
+                &query_headers,
+                HttpBody::Bytes(&[]),
+                None,
+                API_TIMEOUT_S,
+            )?;
+            if q_resp.status == 200 || q_resp.status == 201 {
+                return parse_remote_file(&q_resp.body).map_err(WorkerDriveError::Err);
+            }
+            if q_resp.status == 308 {
+                let next = parse_range_next_offset(&q_resp.headers).unwrap_or(0);
+                if next > total_size {
+                    return Err(WorkerDriveError::Err(DriveError::Other(format!(
+                        "resumable upload status Range exceeded total size ({next} > {total_size})"
+                    ))));
+                }
+                if next > offset {
+                    retries = 0;
+                }
+                offset = next;
+                continue;
+            }
+            return Err(WorkerDriveError::Err(
+                self.map_http_error(q_resp.status, &q_resp.body),
+            ));
+        }
+
+        Err(WorkerDriveError::Err(DriveError::Other(
+            "resumable upload loop exited without final response".into(),
+        )))
+    }
+}
+
 // ---- Pure helpers ----
 
 fn network_timeout(e: DriveError) -> DriveError {
@@ -1708,4 +2499,55 @@ fn parse_parents_field(body: &[u8]) -> Vec<String> {
         return Vec::new();
     };
     jstr_array(body, &toks[..n as usize], 0, "parents")
+}
+
+type ChangesPage = (Vec<DriveChange>, Option<String>, Option<String>);
+
+fn parse_changes_page(body: &[u8]) -> Result<ChangesPage, DriveError> {
+    let (toks, n) = parse_json(body)
+        .ok_or_else(|| DriveError::Other("Drive changes response is not valid JSON".into()))?;
+    let toks = &toks[..n as usize];
+    let next_page = jstr(body, toks, 0, "nextPageToken", 4096);
+    let new_start = jstr(body, toks, 0, "newStartPageToken", 4096);
+    let changes_idx = json_get(body, toks, 0, "changes");
+    let mut out = Vec::new();
+    if changes_idx >= 0 && toks[changes_idx as usize].type_ == JsonType::Array {
+        let count = toks[changes_idx as usize].size;
+        out.reserve(count.max(0) as usize);
+        let mut cur = changes_idx + 1;
+        for _ in 0..count {
+            if cur < 0 || (cur as usize) >= toks.len() {
+                break;
+            }
+            let item = cur;
+            cur = toks[cur as usize].next;
+            if toks[item as usize].type_ != JsonType::Object {
+                continue;
+            }
+            let file_id = jstr(body, toks, item, "fileId", 512).unwrap_or_default();
+            let removed = jbool(body, toks, item, "removed").unwrap_or(false);
+            let file_idx = json_get(body, toks, item, "file");
+            let file = if file_idx >= 0 && toks[file_idx as usize].type_ == JsonType::Object {
+                Some(DriveChangeFile {
+                    id: jstr(body, toks, file_idx, "id", 512).unwrap_or_default(),
+                    name: jstr(body, toks, file_idx, "name", 4096).unwrap_or_default(),
+                    mime_type: jstr(body, toks, file_idx, "mimeType", 256).unwrap_or_default(),
+                    md5: jstr(body, toks, file_idx, "md5Checksum", 128).unwrap_or_default(),
+                    size: ju64(body, toks, file_idx, "size").unwrap_or(0),
+                    modified_time: jstr(body, toks, file_idx, "modifiedTime", 128)
+                        .unwrap_or_default(),
+                    parents: jstr_array(body, toks, file_idx, "parents"),
+                    trashed: jbool(body, toks, file_idx, "trashed").unwrap_or(false),
+                })
+            } else {
+                None
+            };
+            out.push(DriveChange {
+                file_id,
+                removed,
+                file,
+            });
+        }
+    }
+    Ok((out, next_page, new_start))
 }

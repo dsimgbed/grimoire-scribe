@@ -154,6 +154,8 @@ fn main() {
         only: only.as_deref(),
         today: &today,
         gate: None,
+        concurrency: 1,
+        progress: None,
     };
 
     let res = sync_run(&http, creds, &opts);

@@ -8,6 +8,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CFG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct CurlCall<'a> {
     pub curl: &'a str,
@@ -20,7 +23,7 @@ pub struct CurlCall<'a> {
     pub body_file: Option<&'a Path>,
     pub out_file: &'a Path,
     pub header_out_file: Option<&'a Path>,
-    /// Holds `curl.cfg` while the call runs. Two calls must not share a work dir at once.
+    /// Holds a per-call `curl-*.cfg` while the call runs.
     pub work_dir: &'a Path,
     pub timeout_s: u32,
     /// fork: Two-way GitHub: curl's `--max-filesize` (a reply bigger than this is refused, exit 63).
@@ -111,7 +114,8 @@ pub fn curl_run(c: &CurlCall) -> Result<CurlResponse, NetError> {
     }
     // Made before anything can fail, so the Drop removes it on every path. A leftover file (or
     // symlink) is removed first, then the path is made fresh: never followed.
-    let cfg = Cfg(c.work_dir.join("curl.cfg"));
+    let seq = CFG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cfg = Cfg(c.work_dir.join(format!("curl-{}-{seq}.cfg", std::process::id())));
     let _ = std::fs::remove_file(&cfg.0);
     {
         let werr = |e: std::io::Error| NetError::Setup(format!("cannot write curl config: {e}"));

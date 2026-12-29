@@ -20,6 +20,8 @@ use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
 
 const STATE_HEADER: &str = "# Grimoire Drive sync state v1";
+pub const FOLDERS_FILE: &str = "folders.txt";
+const FOLDERS_HEADER: &str = "# Grimoire Drive sync folders v1";
 
 /// Local file signature produced by `scan_local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +119,10 @@ impl SlowFiles {
 
     pub fn is_slow(&self, rel: &str) -> bool {
         self.at_start.get(rel).is_some_and(|&runs| runs >= SLOW_RUNS)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at_start.is_empty()
     }
 
     /// Writes the counts as this run leaves them: none for a file that went through, one more
@@ -298,13 +304,16 @@ pub struct BaseEntry {
     pub page: Option<PageBase>,
 }
 
-/// Persisted Drive sync state stored across `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
+/// Persisted Drive sync state stored across `<state_dir>/root.txt`, `<state_dir>/folders.txt`,
+/// and `<state_dir>/nb/<id>.txt`.
 #[derive(Debug, Clone, Default)]
 pub struct SyncState {
     pub device: String,
     pub folder_id: String,
     pub changes_token: String,
     pub files: BTreeMap<String, BaseEntry>,
+    /// Persisted Drive folder IDs keyed by relative directory path (excluding `""` and `trash`).
+    pub folders: BTreeMap<String, String>,
     unloadable_nbs: BTreeSet<String>,
     nb_dir_unloadable: bool,
 }
@@ -315,6 +324,7 @@ impl PartialEq for SyncState {
             && self.folder_id == other.folder_id
             && self.changes_token == other.changes_token
             && self.files == other.files
+            && self.folders == other.folders
     }
 }
 
@@ -936,6 +946,91 @@ fn format_notebook_state(entries: &[(&str, &BaseEntry)]) -> io::Result<String> {
     Ok(out)
 }
 
+fn parse_d_line(line: &str) -> Option<(String, String)> {
+    let mut parts = line.splitn(3, ' ');
+    if parts.next()? != "d" {
+        return None;
+    }
+    let drive_id = parts.next()?;
+    let rel = parts.next()?;
+    if drive_id.is_empty() || rel.is_empty() {
+        return None;
+    }
+    Some((rel.to_string(), drive_id.to_string()))
+}
+
+fn load_folders_file(path: &Path, state: &mut SyncState) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            qlog_str(&format!(
+                "gsync: state skip non-regular file {}",
+                path.display()
+            ));
+            return;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: state cannot stat {}: {}",
+                path.display(),
+                e
+            ));
+            return;
+        }
+    }
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: state cannot read {}: {}",
+                path.display(),
+                e
+            ));
+            return;
+        }
+    };
+    for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line_no = idx + 1;
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            qlog_str(&format!(
+                "gsync: state skip non-utf8 line {}:{}",
+                path.display(),
+                line_no
+            ));
+            continue;
+        };
+        if line.is_empty() || line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if let Some((rel, drive_id)) = parse_d_line(line) {
+            state.folders.insert(rel, drive_id);
+        } else {
+            qlog_str(&format!(
+                "gsync: state skip garbled folder line {}:{}",
+                path.display(),
+                line_no
+            ));
+        }
+    }
+}
+
+fn format_folders_state(folders: &BTreeMap<String, String>) -> io::Result<String> {
+    let mut out = String::new();
+    out.push_str(FOLDERS_HEADER);
+    out.push('\n');
+    for (rel, drive_id) in folders {
+        if rel.is_empty() {
+            continue;
+        }
+        validate_no_newline("folder_rel", rel)?;
+        validate_token_field("folder_drive_id", drive_id, false)?;
+        let _ = writeln!(out, "d {drive_id} {rel}");
+    }
+    Ok(out)
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
@@ -974,13 +1069,25 @@ fn write_if_changed_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl SyncState {
-    /// Loads sync state from `<state_dir>/root.txt` and `<state_dir>/nb/<id>.txt`.
-    /// Missing files/directories yield defaults; unknown or garbled lines are logged and skipped.
-    /// Any `nb/<id>.txt` file that failed to load is tracked so a subsequent `save` does not
-    /// delete it as stale.
+    /// Returns `true` if any notebook state file (or the `nb/` directory itself) failed to load.
+    pub fn has_unloadable(&self) -> bool {
+        self.nb_dir_unloadable || !self.unloadable_nbs.is_empty()
+    }
+
+    /// Clears `changes_token` together with the persisted Drive folder map.
+    pub fn clear_changes_token(&mut self) {
+        self.changes_token.clear();
+        self.folders.clear();
+    }
+
+    /// Loads sync state from `<state_dir>/root.txt`, `<state_dir>/folders.txt`, and
+    /// `<state_dir>/nb/<id>.txt`. Missing files/directories yield defaults; unknown or garbled
+    /// lines are logged and skipped. Any `nb/<id>.txt` file that failed to load is tracked so a
+    /// subsequent `save` does not delete it as stale.
     pub fn load(state_dir: &Path) -> SyncState {
         let mut state = SyncState::default();
         let _ = load_state_file(&state_dir.join("root.txt"), true, &mut state);
+        load_folders_file(&state_dir.join(FOLDERS_FILE), &mut state);
 
         let nb_dir = state_dir.join("nb");
         match fs::symlink_metadata(&nb_dir) {
@@ -1110,6 +1217,22 @@ impl SyncState {
                     let _ = dir.sync_all();
                 }
             }
+        }
+
+        let folders_path = state_dir.join(FOLDERS_FILE);
+        if self.folders.is_empty() {
+            match fs::remove_file(&folders_path) {
+                Ok(()) => {
+                    if let Ok(dir) = fs::File::open(state_dir) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            let folders_text = format_folders_state(&self.folders)?;
+            write_if_changed_atomic(&folders_path, folders_text.as_bytes())?;
         }
 
         write_if_changed_atomic(&state_dir.join("root.txt"), root_text.as_bytes())?;
