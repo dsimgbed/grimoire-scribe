@@ -25,7 +25,7 @@ use crate::net_curl::{scrub, NetError};
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
-const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const MULTIPART_LIMIT: u64 = 5 * 1024 * 1024;
 const RESUMABLE_CHUNK: usize = 8 * 1024 * 1024;
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
@@ -184,6 +184,13 @@ pub struct ChangeList {
     pub new_start_page_token: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubtreeList {
+    pub files: BTreeMap<String, RemoteFile>,
+    pub folders: BTreeMap<String, String>,
+    pub has_duplicates: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerDriveError {
     Unauthorized,
@@ -336,6 +343,43 @@ impl<'h> Drive<'h> {
         }
     }
 
+    /// Hydrates cached folder and file IDs from a delta-updated `(folders, remote)` view so
+    /// incremental downloads, merges, uploads, and moves can run without a full `list_tree`.
+    pub fn hydrate_from_remote(
+        &mut self,
+        root_id: &str,
+        folders: &BTreeMap<String, String>,
+        remote: &BTreeMap<String, RemoteFile>,
+    ) {
+        self.root_id = Some(root_id.to_string());
+        self.tree_listed = false;
+        self.folder_ids.clear();
+        self.file_ids.clear();
+        self.file_parents.clear();
+        self.listed_parents.clear();
+        self.duplicates.clear();
+        self.folder_ids.insert(String::new(), root_id.to_string());
+        for (rel_dir, fid) in folders {
+            if !rel_dir.is_empty() && !fid.is_empty() {
+                self.folder_ids.insert(rel_dir.clone(), fid.clone());
+            }
+        }
+        for (rel, rf) in remote {
+            if rf.id.is_empty() {
+                continue;
+            }
+            self.file_ids.insert(rel.clone(), rf.id.clone());
+            let dir = match rel.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            if let Some(pid) = self.folder_ids.get(dir).cloned() {
+                self.file_parents.insert(rf.id.clone(), pid.clone());
+                self.listed_parents.insert(rel.clone(), pid);
+            }
+        }
+    }
+
     /// Ensures a non-expired OAuth access token is cached and returns it.
     pub fn ensure_access_token(&mut self) -> Result<String, DriveError> {
         self.ensure_token()
@@ -424,6 +468,77 @@ impl<'h> Drive<'h> {
                 }
             }
         }
+    }
+
+    /// Walks a single newly discovered folder `(root_rel, root_folder_id)` and all of its
+    /// descendants without touching `Drive`'s cached tree maps. Sets `has_duplicates` if any
+    /// duplicate same-name folder or file is encountered so the caller can fall back to a full
+    /// `list_tree` + duplicate resolution.
+    pub fn list_subtree(
+        &mut self,
+        root_rel: &str,
+        root_folder_id: &str,
+    ) -> Result<SubtreeList, DriveError> {
+        let fields = "files(id,name,mimeType,md5Checksum,size,modifiedTime,parents),nextPageToken";
+        let mut out = SubtreeList::default();
+        if !root_rel.is_empty() {
+            out.folders
+                .insert(root_rel.to_string(), root_folder_id.to_string());
+        }
+        let mut queue: Vec<(String, String)> =
+            vec![(root_rel.to_string(), root_folder_id.to_string())];
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_folder_id.to_string());
+
+        while let Some((prefix, folder_id)) = queue.pop() {
+            let q = format!("'{}' in parents and trashed=false", drive_q_escape(&folder_id));
+            let entries = self.list_query(&q, fields)?;
+            for entry in entries {
+                if entry.id.is_empty()
+                    || entry.name.is_empty()
+                    || entry.name.contains('/')
+                    || entry.name == "."
+                    || entry.name == ".."
+                {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                if entry.mime_type == FOLDER_MIME {
+                    if prefix.is_empty() && entry.name == "trash" {
+                        continue;
+                    }
+                    if let Some(existing) = out.folders.get(&rel) {
+                        if existing != &entry.id {
+                            out.has_duplicates = true;
+                            return Ok(out);
+                        }
+                        continue;
+                    }
+                    out.folders.insert(rel.clone(), entry.id.clone());
+                    if visited.insert(entry.id.clone()) {
+                        queue.push((rel, entry.id));
+                    }
+                } else {
+                    if out.files.contains_key(&rel) {
+                        out.has_duplicates = true;
+                        return Ok(out);
+                    }
+                    out.files.insert(
+                        rel,
+                        RemoteFile {
+                            id: entry.id,
+                            md5: entry.md5,
+                            size: entry.size,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Finds or creates the named sync root folder directly under Google Drive's `'root'`.

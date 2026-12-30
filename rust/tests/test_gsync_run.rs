@@ -4442,4 +4442,176 @@ fn parallel_download_401_refreshes_once_and_completes() {
     assert_eq!(token_calls, 2, "expected initial token + single refresh on 401");
 }
 
+#[test]
+fn fast_sync_skips_self_echo_immediately_after_upload() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("self_echo_r");
+    let state = TempDir::new("self_echo_s");
 
+    write_file(root.path(), "folders.ini", b"Work\n");
+    write_file(root.path(), "notebooks/nb1/notebook.ini", &nb_ini("Echo", "1", 2));
+    write_file(
+        root.path(),
+        "notebooks/nb1/p1.qpg",
+        &build_page(&[make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)])]),
+    );
+
+    // Run 1: initial upload (token was captured BEFORE these uploads).
+    let r1 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.uploaded, 3);
+    let tok1 = SyncState::load(state.path()).changes_token;
+    assert!(!tok1.is_empty());
+
+    // Run 2 immediately after Run 1: changes.list returns Run 1's own folder + 3 file uploads.
+    // Must recognize them as self-echoes and finish on the 3-HTTP-call fast path!
+    let calls_before = drive.calls().len();
+    let r2 = sync_run(&drive, test_creds(), &default_opts(root.path(), state.path(), "kindle"));
+    assert_eq!(r2.error, None);
+    assert_eq!((r2.uploaded, r2.downloaded, r2.merged, r2.trashed), (0, 0, 0, 0));
+
+    let calls_r2 = &drive.calls()[calls_before..];
+    assert_eq!(
+        calls_r2.len(),
+        3,
+        "Run 2 after own uploads must take 3-call fast path without list_tree: {calls_r2:?}"
+    );
+    assert!(calls_r2.iter().any(|c| c.contains("/drive/v3/changes?")));
+    let tok2 = SyncState::load(state.path()).changes_token;
+    assert_ne!(tok2, tok1, "changes_token should advance past self-echoed uploads");
+}
+
+#[test]
+fn fast_sync_remote_single_file_edit_merge_and_delete_skip_list_tree() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("delta_a");
+    let state_a = TempDir::new("delta_sa");
+    let root_b = TempDir::new("delta_b");
+    let state_b = TempDir::new("delta_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    let s2 = make_stroke(0, 2, 1.0, &[(40.0, 40.0), (60.0, 60.0)]);
+    let s3 = make_stroke(0, 3, 1.0, &[(90.0, 90.0), (110.0, 110.0)]);
+
+    for nb in ["nb1", "nb2", "nb3"] {
+        write_file(root_a.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(nb, "1", 2));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p1.qpg"), &build_page(&[s1.clone()]));
+    }
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "kindle")).error, None);
+
+    // A edits nb1/p1.qpg, adds nb1/p2.qpg, and deletes nb2/p1.qpg.
+    let p1_a = build_page(&[s1.clone(), s2.clone()]);
+    let p2_a = build_page(&[s2.clone()]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &p1_a);
+    write_file(root_a.path(), "notebooks/nb1/p2.qpg", &p2_a);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("nb1", "1,2", 3));
+    fs::remove_file(root_a.path().join("notebooks/nb2/p1.qpg")).unwrap();
+    write_file(root_a.path(), "notebooks/nb2/notebook.ini", &nb_ini("nb2", "", 2));
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+
+    // B also concurrently edits nb1/p1.qpg (disjoint stroke s3) to verify 3-way merge on delta path!
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone(), s3.clone()]));
+
+    let b_folders = SyncState::load(state_b.path()).folders;
+    let calls_before = drive.calls().len();
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "kindle"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.conflicts, 0);
+
+    let calls_b = &drive.calls()[calls_before..];
+    assert!(calls_b.iter().any(|c| c.contains("/drive/v3/changes?")));
+    assert!(!calls_b.iter().any(|c| c.contains("sync.ini")), "delta path must skip sync.ini: {calls_b:?}");
+    for dir in ["notebooks", "notebooks/nb1", "notebooks/nb2", "notebooks/nb3"] {
+        let fid = &b_folders[dir];
+        assert!(
+            !calls_b.iter().any(|c| c.contains(fid) && c.contains("/drive/v3/files?q=")),
+            "delta path must not list folder {dir} ({fid}): {calls_b:?}"
+        );
+    }
+
+    // Verify merged nb1/p1, downloaded nb1/p2, and deleted nb2/p1 on B.
+    let p1_b = fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    let hashes: BTreeSet<u64> = stroke_hashes(&p1_b).into_iter().collect();
+    assert_eq!(hashes.len(), 3, "expected s1 + s2 + s3 after delta merge");
+    assert!(hashes.contains(&s1.hash()) && hashes.contains(&s2.hash()) && hashes.contains(&s3.hash()));
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p2.qpg")).unwrap(), p2_a);
+    assert!(!root_b.path().join("notebooks/nb2/p1.qpg").exists());
+}
+
+#[test]
+fn fast_sync_new_remote_notebook_lists_only_new_subtree() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("sub_a");
+    let state_a = TempDir::new("sub_sa");
+    let root_b = TempDir::new("sub_b");
+    let state_b = TempDir::new("sub_sb");
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (20.0, 20.0)]);
+    for nb in ["nb1", "nb2"] {
+        write_file(root_a.path(), &format!("notebooks/{nb}/notebook.ini"), &nb_ini(nb, "1", 2));
+        write_file(root_a.path(), &format!("notebooks/{nb}/p1.qpg"), &build_page(&[s1.clone()]));
+    }
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "kindle")).error, None);
+
+    // A creates brand-new notebook nb3 with a nested bg/ subfolder.
+    let p_new = build_page(&[make_stroke(0, 5, 1.0, &[(50.0, 50.0), (80.0, 80.0)])]);
+    write_file(root_a.path(), "notebooks/nb3/notebook.ini", &nb_ini("BrandNew", "1", 2));
+    write_file(root_a.path(), "notebooks/nb3/p1.qpg", &p_new);
+    write_file(root_a.path(), "notebooks/nb3/bg/000001.png", b"fakepng");
+    assert_eq!(sync_run(&drive, test_creds(), &default_opts(root_a.path(), state_a.path(), "phone")).error, None);
+
+    let b_folders_before = SyncState::load(state_b.path()).folders;
+    let calls_before = drive.calls().len();
+    let rb = sync_run(&drive, test_creds(), &default_opts(root_b.path(), state_b.path(), "kindle"));
+    assert_eq!(rb.error, None);
+    assert_eq!(rb.downloaded, 3);
+
+    let calls_b = &drive.calls()[calls_before..];
+    assert!(calls_b.iter().any(|c| c.contains("/drive/v3/changes?")));
+    assert!(!calls_b.iter().any(|c| c.contains("sync.ini")), "subtree delta must skip sync.ini: {calls_b:?}");
+    for existing_dir in ["notebooks", "notebooks/nb1", "notebooks/nb2"] {
+        let fid = &b_folders_before[existing_dir];
+        assert!(
+            !calls_b.iter().any(|c| c.contains(fid) && c.contains("/drive/v3/files?q=")),
+            "must NOT re-list existing folder {existing_dir} ({fid}): {calls_b:?}"
+        );
+    }
+
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb3/p1.qpg")).unwrap(), p_new);
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb3/bg/000001.png")).unwrap(), b"fakepng");
+    let b_folders_after = SyncState::load(state_b.path()).folders;
+    assert!(b_folders_after.contains_key("notebooks/nb3"));
+    assert!(b_folders_after.contains_key("notebooks/nb3/bg"));
+}
+
+#[test]
+fn fast_sync_fallbacks_on_duplicate_and_sync_ini_and_ignores_app_folder() {
+    let d = TwoDevices::new("delta_fb");
+    d.sync_b();
+
+    // 1. Upload out-of-scope APK under `app/` -> B ignores it on 3-call fast path!
+    d.drive.put_file("app/grimoire-2.4.0.apk", b"apk-bytes");
+    let calls_before = d.drive.calls().len();
+    let r_app = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "kindle"));
+    assert_eq!(r_app.error, None);
+    let calls_app = &d.drive.calls()[calls_before..];
+    assert_eq!(calls_app.len(), 3, "app/ upload must stay on 3-call fast path: {calls_app:?}");
+
+    // 2. Duplicate Drive file created at notebooks/nb1/p1.qpg -> falls back to full list + resolves duplicate!
+    let s_dup = make_stroke(0, 77, 1.0, &[(300.0, 300.0), (350.0, 350.0)]);
+    let dup_bytes = build_page(&[s_dup.clone()]);
+    d.drive.put_duplicate("notebooks/nb1/p1.qpg", &dup_bytes, "2026-12-30T12:00:00Z");
+    let r_dup = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "kindle"));
+    assert_eq!(r_dup.error, None);
+    assert_eq!(d.drive.files_at("notebooks/nb1/p1.qpg").len(), 1, "duplicate must be resolved via fallback");
+    let merged_b = fs::read(d.b.path().join("notebooks/nb1/p1.qpg")).unwrap();
+    assert!(stroke_hashes(&merged_b).contains(&s_dup.hash()));
+
+    // 3. `sync.ini` bumped to newer version -> falls back and refuses writes with needs_update!
+    d.drive.put_file("sync.ini", b"sync_version=99\n");
+    let r_ver = sync_run(&d.drive, test_creds(), &default_opts(d.b.path(), d.b_state.path(), "kindle"));
+    assert_eq!(r_ver.error, None);
+    assert!(r_ver.needs_update, "sync.ini change must trigger version guard");
+}

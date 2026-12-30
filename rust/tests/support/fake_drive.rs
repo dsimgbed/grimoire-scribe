@@ -1092,9 +1092,9 @@ fn handle_changes_list(
     }
     body.push('}');
 
-    // If no remote changes were returned, fire any `*_after_list` hooks now since the caller
-    // will skip `list_tree` and act directly on the cached tree.
-    if start_idx == total && (!s.mutate_after_list.is_empty() || !s.trash_after_list.is_empty()) {
+    // Fire any `*_after_list` hooks on the final page of `changes.list` since incremental delta
+    // sync skips `list_tree` and acts directly on the delta-updated remote view.
+    if end_idx == total && (!s.mutate_after_list.is_empty() || !s.trash_after_list.is_empty()) {
         let node_ids: Vec<String> = s
             .nodes
             .values()

@@ -13,7 +13,7 @@
 //! - Saves per-notebook state (`save_notebook`) after every notebook and `save` at the end.
 //! - Checks `Grimoire Sync/sync.ini` before any write; refuses writes if `sync_version > SYNC_VERSION`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gsync_aside::Asides;
 use crate::gsync_drive::{
-    sweep_temp, Drive, DriveChange, DriveError, GoogleCreds, WorkerDriveError,
+    sweep_temp, Drive, DriveChange, DriveError, GoogleCreds, WorkerDriveError, FOLDER_MIME,
 };
 use crate::gsync_http::Http;
 use crate::gsync_ini::{
@@ -47,6 +47,7 @@ const BIG_FILE_LIMIT: u64 = 5 * 1024 * 1024;
 const NOTEBOOK_INI_MAX: u64 = 1024 * 1024;
 const TRASH_KEEP_DAYS: u32 = 30;
 const MAX_RACE_ROUNDS: u32 = 2;
+const MAX_DELTA_SUBTREES: usize = 8;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -519,44 +520,360 @@ fn has_all_parent_folders(state: &SyncState) -> bool {
     true
 }
 
-fn change_is_relevant(
-    change: &DriveChange,
+fn is_synced_dir(rel_dir: &str) -> bool {
+    rel_dir == "notebooks" || rel_dir.starts_with("notebooks/")
+}
+
+fn is_valid_drive_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && name != "." && name != ".."
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+struct DeltaState {
+    remote: BTreeMap<String, RemoteFile>,
+    folders: BTreeMap<String, String>,
+    known_sizes: HashSet<String>,
+    delta_changes: usize,
+    new_subtrees: usize,
+}
+
+enum DeltaOutcome {
+    Applied(DeltaState),
+    Fallback(&'static str),
+}
+
+/// Applies Google Drive `changes.list` entries directly to the cached remote view built from
+/// `state`, skipping self-echoed uploads and unrelated Drive activity, and listing only brand-new
+/// synced folders (up to `MAX_DELTA_SUBTREES`) via `drive.list_subtree`.
+///
+/// Returns `Ok(DeltaOutcome::Fallback(reason))` whenever any structural ambiguity (root/`sync.ini`
+/// change, deleted/renamed/moved synced folder, multi-parent item, Drive duplicate, empty MD5, or
+/// too many new folders) requires a full `list_tree`.
+fn try_apply_changes_delta(
+    drive: &mut Drive,
     root_id: &str,
-    known_file_ids: &HashSet<&str>,
-    known_folder_ids: &HashSet<&str>,
-) -> bool {
-    if !change.file_id.is_empty()
-        && (change.file_id == root_id
-            || known_file_ids.contains(change.file_id.as_str())
-            || known_folder_ids.contains(change.file_id.as_str()))
-    {
-        return true;
+    state: &SyncState,
+    changes: &[DriveChange],
+) -> Result<DeltaOutcome, DriveError> {
+    // Keep only the latest change per Drive file_id (changes.list returns current file state).
+    let mut latest_idx: HashMap<&str, usize> = HashMap::with_capacity(changes.len());
+    for (idx, c) in changes.iter().enumerate() {
+        if c.file_id.is_empty() {
+            return Ok(DeltaOutcome::Fallback("empty file_id"));
+        }
+        latest_idx.insert(c.file_id.as_str(), idx);
     }
-    if let Some(f) = &change.file {
-        if f.id == root_id
-            || known_file_ids.contains(f.id.as_str())
-            || known_folder_ids.contains(f.id.as_str())
+    let mut deduped: Vec<&DriveChange> = Vec::with_capacity(latest_idx.len());
+    for (idx, c) in changes.iter().enumerate() {
+        if latest_idx.get(c.file_id.as_str()).copied() == Some(idx) {
+            deduped.push(c);
+        }
+    }
+
+    let mut dir_to_folder_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut folder_id_to_dir: HashMap<String, String> = HashMap::new();
+    dir_to_folder_id.insert(String::new(), root_id.to_string());
+    folder_id_to_dir.insert(root_id.to_string(), String::new());
+    for (rel_dir, fid) in &state.folders {
+        if !fid.is_empty() && is_synced_dir(rel_dir) {
+            dir_to_folder_id.insert(rel_dir.clone(), fid.clone());
+            folder_id_to_dir.insert(fid.clone(), rel_dir.clone());
+        }
+    }
+
+    let mut remote: BTreeMap<String, RemoteFile> = BTreeMap::new();
+    let mut id_to_rel: HashMap<String, String> = HashMap::with_capacity(state.files.len());
+    for (rel, entry) in &state.files {
+        if !entry.drive_id.is_empty() && in_scope(rel) {
+            remote.insert(
+                rel.clone(),
+                RemoteFile {
+                    id: entry.drive_id.clone(),
+                    md5: entry.md5.clone(),
+                    size: 0,
+                },
+            );
+            id_to_rel.insert(entry.drive_id.clone(), rel.clone());
+        }
+    }
+
+    // 0. Global / known-folder structural guards.
+    for c in &deduped {
+        let cid = c.file_id.as_str();
+        if cid == root_id {
+            return Ok(DeltaOutcome::Fallback("root folder changed"));
+        }
+        if let Some(f) = &c.file {
+            if !f.id.is_empty() && f.id != cid {
+                return Ok(DeltaOutcome::Fallback("mismatched change file id"));
+            }
+            if f.name == DRIVE_ROOT_NAME || f.name == SYNC_INI_REL {
+                return Ok(DeltaOutcome::Fallback("root or sync.ini changed"));
+            }
+        } else if !c.removed
+            && (id_to_rel.contains_key(cid) || folder_id_to_dir.contains_key(cid))
         {
-            return true;
+            return Ok(DeltaOutcome::Fallback("missing file metadata"));
         }
-        if f.name == DRIVE_ROOT_NAME || f.name == SYNC_INI_REL {
-            return true;
-        }
-        if f.parents.iter().any(|p| known_folder_ids.contains(p.as_str())) {
-            return true;
+
+        if let Some(known_dir) = folder_id_to_dir.get(cid) {
+            if c.removed {
+                return Ok(DeltaOutcome::Fallback("known folder removed"));
+            }
+            let Some(f) = &c.file else {
+                return Ok(DeltaOutcome::Fallback("known folder missing metadata"));
+            };
+            if f.trashed || f.mime_type != FOLDER_MIME || f.parents.len() != 1 {
+                return Ok(DeltaOutcome::Fallback("known folder trashed or changed type"));
+            }
+            let (exp_parent_dir, exp_name) = match known_dir.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", known_dir.as_str()),
+            };
+            let exp_parent_id = dir_to_folder_id.get(exp_parent_dir).map(String::as_str);
+            if f.name != exp_name || exp_parent_id != Some(f.parents[0].as_str()) {
+                return Ok(DeltaOutcome::Fallback("known folder renamed or moved"));
+            }
         }
     }
-    false
+
+    let mut delta_changes: usize = 0;
+
+    // 1. Pass 1: file removals, trashes, and moves out of their previous synced path.
+    for c in &deduped {
+        let cid = c.file_id.as_str();
+        let Some(old_rel) = id_to_rel.get(cid).cloned() else {
+            continue;
+        };
+        if c.removed || c.file.as_ref().is_none_or(|f| f.trashed) {
+            remote.remove(&old_rel);
+            id_to_rel.remove(cid);
+            delta_changes += 1;
+            continue;
+        }
+        let f = c.file.as_ref().unwrap();
+        if f.mime_type == FOLDER_MIME {
+            return Ok(DeltaOutcome::Fallback("known file became folder"));
+        }
+        if f.parents.len() > 1 {
+            return Ok(DeltaOutcome::Fallback("known file has multiple parents"));
+        }
+        let new_rel_in_known = f
+            .parents
+            .first()
+            .and_then(|pid| folder_id_to_dir.get(pid))
+            .filter(|_| is_valid_drive_name(&f.name))
+            .map(|pdir| join_rel(pdir, &f.name));
+        match new_rel_in_known {
+            Some(ref new_rel) if new_rel == SYNC_INI_REL => {
+                return Ok(DeltaOutcome::Fallback("sync.ini changed"));
+            }
+            Some(ref new_rel) if in_scope(new_rel) && new_rel == &old_rel => {
+                // Still at the exact same path; Pass 2 checks MD5 for update vs self-echo.
+            }
+            _ => {
+                // Moved into trash, outside Grimoire Sync, renamed, or moved to another folder.
+                remote.remove(&old_rel);
+                id_to_rel.remove(cid);
+                delta_changes += 1;
+            }
+        }
+    }
+
+    // 2. Discover brand-new synced folders (e.g. a new notebook created on another device) and
+    //    list only those new subtrees instead of walking the entire Drive tree.
+    let mut new_folder_changes: Vec<&DriveChange> = Vec::new();
+    let mut new_root_folders: Vec<(String, String)> = Vec::new();
+    for c in &deduped {
+        if c.removed {
+            continue;
+        }
+        let Some(f) = &c.file else {
+            continue;
+        };
+        if f.trashed || f.mime_type != FOLDER_MIME || folder_id_to_dir.contains_key(&c.file_id) {
+            continue;
+        }
+        if f.parents.len() > 1 {
+            if f.parents.iter().any(|p| folder_id_to_dir.contains_key(p)) {
+                return Ok(DeltaOutcome::Fallback("new folder has multiple parents"));
+            }
+            continue;
+        }
+        new_folder_changes.push(c);
+        let Some(pid) = f.parents.first() else {
+            continue;
+        };
+        let Some(pdir) = folder_id_to_dir.get(pid) else {
+            continue;
+        };
+        if !is_valid_drive_name(&f.name) {
+            continue;
+        }
+        let rel_dir = join_rel(pdir, &f.name);
+        if is_synced_dir(&rel_dir) {
+            new_root_folders.push((rel_dir, c.file_id.clone()));
+        }
+    }
+
+    if new_root_folders.len() > MAX_DELTA_SUBTREES {
+        return Ok(DeltaOutcome::Fallback("many new folders"));
+    }
+
+    let mut known_sizes: HashSet<String> = HashSet::new();
+    let mut listed_subtree_folder_ids: HashSet<String> = HashSet::new();
+    for (rel_dir, fid) in &new_root_folders {
+        if dir_to_folder_id.contains_key(rel_dir) {
+            return Ok(DeltaOutcome::Fallback("duplicate new folder name"));
+        }
+        let subtree = drive.list_subtree(rel_dir, fid)?;
+        if subtree.has_duplicates {
+            return Ok(DeltaOutcome::Fallback("duplicates in new folder"));
+        }
+        for (sub_dir, sub_fid) in subtree.folders {
+            if !is_synced_dir(&sub_dir) {
+                continue;
+            }
+            if dir_to_folder_id
+                .get(&sub_dir)
+                .is_some_and(|existing| existing != &sub_fid)
+            {
+                return Ok(DeltaOutcome::Fallback("duplicate subfolder name"));
+            }
+            dir_to_folder_id.insert(sub_dir.clone(), sub_fid.clone());
+            folder_id_to_dir.insert(sub_fid.clone(), sub_dir);
+            listed_subtree_folder_ids.insert(sub_fid);
+        }
+        for (sub_rel, sub_rf) in subtree.files {
+            if sub_rel == SYNC_INI_REL {
+                return Ok(DeltaOutcome::Fallback("sync.ini in new subtree"));
+            }
+            if !in_scope(&sub_rel) {
+                continue;
+            }
+            if sub_rf.md5.is_empty() {
+                return Ok(DeltaOutcome::Fallback("empty remote md5 in new subtree"));
+            }
+            if remote
+                .get(&sub_rel)
+                .is_some_and(|existing| existing.id != sub_rf.id)
+            {
+                return Ok(DeltaOutcome::Fallback("duplicate file in new subtree"));
+            }
+            id_to_rel.insert(sub_rf.id.clone(), sub_rel.clone());
+            remote.insert(sub_rel.clone(), sub_rf);
+            known_sizes.insert(sub_rel);
+            delta_changes += 1;
+        }
+    }
+
+    // Verify no remaining new synced subfolder escaped the subtree listings (e.g. raced creation).
+    for c in &new_folder_changes {
+        if folder_id_to_dir.contains_key(&c.file_id) {
+            continue;
+        }
+        let Some(f) = &c.file else {
+            continue;
+        };
+        if let Some(pid) = f.parents.first() {
+            if let Some(pdir) = folder_id_to_dir.get(pid) {
+                if is_valid_drive_name(&f.name) && is_synced_dir(&join_rel(pdir, &f.name)) {
+                    return Ok(DeltaOutcome::Fallback("uncovered nested new folder"));
+                }
+            }
+        }
+    }
+
+    // 3. Pass 2: active file creations, updates, and self-echoes in synced folders.
+    for c in &deduped {
+        if c.removed {
+            continue;
+        }
+        let Some(f) = &c.file else {
+            continue;
+        };
+        if f.trashed || f.mime_type == FOLDER_MIME {
+            continue;
+        }
+        if f.parents.len() > 1 {
+            if f.parents.iter().any(|p| folder_id_to_dir.contains_key(p)) {
+                return Ok(DeltaOutcome::Fallback("file has multiple parents"));
+            }
+            continue;
+        }
+        let Some(pid) = f.parents.first() else {
+            continue;
+        };
+        let Some(pdir) = folder_id_to_dir.get(pid) else {
+            continue;
+        };
+        if !is_valid_drive_name(&f.name) {
+            continue;
+        }
+        let new_rel = join_rel(pdir, &f.name);
+        if new_rel == SYNC_INI_REL {
+            return Ok(DeltaOutcome::Fallback("sync.ini changed"));
+        }
+        if !in_scope(&new_rel) {
+            continue;
+        }
+        let cid = c.file_id.as_str();
+        if listed_subtree_folder_ids.contains(pid) {
+            // Freshly listed by list_subtree above; guard only against a duplicate ID mismatch.
+            if remote.get(&new_rel).is_some_and(|e| e.id != cid) {
+                return Ok(DeltaOutcome::Fallback("duplicate file in listed subtree"));
+            }
+            continue;
+        }
+        if f.md5.is_empty() {
+            return Ok(DeltaOutcome::Fallback("empty remote md5"));
+        }
+        match remote.get_mut(&new_rel) {
+            Some(existing) if existing.id != cid => {
+                return Ok(DeltaOutcome::Fallback("duplicate remote file"));
+            }
+            Some(existing) if existing.md5 == f.md5 => {
+                // Self-echoed upload or metadata-only touch: record real size without triggering work.
+                existing.size = f.size;
+                known_sizes.insert(new_rel);
+            }
+            _ => {
+                remote.insert(
+                    new_rel.clone(),
+                    RemoteFile {
+                        id: cid.to_string(),
+                        md5: f.md5.clone(),
+                        size: f.size,
+                    },
+                );
+                id_to_rel.insert(cid.to_string(), new_rel.clone());
+                known_sizes.insert(new_rel);
+                delta_changes += 1;
+            }
+        }
+    }
+
+    dir_to_folder_id.remove("");
+    Ok(DeltaOutcome::Applied(DeltaState {
+        remote,
+        folders: dir_to_folder_id,
+        known_sizes,
+        delta_changes,
+        new_subtrees: new_root_folders.len(),
+    }))
 }
 
 fn sync_state_folders_from_drive(state: &mut SyncState, drive: &Drive) {
     state.folders.clear();
     for (rel_dir, fid) in drive.folder_ids() {
-        if rel_dir.is_empty()
-            || rel_dir == "trash"
-            || rel_dir.starts_with("trash/")
-            || fid.is_empty()
-        {
+        if !is_synced_dir(rel_dir) || fid.is_empty() {
             continue;
         }
         state.folders.insert(rel_dir.clone(), fid.clone());
@@ -1876,51 +2193,62 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             let dup_nb = notebook_id_of(&rel);
             if let Some(only_id) = self.o.only {
                 if dup_nb != Some(only_id) {
+                    self.state_diverged_from_remote = true;
                     continue;
                 }
             }
             if let Some(nb) = dup_nb {
                 if self.is_nb_busy(nb) || has_failed(self.res, nb) {
+                    self.state_diverged_from_remote = true;
                     continue;
                 }
             }
             if is_zotero_file(&rel) && self.o.device != "kindle" {
+                self.state_diverged_from_remote = true;
                 continue;
             }
             match self.resolve_duplicate(&rel, &dup_id) {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => {
+                    self.state_diverged_from_remote = true;
+                }
                 Err(e) if is_global(&e) => return Err(e),
-                Err(e) => match dup_nb {
-                    Some(nb) => record_failed(self.res, nb, &e),
-                    None => {
-                        qlog_str(&format!("gsync: duplicate {rel} failed: {e}"));
-                        root_error.get_or_insert(e);
+                Err(e) => {
+                    self.state_diverged_from_remote = true;
+                    match dup_nb {
+                        Some(nb) => record_failed(self.res, nb, &e),
+                        None => {
+                            qlog_str(&format!("gsync: duplicate {rel} failed: {e}"));
+                            root_error.get_or_insert(e);
+                        }
                     }
-                },
+                }
             }
         }
 
         Ok(root_error)
     }
 
-    fn resolve_duplicate(&mut self, rel: &str, dup_id: &str) -> Result<(), DriveError> {
+    /// Returns `Ok(true)` if `dup_id` was trashed (or already gone), or `Ok(false)` if it was left
+    /// in place on Drive to be retried on a future full listing.
+    fn resolve_duplicate(&mut self, rel: &str, dup_id: &str) -> Result<bool, DriveError> {
         let effective_big_ok = self.o.big_files_ok || self.o.only.is_some();
         let Some(chosen_rf) = self.remote.get(rel).cloned() else {
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
-            return Ok(());
+            return Ok(true);
         };
         if rel == SYNC_INI_REL {
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
-            return Ok(());
+            return Ok(true);
         }
         if self.defer_slow(rel) {
-            return Ok(());
+            return Ok(false);
         }
 
         if !effective_big_ok {
             let dup_rf = match self.drive.stat(dup_id) {
                 Ok(rf) => rf,
-                Err(DriveError::Http(404, _)) => return Ok(()),
+                Err(DriveError::Http(404, _)) => return Ok(true),
                 Err(e) => return Err(e),
             };
             let needs_chosen_dl = page_id_of(rel).is_some()
@@ -1935,7 +2263,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     dup_rf.size, chosen_rf.size
                 ));
                 self.record_deferred(rel);
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -1969,7 +2297,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                         "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
                                     ));
                                     self.remote.insert(rel.to_string(), st);
-                                    return Ok(());
+                                    return Ok(false);
                                 }
                             }
                         }
@@ -1981,10 +2309,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                             &dup_bytes,
                         ) {
                             Ok(_) => self.record_conflict(Some(nb_id)),
-                            Err(SyncErr::Busy) => return Ok(()),
+                            Err(SyncErr::Busy) => return Ok(false),
                             Err(SyncErr::Changed) => {
                                 self.res.skipped_changed += 1;
-                                return Ok(());
+                                return Ok(false);
                             }
                             Err(SyncErr::Drive(e)) => return Err(e),
                         }
@@ -1992,7 +2320,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
             }
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
-            return Ok(());
+            return Ok(true);
         }
 
         if rel.ends_with("/notebook.ini") {
@@ -2036,7 +2364,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                     "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
                                 ));
                                 self.remote.insert(rel.to_string(), st);
-                                return Ok(());
+                                return Ok(false);
                             }
                         }
                     }
@@ -2049,17 +2377,17 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         &format!("write duplicate conflict {rel}"),
                     ) {
                         Ok(()) => self.record_conflict(notebook_id_of(rel)),
-                        Err(SyncErr::Busy) => return Ok(()),
+                        Err(SyncErr::Busy) => return Ok(false),
                         Err(SyncErr::Changed) => {
                             self.res.skipped_changed += 1;
-                            return Ok(());
+                            return Ok(false);
                         }
                         Err(SyncErr::Drive(e)) => return Err(e),
                     }
                 }
             }
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
-            return Ok(());
+            return Ok(true);
         }
 
         if is_list_file(rel) {
@@ -2086,7 +2414,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                                     "gsync: skipping duplicate {dup_id} for {rel} (target changed meanwhile)"
                                 ));
                                 self.remote.insert(rel.to_string(), st);
-                                return Ok(());
+                                return Ok(false);
                             }
                         }
                     }
@@ -2099,17 +2427,17 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         &format!("write duplicate conflict {rel}"),
                     ) {
                         Ok(()) => self.record_conflict(notebook_id_of(rel)),
-                        Err(SyncErr::Busy) => return Ok(()),
+                        Err(SyncErr::Busy) => return Ok(false),
                         Err(SyncErr::Changed) => {
                             self.res.skipped_changed += 1;
-                            return Ok(());
+                            return Ok(false);
                         }
                         Err(SyncErr::Drive(e)) => return Err(e),
                     }
                 }
             }
             self.drive.move_to_trash(rel, dup_id, self.o.today)?;
-            return Ok(());
+            return Ok(true);
         }
 
         // Other files: keep chosen on Drive, preserve differing duplicate locally before trashing.
@@ -2128,17 +2456,17 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 &format!("write duplicate conflict {rel}"),
             ) {
                 Ok(()) => self.record_conflict(notebook_id_of(rel)),
-                Err(SyncErr::Busy) => return Ok(()),
+                Err(SyncErr::Busy) => return Ok(false),
                 Err(SyncErr::Changed) => {
                     self.res.skipped_changed += 1;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(SyncErr::Drive(e)) => return Err(e),
             }
         }
         self.drive.move_to_trash(rel, dup_id, self.o.today)?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Stages a page conflict copy during the content phase: writes the local version as a new
@@ -5019,6 +5347,7 @@ struct PreparedRun {
     planned: Vec<(String, Action)>,
     root_error: Option<DriveError>,
     candidate_token: String,
+    diverged: bool,
 }
 
 struct ScanPlan {
@@ -5116,116 +5445,116 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     if fast_eligible {
         match drive.list_changes(&state.changes_token) {
             Ok(change_list) => {
-                let known_file_ids: HashSet<&str> = state
-                    .files
-                    .values()
-                    .map(|e| e.drive_id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .collect();
-                let mut known_folder_ids: HashSet<&str> = state
-                    .folders
-                    .values()
-                    .map(String::as_str)
-                    .filter(|id| !id.is_empty())
-                    .collect();
-                known_folder_ids.insert(root_id.as_str());
+                let delta_outcome = match try_apply_changes_delta(
+                    &mut drive,
+                    &root_id,
+                    &state,
+                    &change_list.changes,
+                ) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        res.error = Some(e);
+                        return res;
+                    }
+                };
 
-                let has_relevant_change = change_list
-                    .changes
-                    .iter()
-                    .any(|c| change_is_relevant(c, &root_id, &known_file_ids, &known_folder_ids));
-
-                if !has_relevant_change {
-                    let remote_from_state: BTreeMap<String, RemoteFile> = state
-                        .files
-                        .iter()
-                        .filter(|(_, entry)| !entry.drive_id.is_empty())
-                        .map(|(rel, entry)| {
-                            (
-                                rel.clone(),
-                                RemoteFile {
-                                    id: entry.drive_id.clone(),
-                                    md5: entry.md5.clone(),
-                                    size: 0,
-                                },
-                            )
-                        })
-                        .collect();
-                    let asides = Asides::load(o.root, o.state_dir);
-                    let slow = SlowFiles::load(o.state_dir);
-                    let ScanPlan {
-                        scan,
-                        scan_snaps,
-                        mut asides,
-                        planned,
-                    } = match scan_and_plan(o, &mut state, &remote_from_state, asides) {
-                        Ok(sp) => sp,
-                        Err(e) => {
-                            res.error = Some(e);
-                            return res;
-                        }
-                    };
-
-                    let needs_full_for_asides = planned
-                        .iter()
-                        .any(|(_, a)| matches!(a, Action::Download | Action::Merge));
-
-                    if !needs_full_for_asides {
-                        let has_local_work = planned.iter().any(|(_, a)| *a != Action::Noop)
-                            || state
-                                .files
-                                .iter()
-                                .any(|(rel, b)| page_id_of(rel).is_some() && b.page.is_none());
-                        let any_nb_busy = planned.iter().any(|(rel, _)| {
-                            notebook_id_of(rel).is_some_and(|nb_id| {
-                                o.busy.iter().any(|b| b == nb_id)
-                                    || o.gate.is_some_and(|g| g.is_busy(nb_id))
-                            })
-                        });
-
-                        if !has_local_work
-                            && !any_nb_busy
-                            && scan.skipped.is_empty()
-                            && slow.is_empty()
-                        {
-                            emit_progress(o, SyncPhase::Finalizing, 0, 0, "");
-                            keep_list_bases(o, &state, "");
-                            let nb_ids: BTreeSet<String> = state
-                                .files
-                                .keys()
-                                .filter_map(|rel| notebook_id_of(rel).map(str::to_string))
-                                .collect();
-                            for nb_id in nb_ids {
-                                keep_list_bases(o, &state, &format!("notebooks/{nb_id}/"));
-                            }
-                            if !change_list.new_start_page_token.is_empty() {
-                                state.changes_token = change_list.new_start_page_token;
-                            }
-                            if let Err(e) = state.save(o.state_dir) {
-                                res.error = Some(DriveError::Other(format!("save state: {e}")));
-                            }
-                            asides.answer_settled(o.root, &state);
-                            if let Err(e) = asides.save() {
-                                qlog_str(&format!(
-                                    "gsync: cannot save the answered asides: {e}"
-                                ));
-                            }
-                            return res;
-                        }
-
-                        // Local-only changes with zero remote changes: hydrate Drive caches and
-                        // skip list_tree!
-                        drive.hydrate_from_state(&root_id, &state.folders, &state.files);
-                        prepared = Some(PreparedRun {
-                            remote: remote_from_state,
+                match delta_outcome {
+                    DeltaOutcome::Fallback(reason) => {
+                        qlog_str(&format!(
+                            "gsync: incremental fallback to full listing ({reason})"
+                        ));
+                    }
+                    DeltaOutcome::Applied(delta) => {
+                        let asides = Asides::load(o.root, o.state_dir);
+                        let slow = SlowFiles::load(o.state_dir);
+                        let ScanPlan {
                             scan,
                             scan_snaps,
-                            asides,
-                            slow,
+                            mut asides,
                             planned,
-                            root_error: None,
-                            candidate_token: change_list.new_start_page_token,
+                        } = match scan_and_plan(o, &mut state, &delta.remote, asides) {
+                            Ok(sp) => sp,
+                            Err(e) => {
+                                res.error = Some(e);
+                                return res;
+                            }
+                        };
+
+                        let needs_full_for_unknown_size = planned.iter().any(|(rel, a)| {
+                            matches!(a, Action::Download | Action::Merge)
+                                && !delta.known_sizes.contains(rel)
                         });
+
+                        if needs_full_for_unknown_size {
+                            qlog_str(
+                                "gsync: incremental fallback to full listing (unknown remote size / aside)",
+                            );
+                        } else {
+                            let has_work = planned.iter().any(|(_, a)| *a != Action::Noop)
+                                || state
+                                    .files
+                                    .iter()
+                                    .any(|(rel, b)| page_id_of(rel).is_some() && b.page.is_none());
+                            let any_nb_busy = planned.iter().any(|(rel, _)| {
+                                notebook_id_of(rel).is_some_and(|nb_id| {
+                                    o.busy.iter().any(|b| b == nb_id)
+                                        || o.gate.is_some_and(|g| g.is_busy(nb_id))
+                                })
+                            });
+
+                            if !has_work
+                                && !any_nb_busy
+                                && scan.skipped.is_empty()
+                                && slow.is_empty()
+                            {
+                                qlog_str(&format!(
+                                    "gsync: incremental fast path (0 work, {} raw change(s))",
+                                    change_list.changes.len()
+                                ));
+                                emit_progress(o, SyncPhase::Finalizing, 0, 0, "");
+                                keep_list_bases(o, &state, "");
+                                let nb_ids: BTreeSet<String> = state
+                                    .files
+                                    .keys()
+                                    .filter_map(|rel| notebook_id_of(rel).map(str::to_string))
+                                    .collect();
+                                for nb_id in nb_ids {
+                                    keep_list_bases(o, &state, &format!("notebooks/{nb_id}/"));
+                                }
+                                if !change_list.new_start_page_token.is_empty() {
+                                    state.changes_token = change_list.new_start_page_token;
+                                }
+                                state.folders = delta.folders;
+                                if let Err(e) = state.save(o.state_dir) {
+                                    res.error =
+                                        Some(DriveError::Other(format!("save state: {e}")));
+                                }
+                                asides.answer_settled(o.root, &state);
+                                if let Err(e) = asides.save() {
+                                    qlog_str(&format!(
+                                        "gsync: cannot save the answered asides: {e}"
+                                    ));
+                                }
+                                return res;
+                            }
+
+                            qlog_str(&format!(
+                                "gsync: incremental delta fast path ({} remote change(s), {} new folder(s))",
+                                delta.delta_changes, delta.new_subtrees
+                            ));
+                            drive.hydrate_from_remote(&root_id, &delta.folders, &delta.remote);
+                            prepared = Some(PreparedRun {
+                                remote: delta.remote,
+                                scan,
+                                scan_snaps,
+                                asides,
+                                slow,
+                                planned,
+                                root_error: None,
+                                candidate_token: change_list.new_start_page_token,
+                                diverged: false,
+                            });
+                        }
                     }
                 }
             }
@@ -5240,7 +5569,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     }
 
-    // 3. Full listing path when no fast path was taken (first run, relevant remote change,
+    // 3. Full listing path when no fast path was taken (first run, structural fallback,
     //    expired token, `o.only`, unloadable state, or unanswered aside needing download/merge).
     let PreparedRun {
         mut remote,
@@ -5251,6 +5580,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         planned,
         mut root_error,
         candidate_token,
+        diverged,
     } = match prepared {
         Some(p) => p,
         None => {
@@ -5319,6 +5649,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             let slow = SlowFiles::load(o.state_dir);
             // A root file's own failure does not hold up the notebooks; it is reported at the end.
             let mut root_error = None;
+            let mut dup_diverged = false;
             if !duplicates.is_empty() {
                 let mut ctx = SyncCtx {
                     drive: &mut drive,
@@ -5338,6 +5669,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 };
                 let resolved = ctx.resolve_drive_duplicates(duplicates);
                 ctx.save_slow();
+                dup_diverged = ctx.state_diverged_from_remote;
                 match resolved {
                     Ok(failed) => root_error = failed,
                     Err(e) => {
@@ -5368,6 +5700,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 planned,
                 root_error,
                 candidate_token,
+                diverged: dup_diverged,
             }
         }
     };
@@ -5404,7 +5737,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
             ul_done: 0,
             ul_total,
             nb_names: BTreeMap::new(),
-            state_diverged_from_remote: false,
+            state_diverged_from_remote: diverged,
         };
 
         if o.only.is_none() {
@@ -5534,7 +5867,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
     if state.changes_token.is_empty() {
         state.folders.clear();
-    } else {
+    } else if can_advance {
         sync_state_folders_from_drive(&mut state, &drive);
     }
     if let Err(e) = state.save(o.state_dir) {
