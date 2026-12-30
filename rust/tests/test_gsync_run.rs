@@ -11,7 +11,7 @@ use grimoire::fsview::{fsview_trash_entries, FsEntry, FsKind, TrashKind};
 use grimoire::gsync_drive::GoogleCreds;
 use grimoire::gsync_page::{raw_parse, RawChunk, RawStroke};
 use grimoire::gsync_run::{sync_run, RunOpts, WriteGate, SYNC_VERSION};
-use grimoire::gsync_state::{in_scope, scan_local, SyncState};
+use grimoire::gsync_state::{in_scope, scan_local, CategoryPolicy, SyncCategory, SyncScope, SyncState};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -143,6 +143,7 @@ fn default_opts<'a>(root: &'a Path, state_dir: &'a Path, device: &'a str) -> Run
         gate: None,
         concurrency: 1,
         progress: None,
+        scope: SyncScope::notebooks_only(),
     }
 }
 
@@ -4615,3 +4616,367 @@ fn fast_sync_fallbacks_on_duplicate_and_sync_ini_and_ignores_app_folder() {
     assert_eq!(r_ver.error, None);
     assert!(r_ver.needs_update, "sync.ini change must trigger version guard");
 }
+
+// ---- selective sync integration tests ----
+
+fn opts_with_scope<'a>(
+    root: &'a Path,
+    state_dir: &'a Path,
+    device: &'a str,
+    scope: SyncScope,
+) -> RunOpts<'a> {
+    RunOpts {
+        scope,
+        ..default_opts(root, state_dir, device)
+    }
+}
+
+fn all_both_scope() -> SyncScope {
+    SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::BOTH,
+        snips: CategoryPolicy::BOTH,
+        templates: CategoryPolicy::BOTH,
+        photos: CategoryPolicy::BOTH,
+    }
+}
+
+#[test]
+fn selective_sync_multi_device_assets_and_snip_order_merge() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("sel_assets_a");
+    let state_a = TempDir::new("sel_assets_sa");
+    let root_b = TempDir::new("sel_assets_b");
+    let state_b = TempDir::new("sel_assets_sb");
+
+    let scope = all_both_scope();
+    write_file(root_a.path(), "stickers/star.qpg", b"QPG1-sticker-star");
+    write_file(root_a.path(), "stickers/ignored.png", b"not-a-sticker");
+    write_file(root_a.path(), "snips/s1.png", b"png-s1");
+    write_file(root_a.path(), "snip-order.txt", b"s1.png\n");
+    write_file(root_a.path(), "snip-pinned.txt", b"s1.png\n"); // never synced
+    write_file(root_a.path(), "templates/grid.png", b"tpl-grid");
+    write_file(root_a.path(), "templates/sub/planner.pdf", b"tpl-pdf");
+    write_file(root_a.path(), "templates/.cache/grid.pgm", b"cached-preview");
+    write_file(root_a.path(), "templates/broken.bad", b"bad-tpl");
+    write_file(root_a.path(), "photos/2026/pic1.jpg", b"jpg-1");
+
+    let ra1 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope));
+    assert_eq!(ra1.error, None);
+    assert_eq!(ra1.uploaded, 6);
+    assert_eq!(drive.file("stickers/ignored.png"), None);
+    assert_eq!(drive.file("snip-pinned.txt"), None);
+    assert_eq!(drive.file("templates/.cache/grid.pgm"), None);
+    assert_eq!(drive.file("templates/broken.bad"), None);
+
+    let rb1 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope));
+    assert_eq!(rb1.error, None);
+    assert_eq!(rb1.downloaded, 6);
+    assert_eq!(fs::read(root_b.path().join("stickers/star.qpg")).unwrap(), b"QPG1-sticker-star");
+    assert_eq!(fs::read(root_b.path().join("snips/s1.png")).unwrap(), b"png-s1");
+    assert_eq!(fs::read(root_b.path().join("snip-order.txt")).unwrap(), b"s1.png\n");
+    assert_eq!(fs::read(root_b.path().join("templates/sub/planner.pdf")).unwrap(), b"tpl-pdf");
+    assert_eq!(fs::read(root_b.path().join("photos/2026/pic1.jpg")).unwrap(), b"jpg-1");
+
+    // Offline edit on both devices to snip-order.txt -> 3-way list merge!
+    write_file(root_a.path(), "snips/s2.png", b"png-s2");
+    write_file(root_a.path(), "snip-order.txt", b"s1.png\ns2.png\n");
+    write_file(root_b.path(), "snips/s3.png", b"png-s3");
+    write_file(root_b.path(), "snip-order.txt", b"s1.png\ns3.png\n");
+
+    let ra2 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope));
+    assert_eq!(ra2.error, None);
+    let rb2 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope));
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.merged, 1, "snip-order.txt must 3-way merge");
+    let ra3 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope));
+    assert_eq!(ra3.error, None);
+
+    let order_a = fs::read_to_string(root_a.path().join("snip-order.txt")).unwrap();
+    let order_b = fs::read_to_string(root_b.path().join("snip-order.txt")).unwrap();
+    assert_eq!(order_a, order_b);
+    let lines: BTreeSet<&str> = order_a.lines().collect();
+    assert!(lines.contains("s1.png") && lines.contains("s2.png") && lines.contains("s3.png"));
+}
+
+#[test]
+fn selective_sync_receive_only_never_uploads_or_trashes_remote_and_conflicts_locally() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("sel_recv_a");
+    let state_a = TempDir::new("sel_recv_sa");
+    let root_b = TempDir::new("sel_recv_b");
+    let state_b = TempDir::new("sel_recv_sb");
+
+    let scope_a = all_both_scope();
+    let scope_b = SyncScope {
+        notebooks: CategoryPolicy::RECEIVE_ONLY,
+        stickers: CategoryPolicy::RECEIVE_ONLY,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+
+    // Seed Drive via A
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (50.0, 50.0)]);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Shared", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+    write_file(root_a.path(), "stickers/a.qpg", b"v1-sticker");
+    write_file(root_a.path(), "stickers/keep_on_drive.qpg", b"stay-remote");
+    assert_eq!(sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope_a)).error, None);
+
+    // B (ReceiveOnly) downloads initial files
+    let rb1 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope_b));
+    assert_eq!(rb1.error, None);
+    assert_eq!(rb1.downloaded, 4);
+    assert_eq!(rb1.uploaded, 0);
+
+    // B makes local-only additions, edits, deletes, and a concurrent edit conflict on both sticker and notebook page
+    write_file(root_b.path(), "stickers/local_only.qpg", b"never-upload");
+    fs::remove_file(root_b.path().join("stickers/keep_on_drive.qpg")).unwrap();
+    write_file(root_b.path(), "stickers/a.qpg", b"b-local-edit");
+    let s_b = make_stroke(0, 2, 1.0, &[(200.0, 200.0), (250.0, 250.0)]);
+    let page_b_edit = build_page(&[s1.clone(), s_b]);
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &page_b_edit);
+
+    // A updates stickers/a.qpg and notebooks/nb1/p1.qpg on Drive
+    write_file(root_a.path(), "stickers/a.qpg", b"a-remote-edit");
+    let s_a = make_stroke(0, 3, 1.0, &[(400.0, 400.0), (450.0, 450.0)]);
+    let page_a_edit = build_page(&[s1.clone(), s_a]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &page_a_edit);
+    assert_eq!(sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope_a)).error, None);
+
+    let rb2 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope_b));
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.uploaded, 0, "ReceiveOnly must NEVER upload");
+    assert_eq!(rb2.trashed, 0, "ReceiveOnly must NEVER trash remote");
+    assert_eq!(rb2.conflicts, 2, "both sticker and notebook page must conflict locally");
+
+    // Drive must be untouched by B
+    assert_eq!(drive.file("stickers/local_only.qpg"), None);
+    assert_eq!(drive.file("stickers/keep_on_drive.qpg").as_deref(), Some(&b"stay-remote"[..]));
+    assert_eq!(drive.file("stickers/a.qpg").as_deref(), Some(&b"a-remote-edit"[..]));
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg").as_deref(), Some(page_a_edit.as_slice()));
+
+    // B's canonical files now match Drive, and B's edits were preserved as .conflict-* copies
+    assert_eq!(fs::read(root_b.path().join("stickers/a.qpg")).unwrap(), b"a-remote-edit");
+    assert_eq!(fs::read(root_b.path().join("notebooks/nb1/p1.qpg")).unwrap(), page_a_edit);
+    // B's locally deleted sticker was NOT re-downloaded because remote didn't change
+    assert!(!root_b.path().join("stickers/keep_on_drive.qpg").exists());
+    // Conflict copies exist beside both files
+    let sticker_conflicts: Vec<_> = fs::read_dir(root_b.path().join("stickers"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("a.qpg.conflict-phone-"))
+        .collect();
+    assert_eq!(sticker_conflicts.len(), 1);
+    assert_eq!(fs::read(sticker_conflicts[0].path()).unwrap(), b"b-local-edit");
+
+    let page_conflicts: Vec<_> = fs::read_dir(root_b.path().join("notebooks/nb1"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("p1.qpg.conflict-phone-"))
+        .collect();
+    assert_eq!(page_conflicts.len(), 1);
+    assert_eq!(fs::read(page_conflicts[0].path()).unwrap(), page_b_edit);
+}
+
+#[test]
+fn selective_sync_send_only_never_downloads_or_trashes_local_and_prevents_duplicates() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("sel_send_a");
+    let state_a = TempDir::new("sel_send_sa");
+    let root_b = TempDir::new("sel_send_b");
+    let state_b = TempDir::new("sel_send_sb");
+
+    let scope_a = SyncScope {
+        notebooks: CategoryPolicy::SEND_ONLY,
+        stickers: CategoryPolicy::SEND_ONLY,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+    let scope_b = all_both_scope();
+
+    let s1 = make_stroke(0, 1, 1.0, &[(10.0, 10.0), (50.0, 50.0)]);
+    write_file(root_a.path(), "notebooks/nb1/notebook.ini", &nb_ini("Source", "1", 2));
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone()]));
+    write_file(root_a.path(), "stickers/a.qpg", b"a-v1");
+
+    // A (SendOnly) uploads initial set; no divergence yet -> changes_token advances
+    let ra1 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope_a));
+    assert_eq!(ra1.error, None);
+    assert_eq!(ra1.uploaded, 3);
+    assert!(!SyncState::load(state_a.path()).changes_token.is_empty());
+
+    // B downloads everything, adds a remote-only sticker, deletes a.qpg on Drive? Wait:
+    // B adds remote_only.qpg and edits notebooks/nb1/p1.qpg on Drive!
+    assert_eq!(sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope_b)).error, None);
+    write_file(root_b.path(), "stickers/remote_only.qpg", b"from-b");
+    write_file(root_b.path(), "stickers/a.qpg", b"b-edit");
+    let s_b = make_stroke(0, 2, 1.0, &[(200.0, 200.0), (260.0, 260.0)]);
+    write_file(root_b.path(), "notebooks/nb1/p1.qpg", &build_page(&[s1.clone(), s_b]));
+    assert_eq!(sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", scope_b)).error, None);
+
+    // A edits stickers/a.qpg and notebooks/nb1/p1.qpg locally too (triggering SendOnly Merge: local wins!)
+    write_file(root_a.path(), "stickers/a.qpg", b"a-v2-wins");
+    let s_a = make_stroke(0, 3, 1.0, &[(300.0, 300.0), (360.0, 360.0)]);
+    let page_a_v2 = build_page(&[s1.clone(), s_a]);
+    write_file(root_a.path(), "notebooks/nb1/p1.qpg", &page_a_v2);
+
+    let ra2 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope_a));
+    assert_eq!(ra2.error, None);
+    assert_eq!(ra2.downloaded, 0, "SendOnly must NEVER download");
+    assert_eq!(ra2.trashed, 0, "SendOnly must NEVER trash local");
+    assert_eq!(ra2.conflicts, 0);
+
+    // Local files on A untouched; remote_only.qpg was NOT downloaded; Drive overwritten by A's local-wins merge!
+    assert!(!root_a.path().join("stickers/remote_only.qpg").exists());
+    assert_eq!(fs::read(root_a.path().join("notebooks/nb1/p1.qpg")).unwrap(), page_a_v2);
+    assert_eq!(drive.file("stickers/a.qpg").as_deref(), Some(&b"a-v2-wins"[..]));
+    assert_eq!(drive.file("notebooks/nb1/p1.qpg").as_deref(), Some(page_a_v2.as_slice()));
+
+    // Because SendOnly suppressed downloading `stickers/remote_only.qpg`, state diverged from remote
+    // and changes_token MUST be cleared (so creating stickers/remote_only.qpg locally later updates
+    // the existing Drive file instead of creating a duplicate!).
+    assert!(
+        SyncState::load(state_a.path()).changes_token.is_empty(),
+        "SendOnly suppressed download must clear changes_token"
+    );
+
+    // Now A creates stickers/remote_only.qpg locally -> full listing sees existing Drive file, merges (local wins), NO duplicate!
+    write_file(root_a.path(), "stickers/remote_only.qpg", b"a-replaces-remote");
+    let ra3 = sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", scope_a));
+    assert_eq!(ra3.error, None);
+    assert_eq!(drive.files_at("stickers/remote_only.qpg").len(), 1, "must not duplicate existing Drive file");
+    assert_eq!(drive.file("stickers/remote_only.qpg").as_deref(), Some(&b"a-replaces-remote"[..]));
+}
+
+#[test]
+fn selective_sync_hydration_on_newly_enabled_category_and_subsequent_fast_path() {
+    let drive = FakeDrive::new();
+    let root_a = TempDir::new("sel_hyd_a");
+    let state_a = TempDir::new("sel_hyd_sa");
+    let root_b = TempDir::new("sel_hyd_b");
+    let state_b = TempDir::new("sel_hyd_sb");
+
+    // A syncs both notebooks and stickers to Drive
+    let both_nb_st = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::BOTH,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+    write_file(root_a.path(), "folders.ini", b"Work\n");
+    write_file(root_a.path(), "stickers/existing.qpg", b"drive-sticker");
+    assert_eq!(sync_run(&drive, test_creds(), &opts_with_scope(root_a.path(), state_a.path(), "kindle", both_nb_st)).error, None);
+
+    // B starts with notebooks_only -> gets changes_token and hydrated = {Notebooks}
+    let rb1 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", SyncScope::notebooks_only()));
+    assert_eq!(rb1.error, None);
+    assert_eq!(rb1.downloaded, 1);
+    assert!(!root_b.path().join("stickers/existing.qpg").exists());
+    let st_b1 = SyncState::load(state_b.path());
+    assert!(!st_b1.changes_token.is_empty());
+    assert!(st_b1.hydrated.contains(&SyncCategory::Notebooks));
+    assert!(!st_b1.hydrated.contains(&SyncCategory::Stickers));
+
+    // Now B enables Stickers while ALSO having a local file of the same name -> must NOT use fast path,
+    // must run full listing to discover Drive's existing `stickers/existing.qpg` without creating a duplicate!
+    let calls_before_hyd = drive.calls().len();
+    let rb2 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", both_nb_st));
+    assert_eq!(rb2.error, None);
+    assert_eq!(rb2.downloaded, 1, "existing Drive sticker must be hydrated");
+    assert_eq!(fs::read(root_b.path().join("stickers/existing.qpg")).unwrap(), b"drive-sticker");
+    assert_eq!(drive.files_at("stickers/existing.qpg").len(), 1);
+    let calls_hyd = &drive.calls()[calls_before_hyd..];
+    assert!(
+        !calls_hyd.iter().any(|c| c.contains("/drive/v3/changes?")),
+        "unhydrated category must bypass changes.list fast path: {calls_hyd:?}"
+    );
+    let st_b2 = SyncState::load(state_b.path());
+    assert!(st_b2.hydrated.contains(&SyncCategory::Stickers));
+
+    // Subsequent idle run takes the 3-call fast path!
+    let calls_before_fast = drive.calls().len();
+    let rb3 = sync_run(&drive, test_creds(), &opts_with_scope(root_b.path(), state_b.path(), "phone", both_nb_st));
+    assert_eq!(rb3.error, None);
+    let calls_fast = &drive.calls()[calls_before_fast..];
+    assert_eq!(calls_fast.len(), 3, "hydrated run should stay on 3-call fast path: {calls_fast:?}");
+    assert!(calls_fast.iter().any(|c| c.contains("/drive/v3/changes?")));
+}
+
+#[test]
+fn selective_sync_toggle_off_delete_local_toggle_on_does_not_trash_drive() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("sel_toggle");
+    let state = TempDir::new("sel_toggle_s");
+
+    let on = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::BOTH,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+    let off = SyncScope::notebooks_only();
+
+    write_file(root.path(), "folders.ini", b"Work\n");
+    write_file(root.path(), "stickers/keepme.qpg", b"precious-sticker");
+
+    // 1. Sync with Stickers ON
+    let r1 = sync_run(&drive, test_creds(), &opts_with_scope(root.path(), state.path(), "phone", on));
+    assert_eq!(r1.error, None);
+    assert_eq!(drive.file("stickers/keepme.qpg").as_deref(), Some(&b"precious-sticker"[..]));
+    assert!(SyncState::load(state.path()).files.contains_key("stickers/keepme.qpg"));
+
+    // 2. Turn Stickers OFF and sync -> prunes base entries for Stickers
+    let r2 = sync_run(&drive, test_creds(), &opts_with_scope(root.path(), state.path(), "phone", off));
+    assert_eq!(r2.error, None);
+    let st_off = SyncState::load(state.path());
+    assert!(!st_off.files.contains_key("stickers/keepme.qpg"));
+    assert!(!st_off.hydrated.contains(&SyncCategory::Stickers));
+
+    // 3. Delete local sticker while Stickers is OFF
+    fs::remove_file(root.path().join("stickers/keepme.qpg")).unwrap();
+
+    // 4. Turn Stickers back ON -> Drive's copy MUST NOT be trashed; it is re-downloaded!
+    let r3 = sync_run(&drive, test_creds(), &opts_with_scope(root.path(), state.path(), "phone", on));
+    assert_eq!(r3.error, None);
+    assert_eq!(r3.trashed, 0, "Drive sticker must NEVER be trashed");
+    assert_eq!(r3.downloaded, 1, "Drive sticker must be re-downloaded");
+    assert_eq!(drive.file("stickers/keepme.qpg").as_deref(), Some(&b"precious-sticker"[..]));
+    assert_eq!(fs::read(root.path().join("stickers/keepme.qpg")).unwrap(), b"precious-sticker");
+}
+
+#[test]
+fn selective_sync_resolve_drive_duplicates_skips_disabled_and_receive_only() {
+    let drive = FakeDrive::new();
+    let root = TempDir::new("sel_dup");
+    let state = TempDir::new("sel_dup_s");
+
+    // Create duplicates on Drive in both Stickers (ReceiveOnly) and Templates (Off)
+    drive.put_file("stickers/dup.qpg", b"sticker-a");
+    drive.put_duplicate("stickers/dup.qpg", b"sticker-b", "2026-12-30T12:00:00Z");
+    drive.put_file("templates/dup.png", b"tpl-a");
+    drive.put_duplicate("templates/dup.png", b"tpl-b", "2026-12-30T12:00:00Z");
+    assert_eq!(drive.files_at("stickers/dup.qpg").len(), 2);
+    assert_eq!(drive.files_at("templates/dup.png").len(), 2);
+
+    let scope = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::RECEIVE_ONLY,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+    let r = sync_run(&drive, test_creds(), &opts_with_scope(root.path(), state.path(), "phone", scope));
+    assert_eq!(r.error, None);
+
+    // Neither duplicate on Drive should have been trashed/mutated
+    assert_eq!(drive.files_at("stickers/dup.qpg").len(), 2, "ReceiveOnly must not mutate Drive duplicates");
+    assert_eq!(drive.files_at("templates/dup.png").len(), 2, "Off category must not touch Drive duplicates");
+    // Because an enabled ReceiveOnly category skipped a Drive duplicate, state diverged -> changes_token cleared
+    assert!(SyncState::load(state.path()).changes_token.is_empty());
+}
+

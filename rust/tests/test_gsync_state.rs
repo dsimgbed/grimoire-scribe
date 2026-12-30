@@ -1465,3 +1465,345 @@ fn folders_txt_roundtrips_and_clears_with_changes_token() {
     assert!(slow.is_empty());
 }
 
+// ---- selective sync scope, policies, hydration, and pruning ----
+
+#[test]
+fn category_of_and_in_scope_with_all_five_categories_and_exclusions() {
+    use grimoire::gsync_state::{
+        category_of, dir_category_of, in_scope_with, CategoryPolicy, SyncCategory, SyncScope,
+    };
+
+    assert_eq!(category_of("folders.ini"), Some(SyncCategory::Notebooks));
+    assert_eq!(category_of("folder-looks.ini"), Some(SyncCategory::Notebooks));
+    assert_eq!(category_of("notebooks/nb1/p1.qpg"), Some(SyncCategory::Notebooks));
+    assert_eq!(category_of("notebooks/nb1/bg/1.png"), Some(SyncCategory::Notebooks));
+
+    assert_eq!(category_of("stickers/star.qpg"), Some(SyncCategory::Stickers));
+    assert_eq!(category_of("stickers/My Sticker.QPG"), Some(SyncCategory::Stickers));
+    assert_eq!(category_of("stickers/a.b.qpg"), Some(SyncCategory::Stickers));
+    // Stickers must be single-segment, non-dot, non-excluded, .qpg
+    assert_eq!(category_of("stickers/sub/star.qpg"), None);
+    assert_eq!(category_of("stickers/.hidden.qpg"), None);
+    assert_eq!(category_of("stickers/star.png"), None);
+    assert_eq!(category_of("stickers/star.qpg.tmp"), None);
+    assert_eq!(category_of("stickers/star.qpg.conflict-phone-20261226-120000"), None);
+    assert_eq!(category_of("stickers/.qpg"), None);
+
+    assert_eq!(category_of("snip-order.txt"), Some(SyncCategory::Snips));
+    assert_eq!(category_of("snips/clip1.png"), Some(SyncCategory::Snips));
+    assert_eq!(category_of("snips/Clip 2.PNG"), Some(SyncCategory::Snips));
+    // Snips exclusions: never snip-pinned.txt, no subdirs, must be .png
+    assert_eq!(category_of("snip-pinned.txt"), None);
+    assert_eq!(category_of("snips/sub/clip1.png"), None);
+    assert_eq!(category_of("snips/.hidden.png"), None);
+    assert_eq!(category_of("snips/clip1.jpg"), None);
+    assert_eq!(category_of("snips/clip1.png.tmp"), None);
+
+    assert_eq!(category_of("templates/grid.png"), Some(SyncCategory::Templates));
+    assert_eq!(category_of("templates/sub/planner.pdf"), Some(SyncCategory::Templates));
+    assert_eq!(category_of("templates/README.txt"), Some(SyncCategory::Templates));
+    // Templates exclusions: .cache, .bad, .tmp, dotfiles
+    assert_eq!(category_of("templates/.cache/abc.pgm"), None);
+    assert_eq!(category_of("templates/.bad/x.png"), None);
+    assert_eq!(category_of("templates/broken.bad"), None);
+    assert_eq!(category_of("templates/sub/broken.bad"), None);
+    assert_eq!(category_of("templates/grid.png.tmp"), None);
+    assert_eq!(category_of("templates/.hidden.png"), None);
+
+    assert_eq!(category_of("photos/pic.jpg"), Some(SyncCategory::Photos));
+    assert_eq!(category_of("photos/2026/trip/img.png"), Some(SyncCategory::Photos));
+    assert_eq!(category_of("photos/.cache/thumb.pgm"), None);
+    assert_eq!(category_of("photos/pic.jpg.tmp"), None);
+    assert_eq!(category_of("photos/pic.jpg.conflict-kindle-20261226-000000"), None);
+
+    // Directory categories
+    assert_eq!(dir_category_of("notebooks"), Some(SyncCategory::Notebooks));
+    assert_eq!(dir_category_of("notebooks/nb1/bg"), Some(SyncCategory::Notebooks));
+    assert_eq!(dir_category_of("stickers"), Some(SyncCategory::Stickers));
+    assert_eq!(dir_category_of("stickers/sub"), None);
+    assert_eq!(dir_category_of("snips"), Some(SyncCategory::Snips));
+    assert_eq!(dir_category_of("snips/sub"), None);
+    assert_eq!(dir_category_of("templates"), Some(SyncCategory::Templates));
+    assert_eq!(dir_category_of("templates/custom"), Some(SyncCategory::Templates));
+    assert_eq!(dir_category_of("templates/.cache"), None);
+    assert_eq!(dir_category_of("photos"), Some(SyncCategory::Photos));
+    assert_eq!(dir_category_of("photos/2026"), Some(SyncCategory::Photos));
+    assert_eq!(dir_category_of("photos/.hidden"), None);
+
+    // in_scope stays notebooks-only; in_scope_with honors SyncScope
+    let rec = SyncScope::recommended();
+    assert!(!in_scope("stickers/star.qpg"));
+    assert!(in_scope_with("stickers/star.qpg", &rec));
+    assert!(in_scope_with("snips/c1.png", &rec));
+    assert!(in_scope_with("snip-order.txt", &rec));
+    assert!(in_scope_with("templates/grid.png", &rec));
+    assert!(!in_scope_with("photos/pic.jpg", &rec));
+
+    let only_photos = SyncScope {
+        notebooks: CategoryPolicy::OFF,
+        stickers: CategoryPolicy::OFF,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::RECEIVE_ONLY,
+    };
+    assert!(!in_scope_with("folders.ini", &only_photos));
+    assert!(in_scope_with("photos/pic.jpg", &only_photos));
+}
+
+#[test]
+fn scope_ini_load_save_roundtrip_and_missing_default() {
+    use grimoire::gsync_state::{
+        load_sync_scope, save_sync_scope, CategoryPolicy, SyncScope, SCOPE_FILE,
+    };
+
+    let tmp = TempDir::new("scope-ini");
+    // Missing file returns recommended()
+    assert_eq!(load_sync_scope(tmp.path()), SyncScope::recommended());
+
+    let custom = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::RECEIVE_ONLY,
+        snips: CategoryPolicy::SEND_ONLY,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::BOTH,
+    };
+    save_sync_scope(tmp.path(), &custom).expect("save scope.ini");
+    assert!(tmp.path().join(SCOPE_FILE).is_file());
+    assert_eq!(load_sync_scope(tmp.path()), custom);
+
+    // Partial file with comments and unknown lines overrides recommended defaults
+    fs::write(
+        tmp.path().join(SCOPE_FILE),
+        "# comment\n; semicolon\nunknown=rw\nstickers=invalid\nphotos=r\ntemplates=w\n",
+    )
+    .unwrap();
+    let loaded = load_sync_scope(tmp.path());
+    assert_eq!(loaded.notebooks, CategoryPolicy::BOTH);
+    assert_eq!(loaded.stickers, CategoryPolicy::BOTH); // invalid ignored -> recommended default
+    assert_eq!(loaded.snips, CategoryPolicy::BOTH);
+    assert_eq!(loaded.templates, CategoryPolicy::SEND_ONLY);
+    assert_eq!(loaded.photos, CategoryPolicy::RECEIVE_ONLY);
+}
+
+#[test]
+fn plan_scoped_enforces_both_receive_only_send_only_and_off() {
+    use grimoire::gsync_state::{plan_scoped, CategoryPolicy, SyncScope};
+
+    // ReceiveOnly category (Stickers)
+    let recv_scope = SyncScope {
+        notebooks: CategoryPolicy::OFF,
+        stickers: CategoryPolicy::RECEIVE_ONLY,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+    };
+    let mut local = BTreeMap::new();
+    local.insert("stickers/new_local.qpg".to_string(), sig("m_loc"));
+    local.insert("stickers/edit_local.qpg".to_string(), sig("m_edit"));
+    local.insert("stickers/del_rem_unchanged.qpg".to_string(), sig("m_base"));
+    local.insert("stickers/del_rem_edited.qpg".to_string(), sig("m_loc_edit"));
+    local.insert("stickers/both_edit.qpg".to_string(), sig("m_l2"));
+    local.insert("stickers/rem_edit.qpg".to_string(), sig("m_base"));
+    local.insert("folders.ini".to_string(), sig("m_off")); // disabled category ignored
+
+    let base = base_with(&[
+        ("stickers/edit_local.qpg", "m_base", "id_el"),
+        ("stickers/del_loc_rem_same.qpg", "m_base", "id_dl"),
+        ("stickers/del_loc_rem_edit.qpg", "m_base", "id_dle"),
+        ("stickers/del_rem_unchanged.qpg", "m_base", "id_dru"),
+        ("stickers/del_rem_edited.qpg", "m_base", "id_dre"),
+        ("stickers/both_edit.qpg", "m_base", "id_be"),
+        ("stickers/rem_edit.qpg", "m_base", "id_re"),
+        ("stickers/gone_both.qpg", "m_base", "id_gb"),
+    ]);
+
+    let mut remote = BTreeMap::new();
+    remote.insert("stickers/new_rem.qpg".to_string(), rem("id_nr", "m_rem"));
+    remote.insert("stickers/edit_local.qpg".to_string(), rem("id_el", "m_base"));
+    remote.insert("stickers/del_loc_rem_same.qpg".to_string(), rem("id_dl", "m_base"));
+    remote.insert("stickers/del_loc_rem_edit.qpg".to_string(), rem("id_dle", "m_rem2"));
+    remote.insert("stickers/both_edit.qpg".to_string(), rem("id_be", "m_r2"));
+    remote.insert("stickers/rem_edit.qpg".to_string(), rem("id_re", "m_r3"));
+
+    let got_recv: BTreeMap<String, Action> =
+        plan_scoped(&local, &[], &base, &remote, &recv_scope)
+            .into_iter()
+            .collect();
+    assert!(!got_recv.contains_key("folders.ini"), "Off category excluded");
+    assert_eq!(got_recv["stickers/new_local.qpg"], Action::Noop);
+    assert_eq!(got_recv["stickers/edit_local.qpg"], Action::Noop);
+    assert_eq!(got_recv["stickers/new_rem.qpg"], Action::Download);
+    assert_eq!(got_recv["stickers/rem_edit.qpg"], Action::Download);
+    assert_eq!(got_recv["stickers/del_loc_rem_same.qpg"], Action::Noop);
+    assert_eq!(got_recv["stickers/del_loc_rem_edit.qpg"], Action::Download);
+    assert_eq!(got_recv["stickers/del_rem_unchanged.qpg"], Action::TrashLocal);
+    // Locally edited while remotely deleted -> ForgetBase (never trash local, clear ghost drive_id)
+    assert_eq!(got_recv["stickers/del_rem_edited.qpg"], Action::ForgetBase);
+    assert_eq!(got_recv["stickers/both_edit.qpg"], Action::Merge);
+    assert_eq!(got_recv["stickers/gone_both.qpg"], Action::ForgetBase);
+
+    // SendOnly category (Stickers)
+    let send_scope = SyncScope {
+        stickers: CategoryPolicy::SEND_ONLY,
+        ..recv_scope
+    };
+    let got_send: BTreeMap<String, Action> =
+        plan_scoped(&local, &[], &base, &remote, &send_scope)
+            .into_iter()
+            .collect();
+    assert_eq!(got_send["stickers/new_local.qpg"], Action::Upload);
+    assert_eq!(got_send["stickers/edit_local.qpg"], Action::Upload);
+    assert_eq!(got_send["stickers/new_rem.qpg"], Action::Noop);
+    assert_eq!(got_send["stickers/rem_edit.qpg"], Action::Noop);
+    assert_eq!(got_send["stickers/del_loc_rem_same.qpg"], Action::TrashRemote);
+    assert_eq!(got_send["stickers/del_loc_rem_edit.qpg"], Action::Noop);
+    assert_eq!(got_send["stickers/del_rem_unchanged.qpg"], Action::Noop);
+    assert_eq!(got_send["stickers/del_rem_edited.qpg"], Action::Upload);
+    assert_eq!(got_send["stickers/both_edit.qpg"], Action::Merge);
+    assert_eq!(got_send["stickers/gone_both.qpg"], Action::ForgetBase);
+}
+
+#[test]
+fn hydrated_roundtrip_legacy_compat_and_prune_disabled_categories() {
+    use grimoire::gsync_state::{
+        prune_disabled_categories, CategoryPolicy, SyncCategory, SyncScope,
+    };
+
+    let tmp = TempDir::new("hydrated-prune");
+    let state_dir = tmp.path().join("state");
+
+    // 1. Legacy root.txt with changes_token and NO hydrated line defaults hydrated to {Notebooks}
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("root.txt"),
+        "# Grimoire Drive sync state v1\ndevice phone\nfolder_id drv-root\nchanges_token 55\n",
+    )
+    .unwrap();
+    let legacy = SyncState::load(&state_dir);
+    assert_eq!(legacy.changes_token, "55");
+    assert_eq!(
+        legacy.hydrated.iter().copied().collect::<Vec<_>>(),
+        vec![SyncCategory::Notebooks]
+    );
+
+    // 2. Explicit hydrated set round-trips cleanly
+    let mut state = SyncState::default();
+    state.device = "phone".to_string();
+    state.folder_id = "drv-root".to_string();
+    state.changes_token = "77".to_string();
+    state.hydrated.insert(SyncCategory::Notebooks);
+    state.hydrated.insert(SyncCategory::Stickers);
+    state.hydrated.insert(SyncCategory::Templates);
+    state.files.insert(
+        "folders.ini".to_string(),
+        BaseEntry {
+            md5: md5_of(b"f"),
+            drive_id: "d-f".to_string(),
+            page: None,
+        },
+    );
+    state.files.insert(
+        "stickers/a.qpg".to_string(),
+        BaseEntry {
+            md5: md5_of(b"s"),
+            drive_id: "d-s".to_string(),
+            page: None,
+        },
+    );
+    state.files.insert(
+        "templates/sub/g.png".to_string(),
+        BaseEntry {
+            md5: md5_of(b"t"),
+            drive_id: "d-t".to_string(),
+            page: None,
+        },
+    );
+    state.folders.insert("notebooks".to_string(), "fld-nb".to_string());
+    state.folders.insert("stickers".to_string(), "fld-st".to_string());
+    state.folders.insert("templates".to_string(), "fld-tp".to_string());
+    state.folders.insert("templates/sub".to_string(), "fld-tps".to_string());
+
+    state.save(&state_dir).expect("save hydrated state");
+    let loaded = SyncState::load(&state_dir);
+    assert_eq!(loaded, state);
+
+    // 3. prune_disabled_categories removes files, folders, and hydrated for OFF categories only
+    let mut pruned = loaded;
+    let scope = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::OFF,
+        snips: CategoryPolicy::OFF,
+        templates: CategoryPolicy::RECEIVE_ONLY,
+        photos: CategoryPolicy::OFF,
+    };
+    prune_disabled_categories(&mut pruned, &scope);
+    assert!(pruned.files.contains_key("folders.ini"));
+    assert!(!pruned.files.contains_key("stickers/a.qpg"));
+    assert!(pruned.files.contains_key("templates/sub/g.png"));
+    assert!(pruned.folders.contains_key("notebooks"));
+    assert!(!pruned.folders.contains_key("stickers"));
+    assert!(pruned.folders.contains_key("templates"));
+    assert!(pruned.folders.contains_key("templates/sub"));
+    assert!(pruned.hydrated.contains(&SyncCategory::Notebooks));
+    assert!(!pruned.hydrated.contains(&SyncCategory::Stickers));
+    assert!(pruned.hydrated.contains(&SyncCategory::Templates));
+}
+
+#[test]
+fn scan_local_scoped_walks_enabled_assets_and_respects_exclusions() {
+    use grimoire::gsync_state::{scan_local_scoped, CategoryPolicy, SyncScope};
+
+    let tmp = TempDir::new("scan-scoped");
+    tmp.write_file("folders.ini", b"Work\n");
+    tmp.write_file("stickers/star.qpg", b"sticker1");
+    tmp.write_file("stickers/ignore.png", b"not-qpg");
+    tmp.write_file("stickers/nested/deep.qpg", b"nested");
+    tmp.write_file("snip-order.txt", b"s1.png\n");
+    tmp.write_file("snip-pinned.txt", b"s1.png\n");
+    tmp.write_file("snips/s1.png", b"png1");
+    tmp.write_file("snips/ignore.txt", b"txt");
+    tmp.write_file("templates/grid.png", b"tpl1");
+    tmp.write_file("templates/sub/plan.pdf", b"tpl2");
+    tmp.write_file("templates/.cache/grid.pgm", b"cache");
+    tmp.write_file("templates/corrupt.bad", b"bad");
+    tmp.write_file("photos/2026/a.jpg", b"jpg1");
+    tmp.write_file("photos/.thumb/a.pgm", b"thumb");
+
+    let all_on = SyncScope {
+        notebooks: CategoryPolicy::BOTH,
+        stickers: CategoryPolicy::BOTH,
+        snips: CategoryPolicy::BOTH,
+        templates: CategoryPolicy::BOTH,
+        photos: CategoryPolicy::BOTH,
+    };
+    let mut cache = Md5Cache::default();
+    let scan = scan_local_scoped(tmp.path(), &mut cache, &all_on).expect("scan all");
+    let keys: Vec<&str> = scan.files.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "folders.ini",
+            "photos/2026/a.jpg",
+            "snip-order.txt",
+            "snips/s1.png",
+            "stickers/star.qpg",
+            "templates/grid.png",
+            "templates/sub/plan.pdf",
+        ]
+    );
+
+    // Disabling templates & photos omits them
+    let subset = SyncScope {
+        templates: CategoryPolicy::OFF,
+        photos: CategoryPolicy::OFF,
+        ..all_on
+    };
+    let scan2 = scan_local_scoped(tmp.path(), &mut cache, &subset).expect("scan subset");
+    let keys2: Vec<&str> = scan2.files.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys2,
+        vec!["folders.ini", "snip-order.txt", "snips/s1.png", "stickers/star.qpg"]
+    );
+}
+
+

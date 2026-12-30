@@ -690,6 +690,32 @@ fn page_fit(page: &hayro::hayro_syntax::page::Page<'_>, w: i32, h: i32) -> hayro
     Affine::translate((f.ox as f64, f.oy as f64)) * Affine::scale(f.scale) * page.initial_transform(true).to_kurbo()
 }
 
+/// Renders a horizontal band `[y0, y0 + bh)` of `page` into `rr` and returns the RGBA slice.
+fn render_band_rgba<'r, 'p>(
+    page: &'p hayro::hayro_syntax::page::Page<'p>,
+    cache: &hayro::RenderCache<'p>,
+    rr: &'r mut Renderer,
+    fit: hayro::kurbo::Affine,
+    w: i32,
+    y0: u32,
+    bh: u32,
+) -> &'r [u8] {
+    use hayro::kurbo::Affine;
+    use hayro::vello_cpu::{color::palette::css::WHITE, RasterizerSettings, TargetInit};
+    let settings = hayro::hayro_interpret::InterpreterSettings::default();
+    let tr = Affine::translate((0.0, -(y0 as f64))) * fit;
+    rr.ctx.reset_and_resize(w as u16, bh as u16);
+    rr.pix.resize(w as u16, bh as u16);
+    hayro::render_into(page, cache, &settings, &hayro::RenderSettings::default(), &mut rr.ctx, tr);
+    rr.ctx.flush();
+    rr.ctx.render_with(
+        &mut rr.pix,
+        &mut rr.res,
+        RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() },
+    );
+    rr.pix.data_as_u8_slice()
+}
+
 /// Renders page `n` of the PDF (fitted into w x h) in `bands` bands, answering G records.
 fn render_page<'a>(
     pdf_pages: &'a [hayro::hayro_syntax::page::Page<'a>],
@@ -700,24 +726,15 @@ fn render_page<'a>(
     h: i32,
     bands: u32,
 ) -> bool {
-    use hayro::kurbo::Affine;
-    use hayro::vello_cpu::{color::palette::css::WHITE, RasterizerSettings, TargetInit};
     let Some(page) = pdf_pages.get(n.wrapping_sub(1)) else {
         return false;
     };
     let fit = page_fit(page, w, h);
-    let settings = hayro::hayro_interpret::InterpreterSettings::default();
     let band_h = (h as u32).div_ceil(bands.max(1));
     let mut y0 = 0u32;
     while y0 < h as u32 {
         let bh = band_h.min(h as u32 - y0);
-        let tr = Affine::translate((0.0, -(y0 as f64))) * fit;
-        rr.ctx.reset_and_resize(w as u16, bh as u16);
-        rr.pix.resize(w as u16, bh as u16);
-        hayro::render_into(page, cache, &settings, &hayro::RenderSettings::default(), &mut rr.ctx, tr);
-        rr.ctx.flush();
-        rr.ctx.render_with(&mut rr.pix, &mut rr.res, RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() });
-        let src = rr.pix.data_as_u8_slice();
+        let src = render_band_rgba(page, cache, rr, fit, w, y0, bh);
         let gray = exact_gray(src);
         let ch = if gray { 1 } else { 3 };
         say(&format!("G {} {} {} {} {}\n", n, y0, w, bh, ch));
@@ -1232,31 +1249,36 @@ mod links {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    /// Answers the LINKS command: L (and Q) records page by page, then the W records and U, O records, then F. The
-    /// page links are sent exactly as if the PDF had no web link: the web links wait for a second pass after them
-    /// (at most WEBLINKS_PER_PAGE a page and WEBLINKS_MAX in all, what a notebook keeps), under what is left of
-    /// LINKS_MAX and the 3 MiB, so a web link never takes a page link's room.
-    pub(super) fn walk(pdf: &Pdf, pages: &[Page<'_>], w: i32, h: i32) {
-        let mut page_of = HashMap::new();
-        for (i, p) in pages.iter().enumerate() {
-            if let Some(id) = p.raw().obj_id() {
-                page_of.entry(id).or_insert(i as u32 + 1);
+    impl<'a> Walk<'a> {
+        fn new(pdf: &'a Pdf, pages: &'a [Page<'a>]) -> Self {
+            let mut page_of = HashMap::new();
+            for (i, p) in pages.iter().enumerate() {
+                if let Some(id) = p.raw().obj_id() {
+                    page_of.entry(id).or_insert(i as u32 + 1);
+                }
             }
+            Walk { pdf, pages, page_of, tree: None, dests: None, left: LeftOut::default() }
         }
-        let mut wk = Walk { pdf, pages, page_of, tree: None, dests: None, left: LeftOut::default() };
-        let mut out = Out { buf: String::new(), bytes: 0 };
-        let mut sent = 0usize;
-        // (the W records kept for the second pass, and those left out)
-        let (mut webs, mut web_left): (Vec<String>, WebLeft) = (Vec::new(), WebLeft::default());
-        for (i, page) in pages.iter().enumerate() {
-            let src = i as u32 + 1;
-            let Some(annots) = page.raw().get::<Array<'_>>("Annots") else { continue };
+
+        fn extract_page_annots<FD, FW>(
+            &mut self,
+            page_index: usize,
+            w: i32,
+            h: i32,
+            web_left: &mut WebLeft,
+            mut on_doc: FD,
+            mut on_web: FW,
+        ) where
+            FD: FnMut(u32, i32, i32, i32, i32, Option<[i32; 8]>),
+            FW: FnMut(i32, i32, i32, i32, &str),
+        {
+            let Some(page) = self.pages.get(page_index) else { return };
+            let src = page_index as u32 + 1;
+            let Some(annots) = page.raw().get::<Array<'a>>("Annots") else { return };
             let fit = page_fit(page, w, h);
-            let mut index = 0u32;
-            let mut web_index = 0u32;
             for item in annots.raw_iter().take(ANNOTS_PER_PAGE) {
-                let Some(Object::Dict(a)) = wk.resolve(item) else { continue };
-                match a.get::<Name<'_>>("Subtype") {
+                let Some(Object::Dict(a)) = self.resolve(item) else { continue };
+                match a.get::<Name<'a>>("Subtype") {
                     Some(n) if name_is(&n, b"Link") => {}
                     _ => continue,
                 }
@@ -1264,30 +1286,30 @@ mod links {
                 if a.get::<i32>("F").is_some_and(|f| f & (2 | 32) != 0) {
                     continue;
                 }
-                let goes = match wk.target(&a, src) {
+                let goes = match self.target(&a, src) {
                     Ok(Some(d)) if d != src => Goes::Page(d),
                     // a link to its own page goes nowhere
                     Ok(_) => {
-                        wk.left.dead += 1;
+                        self.left.dead += 1;
                         continue;
                     }
                     Err(Kind::Uri(Some(address))) => Goes::Web(address),
                     Err(Kind::Uri(None)) => {
-                        wk.left.uri += 1;
+                        self.left.uri += 1;
                         continue;
                     }
                     Err(Kind::UriLong) => {
-                        wk.left.uri += 1;
+                        self.left.uri += 1;
                         web_left.long += 1;
                         continue;
                     }
                     Err(Kind::Other) => {
-                        wk.left.other += 1;
+                        self.left.other += 1;
                         continue;
                     }
                 };
                 // the areas: one per quad (up to 8), else the rectangle
-                let quads: Vec<f64> = a.get::<Array<'_>>("QuadPoints").map(|q| q.iter::<f64>().take(QUADS_MAX * 8).collect()).unwrap_or_default();
+                let quads: Vec<f64> = a.get::<Array<'a>>("QuadPoints").map(|q| q.iter::<f64>().take(QUADS_MAX * 8).collect()).unwrap_or_default();
                 let rect = a.get::<hayro::hayro_syntax::object::Rect>("Rect");
                 let mut shapes: Vec<([(f64, f64); 4], bool)> = Vec::new();
                 // A quad is taken only inside the link's Rect, as the spec asks (a point within 1 pt of it), and only
@@ -1333,43 +1355,173 @@ mod links {
                     }
                 }
                 if shapes.is_empty() {
-                    wk.left.dead += 1;
+                    self.left.dead += 1;
                     continue;
                 }
                 for (corners, polygon) in shapes {
                     let (x, y, bw, bh) = box_of(&corners);
                     match &goes {
                         Goes::Page(dst) => {
-                            if sent >= LINKS_MAX || out.bytes > 3 << 20 {
-                                wk.left.capped += 1;
-                                continue;
-                            }
-                            out.put(&format!("L {src} {dst} {x} {y} {bw} {bh} {index}\n"));
-                            if polygon {
-                                let q: Vec<String> = corners.iter().flat_map(|c| [clamp_px(c.0 * 16.0).to_string(), clamp_px(c.1 * 16.0).to_string()]).collect();
-                                out.put(&format!("Q {}\n", q.join(" ")));
-                            }
-                            index += 1;
-                            sent += 1;
+                            let quad = polygon.then(|| {
+                                [
+                                    clamp_px(corners[0].0 * 16.0),
+                                    clamp_px(corners[0].1 * 16.0),
+                                    clamp_px(corners[1].0 * 16.0),
+                                    clamp_px(corners[1].1 * 16.0),
+                                    clamp_px(corners[2].0 * 16.0),
+                                    clamp_px(corners[2].1 * 16.0),
+                                    clamp_px(corners[3].0 * 16.0),
+                                    clamp_px(corners[3].1 * 16.0),
+                                ]
+                            });
+                            on_doc(*dst, x, y, bw, bh, quad);
                         }
-                        // (a web link's area is its quad's box: no polygon; kept for after the page links, and
-                        // only with something of it on the page, as the writer takes it)
+                        // (a web link's area is its quad's box: no polygon; kept only with something on the page)
                         Goes::Web(address) => {
-                            let on = (x as i64 + bw as i64).min(w as i64) - (x as i64).max(0) >= 1 && (y as i64 + bh as i64).min(h as i64) - (y as i64).max(0) >= 1;
+                            let on = (x as i64 + bw as i64).min(w as i64) - (x as i64).max(0) >= 1
+                                && (y as i64 + bh as i64).min(h as i64) - (y as i64).max(0) >= 1;
                             if !on {
                                 web_left.off += 1;
                                 continue;
                             }
-                            if web_index as usize >= crate::weblinks::WEBLINKS_PER_PAGE || webs.len() >= crate::weblinks::WEBLINKS_MAX || webs.try_reserve(1).is_err() {
-                                web_left.capped += 1;
-                                continue;
-                            }
-                            webs.push(format!("W {src} {x} {y} {bw} {bh} {web_index} {address}\n"));
-                            web_index += 1;
+                            on_web(x, y, bw, bh, address);
                         }
                     }
                 }
             }
+        }
+
+        fn extract_outlines(&mut self) -> Vec<(u32, String)> {
+            let mut named = vec![false; self.pages.len() + 1];
+            let mut out = Vec::new();
+            let first = self.catalog().and_then(|c| c.get::<Dict<'a>>("Outlines")).and_then(|o| o.get::<Dict<'a>>("First"));
+            let Some(first) = first else { return out };
+            let mut seen: HashSet<ObjectIdentifier> = HashSet::new();
+            let mut stack = vec![(first, 1usize)];
+            let mut n = 0usize;
+            while let Some((item, depth)) = stack.pop() {
+                n += 1;
+                if n > WALK_ENTRIES {
+                    break;
+                }
+                if let Some(id) = item.obj_id() {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                }
+                if let Some(next) = item.get::<Dict<'a>>("Next") {
+                    stack.push((next, depth));
+                }
+                if depth < WALK_DEPTH {
+                    if let Some(child) = item.get::<Dict<'a>>("First") {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                let Ok(Some(page)) = self.target(&item, 0) else { continue };
+                if page == 0 || page as usize > self.pages.len() || named[page as usize] {
+                    continue;
+                }
+                let Some(t) = item.get::<hayro::hayro_syntax::object::String<'a>>("Title") else { continue };
+                let text = title_text(t.as_bytes());
+                if text.is_empty() {
+                    continue;
+                }
+                named[page as usize] = true;
+                out.push((page, text));
+            }
+            out
+        }
+    }
+
+    /// Extracts `(0-based page index, title)` outline entries in-process.
+    pub(super) fn outlines_in_process(pdf: &Pdf, pages: &[Page<'_>]) -> Vec<(usize, String)> {
+        let mut wk = Walk::new(pdf, pages);
+        wk.extract_outlines()
+            .into_iter()
+            .map(|(p, t)| ((p - 1) as usize, t))
+            .collect()
+    }
+
+    /// Extracts fitted `(doc_links, web_links)` for one 0-based `page_index` in-process.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn page_links_in_process(
+        pdf: &Pdf,
+        pages: &[Page<'_>],
+        page_index: usize,
+        w: i32,
+        h: i32,
+    ) -> (Vec<(i32, i32, i32, i32, usize)>, Vec<(i32, i32, i32, i32, String)>) {
+        let mut wk = Walk::new(pdf, pages);
+        let mut doc_links = Vec::new();
+        let mut web_links = Vec::new();
+        let mut web_left = WebLeft::default();
+        wk.extract_page_annots(
+            page_index,
+            w,
+            h,
+            &mut web_left,
+            |dst, x, y, bw, bh, _quad| {
+                if doc_links.len() < LINKS_MAX {
+                    doc_links.push((x, y, bw, bh, (dst - 1) as usize));
+                }
+            },
+            |x, y, bw, bh, address| {
+                if web_links.len() < crate::weblinks::WEBLINKS_PER_PAGE {
+                    web_links.push((x, y, bw, bh, address.to_string()));
+                }
+            },
+        );
+        (doc_links, web_links)
+    }
+
+    /// Answers the LINKS command: L (and Q) records page by page, then the W records and U, O records, then F. The
+    /// page links are sent exactly as if the PDF had no web link: the web links wait for a second pass after them
+    /// (at most WEBLINKS_PER_PAGE a page and WEBLINKS_MAX in all, what a notebook keeps), under what is left of
+    /// LINKS_MAX and the 3 MiB, so a web link never takes a page link's room.
+    pub(super) fn walk(pdf: &Pdf, pages: &[Page<'_>], w: i32, h: i32) {
+        let mut wk = Walk::new(pdf, pages);
+        let mut out = Out { buf: String::new(), bytes: 0 };
+        let mut sent = 0usize;
+        // (the W records kept for the second pass, and those left out)
+        let (mut webs, mut web_left): (Vec<String>, WebLeft) = (Vec::new(), WebLeft::default());
+        for i in 0..pages.len() {
+            let src = i as u32 + 1;
+            let mut index = 0u32;
+            let mut web_index = 0u32;
+            let mut page_capped = 0u32;
+            let mut page_web_capped = 0u32;
+            wk.extract_page_annots(
+                i,
+                w,
+                h,
+                &mut web_left,
+                |dst, x, y, bw, bh, quad| {
+                    if sent >= LINKS_MAX || out.bytes > 3 << 20 {
+                        page_capped += 1;
+                        return;
+                    }
+                    out.put(&format!("L {src} {dst} {x} {y} {bw} {bh} {index}\n"));
+                    if let Some(q) = quad {
+                        let q_str: Vec<String> = q.iter().map(|v| v.to_string()).collect();
+                        out.put(&format!("Q {}\n", q_str.join(" ")));
+                    }
+                    index += 1;
+                    sent += 1;
+                },
+                |x, y, bw, bh, address| {
+                    if web_index as usize >= crate::weblinks::WEBLINKS_PER_PAGE
+                        || webs.len() >= crate::weblinks::WEBLINKS_MAX
+                        || webs.try_reserve(1).is_err()
+                    {
+                        page_web_capped += 1;
+                        return;
+                    }
+                    webs.push(format!("W {src} {x} {y} {bw} {bh} {web_index} {address}\n"));
+                    web_index += 1;
+                },
+            );
+            wk.left.capped += page_capped;
+            web_left.capped += page_web_capped;
         }
         // the web links, after every page link, in what room the page links left
         for line in &webs {
@@ -1385,47 +1537,140 @@ mod links {
         }
         drop(webs);
         // the outline names pages that have no name: depth first, the first item pointing at a page
-        let mut named = vec![false; pages.len() + 1];
-        let first = wk.catalog().and_then(|c| c.get::<Dict<'_>>("Outlines")).and_then(|o| o.get::<Dict<'_>>("First"));
-        if let Some(first) = first {
-            let mut seen: HashSet<ObjectIdentifier> = HashSet::new();
-            let mut stack = vec![(first, 1usize)];
-            let mut n = 0usize;
-            while let Some((item, depth)) = stack.pop() {
-                n += 1;
-                if n > WALK_ENTRIES {
-                    break;
-                }
-                if let Some(id) = item.obj_id() {
-                    if !seen.insert(id) {
-                        continue;
-                    }
-                }
-                if let Some(next) = item.get::<Dict<'_>>("Next") {
-                    stack.push((next, depth));
-                }
-                if depth < WALK_DEPTH {
-                    if let Some(child) = item.get::<Dict<'_>>("First") {
-                        stack.push((child, depth + 1));
-                    }
-                }
-                let Ok(Some(page)) = wk.target(&item, 0) else { continue };
-                if page == 0 || page as usize > pages.len() || named[page as usize] {
-                    continue;
-                }
-                let Some(t) = item.get::<hayro::hayro_syntax::object::String<'_>>("Title") else { continue };
-                let text = title_text(t.as_bytes());
-                if text.is_empty() {
-                    continue;
-                }
-                named[page as usize] = true;
-                out.put(&format!("O {page} {}\n", hex(text.as_bytes())));
-            }
+        for (page, text) in wk.extract_outlines() {
+            out.put(&format!("O {page} {}\n", hex(text.as_bytes())));
         }
         let l = wk.left;
         out.put(&format!("F {} {} {} {}\n", l.uri, l.other, l.dead, l.capped));
         out.flush();
     }
+}
+
+// ====================================================================================================
+// In-process PDF inspection and rendering (for Android cdylib / environments without fork/exec)
+// ====================================================================================================
+
+/// A PDF page rendered in-process with fitted pixels and extracted link annotations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InProcessPdfPage {
+    pub pixels: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub channels: u8,
+    /// Internal document links as `(x, y, w, h, target_page_0based)` in fitted page pixels.
+    pub doc_links: Vec<(i32, i32, i32, i32, usize)>,
+    /// External web links as `(x, y, w, h, url)` in fitted page pixels.
+    pub web_links: Vec<(i32, i32, i32, i32, String)>,
+}
+
+/// Top-level PDF metadata extracted in-process: page count and `/Outlines` bookmark titles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InProcessPdfMeta {
+    pub page_count: usize,
+    /// Outline entries as `(page_index_0based, title)`.
+    pub outlines: Vec<(usize, String)>,
+}
+
+fn open_pdf_in_process(pdf_bytes: &[u8]) -> Result<hayro::hayro_syntax::Pdf, String> {
+    let data: hayro::hayro_syntax::PdfData = pdf_bytes.to_vec().into();
+    match hayro::hayro_syntax::Pdf::new(data) {
+        Ok(pdf) => Ok(pdf),
+        Err(hayro::hayro_syntax::LoadPdfError::Decryption(
+            hayro::hayro_syntax::DecryptionError::PasswordProtected,
+        )) => Err("password protected PDF".to_string()),
+        Err(_) => Err("invalid PDF".to_string()),
+    }
+}
+
+/// Inspects `pdf_bytes` in-process, returning the page count and `/Outlines` entries.
+pub fn pdf_inspect_in_process(pdf_bytes: &[u8]) -> Result<InProcessPdfMeta, String> {
+    let pdf = open_pdf_in_process(pdf_bytes)?;
+    let pages = pdf.pages();
+    if pages.is_empty() {
+        return Err("empty PDF".to_string());
+    }
+    let outlines = links::outlines_in_process(&pdf, pages);
+    Ok(InProcessPdfMeta {
+        page_count: pages.len(),
+        outlines,
+    })
+}
+
+/// Renders 0-based `page_index` of `pdf_bytes` in-process into `page_w x page_h` fitted pixels,
+/// settling near-gray pages with `GRAY_TOLERANCE`, applying optional gamma `darken` (> 1.0) on
+/// gray pages, and extracting internal and external link annotations for that page.
+pub fn pdf_render_page_in_process(
+    pdf_bytes: &[u8],
+    page_index: usize,
+    page_w: i32,
+    page_h: i32,
+    darken: f32,
+) -> Result<InProcessPdfPage, String> {
+    if page_w <= 0 || page_h <= 0 || page_w > PAGE_PX_MAX || page_h > PAGE_PX_MAX {
+        return Err("invalid page dimensions".to_string());
+    }
+    let pdf = open_pdf_in_process(pdf_bytes)?;
+    let pages = pdf.pages();
+    if pages.is_empty() {
+        return Err("empty PDF".to_string());
+    }
+    let Some(page) = pages.get(page_index) else {
+        return Err("page index out of range".to_string());
+    };
+
+    let fit = page_fit(page, page_w, page_h);
+    let cache = hayro::RenderCache::new();
+    let mut rr = Renderer::new();
+    let src = render_band_rgba(page, &cache, &mut rr, fit, page_w, 0, page_h as u32);
+    let (px, ch) = if exact_gray(src) {
+        (src.chunks_exact(4).map(|p| p[0]).collect(), 1i32)
+    } else {
+        let mut rgb = Vec::with_capacity((page_w as usize) * (page_h as usize) * 3);
+        for p in src.chunks_exact(4) {
+            rgb.extend_from_slice(&p[..3]);
+        }
+        match settle_gray(&rgb, GRAY_TOLERANCE) {
+            Some(g) => (g, 1i32),
+            None => (rgb, 3i32),
+        }
+    };
+    let mut page_px = PagePixels {
+        w: page_w,
+        h: page_h,
+        ch,
+        px,
+    };
+
+    if darken.is_finite() && darken > 1.0 {
+        if (darken - 1.5).abs() < 0.01 {
+            self::darken(&mut page_px, Gamma::Medium);
+        } else if (darken - 2.0).abs() < 0.01 {
+            self::darken(&mut page_px, Gamma::Strong);
+        } else if page_px.ch == 1 {
+            let mut lut = [0u8; 256];
+            let exp = darken as f64;
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = (255.0 * (i as f64 / 255.0).powf(exp))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            for v in &mut page_px.px {
+                *v = lut[*v as usize];
+            }
+        }
+    }
+
+    let (doc_links, web_links) =
+        links::page_links_in_process(&pdf, pages, page_index, page_w, page_h);
+
+    Ok(InProcessPdfPage {
+        pixels: page_px.px,
+        width: page_px.w,
+        height: page_px.h,
+        channels: page_px.ch as u8,
+        doc_links,
+        web_links,
+    })
 }
 
 // ====================================================================================================
@@ -2123,6 +2368,103 @@ mod tests {
     fn exact_gray_means_equal_channels() {
         assert!(exact_gray(&[1, 1, 1, 255, 9, 9, 9, 255]));
         assert!(!exact_gray(&[1, 1, 2, 255]));
+    }
+
+    #[test]
+    fn in_process_pdf_inspect_and_render_with_outlines_and_links() {
+        // Build a minimal valid 2-page PDF with:
+        // - Page 1: a gray rectangle, a GoTo link to Page 2, and a URI web link
+        // - Page 2: a blank page
+        // - Outlines: "Chapter 1" -> Page 1, "Chapter 2" -> Page 2
+        let mut pdf = Vec::new();
+        let mut offsets = vec![0usize];
+        let push_obj = |buf: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, body: &str| {
+            offs.push(buf.len());
+            buf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        push_obj(&mut pdf, &mut offsets, 1, "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>");
+        push_obj(&mut pdf, &mut offsets, 2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Annots [6 0 R 7 0 R] >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        );
+        let stream = b"0.5 g 20 20 160 160 re f\n";
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            5,
+            &format!("<< /Length {} >>\nstream\n{}endstream", stream.len(), std::str::from_utf8(stream).unwrap()),
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            6,
+            "<< /Type /Annot /Subtype /Link /Rect [10 10 90 50] /A << /S /GoTo /D [4 0 R /Fit] >> >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            7,
+            "<< /Type /Annot /Subtype /Link /Rect [100 10 190 50] /A << /S /URI /URI (https://example.com/docs) >> >>",
+        );
+        push_obj(&mut pdf, &mut offsets, 8, "<< /Type /Outlines /First 9 0 R /Last 10 0 R >>");
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            9,
+            "<< /Title (Chapter 1) /Parent 8 0 R /Next 10 0 R /Dest [3 0 R /Fit] >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            10,
+            "<< /Title (Chapter 2) /Parent 8 0 R /Prev 9 0 R /Dest [4 0 R /Fit] >>",
+        );
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", offsets.len()).as_bytes(),
+        );
+
+        let meta = pdf_inspect_in_process(&pdf).expect("inspect valid PDF");
+        assert_eq!(meta.page_count, 2);
+        assert_eq!(
+            meta.outlines,
+            vec![(0, "Chapter 1".to_string()), (1, "Chapter 2".to_string())]
+        );
+
+        let page0 = pdf_render_page_in_process(&pdf, 0, 200, 200, 1.0).expect("render page 0");
+        assert_eq!((page0.width, page0.height, page0.channels), (200, 200, 1));
+        assert_eq!(page0.pixels.len(), 200 * 200);
+        // Center pixel inside the 0.5 gray square should be mid-gray (~128).
+        let center_normal = page0.pixels[100 * 200 + 100];
+        assert!(center_normal > 100 && center_normal < 160, "center={center_normal}");
+        assert_eq!(page0.doc_links.len(), 1);
+        assert_eq!(page0.doc_links[0].4, 1, "GoTo Page 2 is 0-based index 1");
+        assert_eq!(page0.web_links.len(), 1);
+        assert_eq!(page0.web_links[0].4, "https://example.com/docs");
+
+        // Darken gamma 2.0 should darken the mid-gray pixel.
+        let page0_dark = pdf_render_page_in_process(&pdf, 0, 200, 200, 2.0).expect("render dark");
+        assert_eq!(page0_dark.channels, 1);
+        let center_dark = page0_dark.pixels[100 * 200 + 100];
+        assert!(center_dark < center_normal, "dark={center_dark} normal={center_normal}");
+
+        // Out-of-range page and invalid bytes return Err.
+        assert!(pdf_render_page_in_process(&pdf, 2, 200, 200, 1.0).is_err());
+        assert!(pdf_inspect_in_process(b"not a pdf").is_err());
     }
 
     #[test]

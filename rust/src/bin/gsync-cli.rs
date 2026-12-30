@@ -156,6 +156,7 @@ fn main() {
         gate: None,
         concurrency: 1,
         progress: None,
+        scope: grimoire::gsync_state::load_sync_scope(&state_dir),
     };
 
     let res = sync_run(&http, creds, &opts);

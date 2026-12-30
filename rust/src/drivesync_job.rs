@@ -10,6 +10,7 @@
 use crate::gsync_drive::{load_creds, DriveError, GoogleCreds};
 use crate::gsync_http::{CurlHttp, Http};
 use crate::gsync_run::{sync_run, RunOpts, RunResult, WriteGate};
+use crate::gsync_state::load_sync_scope;
 use crate::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -689,6 +690,7 @@ pub fn drivesync_run_with(
         gate: Some(&gate),
         concurrency: 1,
         progress: None,
+        scope: load_sync_scope(sync_dir),
     };
     let res = sync_run(http, creds, &opts);
     let last = last_from_result(&res, now);

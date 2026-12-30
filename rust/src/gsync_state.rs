@@ -22,6 +22,202 @@ use crate::util::qlog_str;
 const STATE_HEADER: &str = "# Grimoire Drive sync state v1";
 pub const FOLDERS_FILE: &str = "folders.txt";
 const FOLDERS_HEADER: &str = "# Grimoire Drive sync folders v1";
+pub const SCOPE_FILE: &str = "scope.ini";
+const SCOPE_HEADER: &str = "# Grimoire Drive sync scope v1";
+
+/// Selective Drive sync content category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncCategory {
+    Notebooks,
+    Stickers,
+    Snips,
+    Templates,
+    Photos,
+}
+
+impl SyncCategory {
+    pub const ALL: [SyncCategory; 5] = [
+        SyncCategory::Notebooks,
+        SyncCategory::Stickers,
+        SyncCategory::Snips,
+        SyncCategory::Templates,
+        SyncCategory::Photos,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SyncCategory::Notebooks => "notebooks",
+            SyncCategory::Stickers => "stickers",
+            SyncCategory::Snips => "snips",
+            SyncCategory::Templates => "templates",
+            SyncCategory::Photos => "photos",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<SyncCategory> {
+        match s {
+            "notebooks" => Some(SyncCategory::Notebooks),
+            "stickers" => Some(SyncCategory::Stickers),
+            "snips" => Some(SyncCategory::Snips),
+            "templates" => Some(SyncCategory::Templates),
+            "photos" => Some(SyncCategory::Photos),
+            _ => None,
+        }
+    }
+}
+
+/// Per-category sync direction policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CategoryPolicy {
+    pub send: bool,
+    pub receive: bool,
+}
+
+impl CategoryPolicy {
+    pub const OFF: Self = Self {
+        send: false,
+        receive: false,
+    };
+    pub const BOTH: Self = Self {
+        send: true,
+        receive: true,
+    };
+    pub const SEND_ONLY: Self = Self {
+        send: true,
+        receive: false,
+    };
+    pub const RECEIVE_ONLY: Self = Self {
+        send: false,
+        receive: true,
+    };
+
+    pub const fn is_enabled(&self) -> bool {
+        self.send || self.receive
+    }
+
+    const fn as_ini_val(self) -> &'static str {
+        match (self.send, self.receive) {
+            (true, true) => "rw",
+            (true, false) => "w",
+            (false, true) => "r",
+            (false, false) => "off",
+        }
+    }
+
+    fn parse_ini_val(v: &str) -> Option<Self> {
+        if v.eq_ignore_ascii_case("rw") {
+            Some(Self::BOTH)
+        } else if v.eq_ignore_ascii_case("r") {
+            Some(Self::RECEIVE_ONLY)
+        } else if v.eq_ignore_ascii_case("w") {
+            Some(Self::SEND_ONLY)
+        } else if v.eq_ignore_ascii_case("off") {
+            Some(Self::OFF)
+        } else {
+            None
+        }
+    }
+}
+
+/// Selective sync policy across all five Grimoire categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncScope {
+    pub notebooks: CategoryPolicy,
+    pub stickers: CategoryPolicy,
+    pub snips: CategoryPolicy,
+    pub templates: CategoryPolicy,
+    pub photos: CategoryPolicy,
+}
+
+impl SyncScope {
+    /// Only notebooks synced bidirectionally; all asset categories off.
+    pub const fn notebooks_only() -> Self {
+        Self {
+            notebooks: CategoryPolicy::BOTH,
+            stickers: CategoryPolicy::OFF,
+            snips: CategoryPolicy::OFF,
+            templates: CategoryPolicy::OFF,
+            photos: CategoryPolicy::OFF,
+        }
+    }
+
+    /// Default scope for real devices when `scope.ini` does not exist yet.
+    pub const fn recommended() -> Self {
+        Self {
+            notebooks: CategoryPolicy::BOTH,
+            stickers: CategoryPolicy::BOTH,
+            snips: CategoryPolicy::BOTH,
+            templates: CategoryPolicy::BOTH,
+            photos: CategoryPolicy::OFF,
+        }
+    }
+
+    pub const fn policy(&self, cat: SyncCategory) -> CategoryPolicy {
+        match cat {
+            SyncCategory::Notebooks => self.notebooks,
+            SyncCategory::Stickers => self.stickers,
+            SyncCategory::Snips => self.snips,
+            SyncCategory::Templates => self.templates,
+            SyncCategory::Photos => self.photos,
+        }
+    }
+
+    pub fn enabled_categories(&self) -> BTreeSet<SyncCategory> {
+        SyncCategory::ALL
+            .into_iter()
+            .filter(|&cat| self.policy(cat).is_enabled())
+            .collect()
+    }
+}
+
+impl Default for SyncScope {
+    fn default() -> Self {
+        Self::notebooks_only()
+    }
+}
+
+/// Loads `<state_dir>/scope.ini`, returning [`SyncScope::recommended()`] when missing or unreadable.
+pub fn load_sync_scope(state_dir: &Path) -> SyncScope {
+    let mut scope = SyncScope::recommended();
+    let Ok(text) = fs::read_to_string(state_dir.join(SCOPE_FILE)) else {
+        return scope;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(policy) = CategoryPolicy::parse_ini_val(v.trim()) else {
+            continue;
+        };
+        match k.trim() {
+            "notebooks" => scope.notebooks = policy,
+            "stickers" => scope.stickers = policy,
+            "snips" => scope.snips = policy,
+            "templates" => scope.templates = policy,
+            "photos" => scope.photos = policy,
+            _ => {}
+        }
+    }
+    scope
+}
+
+/// Atomically writes `<state_dir>/scope.ini`.
+pub fn save_sync_scope(state_dir: &Path, scope: &SyncScope) -> io::Result<()> {
+    fs::create_dir_all(state_dir)?;
+    let text = format!(
+        "{SCOPE_HEADER}\nnotebooks={}\nstickers={}\nsnips={}\ntemplates={}\nphotos={}\n",
+        scope.notebooks.as_ini_val(),
+        scope.stickers.as_ini_val(),
+        scope.snips.as_ini_val(),
+        scope.templates.as_ini_val(),
+        scope.photos.as_ini_val(),
+    );
+    write_file_atomic(&state_dir.join(SCOPE_FILE), text.as_bytes())
+}
 
 /// Local file signature produced by `scan_local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +510,8 @@ pub struct SyncState {
     pub files: BTreeMap<String, BaseEntry>,
     /// Persisted Drive folder IDs keyed by relative directory path (excluding `""` and `trash`).
     pub folders: BTreeMap<String, String>,
+    /// Categories whose existing Drive tree has been hydrated into `files`/`folders`.
+    pub hydrated: BTreeSet<SyncCategory>,
     unloadable_nbs: BTreeSet<String>,
     nb_dir_unloadable: bool,
 }
@@ -325,6 +523,7 @@ impl PartialEq for SyncState {
             && self.changes_token == other.changes_token
             && self.files == other.files
             && self.folders == other.folders
+            && self.hydrated == other.hydrated
     }
 }
 
@@ -376,46 +575,140 @@ fn notebook_id_of(rel: &str) -> Option<&str> {
     }
 }
 
-/// Returns `true` if `rel` (using `/` separators, relative to the Grimoire root) is in Drive sync
-/// scope per Global Constraints.
-pub fn in_scope(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {
+fn is_valid_asset_segments(rest: &str, skip_bad: bool) -> bool {
+    if rest.is_empty() {
         return false;
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty()
+            || seg.starts_with('.')
+            || is_excluded_segment(seg)
+            || (skip_bad && seg.ends_with(".bad"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the [`SyncCategory`] that owns `rel` (using `/` separators, relative to the Grimoire
+/// root), or `None` if `rel` is never synced under any category.
+pub fn category_of(rel: &str) -> Option<SyncCategory> {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {
+        return None;
     }
     if rel
         .bytes()
         .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'\\')
     {
-        return false;
+        return None;
     }
     if rel == "folders.ini" || rel == "folder-looks.ini" {
-        return true;
+        return Some(SyncCategory::Notebooks);
     }
-    let mut segs = rel.split('/');
-    let Some(first) = segs.next() else {
-        return false;
-    };
-    if first != "notebooks" {
-        return false;
+    if rel == "snip-order.txt" {
+        return Some(SyncCategory::Snips);
     }
-    let Some(nb_id) = segs.next() else {
-        return false;
-    };
-    if !is_valid_nb_id(nb_id) {
-        return false;
-    }
-    let mut last: Option<&str> = None;
-    for seg in segs {
-        if seg.is_empty() || seg == "." || seg == ".." || is_excluded_segment(seg) {
-            return false;
+    if let Some(rest) = rel.strip_prefix("notebooks/") {
+        let mut segs = rest.split('/');
+        let nb_id = segs.next()?;
+        if !is_valid_nb_id(nb_id) {
+            return None;
         }
-        last = Some(seg);
+        let mut last: Option<&str> = None;
+        for seg in segs {
+            if seg.is_empty() || seg == "." || seg == ".." || is_excluded_segment(seg) {
+                return None;
+            }
+            last = Some(seg);
+        }
+        let filename = last?;
+        // thumb.src (and its per-process temp) only says what the unsynced thumbnail was drawn from.
+        if filename != "thumb.pgm" && !filename.starts_with("thumb.src") {
+            return Some(SyncCategory::Notebooks);
+        }
+        return None;
     }
-    let Some(filename) = last else {
-        return false;
-    };
-    // thumb.src (and its per-process temp) only says what the unsynced thumbnail was drawn from.
-    filename != "thumb.pgm" && !filename.starts_with("thumb.src")
+    if let Some(rest) = rel.strip_prefix("stickers/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && !rest.starts_with('.')
+            && !is_excluded_segment(rest)
+            && rest
+                .rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("qpg"))
+        {
+            return Some(SyncCategory::Stickers);
+        }
+        return None;
+    }
+    if let Some(rest) = rel.strip_prefix("snips/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && !rest.starts_with('.')
+            && !is_excluded_segment(rest)
+            && rest
+                .rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("png"))
+        {
+            return Some(SyncCategory::Snips);
+        }
+        return None;
+    }
+    if let Some(rest) = rel.strip_prefix("templates/") {
+        return is_valid_asset_segments(rest, true).then_some(SyncCategory::Templates);
+    }
+    if let Some(rest) = rel.strip_prefix("photos/") {
+        return is_valid_asset_segments(rest, false).then_some(SyncCategory::Photos);
+    }
+    None
+}
+
+/// Returns the [`SyncCategory`] that owns a relative directory path (e.g. `"notebooks/nb1"`,
+/// `"stickers"`, `"templates/sub"`), or `None` for non-synced directories.
+pub fn dir_category_of(rel_dir: &str) -> Option<SyncCategory> {
+    if rel_dir.is_empty() || rel_dir.starts_with('/') || rel_dir.ends_with('/') {
+        return None;
+    }
+    if rel_dir
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'\\')
+    {
+        return None;
+    }
+    if rel_dir == "notebooks" || rel_dir.starts_with("notebooks/") {
+        return Some(SyncCategory::Notebooks);
+    }
+    if rel_dir == "stickers" {
+        return Some(SyncCategory::Stickers);
+    }
+    if rel_dir == "snips" {
+        return Some(SyncCategory::Snips);
+    }
+    if rel_dir == "templates" {
+        return Some(SyncCategory::Templates);
+    }
+    if let Some(rest) = rel_dir.strip_prefix("templates/") {
+        return is_valid_asset_segments(rest, true).then_some(SyncCategory::Templates);
+    }
+    if rel_dir == "photos" {
+        return Some(SyncCategory::Photos);
+    }
+    if let Some(rest) = rel_dir.strip_prefix("photos/") {
+        return is_valid_asset_segments(rest, false).then_some(SyncCategory::Photos);
+    }
+    None
+}
+
+/// Returns `true` if `rel` (using `/` separators, relative to the Grimoire root) is in Drive sync
+/// scope for Notebooks per Global Constraints.
+pub fn in_scope(rel: &str) -> bool {
+    category_of(rel) == Some(SyncCategory::Notebooks)
+}
+
+/// Returns `true` if `rel` belongs to a category enabled in `scope`.
+pub fn in_scope_with(rel: &str, scope: &SyncScope) -> bool {
+    category_of(rel).is_some_and(|c| scope.policy(c).is_enabled())
 }
 
 fn hash_file_nofollow(path: &Path) -> io::Result<FileSig> {
@@ -543,6 +836,178 @@ fn walk_notebook_dir(
     }
 }
 
+fn scan_top_file(
+    root: &Path,
+    top_rel: &str,
+    cache: &mut Md5Cache,
+    out: &mut BTreeMap<String, FileSig>,
+    skipped: &mut Vec<String>,
+) {
+    let p = root.join(top_rel);
+    match fs::symlink_metadata(&p) {
+        Ok(meta) if meta.file_type().is_file() => match cache.sig(top_rel, &p) {
+            Ok(sig) => {
+                out.insert(top_rel.to_string(), sig);
+            }
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip unreadable file {}: {}",
+                    p.display(),
+                    e
+                ));
+                skipped.push(top_rel.to_string());
+            }
+        },
+        Ok(meta) if meta.file_type().is_symlink() => {
+            qlog_str(&format!(
+                "gsync: scan_local refusing to follow symlink {}",
+                p.display()
+            ));
+            skipped.push(top_rel.to_string());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: scan_local skip {}: {}",
+                p.display(),
+                e
+            ));
+            skipped.push(top_rel.to_string());
+        }
+    }
+}
+
+fn walk_asset_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    recursive: bool,
+    scope: &SyncScope,
+    cache: &mut Md5Cache,
+    out: &mut BTreeMap<String, FileSig>,
+    skipped: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            qlog_str(&format!(
+                "gsync: scan_local skip unreadable dir {}: {}",
+                dir.display(),
+                e
+            ));
+            skipped.push(format!("{rel_prefix}/"));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip bad dir entry in {}: {}",
+                    dir.display(),
+                    e
+                ));
+                skipped.push(format!("{rel_prefix}/"));
+                continue;
+            }
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                qlog_str(&format!(
+                    "gsync: scan_local skip entry {:?} in {}: {}",
+                    entry.file_name(),
+                    dir.display(),
+                    e
+                ));
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str() {
+                    if !name.starts_with('.') && !is_excluded_segment(name) {
+                        let rel = format!("{rel_prefix}/{name}");
+                        if in_scope_with(&rel, scope) {
+                            skipped.push(rel);
+                        }
+                        if recursive {
+                            skipped.push(format!("{rel_prefix}/{name}/"));
+                        }
+                    }
+                } else {
+                    skipped.push(format!("{rel_prefix}/"));
+                }
+                continue;
+            }
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            qlog_str(&format!(
+                "gsync: scan_local skip non-utf8 entry in {}",
+                dir.display()
+            ));
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if !recursive || name.starts_with('.') || is_excluded_segment(name) {
+                continue;
+            }
+            let sub_rel = format!("{rel_prefix}/{name}");
+            if dir_category_of(&sub_rel).is_some_and(|c| scope.policy(c).is_enabled()) {
+                walk_asset_dir(&path, &sub_rel, true, scope, cache, out, skipped);
+            }
+        } else if ft.is_file() {
+            let rel = format!("{rel_prefix}/{name}");
+            if !in_scope_with(&rel, scope) {
+                continue;
+            }
+            match cache.sig(&rel, &path) {
+                Ok(sig) => {
+                    out.insert(rel, sig);
+                }
+                Err(e) => {
+                    qlog_str(&format!(
+                        "gsync: scan_local skip unreadable file {}: {}",
+                        path.display(),
+                        e
+                    ));
+                    skipped.push(rel);
+                }
+            }
+        }
+    }
+}
+
+fn scan_asset_root(
+    root: &Path,
+    rel_dir: &str,
+    recursive: bool,
+    scope: &SyncScope,
+    cache: &mut Md5Cache,
+    out: &mut BTreeMap<String, FileSig>,
+    skipped: &mut Vec<String>,
+) -> io::Result<()> {
+    let dir = root.join(rel_dir);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            qlog_str(&format!(
+                "gsync: scan_local refusing to follow symlink {}",
+                dir.display()
+            ));
+            skipped.push(format!("{rel_dir}/"));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            walk_asset_dir(&dir, rel_dir, recursive, scope, cache, out, skipped);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 /// Scans only in-scope paths under `root`, never following symlinks, recording any skipped files
 /// or directories (ending with `/`) in `ScanResult::skipped`, and returning `/` relative keys
 /// mapped to their MD5 and byte size.
@@ -553,6 +1018,15 @@ pub fn scan_local(root: &Path) -> io::Result<ScanResult> {
 /// `scan_local`, reading only the files `cache` does not already know. Entries of files that are
 /// gone are dropped from the cache.
 pub fn scan_local_cached(root: &Path, cache: &mut Md5Cache) -> io::Result<ScanResult> {
+    scan_local_scoped(root, cache, &SyncScope::notebooks_only())
+}
+
+/// Scans local files enabled by `scope`, using `cache` to avoid re-hashing unchanged files.
+pub fn scan_local_scoped(
+    root: &Path,
+    cache: &mut Md5Cache,
+    scope: &SyncScope,
+) -> io::Result<ScanResult> {
     let root_meta = fs::metadata(root)?;
     if !root_meta.is_dir() {
         return Err(io::Error::new(
@@ -564,101 +1038,88 @@ pub fn scan_local_cached(root: &Path, cache: &mut Md5Cache) -> io::Result<ScanRe
     let mut out = BTreeMap::new();
     let mut skipped = Vec::new();
 
-    for top_rel in ["folders.ini", "folder-looks.ini"] {
-        let p = root.join(top_rel);
-        match fs::symlink_metadata(&p) {
-            Ok(meta) if meta.file_type().is_file() => match cache.sig(top_rel, &p) {
-                Ok(sig) => {
-                    out.insert(top_rel.to_string(), sig);
-                }
-                Err(e) => {
-                    qlog_str(&format!(
-                        "gsync: scan_local skip unreadable file {}: {}",
-                        p.display(),
-                        e
-                    ));
-                    skipped.push(top_rel.to_string());
-                }
-            },
+    if scope.notebooks.is_enabled() {
+        for top_rel in ["folders.ini", "folder-looks.ini"] {
+            scan_top_file(root, top_rel, cache, &mut out, &mut skipped);
+        }
+
+        let nb_root = root.join("notebooks");
+        match fs::symlink_metadata(&nb_root) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 qlog_str(&format!(
                     "gsync: scan_local refusing to follow symlink {}",
-                    p.display()
+                    nb_root.display()
                 ));
-                skipped.push(top_rel.to_string());
+                skipped.push("notebooks/".to_string());
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                for entry in fs::read_dir(&nb_root)? {
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            qlog_str(&format!(
+                                "gsync: scan_local skip bad entry in notebooks/: {}",
+                                e
+                            ));
+                            skipped.push("notebooks/".to_string());
+                            continue;
+                        }
+                    };
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(e) => {
+                            qlog_str(&format!(
+                                "gsync: scan_local skip entry {:?} in notebooks/: {}",
+                                entry.file_name(),
+                                e
+                            ));
+                            let file_name = entry.file_name();
+                            if let Some(nb_id) = file_name.to_str() {
+                                if is_valid_nb_id(nb_id) {
+                                    skipped.push(format!("notebooks/{nb_id}/"));
+                                }
+                            } else {
+                                skipped.push("notebooks/".to_string());
+                            }
+                            continue;
+                        }
+                    };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let Some(nb_id) = file_name.to_str() else {
+                        qlog_str("gsync: scan_local skip non-utf8 entry in notebooks/");
+                        continue;
+                    };
+                    if !is_valid_nb_id(nb_id) {
+                        continue;
+                    }
+                    let rel_prefix = format!("notebooks/{nb_id}");
+                    walk_notebook_dir(&entry.path(), &rel_prefix, cache, &mut out, &mut skipped);
+                }
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                qlog_str(&format!(
-                    "gsync: scan_local skip {}: {}",
-                    p.display(),
-                    e
-                ));
-                skipped.push(top_rel.to_string());
-            }
+            Err(e) => return Err(e),
         }
     }
 
-    let nb_root = root.join("notebooks");
-    match fs::symlink_metadata(&nb_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            qlog_str(&format!(
-                "gsync: scan_local refusing to follow symlink {}",
-                nb_root.display()
-            ));
-            skipped.push("notebooks/".to_string());
-        }
-        Ok(meta) if meta.file_type().is_dir() => {
-            for entry in fs::read_dir(&nb_root)? {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        qlog_str(&format!(
-                            "gsync: scan_local skip bad entry in notebooks/: {}",
-                            e
-                        ));
-                        skipped.push("notebooks/".to_string());
-                        continue;
-                    }
-                };
-                let ft = match entry.file_type() {
-                    Ok(ft) => ft,
-                    Err(e) => {
-                        qlog_str(&format!(
-                            "gsync: scan_local skip entry {:?} in notebooks/: {}",
-                            entry.file_name(),
-                            e
-                        ));
-                        let file_name = entry.file_name();
-                        if let Some(nb_id) = file_name.to_str() {
-                            if is_valid_nb_id(nb_id) {
-                                skipped.push(format!("notebooks/{nb_id}/"));
-                            }
-                        } else {
-                            skipped.push("notebooks/".to_string());
-                        }
-                        continue;
-                    }
-                };
-                if !ft.is_dir() {
-                    continue;
-                }
-                let file_name = entry.file_name();
-                let Some(nb_id) = file_name.to_str() else {
-                    qlog_str("gsync: scan_local skip non-utf8 entry in notebooks/");
-                    continue;
-                };
-                if !is_valid_nb_id(nb_id) {
-                    continue;
-                }
-                let rel_prefix = format!("notebooks/{nb_id}");
-                walk_notebook_dir(&entry.path(), &rel_prefix, cache, &mut out, &mut skipped);
-            }
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if scope.stickers.is_enabled() {
+        scan_asset_root(root, "stickers", false, scope, cache, &mut out, &mut skipped)?;
+    }
+
+    if scope.snips.is_enabled() {
+        scan_top_file(root, "snip-order.txt", cache, &mut out, &mut skipped);
+        scan_asset_root(root, "snips", false, scope, cache, &mut out, &mut skipped)?;
+    }
+
+    if scope.templates.is_enabled() {
+        scan_asset_root(root, "templates", true, scope, cache, &mut out, &mut skipped)?;
+    }
+
+    if scope.photos.is_enabled() {
+        scan_asset_root(root, "photos", true, scope, cache, &mut out, &mut skipped)?;
     }
 
     cache.entries.retain(|rel, _| out.contains_key(rel));
@@ -762,6 +1223,7 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) -> bool
     let mut pending_pages: BTreeMap<String, PageBase> = BTreeMap::new();
     let mut loaded_entries: usize = 0;
     let mut had_errors = false;
+    let mut saw_hydrated_line = false;
     for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
         let line_no = idx + 1;
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -800,6 +1262,21 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) -> bool
             }
             if let Some(val) = line.strip_prefix("changes_token ") {
                 state.changes_token = val.to_string();
+                continue;
+            }
+            if line == "hydrated" {
+                saw_hydrated_line = true;
+                state.hydrated.clear();
+                continue;
+            }
+            if let Some(val) = line.strip_prefix("hydrated ") {
+                saw_hydrated_line = true;
+                state.hydrated.clear();
+                for tok in val.split(',') {
+                    if let Some(cat) = SyncCategory::from_name(tok.trim()) {
+                        state.hydrated.insert(cat);
+                    }
+                }
                 continue;
             }
         }
@@ -846,6 +1323,10 @@ fn load_state_file(path: &Path, allow_meta: bool, state: &mut SyncState) -> bool
             ));
             had_errors = true;
         }
+    }
+
+    if allow_meta && !saw_hydrated_line && !state.changes_token.is_empty() {
+        state.hydrated.insert(SyncCategory::Notebooks);
     }
 
     for rel in pending_pages.keys() {
@@ -933,6 +1414,12 @@ fn format_root_state(state: &SyncState, entries: &[(&str, &BaseEntry)]) -> io::R
     }
     if !state.changes_token.is_empty() {
         let _ = writeln!(out, "changes_token {}", state.changes_token);
+    }
+    if !state.hydrated.is_empty() {
+        let cats: Vec<&str> = state.hydrated.iter().map(|c| c.as_str()).collect();
+        let _ = writeln!(out, "hydrated {}", cats.join(","));
+    } else if !state.changes_token.is_empty() {
+        let _ = writeln!(out, "hydrated");
     }
     append_entries(&mut out, entries)?;
     Ok(out)
@@ -1074,10 +1561,11 @@ impl SyncState {
         self.nb_dir_unloadable || !self.unloadable_nbs.is_empty()
     }
 
-    /// Clears `changes_token` together with the persisted Drive folder map.
+    /// Clears `changes_token` together with the persisted Drive folder map and hydration set.
     pub fn clear_changes_token(&mut self) {
         self.changes_token.clear();
         self.folders.clear();
+        self.hydrated.clear();
     }
 
     /// Loads sync state from `<state_dir>/root.txt`, `<state_dir>/folders.txt`, and
@@ -1280,6 +1768,21 @@ impl SyncState {
     }
 }
 
+/// Removes all entries from `state.files`, `state.folders`, and `state.hydrated` belonging to
+/// categories disabled in `scope`.
+///
+/// Safety invariant: if a user disables a category, deletes local files, and re-enables it later,
+/// old base entries must not remain or planning would trash Drive's copies.
+pub fn prune_disabled_categories(state: &mut SyncState, scope: &SyncScope) {
+    state.files.retain(|rel, _| {
+        category_of(rel).is_none_or(|cat| scope.policy(cat).is_enabled())
+    });
+    state.folders.retain(|rel_dir, _| {
+        dir_category_of(rel_dir).is_none_or(|cat| scope.policy(cat).is_enabled())
+    });
+    state.hydrated.retain(|cat| scope.policy(*cat).is_enabled());
+}
+
 fn is_skipped(rel: &str, skipped: &[String]) -> bool {
     skipped.iter().any(|s| {
         if s.ends_with('/') {
@@ -1300,30 +1803,59 @@ pub fn plan(
     base: &SyncState,
     remote: &BTreeMap<String, RemoteFile>,
 ) -> Vec<(String, Action)> {
+    plan_scoped(local, skipped, base, remote, &SyncScope::notebooks_only())
+}
+
+/// Like [`plan`], restricted to categories enabled in `scope` and enforcing each category's
+/// `send`/`receive` [`CategoryPolicy`].
+pub fn plan_scoped(
+    local: &BTreeMap<String, FileSig>,
+    skipped: &[String],
+    base: &SyncState,
+    remote: &BTreeMap<String, RemoteFile>,
+    scope: &SyncScope,
+) -> Vec<(String, Action)> {
+    plan_scoped_ex(local, skipped, base, remote, scope).0
+}
+
+/// Internal variant of [`plan_scoped`] that also reports whether any one-way [`CategoryPolicy`]
+/// suppressed an action (`Download`/`TrashLocal` under `SendOnly`, or `Upload`/`TrashRemote` under
+/// `ReceiveOnly`) such that `base` may diverge from Drive.
+pub(crate) fn plan_scoped_ex(
+    local: &BTreeMap<String, FileSig>,
+    skipped: &[String],
+    base: &SyncState,
+    remote: &BTreeMap<String, RemoteFile>,
+    scope: &SyncScope,
+) -> (Vec<(String, Action)>, bool) {
     let mut keys: BTreeSet<&str> = BTreeSet::new();
     for k in local.keys() {
-        if in_scope(k) {
+        if in_scope_with(k, scope) {
             keys.insert(k.as_str());
         }
     }
     for k in base.files.keys() {
-        if in_scope(k) {
+        if in_scope_with(k, scope) {
             keys.insert(k.as_str());
         }
     }
     for k in remote.keys() {
-        if in_scope(k) {
+        if in_scope_with(k, scope) {
             keys.insert(k.as_str());
         }
     }
 
     let mut actions = Vec::with_capacity(keys.len());
+    let mut policy_diverged = false;
     for rel in keys {
         if is_skipped(rel, skipped) {
             actions.push((rel.to_string(), Action::Noop));
             continue;
         }
-        let action = match (local.get(rel), base.files.get(rel), remote.get(rel)) {
+        let loc = local.get(rel);
+        let bas = base.files.get(rel);
+        let rem = remote.get(rel);
+        let raw_action = match (loc, bas, rem) {
             (Some(l), Some(b), Some(r)) => {
                 let l_changed = !l.md5.eq_ignore_ascii_case(&b.md5);
                 let r_changed = !r.md5.eq_ignore_ascii_case(&b.md5);
@@ -1373,7 +1905,41 @@ pub fn plan(
             (None, Some(_), None) => Action::ForgetBase,
             (None, None, None) => continue,
         };
+
+        let policy = category_of(rel)
+            .map(|c| scope.policy(c))
+            .unwrap_or(CategoryPolicy::OFF);
+        let action = match (policy.send, policy.receive) {
+            (true, true) => raw_action,
+            (false, true) => match raw_action {
+                Action::Download | Action::TrashLocal | Action::ForgetBase | Action::Noop | Action::Merge => {
+                    raw_action
+                }
+                Action::Upload => {
+                    policy_diverged = true;
+                    if loc.is_some() && bas.is_some() && rem.is_none() {
+                        Action::ForgetBase
+                    } else {
+                        Action::Noop
+                    }
+                }
+                Action::TrashRemote => {
+                    policy_diverged = true;
+                    Action::Noop
+                }
+            },
+            (true, false) => match raw_action {
+                Action::Upload | Action::TrashRemote | Action::ForgetBase | Action::Noop | Action::Merge => {
+                    raw_action
+                }
+                Action::Download | Action::TrashLocal => {
+                    policy_diverged = true;
+                    Action::Noop
+                }
+            },
+            (false, false) => continue,
+        };
         actions.push((rel.to_string(), action));
     }
-    actions
+    (actions, policy_diverged)
 }

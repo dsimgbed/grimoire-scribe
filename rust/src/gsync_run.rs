@@ -33,8 +33,10 @@ use crate::gsync_ini::{
 };
 use crate::gsync_page::{merge_page, page_base, PageBase, PageMerge};
 use crate::gsync_state::{
-    in_scope, load_base_text, plan, scan_local_cached, store_base_text, Action, BaseEntry, FileSig,
-    Md5Cache, RemoteFile, SlowFiles, SyncState,
+    category_of, dir_category_of, in_scope, in_scope_with, load_base_text, plan_scoped,
+    plan_scoped_ex, prune_disabled_categories, scan_local_scoped, store_base_text, Action,
+    BaseEntry, CategoryPolicy, FileSig, Md5Cache, RemoteFile, SlowFiles, SyncCategory, SyncScope,
+    SyncState,
 };
 use crate::md5::{md5_hex, md5_of, Md5};
 use crate::util::qlog_str;
@@ -103,6 +105,8 @@ pub struct RunOpts<'a> {
     pub concurrency: usize,
     /// Optional live progress callback invoked as sync phases and file transfers advance.
     pub progress: Option<&'a (dyn Fn(&SyncProgress) + Sync)>,
+    /// Selective sync scope and per-category send/receive policies.
+    pub scope: SyncScope,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -196,25 +200,66 @@ fn sweep_dir_gsync_tmp(dir: &Path) {
     }
 }
 
-fn sweep_local_gsync_tmp(root: &Path, busy: &[String], gate: Option<&dyn WriteGate>) {
-    sweep_dir_gsync_tmp(root);
-    let nb_root = root.join("notebooks");
-    let Ok(entries) = fs::read_dir(&nb_root) else {
+fn sweep_dir_gsync_tmp_recursive(dir: &Path) {
+    sweep_dir_gsync_tmp(dir);
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
             continue;
         }
         let name = entry.file_name();
-        let Some(nb_id) = name.to_str() else {
+        let Some(s) = name.to_str() else {
             continue;
         };
-        if busy.iter().any(|b| b == nb_id) || gate.is_some_and(|g| g.is_busy(nb_id)) {
+        if s.starts_with('.') || is_excluded_dir_segment(s) {
             continue;
         }
-        sweep_dir_gsync_tmp(&entry.path());
-        sweep_dir_gsync_tmp(&entry.path().join("bg"));
+        sweep_dir_gsync_tmp_recursive(&entry.path());
+    }
+}
+
+fn sweep_local_gsync_tmp(
+    root: &Path,
+    busy: &[String],
+    gate: Option<&dyn WriteGate>,
+    scope: &SyncScope,
+) {
+    sweep_dir_gsync_tmp(root);
+    if scope.notebooks.is_enabled() {
+        let nb_root = root.join("notebooks");
+        if let Ok(entries) = fs::read_dir(&nb_root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(nb_id) = name.to_str() else {
+                    continue;
+                };
+                if busy.iter().any(|b| b == nb_id) || gate.is_some_and(|g| g.is_busy(nb_id)) {
+                    continue;
+                }
+                sweep_dir_gsync_tmp(&entry.path());
+                sweep_dir_gsync_tmp(&entry.path().join("bg"));
+            }
+        }
+    }
+    if scope.stickers.is_enabled() {
+        sweep_dir_gsync_tmp(&root.join("stickers"));
+    }
+    if scope.snips.is_enabled() {
+        sweep_dir_gsync_tmp(&root.join("snips"));
+    }
+    if scope.templates.is_enabled() {
+        sweep_dir_gsync_tmp_recursive(&root.join("templates"));
+    }
+    if scope.photos.is_enabled() {
+        sweep_dir_gsync_tmp_recursive(&root.join("photos"));
     }
 }
 
@@ -327,7 +372,7 @@ fn is_zotero_file(rel: &str) -> bool {
 }
 
 fn is_list_file(rel: &str) -> bool {
-    if rel == "folders.ini" || rel == "folder-looks.ini" {
+    if rel == "folders.ini" || rel == "folder-looks.ini" || rel == "snip-order.txt" {
         return true;
     }
     let Some(rest) = rel.strip_prefix("notebooks/") else {
@@ -520,8 +565,14 @@ fn has_all_parent_folders(state: &SyncState) -> bool {
     true
 }
 
-fn is_synced_dir(rel_dir: &str) -> bool {
-    rel_dir == "notebooks" || rel_dir.starts_with("notebooks/")
+fn is_synced_dir_with(rel_dir: &str, scope: &SyncScope) -> bool {
+    dir_category_of(rel_dir).is_some_and(|cat| scope.policy(cat).is_enabled())
+}
+
+fn all_enabled_hydrated(state: &SyncState, scope: &SyncScope) -> bool {
+    SyncCategory::ALL
+        .iter()
+        .all(|&cat| !scope.policy(cat).is_enabled() || state.hydrated.contains(&cat))
 }
 
 fn is_valid_drive_name(name: &str) -> bool {
@@ -561,6 +612,7 @@ fn try_apply_changes_delta(
     root_id: &str,
     state: &SyncState,
     changes: &[DriveChange],
+    scope: &SyncScope,
 ) -> Result<DeltaOutcome, DriveError> {
     // Keep only the latest change per Drive file_id (changes.list returns current file state).
     let mut latest_idx: HashMap<&str, usize> = HashMap::with_capacity(changes.len());
@@ -582,7 +634,7 @@ fn try_apply_changes_delta(
     dir_to_folder_id.insert(String::new(), root_id.to_string());
     folder_id_to_dir.insert(root_id.to_string(), String::new());
     for (rel_dir, fid) in &state.folders {
-        if !fid.is_empty() && is_synced_dir(rel_dir) {
+        if !fid.is_empty() && is_synced_dir_with(rel_dir, scope) {
             dir_to_folder_id.insert(rel_dir.clone(), fid.clone());
             folder_id_to_dir.insert(fid.clone(), rel_dir.clone());
         }
@@ -591,7 +643,7 @@ fn try_apply_changes_delta(
     let mut remote: BTreeMap<String, RemoteFile> = BTreeMap::new();
     let mut id_to_rel: HashMap<String, String> = HashMap::with_capacity(state.files.len());
     for (rel, entry) in &state.files {
-        if !entry.drive_id.is_empty() && in_scope(rel) {
+        if !entry.drive_id.is_empty() && in_scope_with(rel, scope) {
             remote.insert(
                 rel.clone(),
                 RemoteFile {
@@ -675,7 +727,7 @@ fn try_apply_changes_delta(
             Some(ref new_rel) if new_rel == SYNC_INI_REL => {
                 return Ok(DeltaOutcome::Fallback("sync.ini changed"));
             }
-            Some(ref new_rel) if in_scope(new_rel) && new_rel == &old_rel => {
+            Some(ref new_rel) if in_scope_with(new_rel, scope) && new_rel == &old_rel => {
                 // Still at the exact same path; Pass 2 checks MD5 for update vs self-echo.
             }
             _ => {
@@ -718,7 +770,7 @@ fn try_apply_changes_delta(
             continue;
         }
         let rel_dir = join_rel(pdir, &f.name);
-        if is_synced_dir(&rel_dir) {
+        if is_synced_dir_with(&rel_dir, scope) {
             new_root_folders.push((rel_dir, c.file_id.clone()));
         }
     }
@@ -738,7 +790,7 @@ fn try_apply_changes_delta(
             return Ok(DeltaOutcome::Fallback("duplicates in new folder"));
         }
         for (sub_dir, sub_fid) in subtree.folders {
-            if !is_synced_dir(&sub_dir) {
+            if !is_synced_dir_with(&sub_dir, scope) {
                 continue;
             }
             if dir_to_folder_id
@@ -755,7 +807,7 @@ fn try_apply_changes_delta(
             if sub_rel == SYNC_INI_REL {
                 return Ok(DeltaOutcome::Fallback("sync.ini in new subtree"));
             }
-            if !in_scope(&sub_rel) {
+            if !in_scope_with(&sub_rel, scope) {
                 continue;
             }
             if sub_rf.md5.is_empty() {
@@ -784,7 +836,7 @@ fn try_apply_changes_delta(
         };
         if let Some(pid) = f.parents.first() {
             if let Some(pdir) = folder_id_to_dir.get(pid) {
-                if is_valid_drive_name(&f.name) && is_synced_dir(&join_rel(pdir, &f.name)) {
+                if is_valid_drive_name(&f.name) && is_synced_dir_with(&join_rel(pdir, &f.name), scope) {
                     return Ok(DeltaOutcome::Fallback("uncovered nested new folder"));
                 }
             }
@@ -821,7 +873,7 @@ fn try_apply_changes_delta(
         if new_rel == SYNC_INI_REL {
             return Ok(DeltaOutcome::Fallback("sync.ini changed"));
         }
-        if !in_scope(&new_rel) {
+        if !in_scope_with(&new_rel, scope) {
             continue;
         }
         let cid = c.file_id.as_str();
@@ -870,10 +922,10 @@ fn try_apply_changes_delta(
     }))
 }
 
-fn sync_state_folders_from_drive(state: &mut SyncState, drive: &Drive) {
+fn sync_state_folders_from_drive(state: &mut SyncState, drive: &Drive, scope: &SyncScope) {
     state.folders.clear();
     for (rel_dir, fid) in drive.folder_ids() {
-        if !is_synced_dir(rel_dir) || fid.is_empty() {
+        if !is_synced_dir_with(rel_dir, scope) || fid.is_empty() {
             continue;
         }
         state.folders.insert(rel_dir.clone(), fid.clone());
@@ -1608,6 +1660,7 @@ enum PlannedIni {
         removed_pages: BTreeSet<u32>,
         local_snap: ExpectedLocal,
     },
+    ReceiveOnlyMerge(RemoteFile),
     Download(RemoteFile),
     Upload,
     Noop,
@@ -2190,6 +2243,19 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
         let mut root_error = None;
         for (rel, dup_id) in duplicates {
+            if rel != SYNC_INI_REL {
+                let Some(cat) = category_of(&rel) else {
+                    continue;
+                };
+                let policy = self.o.scope.policy(cat);
+                if !policy.is_enabled() {
+                    continue;
+                }
+                if !policy.send {
+                    self.state_diverged_from_remote = true;
+                    continue;
+                }
+            }
             let dup_nb = notebook_id_of(&rel);
             if let Some(only_id) = self.o.only {
                 if dup_nb != Some(only_id) {
@@ -2369,6 +2435,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         }
                     }
                 } else {
+                    if category_of(rel).is_some_and(|c| !self.o.scope.policy(c).receive) {
+                        return Ok(false);
+                    }
                     match self.write_non_page_conflict_gated(
                         rel,
                         &self.o.root.join(rel),
@@ -2419,6 +2488,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                         }
                     }
                 } else {
+                    if category_of(rel).is_some_and(|c| !self.o.scope.policy(c).receive) {
+                        return Ok(false);
+                    }
                     match self.write_non_page_conflict_gated(
                         rel,
                         &self.o.root.join(rel),
@@ -2448,6 +2520,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             dup_bytes == chosen_bytes
         };
         if !identical {
+            if category_of(rel).is_some_and(|c| !self.o.scope.policy(c).receive) {
+                return Ok(false);
+            }
             match self.write_non_page_conflict_gated(
                 rel,
                 &self.o.root.join(rel),
@@ -2650,6 +2725,21 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 ));
                 st
             };
+
+            // SendOnly categories never modify local files on a race: retry uploading local bytes.
+            let receive_ok = category_of(rel).is_none_or(|c| self.o.scope.policy(c).receive);
+            if !receive_ok {
+                if race_round >= MAX_RACE_ROUNDS {
+                    return Err(DriveError::Other(format!(
+                        "remote kept changing during send-only upload on {rel}"
+                    ))
+                    .into());
+                }
+                race_round += 1;
+                cur_existing = Some(st.id.clone());
+                cur_expected_md5 = Some(st.md5.clone());
+                continue;
+            }
 
             let r_bytes = self.download_to_vec(&st.id)?;
             let r_md5 = md5_of(&r_bytes);
@@ -3130,6 +3220,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     ) -> Result<(), SyncErr> {
         let abs = self.o.root.join(rel);
         let zotero_non_kindle = is_zotero_file(rel) && self.o.device != "kindle";
+        let policy = category_of(rel)
+            .map(|c| self.o.scope.policy(c))
+            .unwrap_or(CategoryPolicy::OFF);
 
         if matches!(action, Action::Upload | Action::Download | Action::Merge) {
             if self.defer_slow(rel) {
@@ -3147,6 +3240,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.state.files.remove(rel);
             }
             Action::Upload => {
+                if !policy.send {
+                    self.state_diverged_from_remote = true;
+                    return Ok(());
+                }
                 if zotero_non_kindle {
                     if let Some(sig) = local.get(rel) {
                         let drive_id = self
@@ -3188,6 +3285,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.record_upload_outcome(rel, &abs, outcome, false, Some(created_conflicts));
             }
             Action::Download => {
+                if !policy.receive {
+                    self.state_diverged_from_remote = true;
+                    return Ok(());
+                }
                 let Some(rf) = self.remote.get(rel).cloned() else {
                     return Ok(());
                 };
@@ -3212,6 +3313,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.report_download_done(rel);
             }
             Action::TrashLocal => {
+                if !policy.receive {
+                    self.state_diverged_from_remote = true;
+                    return Ok(());
+                }
                 if zotero_non_kindle
                     && self
                         .state
@@ -3227,6 +3332,10 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 self.res.trashed += 1;
             }
             Action::TrashRemote => {
+                if !policy.send {
+                    self.state_diverged_from_remote = true;
+                    return Ok(());
+                }
                 if zotero_non_kindle {
                     if self.remote.contains_key(rel) {
                         self.state_diverged_from_remote = true;
@@ -3276,6 +3385,75 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         let Some(rf) = self.remote.get(rel).cloned() else {
             return Ok(());
         };
+        let policy = category_of(rel)
+            .map(|c| self.o.scope.policy(c))
+            .unwrap_or(CategoryPolicy::OFF);
+        if !policy.is_enabled() {
+            return Ok(());
+        }
+
+        // SendOnly (`send=true, receive=false`): local wins upload, never writes locally.
+        if !policy.receive {
+            if is_zotero_file(rel) && self.o.device != "kindle" {
+                self.state_diverged_from_remote = true;
+                return Ok(());
+            }
+            let outcome = self.upload_verified(
+                rel,
+                abs,
+                Some(&rf.id),
+                Some(&rf.md5),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            self.record_upload_outcome(rel, abs, outcome, false, None);
+            return Ok(());
+        }
+
+        // ReceiveOnly (`send=false, receive=true`): remote wins with local conflict copy, never uploads.
+        if !policy.send {
+            if !big_files_ok && rf.size > BIG_FILE_LIMIT {
+                self.record_deferred(rel);
+                return Ok(());
+            }
+            let (local_bytes, local_snap) = read_local_with_snap(abs)
+                .map_err(|e| DriveError::Other(format!("read local {rel}: {e}")))?;
+            let remote_bytes = self.download_to_vec(&rf.id)?;
+            let r_md5 = md5_of(&remote_bytes);
+            let pb = page_id_of(rel).and_then(|_| page_base(&remote_bytes));
+            if local_bytes != remote_bytes {
+                self.write_non_page_conflict_gated(
+                    rel,
+                    abs,
+                    &local_bytes,
+                    Some(&local_snap),
+                    &format!("write conflict copy for {rel}"),
+                )?;
+                self.write_atomic_gated(
+                    rel,
+                    abs,
+                    &remote_bytes,
+                    &local_snap,
+                    &format!("write remote {rel}"),
+                )?;
+                self.record_conflict(notebook_id_of(rel));
+            }
+            self.state.files.insert(
+                rel.to_string(),
+                BaseEntry {
+                    md5: r_md5,
+                    drive_id: rf.id,
+                    page: pb,
+                },
+            );
+            return Ok(());
+        }
+
         // Zotero ownership rule:
         // - non-kindle: remote wins, no conflict copy, no upload.
         // - kindle: kindle's local copy wins (upload).
@@ -3519,6 +3697,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     /// Step A0: Detect clashing newly-added page ids and renumber local pages BEFORE merging
     /// notebook.ini or any list file. Returns `Ok(false)` if the notebook must be skipped.
     fn nb_step_renumber_clashes(&mut self, nb: &mut NotebookSync) -> Result<bool, SyncErr> {
+        if self.o.scope.notebooks != CategoryPolicy::BOTH {
+            return Ok(true);
+        }
         let ini_action = nb.action_for(&nb.ini_rel);
         let mut clash_set: BTreeSet<u32> = nb
             .actions
@@ -3623,7 +3804,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 next_free = next_free.saturating_add(1);
             }
             let mut cache = Md5Cache::load(self.o.state_dir);
-            let rescanned = scan_local_cached(self.o.root, &mut cache)
+            let rescanned = scan_local_scoped(self.o.root, &mut cache, &self.o.scope)
                 .map_err(|e| DriveError::Other(format!("rescan after renumber: {e}")))?;
             nb.local = rescanned
                 .files
@@ -3648,7 +3829,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     nb_base.files.insert(k.clone(), v.clone());
                 }
             }
-            nb.actions = plan(&nb.local, &nb.skipped, &nb_base, &nb_remote);
+            nb.actions = plan_scoped(&nb.local, &nb.skipped, &nb_base, &nb_remote, &self.o.scope);
             self.asides.apply(&mut nb.actions, self.state, &nb_remote);
         }
 
@@ -3659,14 +3840,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     /// notebook deleted on one side) while any file of the notebook was edited/added on the other
     /// side, revive the whole notebook instead of trashing it.
     fn nb_step_revive_if_edited(&self, nb: &mut NotebookSync) {
-        let has_active_edit = nb.actions.iter().any(|(rel, act)| match act {
-            Action::Download | Action::Merge => true,
-            Action::Upload => !(is_zotero_file(rel) && self.o.device != "kindle"),
-            _ => false,
-        });
-        if !has_active_edit {
-            return;
-        }
+        let nb_policy = self.o.scope.notebooks;
         let ini_act = nb.action_for(&nb.ini_rel);
         let had_base_ini = self.state.files.contains_key(&nb.ini_rel);
         let remote_deleted_nb = ini_act == Some(Action::TrashLocal)
@@ -3678,7 +3852,33 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 && !nb.local.contains_key(&nb.ini_rel)
                 && self.remote.contains_key(&nb.ini_rel));
 
-        if remote_deleted_nb {
+        // ReceiveOnly: if remote deleted the notebook while local edited any file (`ForgetBase`
+        // while still present locally), keep the whole local notebook and only drop its base.
+        if !nb_policy.send && remote_deleted_nb {
+            let has_local_survivor = nb
+                .actions
+                .iter()
+                .any(|(rel, act)| *act == Action::ForgetBase && nb.local.contains_key(rel));
+            if has_local_survivor {
+                for (_, act) in &mut nb.actions {
+                    if *act == Action::TrashLocal {
+                        *act = Action::ForgetBase;
+                    }
+                }
+            }
+            return;
+        }
+
+        let has_active_edit = nb.actions.iter().any(|(rel, act)| match act {
+            Action::Download | Action::Merge => true,
+            Action::Upload => !(is_zotero_file(rel) && self.o.device != "kindle"),
+            _ => false,
+        });
+        if !has_active_edit {
+            return;
+        }
+
+        if remote_deleted_nb && nb_policy.send {
             qlog_str(&format!(
                 "gsync: reviving notebook {} (deleted remotely, edited locally)",
                 nb.id
@@ -3688,7 +3888,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     *act = Action::Upload;
                 }
             }
-        } else if local_deleted_nb {
+        } else if local_deleted_nb && nb_policy.receive {
             qlog_str(&format!(
                 "gsync: reviving notebook {} (deleted locally, edited remotely)",
                 nb.id
@@ -3710,6 +3910,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         active_page_ids: &BTreeSet<u32>,
     ) -> Result<Option<Action>, DriveError> {
         let ini_action = nb.action_for(&nb.ini_rel);
+        if self.o.scope.notebooks != CategoryPolicy::BOTH {
+            return Ok(ini_action);
+        }
         if active_page_ids.is_empty() {
             return Ok(ini_action);
         }
@@ -3765,8 +3968,32 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             })
             .collect();
         let effective_action = self.resolve_effective_ini_action(nb, &active_page_ids)?;
+        let nb_policy = self.o.scope.notebooks;
 
         nb.planned_ini = match effective_action {
+            Some(Action::Merge) if !nb_policy.receive => {
+                if let Err(e) = read_notebook_ini_checked(&nb.dir.join("notebook.ini")) {
+                    qlog_str(&format!("gsync: skip notebook {}: {e}", nb.id));
+                    self.record_conflict(Some(&nb.id));
+                    return Ok(false);
+                }
+                PlannedIni::Upload
+            }
+            Some(Action::Merge) if !nb_policy.send => {
+                if let Some(rf) = self.remote.get(&nb.ini_rel).cloned() {
+                    if rf.size > NOTEBOOK_INI_MAX {
+                        qlog_str(&format!(
+                            "gsync: skip notebook {}: remote notebook.ini exceeds 1 MiB",
+                            nb.id
+                        ));
+                        self.record_conflict(Some(&nb.id));
+                        return Ok(false);
+                    }
+                    PlannedIni::ReceiveOnlyMerge(rf)
+                } else {
+                    PlannedIni::None
+                }
+            }
             Some(Action::Merge) => {
                 let (effective_local_ini, local_ini_snap) =
                     match read_notebook_ini_checked_with_snap(&nb.dir.join("notebook.ini")) {
@@ -4533,6 +4760,44 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     }
                 }
             }
+            Some(Action::Merge) if !self.o.scope.notebooks.receive => {
+                nb.nav_needs_upload = true;
+            }
+            Some(Action::Merge) if !self.o.scope.notebooks.send => {
+                if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
+                    let abs = nb.dir.join("nav.ini");
+                    let (local_bytes, local_snap) = read_local_with_snap(&abs).map_err(|e| {
+                        DriveError::Other(format!("read local {}: {e}", nb.nav_rel))
+                    })?;
+                    let remote_bytes = self.download_to_vec(&rf.id)?;
+                    let r_md5 = md5_of(&remote_bytes);
+                    if local_bytes != remote_bytes {
+                        self.write_non_page_conflict_gated(
+                            &nb.nav_rel,
+                            &abs,
+                            &local_bytes,
+                            Some(&local_snap),
+                            &format!("conflict copy {}", nb.nav_rel),
+                        )?;
+                        self.write_atomic_gated(
+                            &nb.nav_rel,
+                            &abs,
+                            &remote_bytes,
+                            &local_snap,
+                            &format!("write remote {}", nb.nav_rel),
+                        )?;
+                        self.record_conflict(Some(&nb.id));
+                    }
+                    self.state.files.insert(
+                        nb.nav_rel.clone(),
+                        BaseEntry {
+                            md5: r_md5,
+                            drive_id: rf.id,
+                            page: None,
+                        },
+                    );
+                }
+            }
             Some(Action::Merge) => {
                 if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
                     let abs = nb.dir.join("nav.ini");
@@ -4721,6 +4986,43 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                 }
                 nb.ini_needs_upload = true;
                 nb.ini_was_merged = true;
+            }
+            PlannedIni::ReceiveOnlyMerge(rf) => {
+                let (local_bytes, local_snap) = read_local_with_snap(&ini_abs).map_err(|e| {
+                    DriveError::Other(format!("read local {}: {e}", nb.ini_rel))
+                })?;
+                let remote_bytes = if let Some(ref cached) = nb.remote_ini_cache {
+                    cached.as_bytes().to_vec()
+                } else {
+                    self.download_to_vec(&rf.id)?
+                };
+                let r_md5 = md5_of(&remote_bytes);
+                if local_bytes != remote_bytes {
+                    self.write_non_page_conflict_gated(
+                        &nb.ini_rel,
+                        &ini_abs,
+                        &local_bytes,
+                        Some(&local_snap),
+                        &format!("write conflict copy for {}", nb.ini_rel),
+                    )?;
+                    self.write_atomic_gated(
+                        &nb.ini_rel,
+                        &ini_abs,
+                        &remote_bytes,
+                        &local_snap,
+                        &format!("write remote {}", nb.ini_rel),
+                    )?;
+                    self.record_conflict(Some(&nb.id));
+                }
+                self.state.files.insert(
+                    nb.ini_rel.clone(),
+                    BaseEntry {
+                        md5: r_md5,
+                        drive_id: rf.id,
+                        page: None,
+                    },
+                );
+                self.nb_names.remove(&nb.id);
             }
             PlannedIni::Download(rf) => {
                 let ini_expected = nb.expected_from_scan(&nb.ini_rel);
@@ -4913,28 +5215,31 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
     /// Step E0: Trash local files removed remotely AFTER `notebook.ini` has been updated so no
     /// listed page is ever removed before `notebook.ini` stops listing it.
     fn nb_step_local_trash(&mut self, nb: &mut NotebookSync) -> Result<(), SyncErr> {
-        let actions = nb.actions.clone();
-        for (rel, action) in &actions {
-            if *action != Action::TrashLocal || rel == &nb.ini_rel || rel == &nb.nav_rel {
-                continue;
+        let nb_policy = self.o.scope.notebooks;
+        if nb_policy.receive {
+            let actions = nb.actions.clone();
+            for (rel, action) in &actions {
+                if *action != Action::TrashLocal || rel == &nb.ini_rel || rel == &nb.nav_rel {
+                    continue;
+                }
+                self.apply_generic_action(
+                    rel,
+                    *action,
+                    &nb.local,
+                    &nb.local_snaps,
+                    &nb.skipped,
+                    true,
+                    None,
+                    &mut nb.created_conflicts,
+                    nb.remote_ini_cache.as_deref(),
+                    None,
+                )?;
             }
-            self.apply_generic_action(
-                rel,
-                *action,
-                &nb.local,
-                &nb.local_snaps,
-                &nb.skipped,
-                true,
-                None,
-                &mut nb.created_conflicts,
-                nb.remote_ini_cache.as_deref(),
-                None,
-            )?;
         }
 
         if nb.created_conflicts.is_empty() {
             match nb.action_for(&nb.nav_rel) {
-                Some(Action::TrashLocal) => {
+                Some(Action::TrashLocal) if nb_policy.receive => {
                     let nav_expected = nb.expected_from_scan(&nb.nav_rel);
                     self.trash_local_file_checked(
                         &nb.nav_rel,
@@ -4944,7 +5249,7 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
                     self.state.files.remove(&nb.nav_rel);
                     self.res.trashed += 1;
                 }
-                Some(Action::TrashRemote) => {
+                Some(Action::TrashRemote) if nb_policy.send => {
                     if let Some(rf) = self.remote.get(&nb.nav_rel).cloned() {
                         self.drive.move_to_trash(&nb.nav_rel, &rf.id, self.o.today)?;
                         self.remote.remove(&nb.nav_rel);
@@ -4956,24 +5261,26 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
             }
         }
 
-        for &pid in &nb.removed_pages_by_ini {
-            let p_rel = format!("notebooks/{}/p{pid}.qpg", nb.id);
-            let p_abs = self.o.root.join(&p_rel);
-            if p_abs.exists() {
-                let was_edited_locally = match (nb.local.get(&p_rel), self.state.files.get(&p_rel))
-                {
-                    (Some(l), Some(b)) => !l.md5.eq_ignore_ascii_case(&b.md5),
-                    _ => false,
-                };
-                if !was_edited_locally {
-                    let p_expected = nb.expected_from_scan(&p_rel);
-                    self.trash_local_file_checked(
-                        &p_rel,
-                        &p_expected,
-                        &format!("trash removed page {p_rel}"),
-                    )?;
-                    self.state.files.remove(&p_rel);
-                    self.res.trashed += 1;
+        if nb_policy.receive {
+            for &pid in &nb.removed_pages_by_ini {
+                let p_rel = format!("notebooks/{}/p{pid}.qpg", nb.id);
+                let p_abs = self.o.root.join(&p_rel);
+                if p_abs.exists() {
+                    let was_edited_locally =
+                        match (nb.local.get(&p_rel), self.state.files.get(&p_rel)) {
+                            (Some(l), Some(b)) => !l.md5.eq_ignore_ascii_case(&b.md5),
+                            _ => false,
+                        };
+                    if !was_edited_locally {
+                        let p_expected = nb.expected_from_scan(&p_rel);
+                        self.trash_local_file_checked(
+                            &p_rel,
+                            &p_expected,
+                            &format!("trash removed page {p_rel}"),
+                        )?;
+                        self.state.files.remove(&p_rel);
+                        self.res.trashed += 1;
+                    }
                 }
             }
         }
@@ -4982,6 +5289,9 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
 
     /// Step E: Upload `nav.ini` and `notebook.ini` last (after all pages exist on Drive).
     fn nb_step_upload_meta(&mut self, nb: &NotebookSync) -> Result<(), SyncErr> {
+        if !self.o.scope.notebooks.send {
+            return Ok(());
+        }
         if nb.nav_needs_upload {
             let nav_abs = nb.dir.join("nav.ini");
             self.upload_meta_file(&nb.nav_rel, &nav_abs, nb.nav_was_merged, None, None, None)?;
@@ -5010,12 +5320,16 @@ impl<'a, 'h> SyncCtx<'a, 'h> {
         big_files_ok: bool,
     ) -> Result<(), SyncErr> {
         // Whole-notebook remote delete -> move entire notebook folder to root/trash/<id>-<time>.
-        if initial_actions
-            .iter()
-            .any(|(_, a)| *a == Action::TrashLocal)
+        if self.o.scope.notebooks.receive
+            && initial_actions
+                .iter()
+                .any(|(_, a)| *a == Action::TrashLocal)
             && initial_actions
                 .iter()
                 .all(|(_, a)| matches!(a, Action::TrashLocal | Action::ForgetBase))
+            && !initial_actions
+                .iter()
+                .any(|(rel, a)| *a == Action::ForgetBase && local_all.contains_key(rel))
         {
             let prefix = format!("notebooks/{nb_id}/");
             let nb_snaps: BTreeMap<String, ExpectedLocal> = snaps_all
@@ -5355,6 +5669,7 @@ struct ScanPlan {
     scan_snaps: BTreeMap<String, ExpectedLocal>,
     asides: Asides,
     planned: Vec<(String, Action)>,
+    policy_diverged: bool,
 }
 
 fn scan_and_plan(
@@ -5365,7 +5680,7 @@ fn scan_and_plan(
 ) -> Result<ScanPlan, DriveError> {
     emit_progress(o, SyncPhase::ScanningLocal, 0, 0, "");
     let mut md5_cache = Md5Cache::load(o.state_dir);
-    let scan = scan_local_cached(o.root, &mut md5_cache)
+    let scan = scan_local_scoped(o.root, &mut md5_cache, &o.scope)
         .map_err(|e| DriveError::Other(format!("scan_local: {e}")))?;
     qlog_str(&format!(
         "gsync: read {} of {} local files",
@@ -5377,13 +5692,28 @@ fn scan_and_plan(
     }
     let scan_snaps = capture_scan_snaps(o.root, &scan.files);
     asides.answer_settled(o.root, state);
-    let mut planned = plan(&scan.files, &scan.skipped, state, remote);
+    let (mut planned, mut policy_diverged) =
+        plan_scoped_ex(&scan.files, &scan.skipped, state, remote, &o.scope);
     asides.apply(&mut planned, state, remote);
+    for (rel, act) in &mut planned {
+        if let Some(cat) = category_of(rel) {
+            let p = o.scope.policy(cat);
+            if !p.receive && matches!(*act, Action::Download | Action::TrashLocal) {
+                *act = Action::Noop;
+                policy_diverged = true;
+            }
+            if !p.send && matches!(*act, Action::Upload | Action::TrashRemote) {
+                *act = Action::Noop;
+                policy_diverged = true;
+            }
+        }
+    }
     Ok(ScanPlan {
         scan,
         scan_snaps,
         asides,
         planned,
+        policy_diverged,
     })
 }
 
@@ -5393,7 +5723,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     if let Some(wd) = http.work_dir() {
         sweep_temp(wd);
     }
-    sweep_local_gsync_tmp(o.root, o.busy, o.gate);
+    sweep_local_gsync_tmp(o.root, o.busy, o.gate, &o.scope);
 
     emit_progress(o, SyncPhase::CheckingDrive, 0, 0, "");
 
@@ -5433,14 +5763,19 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
         }
     }
 
-    // 2. Fast incremental path via Google Drive `changes.list` when a valid changes_token and
-    //    folder map are persisted.
+    // Forget base entries for any disabled category before planning so re-enabling it later
+    // after local deletes never trashes Drive's copies.
+    prune_disabled_categories(&mut state, &o.scope);
+
+    // 2. Fast incremental path via Google Drive `changes.list` when a valid changes_token,
+    //    folder map, and hydration coverage for every enabled category are persisted.
     let mut prepared: Option<PreparedRun> = None;
     let fast_eligible = !state.changes_token.is_empty()
         && !replaced
         && o.only.is_none()
         && !state.has_unloadable()
-        && has_all_parent_folders(&state);
+        && has_all_parent_folders(&state)
+        && all_enabled_hydrated(&state, &o.scope);
 
     if fast_eligible {
         match drive.list_changes(&state.changes_token) {
@@ -5450,6 +5785,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                     &root_id,
                     &state,
                     &change_list.changes,
+                    &o.scope,
                 ) {
                     Ok(out) => out,
                     Err(e) => {
@@ -5472,6 +5808,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                             scan_snaps,
                             mut asides,
                             planned,
+                            policy_diverged,
                         } = match scan_and_plan(o, &mut state, &delta.remote, asides) {
                             Ok(sp) => sp,
                             Err(e) => {
@@ -5503,6 +5840,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                             });
 
                             if !has_work
+                                && !policy_diverged
                                 && !any_nb_busy
                                 && scan.skipped.is_empty()
                                 && slow.is_empty()
@@ -5525,6 +5863,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                                     state.changes_token = change_list.new_start_page_token;
                                 }
                                 state.folders = delta.folders;
+                                state.hydrated = o.scope.enabled_categories();
                                 if let Err(e) = state.save(o.state_dir) {
                                     res.error =
                                         Some(DriveError::Other(format!("save state: {e}")));
@@ -5552,7 +5891,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                                 planned,
                                 root_error: None,
                                 candidate_token: change_list.new_start_page_token,
-                                diverged: false,
+                                diverged: policy_diverged,
                             });
                         }
                     }
@@ -5684,6 +6023,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 scan_snaps,
                 asides,
                 planned,
+                policy_diverged,
             } = match scan_and_plan(o, &mut state, &remote, asides) {
                 Ok(sp) => sp,
                 Err(e) => {
@@ -5700,7 +6040,7 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
                 planned,
                 root_error,
                 candidate_token,
-                diverged: dup_diverged,
+                diverged: dup_diverged || policy_diverged,
             }
         }
     };
@@ -5867,8 +6207,10 @@ pub fn sync_run(http: &dyn Http, creds: GoogleCreds, o: &RunOpts) -> RunResult {
     }
     if state.changes_token.is_empty() {
         state.folders.clear();
+        state.hydrated.clear();
     } else if can_advance {
-        sync_state_folders_from_drive(&mut state, &drive);
+        sync_state_folders_from_drive(&mut state, &drive, &o.scope);
+        state.hydrated = o.scope.enabled_categories();
     }
     if let Err(e) = state.save(o.state_dir) {
         res.error = Some(DriveError::Other(format!("save state: {e}")));
